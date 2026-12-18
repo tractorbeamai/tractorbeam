@@ -78,8 +78,7 @@ it.effect("a scheduler layer can reorder execution without reordering results", 
     };
 
     const Reverse = Layer.succeed(Scheduler.Scheduler, {
-      propose: ({ pending }) =>
-        Effect.succeed({ calls: [Array.from(pending).at(-1)!.id] as const }),
+      select: ({ pending }) => Effect.succeed({ calls: [Array.from(pending).at(-1)!.id] as const }),
     });
 
     const run = Scheduler.execute(handler, [3, 7, 5]);
@@ -91,7 +90,7 @@ it.effect("a scheduler layer can reorder execution without reordering results", 
   }),
 );
 
-it.effect("invalid scheduler proposals never start a handler", () =>
+it.effect("invalid scheduler selections never start a handler", () =>
   Effect.gen(function* () {
     let starts = 0;
 
@@ -109,7 +108,7 @@ it.effect("invalid scheduler proposals never start a handler", () =>
         [2, 1, 4, 6].map((n) => ({ parity: n % 2 })),
       ).pipe(
         Effect.provideService(Scheduler.Scheduler, {
-          propose: () => Effect.succeed({ calls } as Scheduler.PhysicalCall),
+          select: () => Effect.succeed({ calls } as Scheduler.PhysicalCall),
         }),
       );
 
@@ -124,10 +123,9 @@ it.effect("invalid scheduler proposals never start a handler", () =>
 it.effect("a physical batch costs one slot and the sum of its logical token demands", () =>
   Effect.gen(function* () {
     const policy = yield* Inference.pipe(Effect.provide(InferenceLive));
-    const call = { calls: [0, 1], demands: [{ tokens: 41 }, { tokens: 8 }] } as const;
 
     const rows = policy({
-      proposals: [call],
+      demands: [{ tokens: 41 }, { tokens: 8 }],
       occupied: 7,
       now: 30_000,
       consumption: [
@@ -137,8 +135,8 @@ it.effect("a physical batch costs one slot and the sum of its logical token dema
     });
 
     expect(rows).toEqual([
-      { available: 1, charges: [{ call, amount: 1 }] },
-      { available: 50_000, maximum: 100_000, charges: [{ call, amount: 49 }] },
+      { available: 1, amount: 1 },
+      { available: 50_000, maximum: 100_000, amount: 49 },
     ]);
   }),
 );

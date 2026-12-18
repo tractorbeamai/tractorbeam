@@ -89,7 +89,7 @@ The test applies to the compiled circuit. Workers, clocks, networks and delivery
 | [Pipeline](packages/sdk/src/Pipeline.ts), [View](packages/sdk/src/View.ts), [Query](packages/sdk/src/Query.ts) | Fix the plan and literals at deployment. A view names a query. `latestBy` needs an explicit total order within each group, including ties. Worker completion order cannot break a tie. |
 | [Inbox](packages/sdk/src/Inbox.ts), [Connection](packages/sdk/src/Connection.ts) | Ingress records bytes, scoped identity and receipt offset. Bind credentials and clients outside the circuit. The [GitHub fetch](packages/github/src/GitHub.ts#L62) records a separate observation; a webhook cannot reconstruct what the API returned later. |
 | [Fn.call](packages/sdk/src/Fn.ts), [Execution](packages/sdk/src/Execution.ts) | Compile demand and join the recorded outcome. Pending, failure and success depend on input facts. Never invoke `run`, consult a process cache or allocate a fresh ID while evaluating a query. |
-| [Scheduler](packages/sdk/src/scheduling/Scheduler.ts), [Resource](packages/sdk/src/scheduling/Resource.ts) | Keep proposals outside by default. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
+| [Scheduler](packages/sdk/src/scheduling/Scheduler.ts), [Resource](packages/sdk/src/scheduling/Resource.ts) | Keep effectful selection outside. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
 | [Outbox](packages/sdk/src/Outbox.ts) | `stream()` and `materialize()` select output handling. Neither turns circuit ticks into queryable rows. Commit obligations at a defined boundary. Use immutable occurrence inputs when every event matters; a net frame can omit canceled changes. |
 
 For each lowering, test both laws independently. Shift the recorded inputs together and compare every output step. Then compare the integrated output with a fresh evaluation at each snapshot, including after a retraction. A fresh evaluation must never dispatch work.
@@ -102,13 +102,13 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries and regrouping, in input order. Retiring a call ends its identity even if its memo key returns. [GitHub's refresh input](packages/github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/scheduling/Scheduler.ts#L12) cannot identify work across restarts. Keep optional result reuse separate from delivery identity.
 
-3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [scheduler proposals](packages/sdk/src/scheduling/Scheduler.ts#L33) can each observe the last [available slot](packages/sdk/src/scheduling/Resource.ts#L33). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
+3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/engine/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/scheduling/Resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
 
 4. **Durable execution records.** Retain attempts, terminal [function outcomes](packages/sdk/src/Fn.ts#L68), pending deliveries and receipts through recovery and deployment cutover. A typed failure must remain distinguishable from missing work. A [GitHub fetch](packages/github/src/GitHub.ts#L62) can return different data on replay. A lost acknowledgment leaves an uncertain delivery to retry under the same ID. Retracting the originating row cannot erase that obligation. Define retention against supported replay points before compacting history.
 
 5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine/test/SnapshotEngine.test.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/github/src/GitHub.ts#L73) orders notifications by receipt offset, independently of worker completion order or provider revision.
 
-6. **Safe feedback.** Let committed claims, results and receipts affect subsequent scheduling decisions. A [reservation](packages/sdk/src/scheduling/Scheduler.ts#L36) may make its own proposal ineligible by consuming the last slot. Removing the proposal must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
+6. **Safe feedback.** Let committed claims, results and receipts affect subsequent scheduling decisions. A [reservation](packages/engine/src/Assignments.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
 
 7. **Isolation and authorization.** Scope reads, claims, writes and result reuse to authorized pipeline and connection identities. Check access at execution as well as plan construction. Two [named connections](packages/sdk/src/Connection.ts) can share a client type without sharing inbox bytes or cached responses. The [worker layer](packages/sdk/src/Worker.ts) checks dependencies at compile time; it cannot authorize a runtime request.
 
@@ -124,26 +124,37 @@ The engine forms a physical batch, reserves capacity and records the ordered map
 
 ### A worker can only acquire work that fits the shared budget
 
-The [in-memory assignment engine](packages/engine/src/Assignments.ts) runs a closed wave of distinct misses for a trusted deployment. It shares the [example quota](examples/Scheduling.ts) across all slots served by one queue. The snapshot engines still dispatch directly. This experiment isolates admission from database writes and from the worker's handler layer.
+The [in-memory assignment engine](packages/engine/src/Assignments.ts) shares the [example quota](examples/Scheduling.ts) across every function and worker slot using the same resource in one queue. Declare `resources: [Inference]` on the implementation when its input has a numeric `tokens` field. Use `Inference.require({ tokens: "estimatedTokens" })` to rename it. A slot-only resource like `Resource.make("GPU")` needs no fields. Compute estimates upstream in a recomputable Fn. Only trusted engine layers run policy code. Direct snapshot dispatch rejects resource requirements because it has no shared admission queue.
 
 ```ts
 import * as Assignments from "@tractorbeam/engine/Assignments";
 import { Worker } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 
-import { EmbeddingsLive } from "./examples/Analytics.ts";
-import { embeddings, InferenceLive } from "./examples/Scheduling.ts";
+import { EmbeddingsLive, InferenceLive } from "./examples/Scheduling.ts";
 
 const worker = Worker.make(EmbeddingsLive);
-const queue =
-  yield * Assignments.makeMemory(worker.rpcs, embeddings).pipe(Effect.provide(InferenceLive));
+const queue = yield * Assignments.makeMemory(worker.rpcs).pipe(Effect.provide(InferenceLive));
 
 // Serve Assignments.Control with queue.layer. Each connected Worker.run(worker)
 // provides one slot. The engine submits work and gets one Result per input.
-const results = yield * queue.run("EmbedTrace", ["one", "longer"]);
+const results =
+  yield *
+  queue.run("EmbedTrace", [
+    { text: "one", estimatedTokens: 1 },
+    { text: "longer", estimatedTokens: 2 },
+  ]);
 ```
 
-The [HTTP test](packages/engine/test/Assignments.test.ts) connects both sides. FIFO proposes adjacent compatible batches. If a batch costs more than a full bucket, the engine bisects it before dispatch. A single input above the ceiling fails the whole submission with `Unschedulable`. Temporary shortages leave the batch intact. The engine rechecks blocked proposals every 100 ms and on queue changes. Eligibility and capacity veto proposals before preference scores break ties between feasible calls. Equal scores preserve proposal order.
+### The scheduler selects one batch per free slot
+
+`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`. It returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs are local to the queue. Combine only distinct entries from one closed wave with equal batch keys, up to `maxSize`. A redelivery occupies one indivisible entry. The [HTTP test](packages/engine/test/Assignments.test.ts) exercises the same contract as an in-process slot.
+
+The scheduler compares alternatives. Each resource sees the typed demands of one batch, occupied slots, committed usage and the same clock observation. Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO picks the highest total preference, breaking ties by queue order.
+
+Only the engine can admit work. If another acquisition, completion or withdrawal changed the snapshot while selection or encoding suspended, it selects again. It checks hard constraints at commit time and records the claim and charges together before dispatch. A custom selector cannot override a capacity or eligibility veto.
+
+For outside-TI, supply time as data. When a policy depends on time, emit `{ recheckAt }` with the next absolute timestamp. The engine waits for a queue change, lease expiry or the earliest future deadline it observed while evaluating candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
 
 Each grant occupies one concurrency slot and charges estimated usage. A worker renews every 10 seconds. At 30 seconds without renewal the grant expires, even if nobody has reclaimed it. Redelivery preserves the payload and physical ID but issues a fresh token and charges again because the first worker may have spent its quota. Completion releases concurrency. An identical report can be acknowledged again; an invalid result count or codec returns `InvalidCompletion` without settling the claim. Interrupting the submitter withdraws queued work and prevents renewal and redelivery of active work. An active slot stays reserved until completion or expiry.
 
@@ -240,7 +251,7 @@ This example uses one ordered lane per partition, with unique sequence numbers p
 
 ## Feedback crosses a commit
 
-The runtime reads candidates and proposes batches. In a short transaction it rechecks authorization, live demand or outstanding identity, eligibility, and capacity, then writes claims and reservations. Use authoritative transactional reads here: an eventual view alone can be stale. After commit, workers run outside the transaction. Another transaction checks the attempt token, releases reservations and writes the outcome or receipt. Retryable failures record an attempt and next eligible time without writing a terminal result. The next circuit step sees these writes. There is no recursive `Fix` around external work.
+The runtime selects a batch. In a short transaction it rechecks authorization, live demand or outstanding identity, eligibility, and capacity, then writes claims and reservations. Use authoritative transactional reads here: an eventual view alone can be stale. After commit, workers run outside the transaction. Another transaction checks the attempt token, releases reservations and writes the outcome or receipt. Retryable failures record an attempt and next eligible time without writing a terminal result. The next circuit step sees these writes. There is no recursive `Fix` around external work.
 
 ## Three operations at the database boundary
 

@@ -1,5 +1,6 @@
 /** @stability unstable */
 import type * as Arr from "effect/Array";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -15,32 +16,57 @@ import { executeBatch, project } from "../internal/procedure.ts";
 // TODO: Define cancellation of running work separately from retracting its last consumer.
 export type Computation = {
   readonly id: number;
+  readonly maxSize: number;
+  readonly wave: number;
   readonly batchKey?: readonly unknown[] | undefined;
 };
 
-// Each proposal describes one physical dispatch. A retry can regroup computations.
-// TODO: Give each admitted dispatch a fresh durable identity. Charge an attempt per computation
+// Each selection describes one physical dispatch. A retry can regroup computations.
+// TODO: Charge an attempt per computation
 // and start its timeout only on worker start. Batch formation, quota waits, reservations
 // and placement all remain Queued. A failed placement consumes no function retry.
 export type PhysicalCall = { readonly calls: Arr.NonEmptyReadonlyArray<number> };
 
 // A policy needs the collection to compare tenants, pack batches and reuse warm prefixes.
-// The local iterable is valid during propose. A distributed scheduler should read indexed
+// A distributed scheduler should read indexed
 // relations at one logical time rather than shipping a complete queue to every solver.
 export type State = {
-  readonly pending: Iterable<Computation>;
-  readonly maxSize: number;
+  readonly pending: readonly Computation[];
+  readonly now: number;
+  readonly evaluate: (call: PhysicalCall) => {
+    readonly eligible: boolean;
+    readonly oversized: boolean;
+    readonly preference: number;
+  };
 };
 
 // The application graph says which results are needed. The execution graph chooses
 // physical work. Both can lower to DBSP operators. Only the engine commits work: it
 // must recheck live demand, batch compatibility, unique claims and all hard constraints.
-// TODO: Allow zero or many proposals as a maintained relation. Feed committed reservations
-// back at the next logical time. Otherwise a proposal can consume the last slot, retract
+// Outside-TI: delay every input including clock observations. Feed committed reservations
+// back at the next logical time. Otherwise a selection can consume the last slot, retract
 // itself, free the slot and repeat. Withdrawal never undoes a committed execution.
 // TODO: Explore user-defined relational operators with indexed partition state and
 // change batches for solvers that consume and retract many rows, beyond scalar Fn and batching.
-export type Policy = { readonly propose: (state: State) => Effect.Effect<PhysicalCall> };
+// One free worker slot per selection. Undefined waits for new facts or a resource deadline.
+export type Policy = { readonly select: (state: State) => Effect.Effect<PhysicalCall | undefined> };
+
+function compatible(first: Computation, next: Computation) {
+  return first.wave === next.wave && Equal.equals(first.batchKey, next.batchKey);
+}
+
+export function validate(pending: ReadonlyMap<number, Computation>, { calls }: PhysicalCall) {
+  const first = pending.get(calls[0]);
+
+  if (
+    !first ||
+    calls.length > first.maxSize ||
+    new Set(calls).size !== calls.length ||
+    calls.some((id) => !pending.has(id) || !compatible(first, pending.get(id)!))
+  ) {
+    throw new Error("Invalid physical call");
+  }
+}
 
 // Strict FIFO stops at the first incompatible key. This finite queue is already closed,
 // so flush a partial batch immediately. TODO: Bound waiting by maxWait on live streams.
@@ -49,30 +75,39 @@ export type Policy = { readonly propose: (state: State) => Effect.Effect<Physica
 // logical results. Avoid enumerating every possible subset of pending calls.
 /** @stability unstable */
 export const fifo: Policy = {
-  propose: ({ pending, maxSize }) =>
+  select: ({ pending, evaluate }) =>
     Effect.sync(() => {
-      const calls: number[] = [];
-      let first: Computation | undefined;
+      let best: PhysicalCall | undefined;
+      let high = -Infinity;
 
-      for (const call of pending) {
-        first ??= call;
+      for (let i = 0; i < pending.length;) {
+        const first = pending[i]!;
+        const calls: [number, ...number[]] = [first.id];
 
-        if (!Equal.equals(first.batchKey, call.batchKey)) {
-          break;
+        while (
+          calls.length < first.maxSize &&
+          pending[i + calls.length] &&
+          compatible(first, pending[i + calls.length]!)
+        ) {
+          calls.push(pending[i + calls.length]!.id);
         }
 
-        calls.push(call.id);
+        let facts = evaluate({ calls });
 
-        if (calls.length === maxSize) {
-          break;
+        while (facts.oversized && calls.length > 1) {
+          calls.length = Math.floor(calls.length / 2);
+          facts = evaluate({ calls });
         }
+
+        if (facts.eligible && facts.preference > high) {
+          high = facts.preference;
+          best = { calls };
+        }
+
+        i += calls.length;
       }
 
-      if (!first) {
-        throw new Error("Expected pending work");
-      }
-
-      return { calls: [first.id, ...calls.slice(1)] as const };
+      return best;
     }),
 };
 
@@ -96,31 +131,30 @@ export function schedule(
     }
 
     const pending = new Map(
-      inputs.map((input, id) => [id, { id, batchKey: batch?.key && project(input, batch.key) }]),
+      inputs.map((input, id) => [
+        id,
+        { id, wave: 0, maxSize, batchKey: batch?.key && project(input, batch.key) },
+      ]),
     );
 
     const batches: PhysicalCall[] = [];
-    const state = { pending: { [Symbol.iterator]: () => pending.values() }, maxSize };
+    const now = yield* Clock.currentTimeMillis;
 
     while (pending.size) {
-      const { calls: ids } = yield* scheduler.propose(state);
+      const selected = yield* scheduler.select({
+        now,
+        pending: Array.from(pending.values()),
+        evaluate: () => ({ eligible: true, oversized: false, preference: 0 }),
+      });
 
-      if (
-        ids.length === 0 ||
-        ids.length > maxSize ||
-        new Set(ids).size !== ids.length ||
-        ids.some(
-          (id) =>
-            !pending.has(id) ||
-            !Equal.equals(pending.get(id)?.batchKey, pending.get(ids[0])?.batchKey),
-        )
-      ) {
-        return yield* Effect.die("Invalid physical call");
+      if (!selected) {
+        return yield* Effect.die("Closed wave cannot wait for new facts");
       }
 
-      batches.push({ calls: ids });
+      validate(pending, selected);
+      batches.push(selected);
 
-      for (const id of ids) {
+      for (const id of selected.calls) {
         pending.delete(id);
       }
     }
@@ -132,6 +166,11 @@ export function schedule(
 export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoInfer<I>[]) {
   return Effect.gen(function* () {
     const scheduler = yield* Scheduler;
+
+    if (handler.resources?.length) {
+      return yield* Effect.die("Resource admission requires an assignment queue");
+    }
+
     const batches = yield* schedule(scheduler, inputs, handler.batch);
     const results: O[] = [];
 

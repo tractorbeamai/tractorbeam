@@ -10,6 +10,7 @@ import type { Execution as Attempt } from "./Execution.ts";
 import { procedure } from "./internal/procedure.ts";
 import { named } from "./internal/service.ts";
 import { Expr, expression, type Expression } from "./Query.ts";
+import type { Requirement } from "./scheduling/Resource.ts";
 
 type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never;
 
@@ -17,6 +18,7 @@ type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never
 // of a key. The engine may discard execution progress and derive it again.
 export const Requirements = Context.Reference<
   Execution & {
+    readonly resources?: readonly Requirement<never>[];
     readonly batch?:
       | {
           readonly maxSize: number;
@@ -40,17 +42,23 @@ type Execution = {
 };
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
-type Single<I, O, E, R> = Execution & { readonly batch?: never; readonly run: Run<I, O, E, R> };
-type Batched<I, O, E, R> = Execution & {
-  readonly batch: {
-    readonly maxSize: number;
-    readonly maxWait: Duration.Input;
-    // Exact compatibility. TODO: Test soft prefix affinity among eligible batches without starving cold keys.
-    readonly key?: Key<I>;
-  };
-  // TODO: Specify per-item failures and retry regrouping.
-  readonly run: Run<Arr.NonEmptyReadonlyArray<I>, readonly O[], E, R>;
+type Resources<I, Id extends string> = {
+  readonly resources?: readonly Requirement<NoInfer<I>, Id>[];
 };
+type Scheduled<Id extends string> = { readonly rpc: { readonly resourceIds?: Id } };
+type Single<I, O, E, R, Id extends string = string> = Execution &
+  Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
+type Batched<I, O, E, R, Id extends string = string> = Execution &
+  Resources<I, Id> & {
+    readonly batch: {
+      readonly maxSize: number;
+      readonly maxWait: Duration.Input;
+      // Exact compatibility. TODO: Test soft prefix affinity among eligible batches without starving cold keys.
+      readonly key?: Key<I>;
+    };
+    // TODO: Specify per-item failures and retry regrouping.
+    readonly run: Run<Arr.NonEmptyReadonlyArray<I>, readonly O[], E, R>;
+  };
 export type Handler<I, O, E, R = never> = Single<I, O, E, R> | Batched<I, O, E, R>;
 type Live<N extends string, R> = Layer.Layer<
   `Function/${N}`,
@@ -92,10 +100,12 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
   );
 
   type Implementation<R> = typeof target & { readonly Live: Live<N, R> };
-  function implement<R>(implementation: Batched<I, O["Type"], E, R>): Implementation<R>;
-  function implement<R>(
-    implementation: Run<I, O["Type"], E, R> | Single<I, O["Type"], E, R>,
-  ): Implementation<R>;
+  function implement<R, Id extends string = never>(
+    implementation: Batched<I, O["Type"], E, R, Id>,
+  ): Implementation<R> & Scheduled<Id>;
+  function implement<R, Id extends string = never>(
+    implementation: Run<I, O["Type"], E, R> | Single<I, O["Type"], E, R, Id>,
+  ): Implementation<R> & Scheduled<Id>;
   function implement<R>(implementation: Handler<I, O["Type"], E, R>): Implementation<R>;
 
   function implement<R>(implementation: Run<I, O["Type"], E, R> | Handler<I, O["Type"], E, R>) {
@@ -122,11 +132,12 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
 
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
-    const { execution = "durable", batch, timeout, retry } = handler;
+    const { execution = "durable", batch, timeout, retry, resources } = handler;
 
     const rpc = target.rpc.annotate(Requirements, {
       execution,
       batch,
+      ...(resources && { resources }),
       ...(timeout !== undefined && { timeout }),
       ...(retry && { retry }),
     });
@@ -152,14 +163,28 @@ type Declared<N extends string, I extends Schema.Top, O extends Schema.Top, E> =
   typeof declareFn<N, I, O, E>
 >;
 
-function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, R, E = never>(
+function makeFn<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  R,
+  E = never,
+  Id extends string = never,
+>(
   name: N,
-  options: Definition<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E>, R>,
-): Declared<N, I, O, E> & { readonly Live: Live<N, R> };
-function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, R, E = never>(
+  options: Definition<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E>, R, Id>,
+): Declared<N, I, O, E> & Scheduled<Id> & { readonly Live: Live<N, R> };
+function makeFn<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  R,
+  E = never,
+  Id extends string = never,
+>(
   name: N,
-  options: Definition<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E>, R>,
-): Declared<N, I, O, E> & { readonly Live: Live<N, R> };
+  options: Definition<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E>, R, Id>,
+): Declared<N, I, O, E> & Scheduled<Id> & { readonly Live: Live<N, R> };
 function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, E = never>(
   name: N,
   options: Definition<I, O, E> & {

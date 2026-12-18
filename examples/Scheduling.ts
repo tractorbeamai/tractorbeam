@@ -1,14 +1,22 @@
+import { Fn } from "@tractorbeam/sdk";
 import { Resource } from "@tractorbeam/sdk/scheduling";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-
-import { EmbedTrace } from "./Analytics.ts";
 
 // Every deployment slot shares this budget. A batch pays for one slot and
 // the sum of its texts' estimated tokens before the worker receives it.
 export const Inference = Resource.make("Inference", Schema.Struct({ tokens: Schema.Finite }));
-export const embeddings = Inference.request(EmbedTrace, (text) => ({
-  tokens: Math.ceil(text.length / 4),
-}));
+
+const EmbedTrace = Fn.make("EmbedTrace", {
+  input: Schema.Struct({ text: Schema.String, estimatedTokens: Schema.Finite }),
+  output: Schema.Array(Schema.Finite),
+});
+
+export const EmbeddingsLive = EmbedTrace.implement({
+  resources: [Inference.require({ tokens: "estimatedTokens" })],
+  batch: { maxSize: 32, maxWait: "100 millis" },
+  run: (rows) => Effect.succeed(rows.map(({ text }) => [text.length])),
+});
 
 export const InferenceLive = Inference.layer(
   Resource.all(

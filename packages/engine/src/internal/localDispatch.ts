@@ -59,7 +59,14 @@ export function make<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>) {
 
       for (const [name, group] of Map.groupBy(misses, ([, miss]) => miss.target)) {
         const rpc = yield* lookup(name);
-        const { batch } = Context.get(rpc.annotations, Requirements);
+        const { batch, resources } = Context.get(rpc.annotations, Requirements);
+
+        if (resources?.length) {
+          return yield* Effect.fail(
+            EngineError.make({ cause: "Resource admission requires an assignment queue" }),
+          );
+        }
+
         const inputs = group.map(([, miss]) => miss.arg);
         const assignments = yield* schedule(scheduler, inputs, batch);
 
