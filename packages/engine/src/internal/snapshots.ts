@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { Database, Transaction, type Failure } from "./Database.ts";
-import { difference, evaluate } from "./evaluate.ts";
+import { difference, evaluate, inputs } from "./evaluate.ts";
 
 const DatabaseError = Schema.TaggedStruct("DatabaseError", { cause: Schema.Unknown });
 export const failure = (cause: unknown): Failure => DatabaseError.make({ cause });
@@ -56,18 +56,24 @@ export function make(
         });
 
       const collect: Transaction["Service"]["collect"] = (query) =>
-        Effect.flatMap(rows(query.from), (input) =>
-          Effect.try({
-            try: () =>
-              evaluate(query, input, () => {
-                throw new Error("Transaction reads require materialized function results");
-              }),
-            catch: failure,
-          }).pipe(
-            Effect.flatMap(
-              query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
-            ),
+        Effect.flatMap(
+          Effect.forEach(
+            inputs(query),
+            (name) => Effect.map(rows(name), (data) => [name, data] as const),
+            { concurrency: 1 },
           ),
+          (input) =>
+            Effect.try({
+              try: () =>
+                evaluate(query, new Map(input), () => {
+                  throw new Error("Transaction reads require materialized function results");
+                }),
+              catch: failure,
+            }).pipe(
+              Effect.flatMap(
+                query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
+              ),
+            ),
         );
 
       const tx = Transaction.of({

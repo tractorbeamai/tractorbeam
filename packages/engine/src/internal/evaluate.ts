@@ -1,16 +1,77 @@
 import { encode } from "@tractorbeam/sdk/internal/value";
-import { Change, type Fields, type Node, type Query } from "@tractorbeam/sdk/Query";
+import { Change, type Reduction, type Node, type RelationPlan } from "@tractorbeam/sdk/Query";
 import * as Schema from "effect/Schema";
 
 export const pending = Symbol("pending");
 
+export function inputs(plan: RelationPlan): Set<string> {
+  const names = new Set([plan.from]);
+
+  for (const step of plan.steps) {
+    if ("join" in step) {
+      for (const name of inputs(step.right)) {
+        names.add(name);
+      }
+    }
+  }
+
+  return names;
+}
+
+function accumulator(metric: Reduction) {
+  const seen = metric.distinct ? new Set<string>() : undefined;
+  let count = 0;
+  let total = 0;
+
+  return (value: unknown) => {
+    const key = seen && encode(value);
+
+    if (value != null && !(key !== undefined && seen?.has(key))) {
+      if (key !== undefined) {
+        seen?.add(key);
+      }
+
+      const n = value as number;
+
+      if (metric.op === "min") {
+        total = count ? Math.min(total, n) : n;
+      } else if (metric.op === "max") {
+        total = count ? Math.max(total, n) : n;
+      } else if (metric.op !== "count") {
+        total += n;
+      }
+
+      count++;
+    }
+
+    if (metric.op === "count") {
+      return count;
+    }
+
+    if (!count) {
+      return null;
+    }
+
+    return metric.op === "avg" ? total / count : total;
+  };
+}
+
 // Evaluate a snapshot. A missing outcome withholds the row, while a null field
 // remains ordinary data. Looking up a call never invokes the handler.
 export function evaluate(
-  query: Query<Fields>,
-  input: readonly unknown[],
+  query: RelationPlan,
+  sources: ReadonlyMap<string, readonly unknown[]>,
   lookup: (name: string, value: unknown) => unknown,
-) {
+  hasMisses: () => boolean = () => false,
+): unknown[] {
+  const input = sources.get(query.from);
+
+  if (!input) {
+    throw new Error(`Unknown input: ${query.from}`);
+  }
+
+  const windows = new Map<Node, Map<unknown, unknown>>();
+
   function read(node: Node, row: unknown, original: unknown): unknown {
     if ("path" in node) {
       return node.path.length === 0
@@ -25,6 +86,69 @@ export function evaluate(
     if ("call" in node) {
       const arg = read(node.argument, row, original);
       return arg === pending ? pending : lookup(node.call, arg);
+    }
+
+    if ("window" in node) {
+      let results = windows.get(node);
+
+      if (!results) {
+        results = new Map();
+
+        const ordered = rows.map((item) => ({
+          row: item.row,
+          key: node.partitionBy ? read(node.partitionBy, item.row, item.original) : null,
+          order: read(node.orderBy, item.row, item.original),
+          value: read(node.window.value, item.row, item.original),
+        }));
+
+        const groups = new Map<string, ReturnType<typeof accumulator>>();
+        const positions = new Set<string>();
+
+        const ready = ordered.filter(
+          (e) => e.key !== pending && e.order !== pending && e.value !== pending,
+        );
+
+        ready.sort((a, b) => {
+          if (a.order === b.order) {
+            return 0;
+          }
+
+          return (a.order as number | bigint) < (b.order as number | bigint) ? -1 : 1;
+        });
+
+        for (const event of ready) {
+          const id = encode([event.key, event.order]);
+
+          if (positions.has(id)) {
+            throw new Error("Window needs a unique order per partition");
+          }
+
+          positions.add(id);
+
+          const key = encode(event.key);
+          const advance = groups.get(key) ?? accumulator(node.window);
+          groups.set(key, advance);
+          results.set(event.row, advance(event.value));
+        }
+
+        windows.set(node, results);
+      }
+
+      return results.has(row) ? results.get(row) : pending;
+    }
+
+    if (node.op === "when" || node.op === "coalesce") {
+      const first = read(node.args[0]!, row, original);
+
+      if (first === pending) {
+        return pending;
+      }
+
+      if (node.op === "coalesce") {
+        return first ?? read(node.args[1]!, row, original);
+      }
+
+      return read(node.args[first === true ? 1 : 2]!, row, original);
     }
 
     if (node.op === "and") {
@@ -45,13 +169,29 @@ export function evaluate(
       return pending;
     }
 
-    const [a, b] = args;
+    const [a, b] = args as [number, number];
 
     switch (node.op) {
       case "eq":
         return a === b;
       case "gt":
-        return (a as number) > (b as number);
+        return a > b;
+      case "lt":
+        return a < b;
+      case "lte":
+        return a <= b;
+      case "add":
+        return a + b;
+      case "sub":
+        return a - b;
+      case "mul":
+        return a * b;
+      case "div":
+        return a / b;
+      case "greatest":
+        return Math.max(a, b);
+      case "ceil":
+        return Math.ceil(a);
       case "isNotNull":
         return a != null;
     }
@@ -60,8 +200,49 @@ export function evaluate(
   let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
+    // A partial aggregate or unmatched outer join could dispatch a downstream
+    // Fn with a value that never exists once the current wave completes.
+    if (hasMisses()) {
+      return [];
+    }
+
+    windows.clear();
+
     if ("where" in step) {
       rows = rows.filter(({ row, original }) => read(step.where, row, original) === true);
+    } else if ("distinct" in step) {
+      rows = [...new Map(rows.map((item) => [encode(item.row), item])).values()];
+    } else if ("join" in step) {
+      const right = evaluate(step.right, sources, lookup, hasMisses);
+
+      if (hasMisses()) {
+        return [];
+      }
+
+      const empty = Object.fromEntries(Object.keys(step.right.select).map((k) => [k, null]));
+
+      rows = rows.flatMap((item) => {
+        const matches = [];
+
+        for (const other of right) {
+          const row = { left: item.row, right: other };
+
+          if (read(step.on, row, row) === true) {
+            matches.push({ row, original: row });
+          }
+        }
+
+        if (step.join === "semi" || step.join === "anti") {
+          return matches.length > 0 === (step.join === "semi") ? [item] : [];
+        }
+
+        if (step.join === "left" && !matches.length) {
+          const row = { left: item.row, right: empty };
+          return [{ row, original: row }];
+        }
+
+        return matches;
+      });
     } else if ("groupBy" in step) {
       const keys = Object.entries(step.groupBy);
       const metrics = Object.entries(step.aggregate);
@@ -77,9 +258,7 @@ export function evaluate(
           keys.map(([name, node]) => [name, read(node, row, original)]),
         );
 
-        const values = metrics.map(([, metric]) =>
-          metric.op === "count" ? 1 : read(metric.value, row, original),
-        );
+        const values = metrics.map(([, metric]) => read(metric.value, row, original));
 
         if (Object.values(key).includes(pending) || values.includes(pending)) {
           continue;
@@ -94,22 +273,14 @@ export function evaluate(
       rows = Array.from(groups.values(), ({ key, members }) => {
         const result = Object.fromEntries(
           metrics.map(([name, metric], i) => {
-            if (metric.op === "count") {
-              return [name, members.length];
+            const advance = accumulator(metric);
+            let value = advance(null);
+
+            for (const member of members) {
+              value = advance(member[i]);
             }
 
-            if (metric.op === "countDistinct") {
-              return [name, new Set(members.map((values) => encode(values[i]))).size];
-            }
-
-            const values = members.map((member) => member[i] as number);
-
-            if (metric.op === "sum") {
-              return [name, values.reduce((a, b) => a + b, 0)];
-            }
-
-            const compare = metric.op === "min" ? Math.min : Math.max;
-            return [name, values.length ? values.reduce((a, b) => compare(a, b)) : null];
+            return [name, value];
           }),
         );
 
@@ -161,9 +332,9 @@ export function evaluate(
         }
 
         const result = Object.fromEntries(values);
-        return [
-          { ...item, row: "extend" in step ? { ...(item.row as object), ...result } : result },
-        ];
+        return "extend" in step
+          ? [{ ...item, row: { ...(item.row as object), ...result } }]
+          : [{ row: result, original: result }];
       });
     }
   }

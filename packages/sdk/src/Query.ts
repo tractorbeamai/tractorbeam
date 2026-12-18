@@ -10,8 +10,26 @@ type Columns<N extends string, F extends Fields> = {
 
 export type Node =
   | { readonly path: readonly string[] }
-  | { readonly literal: string | number | boolean }
-  | { readonly op: "eq" | "gt" | "and" | "isNotNull"; readonly args: readonly Node[] }
+  | { readonly literal: Scalar | null }
+  | {
+      readonly op:
+        | "eq"
+        | "gt"
+        | "lt"
+        | "lte"
+        | "and"
+        | "isNotNull"
+        | "add"
+        | "sub"
+        | "mul"
+        | "div"
+        | "greatest"
+        | "ceil"
+        | "coalesce"
+        | "when";
+      readonly args: readonly Node[];
+    }
+  | { readonly window: Reduction; readonly orderBy: Node; readonly partitionBy?: Node }
   | { readonly call: string; readonly argument: Node };
 
 export const Expr = Symbol("Expression");
@@ -29,42 +47,69 @@ export function expression<S extends Schema.Schema<unknown>, R extends string>(
 
 type Scalar = string | number | boolean;
 
-type Reduction = { op: "count" } | { op: "sum" | "min" | "max" | "countDistinct"; value: Node };
+export type Reduction = {
+  readonly op: "count" | "sum" | "min" | "max" | "avg";
+  readonly value: Node;
+  readonly distinct: boolean;
+};
 type Aggregate<R extends string> = {
   readonly reduction: Reduction;
-  readonly relation?: R;
+  readonly relation?: R | undefined;
   readonly schema: Schema.Schema<unknown>;
 };
 
-export const count = () => ({ reduction: { op: "count" }, schema: Schema.Int }) as const;
+export function distinct<A, R extends string>(value: Expression<A, R>) {
+  return { distinct: value };
+}
 
-export function countDistinct<R extends string>(value: Expression<unknown, R>) {
+type Argument<A, R extends string> = Expression<A, R> | { distinct: Expression<A, R> };
+
+function reduce<R extends string, S extends Schema.Schema<unknown>>(
+  op: Reduction["op"],
+  arg: Argument<unknown, R> | undefined,
+  schema: S,
+) {
+  const value = arg && (Expr in arg ? arg[Expr] : arg.distinct[Expr]);
+
+  const reduction: Reduction = {
+    op,
+    value: value?.node ?? { literal: 1 },
+    distinct: arg !== undefined && !(Expr in arg),
+  };
+
   return {
-    reduction: { op: "countDistinct", value: value[Expr].node },
-    relation: value[Expr].relation,
-    schema: Schema.Int,
-  } as const;
+    reduction,
+    relation: value?.relation,
+    schema,
+    // ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW. Require a total order per partition.
+    over: <N extends string>({
+      orderBy,
+      partitionBy,
+    }: {
+      orderBy: Expression<number | bigint, N>;
+      partitionBy?: Expression<unknown, N>;
+    }) =>
+      expression<S, R | N>(orderBy[Expr].relation, schema, {
+        window: reduction,
+        orderBy: orderBy[Expr].node,
+        ...(partitionBy && { partitionBy: partitionBy[Expr].node }),
+      }),
+  };
 }
 
-export function sum<R extends string>(value: Expression<number, R>) {
-  return {
-    reduction: { op: "sum", value: value[Expr].node },
-    relation: value[Expr].relation,
-    schema: Schema.Finite,
-  } as const;
+export function count<R extends string = never>(arg?: Argument<unknown, R>) {
+  return reduce("count", arg, Schema.Int);
 }
 
-function extreme(op: "min" | "max") {
-  return <R extends string>(value: Expression<number, R>) =>
-    ({
-      reduction: { op, value: value[Expr].node },
-      relation: value[Expr].relation,
-      schema: Schema.NullOr(Schema.Finite),
-    }) as const;
+function numeric(op: "sum" | "min" | "max" | "avg") {
+  return <R extends string>(arg: Argument<number | null, R>) =>
+    reduce(op, arg, Schema.NullOr(Schema.Finite));
 }
 
-export const min = extreme("min");
-export const max = extreme("max");
+export const sum = numeric("sum");
+export const min = numeric("min");
+export const max = numeric("max");
+export const avg = numeric("avg");
 
 function operand(value: Scalar | Expression<unknown, string>): Node {
   return typeof value === "object" ? value[Expr].node : { literal: value };
@@ -80,14 +125,55 @@ export function eq<A extends Scalar, R extends string>(
   });
 }
 
-export function gt<R extends string>(
-  left: Expression<number, R>,
-  right: number | Expression<number, NoInfer<R>>,
+function binary<S extends Schema.Schema<unknown>>(
+  op: "gt" | "lt" | "lte" | "add" | "sub" | "mul" | "div" | "greatest",
+  schema: S,
 ) {
-  return expression(left[Expr].relation, Schema.Boolean, {
-    op: "gt",
-    args: [left[Expr].node, operand(right)],
+  return <R extends string>(
+    left: Expression<number, R>,
+    right: number | Expression<number, NoInfer<R>>,
+  ) => expression(left[Expr].relation, schema, { op, args: [left[Expr].node, operand(right)] });
+}
+
+export const gt = binary("gt", Schema.Boolean);
+export const lt = binary("lt", Schema.Boolean);
+export const lte = binary("lte", Schema.Boolean);
+export const add = binary("add", Schema.Finite);
+export const sub = binary("sub", Schema.Finite);
+export const mul = binary("mul", Schema.Finite);
+export const div = binary("div", Schema.Finite);
+export const greatest = binary("greatest", Schema.Finite);
+
+export function ceil<R extends string>(value: Expression<number, R>) {
+  return expression(value[Expr].relation, Schema.Finite, { op: "ceil", args: [value[Expr].node] });
+}
+
+export function coalesce<R extends string>(
+  value: Expression<number | null, R>,
+  fallback: number | Expression<number, NoInfer<R>>,
+) {
+  return expression(value[Expr].relation, Schema.Finite, {
+    op: "coalesce",
+    args: [value[Expr].node, operand(fallback)],
   });
+}
+
+export function when<R extends string>(
+  test: Expression<boolean, R>,
+  yes: number | Expression<number, NoInfer<R>>,
+) {
+  return {
+    otherwise: <A extends number | Expression<number, R> | null>(no: A) => {
+      const schema = (no === null ? Schema.NullOr(Schema.Finite) : Schema.Finite) as Schema.Schema<
+        number | Extract<A, null>
+      >;
+
+      return expression(test[Expr].relation, schema, {
+        op: "when",
+        args: [test[Expr].node, operand(yes), no === null ? { literal: null } : operand(no)],
+      });
+    },
+  };
 }
 
 export function isNotNull<R extends string>(value: Expression<unknown, R>) {
@@ -137,6 +223,9 @@ function columns<R extends string, F extends Fields>(
 type Projection = Readonly<Record<string, Node>>;
 type Step =
   | { readonly where: Node }
+  | { readonly select: Projection }
+  | { readonly distinct: true }
+  | { readonly join: Join; readonly right: RelationPlan; readonly on: Node }
   | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, Reduction>> }
   | { readonly extend: Projection }
   | { readonly latestBy: Node; readonly orderBy: Node };
@@ -151,14 +240,32 @@ type Selected<P extends Selection<string>> = {
   readonly [K in keyof P]: P[K][typeof Expr]["schema"];
 };
 
-export type Query<F extends Fields> = {
-  readonly [Plan]: Schema.Struct<F>;
+export type RelationPlan = {
   readonly from: string;
   readonly steps: readonly Step[];
   readonly select: Projection;
 };
 
-class Rows<R extends string, C> extends Pipeable.Class {
+export type Query<F extends Fields> = RelationPlan & { readonly [Plan]: Schema.Struct<F> };
+type Input<R extends string, F extends Fields> =
+  | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F> }
+  | Query<F>;
+type Nullable<F extends Fields> = { [K in keyof F]: Schema.NullOr<F[K]> };
+type Join = "inner" | "left" | "cross" | "semi" | "anti";
+type On<R extends string, C extends Selection<R>, F extends Fields> = (
+  left: Columns<R, Selected<C>>,
+  right: Columns<R, F>,
+) => Expression<boolean, R>;
+
+function finish<F extends Fields>(query: Query<F>) {
+  return {
+    ...query,
+    stream: () => ({ ...query, mode: { kind: "stream" } as const }),
+    materialize: () => ({ ...query, mode: { kind: "materialize" } as const }),
+  };
+}
+
+class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   readonly #from: R;
   readonly #row: C;
   readonly #steps: readonly Step[];
@@ -173,6 +280,59 @@ class Rows<R extends string, C> extends Pipeable.Class {
   where(test: (row: C) => Expression<boolean, R>) {
     const where = test(this.#row)[Expr].node;
     return new Rows(this.#from, this.#row, [...this.#steps, { where }]);
+  }
+
+  private combine<K extends Join, F extends Fields>(
+    kind: K,
+    input: Input<string, F>,
+    test?: On<R, C, F>,
+  ) {
+    const fields = Plan in input ? input[Plan].fields : input.schema.fields;
+
+    const right: RelationPlan =
+      Plan in input
+        ? { from: input.from, steps: input.steps, select: input.select }
+        : { from: input.id, steps: [], select: project(columns(input.id, fields)) };
+
+    const left = schemasOf(this.#row);
+
+    const on = test?.(columns(this.#from, left, ["left"]), columns(this.#from, fields, ["right"]))[
+      Expr
+    ].node ?? { literal: true };
+
+    const step: Step = { join: kind, on, right };
+
+    const output = (
+      kind === "left"
+        ? Object.fromEntries(Object.entries(fields).map(([k, s]) => [k, Schema.NullOr(s)]))
+        : fields
+    ) as K extends "left" ? Nullable<F> : F;
+
+    const joined = columns(this.#from, { left: Schema.Struct(left), right: Schema.Struct(output) });
+
+    const row = (kind === "semi" || kind === "anti" ? this.#row : joined) as K extends
+      | "semi"
+      | "anti"
+      ? C
+      : typeof joined;
+
+    return new Rows(this.#from, row, [...this.#steps, step]);
+  }
+
+  join<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("inner", input, on);
+  }
+  leftJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("left", input, on);
+  }
+  semiJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("semi", input, on);
+  }
+  antiJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("anti", input, on);
+  }
+  crossJoin<F extends Fields>(input: Input<string, F>) {
+    return this.combine("cross", input);
   }
 
   groupBy<const G extends Selection<R>>(keys: (row: C) => G) {
@@ -244,24 +404,28 @@ class Rows<R extends string, C> extends Pipeable.Class {
     };
 
     return {
-      ...query,
-      stream: () => ({ ...query, mode: { kind: "stream" } as const }),
-      materialize: () => ({ ...query, mode: { kind: "materialize" } as const }),
+      ...finish(query),
+      distinct: () =>
+        finish({
+          ...query,
+          steps: [...query.steps, { select: query.select }, { distinct: true }],
+          select: project(columns(this.#from, schemas)),
+        }),
     };
   }
 }
 
-export function from<R extends string, F extends Fields>(relation: {
-  kind: "inbox" | "view" | "table";
-  id: R;
-  schema: Schema.Struct<F>;
-}) {
+export function from<R extends string = "subquery", F extends Fields = Fields>(
+  relation: Input<R, F>,
+) {
+  const id = (Plan in relation ? relation.from : relation.id) as R;
+  const schema = Plan in relation ? relation[Plan] : relation.schema;
   // An empty path denotes the original input row, independent of later extensions.
-  const row = expression(relation.id, relation.schema, { path: [] });
+  const row = expression(id, schema, { path: [] });
   return new Rows(
-    relation.id,
-    Object.assign(row, columns(relation.id, relation.schema.fields)),
-    [],
+    id,
+    Object.assign(row, columns(id, schema.fields)),
+    Plan in relation ? [...relation.steps, { select: relation.select }] : [],
   );
 }
 

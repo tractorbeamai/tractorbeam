@@ -74,6 +74,27 @@ Use one writer per pipeline and revision. A different revision starts empty. Phy
 
 The engine commits the inbox receipt, inputs, durable outcomes, query results and pending deliveries together. On the next append, even a duplicate, it retries outstanding deliveries before accepting work. It records each delivery dispatch before sending, keeping the delivery ID and incrementing the attempt. Destinations must deduplicate. There is no background dispatcher, lease recovery or incremental evaluation.
 
+## Architectural invariants
+
+- A pipeline is a namespace. Register every declaration, including views unreachable from outboxes. Start each query with `Query.from`, including queries over other queries. A view gives a query a pipeline identity.
+- The SDK describes relations. Tractorbeam Database will analyze them as DataFusion logical plans and lower supported operators to incremental circuits. Z-sets, indexes and SlateDB belong to that implementation. Other engines can evaluate snapshots. Reject unsupported plans rather than silently changing semantics.
+- Workers run arbitrary customer computations as Fns. Effect services and Layers supply implementations, Schema describes values, and RPC transports work. Resource checks happen before dispatch. The engine owns accounting and conditionally commits admission outside the circuit.
+- A memo key defines interchangeability within an authorized function. A logical call UUID identifies one lifetime of demand. An ordered grouping of logical calls is a physical call. Evaluating a grouping needs no durable candidate identity. A committed execution retry gets a new physical UUID; redelivery keeps the physical UUID and issues a fresh grant.
+- Record committed execution facts in append-only relations. Derive current state with ordinary queries. Keep hypothetical batches and scores ephemeral. Feed clock observations in as data and delay committed execution feedback by a logical step.
+
+### Execution history outlives derived state
+
+| Immutable facts | Derived relations |
+| --- | --- |
+| Inbox envelopes, call creation and retirement | Current demand and live calls |
+| Physical calls, ordered membership, grants, renewals and completions | Pending work, unexpired grants, occupancy and consumption |
+| Terminal outcomes, retirements and invalidations | Authorized reusable memo entries |
+| Outbox obligations and delivery receipts | Outstanding deliveries |
+
+Completion frees a slot without refunding the grant. Retirement ends in-flight sharing; `memo: false` keeps the historical outcome out of future reuse. Removing the last input cannot retract a committed delivery. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.
+
+These are production requirements. The local snapshot examples replace current state directly and do not implement a durable execution journal.
+
 ## Tractorbeam's DBSP operators must commute with delay
 
 [DBSP §2.2.1, Definition 2.6](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf#page=3) imposes time invariance (TI): “DBSP only uses TI operators.” For a circuit operator `S`, require `S(delay(inputs)) = delay(S(inputs))`. Prepend one zero step to **all** input streams together. The output must gain exactly one leading zero step, with every subsequent row and signed weight unchanged. Delay moves a record without rewriting its fields. An operator that stamps rows with its current step fails this test. An operator that copies an input timestamp can pass it.
@@ -152,18 +173,33 @@ Each resource provides three typed inputs to `Query.from`. `pending` contains on
 
 ```ts
 const occupancy = Query.from(Inference.active).aggregate((a) => ({
-  slots: countDistinct(a.grant),
+  slots: count(distinct(a.grant)),
 }));
 const usage = Query.from(Inference.admitted)
   .groupBy((a) => ({ grant: a.grant, at: a.at }))
   .aggregate((a) => ({ tokens: sum(a.demand.tokens) }));
+
+const cumulative = Query.from(usage).select((u) => ({
+  grant: u.grant,
+  spent: sum(u.tokens).over({ orderBy: u.grant }),
+}));
 ```
 
-The same queries work on ordinary pipeline rows. Group keys become output columns alongside the metrics. With no input, grouped queries produce no rows. A global aggregate produces one row: `count`, `countDistinct` and `sum` return zero, `min` and `max` return null.
+`over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition. The window orders the calculation, not the output rows. A timestamp alone cannot distinguish simultaneous grants.
+
+`join`, `leftJoin` and `crossJoin` expose `{ left, right }` to preserve both schemas. A left join makes each right column nullable. `semiJoin` and `antiJoin` keep only the left columns and never multiply a left row by its number of matches.
+
+The same queries work on ordinary pipeline rows. Group keys become output columns alongside the metrics. With no input, grouped queries produce no rows. A global aggregate produces one row: counts return zero and numeric aggregates return null. `count()` counts rows. `count(column)` skips nulls. `count(distinct(column))` deduplicates only that aggregate's non-null inputs. `.distinct()` deduplicates whole projected rows.
 
 A policy receives `{ read, demands, now }`. `read` evaluates a plan against this resource's snapshot and caches it for the selection. It cannot dispatch a Fn. The policy returns `ready` with an optional preference, `waiting` with an optional absolute `recheckAt`, or `impossible` if the batch must split. `Resource.all` adds preferences, preserves vetoes and keeps the earliest future wakeup.
 
 The [examples](examples/Scheduling.ts) count physical slots, replay token usage in grant order, prefer the least recently served tenant, lock documents and prefer recently requested prefixes. Fairness and cache warmth are soft preferences. A document lock lasts only as long as the grant. The prototype scans history; a production engine can maintain grouped results incrementally. The token balance still requires an ordered calculation in trusted policy code.
+
+### Proposed boundary for parameterized policies
+
+Treat one physical call's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. Only admission writes a grant.
+
+DataFusion 55 binds [scalar placeholders](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#method.with_param_values) to values. A [table scan](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#variant.TableScan) gives the lowerer a named, typed input independent of batch length. TODO: lower that scan to a local input port. Compare evaluating one call at a time with batching alternatives under a private grouping key. Isolate each call's aggregates and windows, including global aggregates over empty filtered inputs. Never partition shared history by the grouping key.
 
 ### The scheduler selects one batch per free slot
 

@@ -16,7 +16,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { Database, Transaction } from "./Database.ts";
-import { difference, evaluate, pending } from "./evaluate.ts";
+import { difference, evaluate, inputs, pending } from "./evaluate.ts";
 import * as LocalDispatch from "./localDispatch.ts";
 import * as Snapshots from "./snapshots.ts";
 
@@ -67,7 +67,7 @@ export function layer<R extends Rpc.Any, E, Services>({
           const queries: Array<{ id: string; query: Query<Fields> }> = [];
 
           while (pendingViews.size) {
-            const view = [...pendingViews].find((v) => known.has(v.query.from));
+            const view = [...pendingViews].find((v) => inputs(v.query).isSubsetOf(known));
 
             if (!view) {
               return yield* Effect.fail(error("Missing input or cyclic view dependency"));
@@ -79,8 +79,10 @@ export function layer<R extends Rpc.Any, E, Services>({
           }
 
           for (const outbox of pipeline.outboxes) {
-            if (!known.has(outbox.query.from)) {
-              return yield* Effect.fail(error(`Missing input: ${outbox.query.from}`));
+            for (const source of inputs(outbox.query)) {
+              if (!known.has(source)) {
+                return yield* Effect.fail(error(`Missing input: ${source}`));
+              }
             }
 
             queries.push(outbox);
@@ -153,38 +155,43 @@ export function layer<R extends Rpc.Any, E, Services>({
 
             const resolve = Effect.fnUntraced(function* (
               query: Query<Fields>,
-              input: readonly unknown[],
+              sources: ReadonlyMap<string, readonly unknown[]>,
             ) {
               while (true) {
                 const misses = new Map<string, { target: string; arg: unknown; retain: boolean }>();
 
                 const rows = yield* Effect.try({
                   try: () =>
-                    evaluate(query, input, (fn, arg) => {
-                      const target = pipeline.functions.find((f) => f.id === fn);
+                    evaluate(
+                      query,
+                      sources,
+                      (fn, arg) => {
+                        const target = pipeline.functions.find((f) => f.id === fn);
 
-                      if (!target) {
-                        throw new Error(`Unknown function: ${fn}`);
-                      }
+                        if (!target) {
+                          throw new Error(`Unknown function: ${fn}`);
+                        }
 
-                      const key = encode([fn, target.key ? project(arg, target.key) : arg]);
+                        const key = encode([fn, target.key ? project(arg, target.key) : arg]);
 
-                      if (durable.has(fn)) {
-                        live.add(key);
-                      }
+                        if (durable.has(fn)) {
+                          live.add(key);
+                        }
 
-                      const outcome = outcomes.get(key);
+                        const outcome = outcomes.get(key);
 
-                      if (!outcome && !misses.has(key)) {
-                        misses.set(key, {
-                          target: fn,
-                          arg,
-                          retain: target.memo && durable.has(fn),
-                        });
-                      }
+                        if (!outcome && !misses.has(key)) {
+                          misses.set(key, {
+                            target: fn,
+                            arg,
+                            retain: target.memo && durable.has(fn),
+                          });
+                        }
 
-                      return outcome?.success ? outcome.value : pending;
-                    }),
+                        return outcome?.success ? outcome.value : pending;
+                      },
+                      () => misses.size > 0,
+                    ),
                   catch: error,
                 });
 
@@ -210,18 +217,24 @@ export function layer<R extends Rpc.Any, E, Services>({
           });
 
           const collect = Effect.fn("local.collect")(function* (query: Query<Fields>) {
-            const view = pipeline.views.find((v) => v.id === query.from);
+            const sources = new Map<string, readonly unknown[]>();
 
-            if (!view && !pipeline.inboxes.some((i) => i.id === query.from)) {
-              return yield* Effect.fail(error(`Unknown input: ${query.from}`));
+            for (const source of inputs(query)) {
+              if (!known.has(source)) {
+                return yield* Effect.fail(error(`Unknown input: ${source}`));
+              }
+
+              const view = pipeline.views.find((v) => v.id === source);
+
+              const input = yield* db.snapshot(
+                view ? published(view.query) : name("input", source),
+              );
+
+              sources.set(source, input.rows);
             }
 
-            const input = yield* db.snapshot(
-              view ? published(view.query) : name("input", query.from),
-            );
-
             const pass = yield* evaluation;
-            const rows = yield* pass.resolve(query, input.rows);
+            const rows = yield* pass.resolve(query, sources);
 
             if (pass.added.length) {
               yield* db.commit(
@@ -277,8 +290,7 @@ export function layer<R extends Rpc.Any, E, Services>({
             const outputs = new Map<string, readonly unknown[]>();
 
             for (const item of queries) {
-              const input = sources.get(item.query.from)!;
-              const rows = yield* pass.resolve(item.query, input);
+              const rows = yield* pass.resolve(item.query, sources);
               outputs.set(published(item.query), rows);
 
               if (pipeline.views.includes(item)) {

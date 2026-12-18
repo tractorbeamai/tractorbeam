@@ -82,19 +82,13 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
     const cache = new Map<Query<Fields>, readonly unknown[]>();
 
     readers.set(budget, <F extends Fields>(query: Query<F>) => {
-      const source = sources.get(query.from);
-
-      if (!source) {
-        throw new Error(`Unknown accounting input for ${budget.key}: ${query.from}`);
-      }
-
       const cached = cache.get(query);
 
       if (cached) {
         return cached as readonly Schema.Struct.Type<F>[];
       }
 
-      const result = evaluate(query, source, () => {
+      const result = evaluate(query, sources, () => {
         throw new Error("Resource queries cannot invoke functions");
       });
 

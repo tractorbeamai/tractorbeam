@@ -107,9 +107,18 @@ const totals = FailedTraces.groupBy((t) => ({ status: t.status })).aggregate((t)
 export const totalSchema: Schema.Schema<{
   status: string;
   requests: number;
-  duration: number;
+  duration: number | null;
   longest: number | null;
 }> = totals[Query.Plan];
+// @ts-expect-error Subqueries expose only their output columns.
+Query.from(totals).select((t) => ({ id: t.id }));
+// @ts-expect-error An empty sum needs an explicit fallback before arithmetic.
+Query.from(totals).select((t) => ({ duration: Query.add(t.duration, 1) }));
+// @ts-expect-error DISTINCT modifies an aggregate input, not a projected value.
+FailedTraces.select((t) => ({ id: Query.distinct(t.id) }));
+const joined = Query.from(Traces).leftJoin(Embeddings, (t, e) => eq(t.id, e.traceId));
+// @ts-expect-error A left join may have no matching trace.
+joined.select(({ right }) => ({ text: AnalyzeTrace.call(right.traceId) }));
 // @ts-expect-error An aggregate cannot overwrite a partition key.
 FailedTraces.groupBy((t) => ({ status: t.status })).aggregate(() => ({ status: Query.count() }));
 // @ts-expect-error Raw fields must be grouped or reduced.

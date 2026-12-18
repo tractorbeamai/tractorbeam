@@ -5,7 +5,28 @@ export * as Fn from "./Fn.ts";
 export * as Pipeline from "./Pipeline.ts";
 export * as Worker from "./Worker.ts";
 export * as Query from "./Query.ts";
-export { and, count, countDistinct, eq, gt, isNotNull, max, min, sum } from "./Query.ts";
+export {
+  add,
+  and,
+  avg,
+  ceil,
+  coalesce,
+  count,
+  distinct,
+  div,
+  eq,
+  greatest,
+  gt,
+  isNotNull,
+  lt,
+  lte,
+  max,
+  min,
+  mul,
+  sub,
+  sum,
+  when,
+} from "./Query.ts";
 export * as Inbox from "./Inbox.ts";
 export * as Outbox from "./Outbox.ts";
 export * as View from "./View.ts";

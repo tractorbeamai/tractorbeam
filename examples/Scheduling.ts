@@ -1,4 +1,4 @@
-import { Fn, Resource, Query, countDistinct, sum, max } from "@tractorbeam/sdk";
+import { Fn, Resource, Query, count, distinct, sum, max } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -18,7 +18,7 @@ export const EmbeddingsLive = EmbedTrace.implement({
 });
 
 const occupancy = Query.from(Inference.active).aggregate((a) => ({
-  slots: countDistinct(a.grant),
+  slots: count(distinct(a.grant)),
 }));
 
 export function concurrency(limit: number): Resource.Policy<typeof Inference.demand.Type> {
@@ -69,7 +69,7 @@ export function tokenBucket({
       Math.min(capacity, balance + ((at - last) * capacity) / refillMs);
 
     for (const event of read(usage).toSorted((a, b) => a.grant - b.grant)) {
-      balance = refill(event.at) - event.tokens;
+      balance = refill(event.at) - (event.tokens ?? 0);
       last = event.at;
     }
 
@@ -100,7 +100,7 @@ const lastTurn = Query.from(FairShare.admitted)
   .aggregate((a) => ({ last: max(a.grant) }));
 
 const backlogged = Query.from(FairShare.pending).aggregate((p) => ({
-  tenants: countDistinct(p.demand.organizationId),
+  tenants: count(distinct(p.demand.organizationId)),
 }));
 
 // Round robin by grant, not by tokens. Batch within a tenant so a large

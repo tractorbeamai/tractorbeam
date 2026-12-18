@@ -55,6 +55,190 @@ const current = Query.from(Events)
   .where((r) => eq(r.deleted, false));
 
 for (const backend of ["memory", "sqlite"]) {
+  it.effect(`${backend}: downstream functions never consume partial aggregates`, () => {
+    const seen: number[] = [];
+
+    const length = Fn.make("Length", {
+      input: Schema.String,
+      output: Schema.Int,
+      run: (text) => Effect.succeed(text.length),
+    });
+
+    const record = Fn.make("Record", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: (n) =>
+        Effect.sync(() => {
+          seen.push(n);
+          return n;
+        }),
+    });
+
+    const pipeline = Pipeline.make("AggregateCalls", {
+      inboxes: [Requests],
+      functions: [length, record],
+      views: [],
+      outboxes: [],
+    });
+
+    const worker = Worker.from(pipeline);
+
+    const live =
+      backend === "memory"
+        ? layerMemory(worker)
+        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+
+    const totals = Query.from(Requests).aggregate((r) => ({
+      total: Query.sum(length.call(r.text)),
+    }));
+
+    const query = Query.from(totals).select((t) => ({
+      size: record.call(Query.coalesce(t.total, 0)),
+    }));
+
+    return Effect.gen(function* () {
+      const handle = yield* pipeline.register("1");
+      yield* handle.append(Requests, "1", [a, b]);
+      const result = yield* handle.collect(query);
+      expect(result).toEqual([{ size: 10 }]);
+      expect(seen).toEqual([10]);
+    }).pipe(Effect.provide(live));
+  });
+
+  it.effect(`${backend}: nested joins resolve both inputs and preserve row multiplicity`, () => {
+    const history = View.make("History", {
+      query: Query.from(Events).select((e) => ({ id: e.id, cost: e.at })),
+    });
+
+    const joined = Query.from(Requests)
+      .leftJoin(history, (r, h) => eq(r.id, h.id))
+      .select(({ left, right }) => ({ request: left.id, cost: right.cost }));
+
+    const summary = Query.from(joined).aggregate((j) => ({
+      rows: Query.count(),
+      matched: Query.count(j.cost),
+      prices: Query.count(Query.distinct(j.cost)),
+      total: Query.sum(j.cost),
+      unique: Query.sum(Query.distinct(j.cost)),
+    }));
+
+    const pipeline = Pipeline.make("Join", {
+      inboxes: [Requests, Events],
+      views: [View.make("Summary", { query: summary }), history],
+      functions: [],
+      outboxes: [],
+    });
+
+    const worker = Worker.from(pipeline);
+
+    const live =
+      backend === "memory"
+        ? layerMemory(worker)
+        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+
+    return Effect.gen(function* () {
+      const handle = yield* pipeline.register("1");
+      yield* handle.append(Requests, "1", [a, b]);
+      const empty = yield* handle.snapshot(summary);
+      expect(empty.rows).toEqual([{ rows: 2, matched: 0, prices: 0, total: null, unique: null }]);
+      yield* handle.append(Events, "2", [row(3, "x"), row(3, "y"), row(8, "z", "c")]);
+      const result = yield* handle.snapshot(summary);
+      expect(result.rows).toEqual([{ rows: 3, matched: 2, prices: 1, total: 6, unique: 3 }]);
+
+      const unique = yield* handle.collect(
+        Query.from(joined)
+          .select((j) => ({ cost: j.cost }))
+          .distinct(),
+      );
+
+      expect(unique).toEqual([{ cost: 3 }, { cost: null }]);
+
+      const matches = yield* handle.collect(
+        Query.from(Requests)
+          .join(history, (r, h) => eq(r.id, h.id))
+          .select(({ right }) => ({ cost: right.cost })),
+      );
+
+      expect(matches).toEqual([{ cost: 3 }, { cost: 3 }]);
+
+      const present = yield* handle.collect(
+        Query.from(Requests)
+          .semiJoin(history, (r, h) => eq(r.id, h.id))
+          .select((r) => ({ id: r.id })),
+      );
+
+      const missing = yield* handle.collect(
+        Query.from(Requests)
+          .antiJoin(history, (r, h) => eq(r.id, h.id))
+          .select((r) => ({ id: r.id })),
+      );
+
+      expect(present).toEqual([{ id: "a" }]);
+      expect(missing).toEqual([{ id: "b" }]);
+
+      const pairs = yield* handle.collect(
+        Query.from(Requests)
+          .crossJoin(summary)
+          .select(({ left, right }) => ({ id: left.id, rows: right.rows })),
+      );
+
+      expect(pairs).toEqual([
+        { id: "a", rows: 3 },
+        { id: "b", rows: 3 },
+      ]);
+    }).pipe(Effect.provide(live));
+  });
+
+  it.effect(`${backend}: running totals use partition order independently of arrival order`, () => {
+    const pipeline = Pipeline.make("Window", {
+      inboxes: [Events],
+      functions: [],
+      views: [],
+      outboxes: [],
+    });
+
+    const worker = Worker.from(pipeline);
+
+    const live =
+      backend === "memory"
+        ? layerMemory(worker)
+        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+
+    const usage = Query.from(Events).select((e) => ({
+      id: e.id,
+      at: e.at,
+      paid: Query.when(e.deleted, 0).otherwise(Query.mul(e.at, 2)),
+    }));
+
+    const running = Query.from(usage).select((u) => ({
+      id: u.id,
+      at: u.at,
+      spent: Query.sum(u.paid).over({ partitionBy: u.id, orderBy: u.at }),
+    }));
+
+    const debt = Query.from(running)
+      .where((u) => gt(u.at, 1))
+      .select((u) => ({
+        id: u.id,
+        debt: Query.greatest(Query.sub(Query.coalesce(u.spent, 0), u.at), 0),
+      }));
+
+    return Effect.gen(function* () {
+      const handle = yield* pipeline.register("1");
+      yield* handle.append(Events, "1", [row(3, "x"), row(3, "deleted", "b"), row(1, "y")]);
+      const result = yield* handle.collect(debt);
+
+      expect(result).toEqual([
+        { id: "a", debt: 5 },
+        { id: "b", debt: 0 },
+      ]);
+
+      yield* handle.append(Events, "2", [row(3, "tie")]);
+      const failed = yield* Effect.flip(handle.collect(debt));
+      expect(failed._tag).toBe("EngineError");
+    }).pipe(Effect.provide(live));
+  });
+
   it.effect(`${backend}: grouped summaries track replacements and preserve multiplicity`, () => {
     const totals = current
       .groupBy((e) => ({ label: e.value }))
@@ -67,7 +251,7 @@ for (const backend of ["memory", "sqlite"]) {
 
     const summary = Query.from(Events).aggregate((e) => ({
       copies: Query.count(),
-      ids: Query.countDistinct(e.id),
+      ids: Query.count(Query.distinct(e.id)),
       total: Query.sum(e.at),
       first: Query.min(e.at),
       last: Query.max(e.at),
@@ -90,7 +274,7 @@ for (const backend of ["memory", "sqlite"]) {
     return Effect.gen(function* () {
       const handle = yield* pipeline.register("1");
       const empty = yield* handle.collect(summary);
-      expect(empty).toEqual([{ copies: 0, ids: 0, total: 0, first: null, last: null }]);
+      expect(empty).toEqual([{ copies: 0, ids: 0, total: null, first: null, last: null }]);
       const grouped = yield* handle.collect(totals);
       expect(grouped).toEqual([]);
       yield* handle.append(Events, "1", [row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]);
