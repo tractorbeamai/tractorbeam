@@ -1,6 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Connection, Fn, Query, Outbox, Inbox } from "@tractorbeam/sdk";
-import { Scheduler } from "@tractorbeam/sdk/scheduling";
+import { Connection, Fn, Query, Outbox, Inbox, Scheduler } from "@tractorbeam/sdk";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

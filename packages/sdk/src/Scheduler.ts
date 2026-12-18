@@ -6,8 +6,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 
-import type { Handler } from "../Fn.ts";
-import { executeBatch, project } from "../internal/procedure.ts";
+import type { Handler } from "./Fn.ts";
+import { executeBatch, project } from "./internal/procedure.ts";
 
 // Local ids are positions within a single finite queue. The application graph owns demand.
 // Tractorbeam derives candidates by excluding terminal outcomes and active claims.

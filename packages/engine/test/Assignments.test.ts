@@ -1,8 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as Assignments from "@tractorbeam/engine/Assignments";
-import { Fn, Worker } from "@tractorbeam/sdk";
+import { Fn, Resource, Scheduler, Worker } from "@tractorbeam/sdk";
 import { exitCodec } from "@tractorbeam/sdk/internal/workerProtocol";
-import { Resource, Scheduler } from "@tractorbeam/sdk/scheduling";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

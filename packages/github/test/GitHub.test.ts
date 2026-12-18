@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Scheduler } from "@tractorbeam/sdk/scheduling";
+import { Scheduler } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 

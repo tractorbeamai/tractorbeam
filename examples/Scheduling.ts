@@ -1,5 +1,4 @@
-import { Fn } from "@tractorbeam/sdk";
-import { Resource } from "@tractorbeam/sdk/scheduling";
+import { Fn, Resource } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 

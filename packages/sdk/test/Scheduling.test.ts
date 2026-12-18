@@ -1,6 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Execution, Fn } from "@tractorbeam/sdk";
-import { Scheduler } from "@tractorbeam/sdk/scheduling";
+import { Execution, Fn, Scheduler } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";

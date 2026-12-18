@@ -1,7 +1,7 @@
 import { Requirements } from "@tractorbeam/sdk/Fn";
 import type { procedure } from "@tractorbeam/sdk/internal/procedure";
 import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
-import { schedule, Scheduler } from "@tractorbeam/sdk/scheduling/Scheduler";
+import { schedule, Scheduler } from "@tractorbeam/sdk/Scheduler";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

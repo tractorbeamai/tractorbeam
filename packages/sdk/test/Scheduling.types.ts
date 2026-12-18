@@ -1,9 +1,5 @@
-import { Scheduler } from "@tractorbeam/sdk/scheduling";
+import { Fn, Scheduler } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
-// @ts-expect-error Scheduling is opt-in through the scheduling subpath.
-export type UnexpectedScheduler = typeof import("@tractorbeam/sdk").Scheduler;
-
-import { Fn } from "@tractorbeam/sdk";
 import * as Schema from "effect/Schema";
 
 import { EmbedTrace } from "../../../examples/Analytics.ts";

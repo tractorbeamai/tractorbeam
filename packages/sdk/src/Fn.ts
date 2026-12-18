@@ -10,7 +10,7 @@ import type { Execution as Attempt } from "./Execution.ts";
 import { procedure } from "./internal/procedure.ts";
 import { named } from "./internal/service.ts";
 import { Expr, expression, type Expression } from "./Query.ts";
-import type { Requirement } from "./scheduling/Resource.ts";
+import type { Requirement } from "./Resource.ts";
 
 type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never;
 

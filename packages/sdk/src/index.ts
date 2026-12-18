@@ -9,3 +9,7 @@ export { and, eq, gt, isNotNull } from "./Query.ts";
 export * as Inbox from "./Inbox.ts";
 export * as Outbox from "./Outbox.ts";
 export * as View from "./View.ts";
+/** @stability unstable */
+export * as Resource from "./Resource.ts";
+/** @stability unstable */
+export * as Scheduler from "./Scheduler.ts";

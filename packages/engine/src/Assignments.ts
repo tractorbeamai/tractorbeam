@@ -8,7 +8,8 @@ import {
   Stale,
   type Procedure,
 } from "@tractorbeam/sdk/internal/workerProtocol";
-import { type Resource, Scheduler } from "@tractorbeam/sdk/scheduling";
+import type * as Resource from "@tractorbeam/sdk/Resource";
+import * as Scheduler from "@tractorbeam/sdk/Scheduler";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

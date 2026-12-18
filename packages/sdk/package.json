@@ -7,13 +7,13 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./scheduling": "./src/scheduling/index.ts",
     "./Pipeline": "./src/Pipeline.ts",
     "./Query": "./src/Query.ts",
     "./Worker": "./src/Worker.ts",
     "./Fn": "./src/Fn.ts",
     "./PipelineEngine": "./src/PipelineEngine.ts",
-    "./scheduling/Scheduler": "./src/scheduling/Scheduler.ts",
+    "./Resource": "./src/Resource.ts",
+    "./Scheduler": "./src/Scheduler.ts",
     "./internal/procedure": "./src/internal/procedure.ts",
     "./internal/workerProtocol": "./src/internal/workerProtocol.ts",
     "./internal/value": "./src/internal/value.ts"

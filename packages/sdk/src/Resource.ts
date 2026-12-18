@@ -4,7 +4,7 @@ import type * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import type * as Schema from "effect/Schema";
 
-import { named } from "../internal/service.ts";
+import { named } from "./internal/service.ts";
 
 // One snapshot per resource. Demand is per computation, consumption per physical call.
 // A batch can cost one slot, one request and the sum of its inputs' tokens. GPU memory
