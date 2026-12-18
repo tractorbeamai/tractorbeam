@@ -1,0 +1,106 @@
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+
+import type { Execution } from "./Execution.ts";
+import { procedure } from "./internal/procedure.ts";
+import { named } from "./internal/service.ts";
+import { type Fields, type Mode, type Output, Plan } from "./Query.ts";
+import { ZSet } from "./ZSet.ts";
+
+// TODO: Commit the signed payload and its identity with the consumer checkpoint.
+// On a lost acknowledgment retry the same id. A destination must
+// deduplicate or transact that id with its write. Keyed mirrors also need ordering
+// or a version fence so an old retry cannot resurrect a deleted row.
+export type Delivery<F extends Fields> = {
+  readonly deliveryId: string;
+  readonly changes: ZSet<Schema.Struct.Type<F>>;
+};
+export type Batch<F extends Fields> = Delivery<F> & {
+  readonly mode: Mode;
+};
+type Write<F extends Fields, E, R> = (batch: Batch<F>) => Effect.Effect<void, E, R>;
+type Live<N extends string, R> = Layer.Layer<`Outbox/${N}`, never, Exclude<R, Execution>>;
+export class OutboxError extends Schema.TaggedError<OutboxError>()("OutboxError", {
+  outbox: Schema.String,
+  deliveryId: Schema.String,
+  cause: Schema.Unknown,
+}) {}
+type Options<P extends Fields, F extends Fields> = Output<P, F> & {
+  query: { mode: Mode };
+};
+
+function declare<N extends string, P extends Fields, F extends Fields>(
+  name: N,
+  options: Options<P, F>,
+) {
+  const writer = named<(delivery: Delivery<P>) => Effect.Effect<void, OutboxError>>()(
+    "Outbox",
+    name,
+  );
+
+  function layer<E, R>(to: Write<P, E, R>): Live<N, R>;
+
+  function layer<E, R>(to: Write<P, E, R>) {
+    return Layer.effect(
+      writer,
+      Effect.map(
+        Effect.context<R>(),
+        (context) => (delivery: Delivery<P>) =>
+          Effect.provideContext(to({ ...delivery, mode: options.query.mode }), context).pipe(
+            Effect.mapError((cause) =>
+              OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
+            ),
+          ),
+      ),
+    );
+  }
+
+  const schema = options.schema ?? options.query[Plan];
+
+  const input = Schema.Struct({
+    deliveryId: Schema.String,
+    changes: ZSet.schema(options.query[Plan]),
+  });
+
+  return Object.assign(writer, {
+    id: name,
+    ...procedure(
+      name,
+      { input, output: Schema.Void, error: OutboxError },
+      Effect.map(writer, (run) => ({ run })),
+    ),
+    schema,
+    query: options.query,
+    layer,
+    input,
+    output: Schema.Void,
+    error: OutboxError,
+  });
+}
+
+type Declared<N extends string, P extends Fields, F extends Fields> = ReturnType<
+  typeof declare<N, P, F>
+>;
+export function make<
+  N extends string,
+  P extends Fields,
+  F extends Fields = P,
+  E = never,
+  R = never,
+>(
+  name: N,
+  options: Options<P, F> & { to: Write<NoInfer<P>, E, R> },
+): Declared<N, P, F> & { readonly Live: Live<N, R> };
+export function make<N extends string, P extends Fields, F extends Fields = P>(
+  name: N,
+  options: Options<P, F> & { to?: never },
+): Declared<N, P, F>;
+
+export function make<N extends string, P extends Fields, F extends Fields, E, R>(
+  name: N,
+  options: Options<P, F> & { to?: Write<P, E, R> },
+) {
+  const outbox = declare<N, P, F>(name, options);
+  return options.to ? Object.assign(outbox, { Live: outbox.layer(options.to) }) : outbox;
+}
