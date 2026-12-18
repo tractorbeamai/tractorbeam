@@ -1,10 +1,5 @@
-import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Pipeable from "effect/Pipeable";
 import * as Schema from "effect/Schema";
-
-import { Transaction } from "./internal/Database.ts";
-import { ZSet } from "./ZSet.ts";
 
 export type Fields = Record<string, Schema.Schema<unknown>>;
 
@@ -171,10 +166,6 @@ class Rows<R extends string, C> extends Pipeable.Class {
     ]);
   }
 
-  exists() {
-    return this.select(() => ({})).exists();
-  }
-
   select<const P extends Selection<R>>(build: (row: C) => P) {
     const fields = build(this.#row);
 
@@ -189,23 +180,8 @@ class Rows<R extends string, C> extends Pipeable.Class {
       select: project(fields),
     };
 
-    const collect = () =>
-      Effect.flatMap(Transaction, (tx) =>
-        Effect.flatMap(tx.query(query), Schema.decodeUnknownEffect(ZSet.schema(query[Plan]))),
-      );
-
-    // Z-sets have no implicit order. Use first only when any witness suffices.
-    // TODO: Push witness lookup into the adapter without losing read validation.
-    const first = () =>
-      Effect.map(collect(), (rows) =>
-        Option.fromNullishOr(rows.find(([, weight]) => weight > 0n)?.[0]),
-      );
-
     return {
       ...query,
-      collect,
-      first,
-      exists: () => Effect.map(first(), Option.isSome),
       stream: () => ({ ...query, mode: { kind: "stream" } as const }),
       materialize: () => ({ ...query, mode: { kind: "materialize" } as const }),
     };
@@ -226,9 +202,16 @@ export function from<R extends string, F extends Fields>(relation: {
   );
 }
 
-// Both modes deliver deltas. Materialization also retains the integrated Z-set,
-// including multiplicities. Only a destination doing keyed upserts needs a key.
-// TODO: Specify snapshot reads at a committed frontier and handoff to live deltas.
+// One change per occurrence. A replacement removes the old row and inserts
+// its successor in the same batch. The connector decides whether to upsert.
+export const Change = <A>(schema: Schema.Schema<A>) => {
+  const row = Schema.toType(schema);
+  return Schema.TaggedUnion({ Insert: { row }, Remove: { row } });
+};
+
+export type Change<A> = ReturnType<typeof Change<A>>["Type"];
+
+// Both modes deliver changes. Materialization also promises a readable snapshot.
 export type Mode = { readonly kind: "stream" } | { readonly kind: "materialize" };
 
 export type Output<P extends Fields, F extends Fields> =

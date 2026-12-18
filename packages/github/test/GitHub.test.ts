@@ -20,8 +20,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
     const events = yield* Triage.inboxes[0];
     const decode = yield* Triage.functions[0];
     const fetch = yield* Triage.functions[1];
-    const batches = yield* Stream.runCollect(events);
-    const deliveries = batches.flatMap((batch) => batch.map(([row]) => row));
+    const deliveries = yield* Stream.runCollect(events);
     expect(deliveries.map((d) => d.id)).toEqual(["ignore", "first", "edit", "delete"]);
 
     const rows = yield* Scheduler.execute(

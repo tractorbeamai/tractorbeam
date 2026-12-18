@@ -1,0 +1,209 @@
+import { expect, it } from "@effect/vitest";
+import { layerMemory } from "@tractorbeam/engine";
+import { and, Pipeline, eq, Execution, Query, View, Worker } from "@tractorbeam/sdk";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as RpcTest from "effect/rpc/RpcTest";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import { AnalyzeTrace, Deliveries, Investigations, Model } from "../../../examples/Analytics.ts";
+import * as Database from "../src/internal/Database.ts";
+import * as Snapshots from "../src/internal/snapshots.ts";
+
+const row = { traceId: "42", category: "timeout", severity: 8 };
+
+it.effect("a claim requires a positive witness in the transaction that reserves its slot", () =>
+  Effect.gen(function* () {
+    const Eligible = Database.table(
+      "Eligible",
+      Schema.Struct({ callId: Schema.String, slotId: Schema.String }),
+    );
+
+    const Claims = Database.table(
+      "Claims",
+      Schema.Struct({ callId: Schema.String, attemptId: Schema.String }),
+    );
+
+    const Reservations = Database.table(
+      "Reservations",
+      Schema.Struct({ slotId: Schema.String, attemptId: Schema.String }),
+    );
+
+    const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
+      const tx = yield* Database.Transaction;
+
+      const eligible = yield* tx.first(
+        Query.from(Eligible)
+          .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
+          .select((e) => ({ callId: e.callId })),
+      );
+
+      if (Option.isNone(eligible)) {
+        return yield* Effect.fail({ _tag: "Ineligible" as const });
+      }
+
+      yield* Claims.insert({ callId, attemptId });
+      yield* Reservations.insert({ slotId, attemptId });
+      return attemptId;
+    }, Database.transaction);
+
+    const db = yield* Database.Database;
+    yield* db.commit(Eligible.insert({ callId: "a", slotId: "cpu" }));
+    yield* db.commit(Eligible.insert({ callId: "b", slotId: "gpu" }));
+    const rejected = yield* Effect.flip(claim("a", "gpu", "try1"));
+    expect(rejected).toEqual({ _tag: "Ineligible" });
+    const beforeClaims = yield* db.snapshot(Claims.id);
+    const beforeReservations = yield* db.snapshot(Reservations.id);
+    expect(beforeClaims.rows).toEqual([]);
+    expect(beforeReservations.rows).toEqual([]);
+    yield* db.commit(Eligible.insert({ callId: "a", slotId: "gpu" }));
+    const accepted = yield* claim("a", "gpu", "try1");
+    expect(accepted).toBe("try1");
+    const claims = yield* db.snapshot(Claims.id);
+    const reservations = yield* db.snapshot(Reservations.id);
+    expect(claims.rows).toEqual([{ callId: "a", attemptId: "try1" }]);
+    expect(reservations.rows).toEqual([{ slotId: "gpu", attemptId: "try1" }]);
+  }).pipe(Effect.provide(Snapshots.layerMemory)),
+);
+
+it.effect(
+  "the engine preserves raw deliveries and validates every read against the requested schema",
+  () => {
+    const query = Query.from(Deliveries).select((d) => ({ body: d.body, offset: d.offset }));
+
+    const pipeline = Pipeline.make("Raw", {
+      inboxes: [Deliveries],
+      functions: [],
+      outboxes: [],
+      views: [View.make("Bytes", { query })],
+    });
+
+    const delivery = {
+      id: "e1",
+      endpoint: "traces",
+      event: "trace",
+      offset: 3n,
+      body: new Uint8Array([0, 255]),
+    };
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline.register("test");
+      const before = yield* service.snapshot(query);
+      yield* service.append(Deliveries, "traces/e1", [delivery]);
+      const snapshot = yield* service.snapshot(query);
+      expect(snapshot.rows).toEqual([{ body: delivery.body, offset: 3n }]);
+
+      const incompatible = {
+        ...query,
+        [Query.Plan]: Schema.Struct({ body: Schema.String, offset: Schema.BigInt }),
+      };
+
+      const malformed = yield* Effect.flip(service.collect(incompatible));
+      expect(malformed._tag).toBe("SchemaError");
+      const mismatch = yield* Effect.flip(service.snapshot(incompatible));
+      expect(mismatch._tag).toBe("SchemaError");
+
+      const error = yield* service
+        .subscribe(incompatible, before.frontier)
+        .pipe(Stream.take(1), Stream.runDrain, Effect.flip);
+
+      expect(error._tag).toBe("SchemaError");
+
+      const expired = yield* service.subscribe(query, "expired").pipe(Stream.runDrain, Effect.flip);
+
+      expect(expired._tag).toBe("InvalidFrontier");
+    }).pipe(Effect.provide(layerMemory(Worker.from(pipeline))));
+  },
+);
+
+const logicalCallId = SecureRandom.uuidV4Unsafe();
+const firstId = SecureRandom.uuidV4Unsafe();
+const secondId = SecureRandom.uuidV4Unsafe();
+
+it.effect("a worker runs attempts with fresh execution context without an engine or database", () =>
+  Effect.gen(function* () {
+    const client = yield* RpcTest.makeClient(Worker.make(AnalyzeTrace).rpcs);
+
+    const first = yield* client.AnalyzeTrace({
+      inputs: ["input"],
+      logicalCallIds: [logicalCallId],
+      physicalCallId: firstId,
+      attempt: 1,
+    });
+
+    const second = yield* client.AnalyzeTrace({
+      inputs: ["input"],
+      logicalCallIds: [logicalCallId],
+      physicalCallId: secondId,
+      attempt: 2,
+    });
+
+    expect(first).toEqual(Result.fail({ _tag: "RateLimited" }));
+
+    expect(second).toEqual(
+      Result.succeed([{ category: `${logicalCallId}/${secondId}/2/input`, severity: 1 }]),
+    );
+
+    const malformed = yield* Effect.flip(
+      Schema.decodeUnknownEffect(AnalyzeTrace.rpc.payloadSchema)({
+        inputs: [42],
+        logicalCallIds: [logicalCallId],
+        physicalCallId: firstId,
+        attempt: 1,
+      }),
+    );
+
+    expect(malformed._tag).toBe("SchemaError");
+  }).pipe(
+    Effect.provide(
+      Worker.make(
+        AnalyzeTrace.implement((text) =>
+          Effect.gen(function* () {
+            const model = yield* Model;
+            const execution = yield* Execution;
+            return yield* model.classify(
+              `${execution.logicalCallIds[0]}/${execution.physicalCallId}/${execution.attempt}/${text}`,
+            );
+          }),
+        ),
+      ).layer,
+    ),
+    Effect.provideService(Model, {
+      classify: (text) =>
+        text === `${logicalCallId}/${firstId}/1/input`
+          ? Effect.fail({ _tag: "RateLimited" as const })
+          : Effect.succeed({ category: text, severity: 1 }),
+    }),
+  ),
+);
+
+it.effect("outbox dispatch preserves removals and the delivery identity", () =>
+  Effect.gen(function* () {
+    const received: unknown[] = [];
+    const batch = { deliveryId: "d1", changes: [{ _tag: "Remove", row }] } as const;
+
+    const worker = Worker.make(
+      Investigations.implement((delivery) =>
+        Effect.sync(() => {
+          received.push(delivery);
+        }),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(worker.rpcs);
+
+      yield* client.Investigations({
+        inputs: [batch],
+        physicalCallId: SecureRandom.uuidV4Unsafe(),
+        logicalCallIds: [SecureRandom.uuidV4Unsafe()],
+        attempt: 2,
+      });
+    }).pipe(Effect.provide(worker.layer));
+
+    expect(received).toEqual([{ ...batch, mode: Investigations.query.mode }]);
+  }),
+);

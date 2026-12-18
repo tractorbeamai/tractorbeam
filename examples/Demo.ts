@@ -1,30 +1,41 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { Engine, LocalEngine, SqlDatabase } from "@tractorbeam/engine";
+import { layerMemory, SqlPipelineEngine } from "@tractorbeam/engine";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import { AgentAnalytics, Deliveries, LocalInbox, LocalWorker, analysisRows } from "./Analytics.ts";
+import {
+  AgentAnalytics,
+  AnalyticsWorker,
+  Deliveries,
+  FailedTraces,
+  LocalInbox,
+  ModelTest,
+  analysisRows,
+} from "./Analytics.ts";
 
-const Live = LocalEngine.layer(AgentAnalytics, "v1").pipe(
-  Layer.provide(LocalWorker),
-  Layer.provide(SqlDatabase.layer),
-  Layer.provide(SqliteClient.layer({ filename: process.argv[2] ?? ":memory:" })),
-);
+const filename = process.argv[2];
+
+const Engine = filename
+  ? SqlPipelineEngine.layer(AnalyticsWorker).pipe(Layer.provide(SqliteClient.layer({ filename })))
+  : layerMemory(AnalyticsWorker);
+
+const Live = Engine.pipe(Layer.provide(ModelTest));
 
 const demo = Effect.gen(function* () {
-  const engine = yield* Engine.Engine;
+  const handle = yield* AgentAnalytics.register("v1");
   const deliveries = yield* Deliveries;
 
-  yield* Stream.runForEach(deliveries, (delta) =>
-    Effect.forEach(
-      delta,
-      ([delivery, weight]) => engine.append(Deliveries, delivery.id, [[delivery, weight]]),
-      { discard: true, concurrency: 1 },
-    ),
+  yield* Stream.runForEach(deliveries, (delivery) =>
+    handle.append(Deliveries, delivery.id, [delivery]),
   );
 
-  const snapshot = yield* engine.snapshot(analysisRows);
+  const failures = yield* handle.collect(
+    FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
+  );
+
+  yield* Effect.log(failures);
+  const snapshot = yield* handle.snapshot(analysisRows);
   yield* Effect.log(snapshot.rows);
 });
 

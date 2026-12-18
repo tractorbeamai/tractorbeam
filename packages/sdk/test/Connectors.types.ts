@@ -14,7 +14,7 @@ Inbox.webhook("Bad", Telemetry, () => Effect.succeed([]));
 Inbox.make("Bad", {
   schema: Schema.Struct({ n: Schema.Finite }),
   // @ts-expect-error The transport must produce the inbox schema.
-  from: Stream.make([[{ n: "bad" }, 1n]] as const),
+  from: Stream.make({ n: "bad" }),
 });
 
 // @ts-expect-error Every outbox chooses how to consume the relation.
@@ -25,5 +25,5 @@ View.make("ByTrace", { query: analysisRows.materialize() });
 
 Outbox.make("Log", {
   query: analysisRows.stream(),
-  to: (batch) => Effect.log(batch.changes[0]?.[0].severity),
+  to: (batch) => Effect.log(batch.changes[0]?.row.severity),
 });

@@ -3,17 +3,38 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type * as Result from "effect/Result";
+import type * as RpcClient from "effect/rpc/RpcClient";
+import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
+import type * as Schema from "effect/Schema";
 
-import { AnalyticsWorker, Deliveries, EmbedTrace } from "../../../examples/Analytics.ts";
+import {
+  AnalyticsWorker,
+  Deliveries,
+  EmbedTrace,
+  EmbeddingsLive,
+  type Model,
+} from "../../../examples/Analytics.ts";
 
-const embeddings = Worker.make(EmbedTrace);
+const embeddings = Worker.make(EmbeddingsLive);
 // @ts-expect-error A worker only hosts functions and outboxes.
 Worker.make(Deliveries);
 // @ts-expect-error A subset cannot implement the full pipeline protocol.
 embeddings.layer satisfies typeof AnalyticsWorker.layer;
 // @ts-expect-error A declaration alone cannot run without an implementation.
+Worker.make(EmbedTrace);
 embeddings.layer satisfies Layer.Layer<never>;
+
+type SlotError =
+  | RpcClientError.RpcClientError
+  | Schema.SchemaError
+  | { _tag: "UnknownProcedure"; tag: string };
+Worker.run(embeddings) satisfies Effect.Effect<never, SlotError, RpcClient.Protocol>;
+
+const outbound = Worker.run(AnalyticsWorker);
+outbound satisfies Effect.Effect<never, SlotError, RpcClient.Protocol | Model>;
+declare const required: RpcClient.Protocol | Model;
+required satisfies Effect.Services<typeof outbound>;
 
 Effect.gen(function* () {
   const client = yield* RpcTest.makeClient(embeddings.rpcs);

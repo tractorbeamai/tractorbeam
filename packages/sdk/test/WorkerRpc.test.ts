@@ -1,7 +1,11 @@
 import { expect, it } from "@effect/vitest";
-import { Worker } from "@tractorbeam/sdk";
+import { Fn, Worker } from "@tractorbeam/sdk";
+import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as Layer from "effect/Layer";
@@ -9,16 +13,21 @@ import * as Result from "effect/Result";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import {
   AnalyzeTrace,
   AnalyticsWorker,
   DecodeTrace,
   EmbedTrace,
+  EmbeddingsLive,
   Investigations,
   Model,
 } from "../../../examples/Analytics.ts";
+import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
@@ -30,7 +39,7 @@ const assignmentIds = (size = 1) => ({
 });
 
 it("a worker exposes only its chosen procedures and rejects duplicate names", () => {
-  expect([...Worker.make(EmbedTrace).rpcs.requests.keys()]).toEqual(["EmbedTrace"]);
+  expect([...Worker.make(EmbeddingsLive).rpcs.requests.keys()]).toEqual(["EmbedTrace"]);
 
   expect([...AnalyticsWorker.rpcs.requests.keys()]).toEqual([
     "DecodeTrace",
@@ -42,46 +51,248 @@ it("a worker exposes only its chosen procedures and rejects duplicate names", ()
   expect(() => Worker.make(AnalyzeTrace, AnalyzeTrace)).toThrow("unique");
 });
 
-it.effect("HTTP push and a decoded pull assignment invoke the same physical batch", () => {
-  const batches: (readonly string[])[] = [];
+it.effect(
+  "one outbound slot reports function failures separately from rejected batches over HTTP",
+  () => {
+    const worker = Worker.make(AnalyzeTrace, DecodeTrace);
+    const protocol = WorkerProtocol.Control;
+    const reports: unknown[] = [];
+    const traces: string[] = [];
+    const traceId = "0123456789abcdef0123456789abcdef";
 
-  const Handlers = Layer.mergeAll(
-    DecodeTrace.Live,
-    Investigations.layer(({ changes }) =>
-      Effect.sync(() => {
-        expect(changes[0]?.[1]).toBe(-2n);
+    return Effect.gen(function* () {
+      const jobs = [
+        {
+          tag: "DecodeTrace",
+          payload: yield* Schema.encodeEffect(Schema.toCodecJson(DecodeTrace.rpc.payloadSchema))({
+            ...assignmentIds(),
+            inputs: [
+              {
+                endpoint: "traces",
+                id: "e",
+                offset: 9007199254740993n,
+                event: "trace",
+                body: new TextEncoder().encode(
+                  '{"id":"a","status":"failed","durationMs":5,"messages":"x"}',
+                ),
+              },
+            ] as const,
+          }),
+        },
+        { tag: "AnalyzeTrace", payload: { ...assignmentIds(), inputs: ["x"] as const } },
+        { tag: "AnalyzeTrace", payload: { ...assignmentIds(2), inputs: ["x", "y"] as const } },
+      ];
+
+      const idle = yield* Deferred.make<void>();
+
+      const engine = protocol.toLayer({
+        Acquire: () =>
+          reports.length === jobs.length
+            ? Deferred.succeed(idle, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.sync(() => ({
+                ...jobs[reports.length]!,
+                traceId,
+                spanId: "0123456789abcdef",
+                sampled: true,
+                token: `t${reports.length}`,
+                renewAfterMs: 1000,
+              })),
+        Renew: () => Effect.die("unexpected renewal"),
+        Complete: (report) =>
+          Effect.gen(function* () {
+            const job = jobs[Number(report.token.slice(1))]!;
+            const rpc = worker.rpcs.requests.get(job.tag)!;
+
+            const exit = yield* Schema.decodeEffect(WorkerProtocol.exitCodec(rpc))(
+              report.exit,
+            ).pipe(Effect.orDie);
+
+            reports.push({ token: report.token, exit });
+
+            if (reports.length === 2) {
+              return yield* Effect.fail({ _tag: "StaleAssignment" as const });
+            }
+          }),
+      });
+
+      const http = yield* RpcServer.toHttpEffect(protocol).pipe(
+        Effect.provide(Layer.merge(engine, RpcSerialization.layerJson)),
+      );
+
+      const serve = HttpEffect.toWebHandler(http);
+
+      const slot = yield* Worker.run(worker).pipe(
+        Effect.provide(
+          RpcClient.layerProtocolHttp({ url: "https://engine.example/rpc" }).pipe(
+            Layer.provide(RpcSerialization.layerJson),
+            Layer.provide(FetchHttpClient.layer),
+          ),
+        ),
+        Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
+        Effect.provideService(Model, {
+          classify: () =>
+            Effect.gen(function* () {
+              const span = yield* Effect.currentSpan.pipe(Effect.orDie);
+              traces.push(span.traceId);
+              return yield* Effect.fail({ _tag: "RateLimited" as const });
+            }),
+        }),
+        Effect.forkChild,
+      );
+
+      yield* Deferred.await(idle);
+      yield* Fiber.interrupt(slot);
+
+      expect(traces).toEqual([traceId]);
+
+      expect(reports).toEqual([
+        {
+          token: "t0",
+          exit: Exit.succeed(
+            Result.succeed([{ id: "a", status: "failed", durationMs: 5, messages: "x" }]),
+          ),
+        },
+        {
+          token: "t1",
+          exit: Exit.succeed(Result.fail({ _tag: "RateLimited" })),
+        },
+        {
+          token: "t2",
+          exit: Exit.fail({ _tag: "Rejected", reason: "InvalidBatch" }),
+        },
+      ]);
+    });
+  },
+);
+
+it.effect("a handler defect stays out of the completion RPC", () => {
+  const worker = Worker.make(EmbedTrace.implement(() => Effect.die("private diagnostic")));
+  const protocol = WorkerProtocol.Control;
+
+  const handlers = protocol.toLayer({
+    Acquire: () =>
+      Effect.succeed({
+        tag: "EmbedTrace",
+        token: "claim",
+        renewAfterMs: 100,
+        payload: { ...assignmentIds(), inputs: ["test"] as const },
       }),
+    Renew: () => Effect.die("unexpected renewal"),
+    Complete: () => Effect.die("unexpected report"),
+  });
+
+  return Effect.gen(function* () {
+    const engine = yield* RpcTest.makeClient(protocol);
+    const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true });
+    const exit = yield* Effect.exit(WorkerProtocol.take(engine, worker.rpcs, invoke));
+    expect(Exit.findDefect(exit)).toEqual(Result.succeed("private diagnostic"));
+  }).pipe(Effect.provide(Layer.merge(worker.layer, handlers)));
+});
+
+it.effect("a superseded assignment interrupts its handler without reporting a result", () => {
+  const events: string[] = [];
+
+  const worker = Worker.make(
+    EmbedTrace.implement(() =>
+      Effect.never.pipe(
+        Effect.onInterrupt(() =>
+          Effect.sync(() => {
+            events.push("interrupted");
+          }),
+        ),
+      ),
     ),
-    AnalyzeTrace.Live.pipe(
-      Layer.provide(
-        Layer.succeed(Model, {
-          classify: () => Effect.fail({ _tag: "RateLimited" as const }),
+  );
+
+  const protocol = WorkerProtocol.Control;
+  return Effect.gen(function* () {
+    const engine = yield* RpcTest.makeClient(protocol);
+    const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true });
+
+    const slot = yield* WorkerProtocol.take(engine, worker.rpcs, invoke).pipe(
+      Effect.flip,
+      Effect.forkChild,
+    );
+
+    yield* TestClock.adjust(200);
+    const failure = yield* Fiber.join(slot);
+    expect(failure._tag).toBe("StaleAssignment");
+    expect(events).toEqual(["claim", "claim", "interrupted"]);
+  }).pipe(
+    Effect.provide(
+      Layer.merge(
+        worker.layer,
+        protocol.toLayer({
+          Acquire: () =>
+            Effect.succeed({
+              tag: "EmbedTrace",
+              token: "claim",
+              renewAfterMs: 100,
+              payload: { ...assignmentIds(), inputs: ["test"] as const },
+            }),
+          Renew: ({ token }) =>
+            Effect.gen(function* () {
+              events.push(token);
+
+              if (events.length === 2) {
+                return yield* Effect.fail({ _tag: "StaleAssignment" as const });
+              }
+            }),
+          Complete: () => Effect.die("stale completion"),
         }),
       ),
     ),
-    EmbedTrace.layer({
-      batch: { maxSize: 2, maxWait: "100 millis", key: (text) => text.startsWith("!") },
-      run: (texts) =>
-        Effect.sync(() => {
-          batches.push(texts);
-          return texts.map((text) => [text.length]);
-        }),
-    }),
+  );
+});
+
+it.effect("HTTP push and a forwarding slot invoke the same physical batch", () => {
+  const batches: (readonly string[])[] = [];
+  const traceId = "fedcba9876543210fedcba9876543210";
+  const traces: string[] = [];
+
+  const embed = EmbedTrace.implement({
+    batch: { maxSize: 2, maxWait: "100 millis" },
+    run: (texts) =>
+      Effect.gen(function* () {
+        const span = yield* Effect.currentSpan.pipe(Effect.orDie);
+        traces.push(span.traceId);
+        batches.push(texts);
+        return texts.map((text) => [text.length]);
+      }),
+  });
+
+  const worker = Worker.make(
+    DecodeTrace,
+    AnalyzeTrace,
+    embed,
+    Investigations.implement(({ changes }) =>
+      Effect.sync(() => {
+        expect(changes[0]).toEqual({
+          _tag: "Remove",
+          row: { traceId: "t1", category: "timeout", severity: 3 },
+        });
+      }),
+    ),
   );
 
   return Effect.gen(function* () {
-    const http = yield* RpcServer.toHttpEffect(AnalyticsWorker.rpcs).pipe(
-      Effect.provide(Layer.merge(AnalyticsWorker.layer, RpcSerialization.layerJson)),
+    const http = yield* RpcServer.toHttpEffect(worker.rpcs).pipe(
+      Effect.provide(Layer.merge(worker.layer, RpcSerialization.layerJson)),
     );
 
-    const serve = HttpEffect.toWebHandler(http);
+    // HttpEffect skips incoming trace extraction with its default no-export tracer.
+    const tracer = Tracer.make({ span: (options) => new Tracer.NativeSpan(options) });
+
+    const serve = HttpEffect.toWebHandlerWith<never, Effect.Services<typeof http>>(
+      Context.make(Tracer.Tracer, tracer),
+    )(http);
 
     const Transport = RpcClient.layerProtocolHttp({ url: "https://worker.example/rpc" }).pipe(
       Layer.provide(RpcSerialization.layerJson),
       Layer.provide(FetchHttpClient.layer),
     );
 
-    const client = yield* RpcClient.make(AnalyticsWorker.rpcs).pipe(
+    const client = yield* RpcClient.make(worker.rpcs).pipe(
       Effect.provide(Transport),
       Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
     );
@@ -90,16 +301,43 @@ it.effect("HTTP push and a decoded pull assignment invoke the same physical batc
     const pushed = yield* client.EmbedTrace({ ...batch, inputs: ["one", "longer"] });
     expect(pushed).toEqual(Result.succeed([[3], [6]]));
 
-    const assignment = yield* Schema.decodeEffect(Schema.toCodecJson(EmbedTrace.rpc.payloadSchema))(
-      {
-        ...assignmentIds(2),
-        attempt: 2,
-        inputs: ["hello", "x"],
-      },
+    const protocol = WorkerProtocol.Control;
+
+    const invoke = yield* RpcClient.make(worker.rpcs, { flatten: true }).pipe(
+      Effect.provide(Transport),
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
     );
 
-    const pulled = yield* EmbedTrace.execute(assignment);
-    expect(pulled).toEqual(Result.succeed([[5], [1]]));
+    const engine = yield* RpcTest.makeClient(protocol).pipe(
+      Effect.provide(
+        protocol.toLayer({
+          Acquire: () =>
+            Effect.succeed({
+              token: "forward",
+              traceId,
+              spanId: "fedcba9876543210",
+              sampled: true,
+              renewAfterMs: 1000,
+              tag: "EmbedTrace",
+              payload: { ...assignmentIds(2), attempt: 2, inputs: ["hello", "x"] as const },
+            }),
+          Renew: () => Effect.die("unexpected renewal"),
+          Complete: (report) =>
+            Effect.gen(function* () {
+              expect(report.token).toBe("forward");
+
+              const exit = yield* Schema.decodeEffect(WorkerProtocol.exitCodec(embed.rpc))(
+                report.exit,
+              ).pipe(Effect.orDie);
+
+              expect(exit).toEqual(Exit.succeed(Result.succeed([[5], [1]])));
+            }),
+        }),
+      ),
+    );
+
+    yield* WorkerProtocol.take(engine, worker.rpcs, invoke);
+    expect(traces[1]).toBe(traceId);
 
     const rejected = yield* Effect.flip(
       client.EmbedTrace({
@@ -109,12 +347,6 @@ it.effect("HTTP push and a decoded pull assignment invoke the same physical batc
     );
 
     expect(rejected).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
-
-    const mixed = yield* Effect.flip(
-      client.EmbedTrace({ ...assignmentIds(2), inputs: ["a", "!b"] }),
-    );
-
-    expect(mixed).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
 
     const id = SecureRandom.uuidV4Unsafe();
 
@@ -155,12 +387,42 @@ it.effect("HTTP push and a decoded pull assignment invoke the same physical batc
     const sent = yield* client.Investigations({
       ...assignmentIds(),
       inputs: [
-        { deliveryId: "d1", changes: [[{ traceId: "t1", category: "timeout", severity: 3 }, -2n]] },
+        {
+          deliveryId: "d1",
+          changes: [{ _tag: "Remove", row: { traceId: "t1", category: "timeout", severity: 3 } }],
+        },
       ],
     });
 
     expect(sent).toEqual(Result.succeed([undefined]));
-  }).pipe(Effect.provide(Handlers));
+  }).pipe(
+    Effect.provideService(Model, {
+      classify: () => Effect.fail({ _tag: "RateLimited" as const }),
+    }),
+  );
+});
+
+it.effect("workers reject incompatible structural batch keys before invoking user code", () => {
+  const grouped = Fn.make("Grouped", {
+    input: Schema.Struct({ model: Schema.String, org: Schema.String }),
+    output: Schema.String,
+    batch: { maxSize: 2, maxWait: "100 millis", key: ["model", "org"] },
+    run: () => Effect.die("incompatible batch"),
+  });
+
+  return Effect.gen(function* () {
+    const mixed = yield* Effect.flip(
+      grouped.execute({
+        ...assignmentIds(2),
+        inputs: [
+          { model: "a", org: "1" },
+          { model: "a", org: "2" },
+        ],
+      }),
+    );
+
+    expect(mixed).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
+  }).pipe(Effect.provide(grouped.Live));
 });
 
 it.effect("a partial response cannot silently shift the logical result mapping", () =>
@@ -172,10 +434,10 @@ it.effect("a partial response cannot silently shift the logical result mapping",
     expect(failure).toMatchObject({ _tag: "Rejected", reason: "WrongResultCount" });
   }).pipe(
     Effect.provide(
-      EmbedTrace.layer({
+      EmbedTrace.implement({
         batch: { maxSize: 2, maxWait: "100 millis" },
         run: () => Effect.succeed([[2]]),
-      }),
+      }).Live,
     ),
   ),
 );

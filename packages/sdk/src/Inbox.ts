@@ -6,7 +6,6 @@ import * as Stream from "effect/Stream";
 
 import { named } from "./internal/service.ts";
 import type { Fields } from "./Query.ts";
-import type { ZSet } from "./ZSet.ts";
 
 // A webhook adapter authenticates the original bytes before acknowledging durable
 // receipt. Keep the provider delivery id separate from the user's row key. Replay
@@ -42,7 +41,7 @@ export function webhook<N extends string, I, E>(
   const inbox = Stream.unwrap(Effect.map(connection, (client) => client.deliveries));
   return make(name, {
     schema: Delivery,
-    from: Stream.map(inbox, (delivery) => [[delivery, 1n]] as const),
+    from: inbox,
   });
 }
 
@@ -51,9 +50,9 @@ export function webhook<N extends string, I, E>(
 // handle snapshot-to-log handoff and missing before-images.
 function declare<N extends string, F extends Fields>(name: N, schema: Schema.Struct<F>) {
   type A = Schema.Struct.Type<F>;
-  const reader = named<Stream.Stream<ZSet<A>, InboxError>>()("Inbox", name);
+  const reader = named<Stream.Stream<A, InboxError>>()("Inbox", name);
 
-  function layer<E, R>(from: Stream.Stream<ZSet<A>, E, R>) {
+  function layer<E, R>(from: Stream.Stream<A, E, R>) {
     return Layer.effect(
       reader,
       Effect.map(Effect.context<R>(), (context) =>
@@ -72,7 +71,7 @@ export function make<N extends string, F extends Fields, E, R>(
   name: N,
   options: {
     schema: Schema.Struct<F>;
-    from: Stream.Stream<ZSet<Schema.Struct.Type<NoInfer<F>>>, E, R>;
+    from: Stream.Stream<Schema.Struct.Type<NoInfer<F>>, E, R>;
   },
 ): Declared<N, F> & { readonly Live: Layer.Layer<`Inbox/${N}`, never, R> };
 export function make<N extends string, F extends Fields>(
@@ -82,7 +81,7 @@ export function make<N extends string, F extends Fields>(
 
 export function make<N extends string, F extends Fields, E, R>(
   name: N,
-  options: { schema: Schema.Struct<F>; from?: Stream.Stream<ZSet<Schema.Struct.Type<F>>, E, R> },
+  options: { schema: Schema.Struct<F>; from?: Stream.Stream<Schema.Struct.Type<F>, E, R> },
 ) {
   const inbox = declare(name, options.schema);
   return options.from ? Object.assign(inbox, { Live: inbox.layer(options.from) }) : inbox;

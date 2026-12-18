@@ -1,4 +1,5 @@
 export * as Connection from "./Connection.ts";
+export * as PipelineEngine from "./PipelineEngine.ts";
 export { Execution } from "./Execution.ts";
 export * as Fn from "./Fn.ts";
 export * as Pipeline from "./Pipeline.ts";
@@ -8,4 +9,3 @@ export { and, eq, gt, isNotNull } from "./Query.ts";
 export * as Inbox from "./Inbox.ts";
 export * as Outbox from "./Outbox.ts";
 export * as View from "./View.ts";
-export { ZSet } from "./ZSet.ts";

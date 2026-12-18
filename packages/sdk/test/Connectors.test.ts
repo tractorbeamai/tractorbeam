@@ -16,10 +16,8 @@ it.effect("a malformed webhook fails its own call without stopping subsequent de
     const decode = yield* DecodeTrace;
     const seen: string[] = [];
 
-    yield* Stream.runForEach(stream, (batch) =>
+    yield* Stream.runForEach(stream, (delivery) =>
       Effect.gen(function* () {
-        const [delivery, weight] = batch[0]!;
-        expect(weight).toBe(1n);
         seen.push(delivery.id);
         const call = Scheduler.execute(decode, [delivery]);
 
@@ -53,71 +51,69 @@ it.effect("a malformed webhook fails its own call without stopping subsequent de
   ),
 );
 
-it.effect(
-  "a triggered pull preserves transaction boundaries and signed weights through an outbox layer",
-  () =>
-    Effect.gen(function* () {
-      type Batch = Outbox.Batch<{ id: typeof Schema.String }>;
+it.effect("a triggered pull preserves change batches through an outbox layer", () =>
+  Effect.gen(function* () {
+    type Batch = Outbox.Batch<{ id: typeof Schema.String }>;
 
-      class Database extends Context.Service<
-        Database,
-        { write: (batch: Batch) => Effect.Effect<void> }
-      >()("@tractorbeam/sdk/test/Connectors.test/Database") {}
-      const Warehouse = Connection.make("Warehouse", Database);
+    class Database extends Context.Service<
+      Database,
+      { write: (batch: Batch) => Effect.Effect<void> }
+    >()("@tractorbeam/sdk/test/Connectors.test/Database") {}
+    const Warehouse = Connection.make("Warehouse", Database);
 
-      const deltas: [Batch["changes"], Batch["changes"]] = [
-        [[{ id: "a" }, 2n]],
-        [
-          [{ id: "a" }, -2n],
-          [{ id: "b" }, 1n],
-        ],
-      ];
+    const deltas: [Batch["changes"], Batch["changes"]] = [
+      [{ _tag: "Insert", row: { id: "a" } }],
+      [
+        { _tag: "Remove", row: { id: "a" } },
+        { _tag: "Insert", row: { id: "b" } },
+      ],
+    ];
 
-      const Row = Schema.Struct({ id: Schema.String });
-      const rows = Inbox.make("Rows", { schema: Row });
+    const Row = Schema.Struct({ id: Schema.String });
+    const rows = Inbox.make("Rows", { schema: Row });
 
-      const Read = Fn.make("Read", {
-        input: Schema.Literals([0, 1]),
-        output: Schema.Array(Schema.Tuple([Row, Schema.BigInt])),
-        run: (i) => Effect.succeed(deltas[i]),
+    const Read = Fn.make("Read", {
+      input: Schema.Literals([0, 1]),
+      output: Schema.Array(Query.Change(Row)),
+      run: (i) => Effect.succeed(deltas[i]),
+    });
+
+    const query = Query.from(rows).select((r) => ({ id: r.id }));
+    const mirror = Outbox.make("Mirror", { query: query.materialize() });
+    const received: Batch[] = [];
+
+    const Live = Layer.merge(
+      Read.Live,
+      mirror.implement((batch) => Warehouse.use((client) => client.write(batch))).Live,
+    );
+
+    yield* Effect.gen(function* () {
+      const write = yield* mirror;
+
+      const read = yield* Read;
+      const pages = yield* Scheduler.execute(read, [0, 1]);
+
+      yield* Effect.forEach(pages, (changes, i) => write({ changes, deliveryId: String(i) }), {
+        concurrency: 1,
       });
+    }).pipe(
+      Effect.provide(Live),
+      Effect.provideService(Warehouse, {
+        write: (batch) =>
+          Effect.sync(() => {
+            received.push(batch);
+          }),
+      }),
+    );
 
-      const query = Query.from(rows).select((r) => ({ id: r.id }));
-      const mirror = Outbox.make("Mirror", { query: query.materialize() });
-      const received: Batch[] = [];
+    expect(received).toEqual(
+      deltas.map((changes, i) => ({
+        changes,
+        deliveryId: String(i),
+        mode: { kind: "materialize" },
+      })),
+    );
 
-      const Live = Layer.merge(
-        Read.Live,
-        mirror.layer((batch) => Warehouse.use((client) => client.write(batch))),
-      );
-
-      yield* Effect.gen(function* () {
-        const write = yield* mirror;
-
-        const read = yield* Read;
-        const pages = yield* Scheduler.execute(read, [0, 1]);
-
-        yield* Effect.forEach(pages, (changes, i) => write({ changes, deliveryId: String(i) }), {
-          concurrency: 1,
-        });
-      }).pipe(
-        Effect.provide(Live),
-        Effect.provideService(Warehouse, {
-          write: (batch) =>
-            Effect.sync(() => {
-              received.push(batch);
-            }),
-        }),
-      );
-
-      expect(received).toEqual(
-        deltas.map((changes, i) => ({
-          changes,
-          deliveryId: String(i),
-          mode: { kind: "materialize" },
-        })),
-      );
-
-      expect(query.stream().mode).toEqual({ kind: "stream" });
-    }),
+    expect(query.stream().mode).toEqual({ kind: "stream" });
+  }),
 );

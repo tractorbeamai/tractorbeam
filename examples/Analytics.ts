@@ -31,6 +31,7 @@ export const DecodeTrace = Fn.make("DecodeTrace", {
   input: Inbox.Delivery,
   output: Trace,
   error: Schema.TaggedStruct("InvalidTrace", { deliveryId: Schema.String }),
+  execution: "recomputable",
   run: ({ id, body }) =>
     decodeTrace(new TextDecoder().decode(body)).pipe(
       Effect.mapError(() => ({ _tag: "InvalidTrace" as const, deliveryId: id })),
@@ -63,7 +64,7 @@ export const AnalyzeTrace = Fn.make("AnalyzeTrace", {
   output: Analysis,
   error: AnalysisError,
   timeout: "30 seconds",
-  retry: { maxAttempts: 3, initialDelay: "1 second", when: ["RateLimited"] },
+  retry: { maxAttempts: 3, initialDelay: "1 second" },
   run: (text) => Model.use((model) => model.classify(text)),
 });
 
@@ -104,17 +105,10 @@ export const AgentAnalytics = Pipeline.make("AgentAnalytics", {
   outboxes: [Investigations],
 });
 
-const EmbeddingsLive = EmbedTrace.layer({
+export const EmbeddingsLive = EmbedTrace.implement({
   batch: { maxSize: 128, maxWait: "100 millis" },
   run: (texts) => Effect.succeed(texts.map((text) => [text.length])),
 });
-
-export const Handlers = Layer.mergeAll(
-  AnalyzeTrace.Live,
-  EmbeddingsLive,
-  DecodeTrace.Live,
-  Investigations.Live,
-);
 
 const TelemetryTest = Layer.succeed(Telemetry, {
   deliveries: Stream.make({
@@ -128,7 +122,7 @@ const TelemetryTest = Layer.succeed(Telemetry, {
   }),
 });
 
-const ModelTest = Layer.succeed(Model, {
+export const ModelTest = Layer.succeed(Model, {
   classify: (text) =>
     Effect.succeed(
       text.includes("timed out")
@@ -137,9 +131,10 @@ const ModelTest = Layer.succeed(Model, {
     ),
 });
 
-export const AnalyticsWorker = Worker.from(AgentAnalytics);
-export const LocalWorker = AnalyticsWorker.layer.pipe(
-  Layer.provide(Handlers),
-  Layer.provide(ModelTest),
+export const AnalyticsWorker = Worker.make(
+  DecodeTrace,
+  AnalyzeTrace,
+  EmbeddingsLive,
+  Investigations,
 );
 export const LocalInbox = Deliveries.Live.pipe(Layer.provide(TelemetryTest));

@@ -66,7 +66,7 @@ export function issues<N extends string>(connection: ReturnType<typeof make<N>>)
     output: Issue,
     error: ReadError,
     memo: true,
-    retry: { maxAttempts: 3, when: ["RateLimited"] },
+    retry: { maxAttempts: 3 },
     run: ({ nodeId }) => Effect.flatMap(connection, (client) => client.getIssue(nodeId)),
   });
 

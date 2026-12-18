@@ -5,16 +5,15 @@ import * as Schema from "effect/Schema";
 import type { Execution } from "./Execution.ts";
 import { procedure } from "./internal/procedure.ts";
 import { named } from "./internal/service.ts";
-import { type Fields, type Mode, type Output, Plan } from "./Query.ts";
-import { ZSet } from "./ZSet.ts";
+import { Change, type Fields, type Mode, type Output, Plan } from "./Query.ts";
 
-// TODO: Commit the signed payload and its identity with the consumer checkpoint.
+// TODO: Commit the changes and their identity with the consumer checkpoint.
 // On a lost acknowledgment retry the same id. A destination must
 // deduplicate or transact that id with its write. Keyed mirrors also need ordering
 // or a version fence so an old retry cannot resurrect a deleted row.
 export type Delivery<F extends Fields> = {
   readonly deliveryId: string;
-  readonly changes: ZSet<Schema.Struct.Type<F>>;
+  readonly changes: readonly Change<Schema.Struct.Type<F>>[];
 };
 export type Batch<F extends Fields> = Delivery<F> & {
   readonly mode: Mode;
@@ -60,19 +59,22 @@ function declare<N extends string, P extends Fields, F extends Fields>(
 
   const input = Schema.Struct({
     deliveryId: Schema.String,
-    changes: ZSet.schema(options.query[Plan]),
+    changes: options.query[Plan].pipe(Change, Schema.Array),
   });
 
+  const target = procedure(
+    name,
+    { input, output: Schema.Void, error: OutboxError },
+    Effect.map(writer, (run) => ({ run })),
+  );
+
+  const implement = <E, R>(to: Write<P, E, R>) => ({ ...target, Live: layer(to) });
   return Object.assign(writer, {
     id: name,
-    ...procedure(
-      name,
-      { input, output: Schema.Void, error: OutboxError },
-      Effect.map(writer, (run) => ({ run })),
-    ),
+    ...target,
     schema,
     query: options.query,
-    layer,
+    implement,
     input,
     output: Schema.Void,
     error: OutboxError,
@@ -102,5 +104,5 @@ export function make<N extends string, P extends Fields, F extends Fields, E, R>
   options: Options<P, F> & { to?: Write<P, E, R> },
 ) {
   const outbox = declare<N, P, F>(name, options);
-  return options.to ? Object.assign(outbox, { Live: outbox.layer(options.to) }) : outbox;
+  return options.to ? Object.assign(outbox, outbox.implement(options.to)) : outbox;
 }

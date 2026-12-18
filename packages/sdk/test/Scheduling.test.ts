@@ -22,17 +22,23 @@ it.effect("FIFO batches only adjacent compatible inputs and flushes a partial ba
       batch: {
         maxSize: 2,
         maxWait: "100 millis" as const,
-        key: (text: string) => ({ prefix: text.charAt(0) }),
+        key: ["prefix"] as const,
       },
-      run: (texts: readonly string[]) =>
+      run: (rows: readonly { prefix: string; text: string }[]) =>
         Effect.sync(() => {
+          const texts = rows.map((row) => row.text);
           batches.push(texts);
           return texts;
         }),
     };
 
     const inputs = ["a1", "a2", "a3", "b1", "a4"];
-    const results = yield* Scheduler.execute(handler, inputs);
+
+    const results = yield* Scheduler.execute(
+      handler,
+      inputs.map((text) => ({ text, prefix: text.charAt(0) })),
+    );
+
     expect(results).toEqual(inputs);
     expect(batches).toEqual([["a1", "a2"], ["a3"], ["b1"], ["a4"]]);
   }),
@@ -90,15 +96,18 @@ it.effect("invalid scheduler proposals never start a handler", () =>
     let starts = 0;
 
     const handler = {
-      batch: { maxSize: 2, maxWait: "100 millis" as const, key: (n: number) => n % 2 },
-      run: (values: readonly number[]) => {
+      batch: { maxSize: 2, maxWait: "100 millis" as const, key: ["parity"] as const },
+      run: (values: readonly { parity: number }[]) => {
         starts++;
         return Effect.succeed(values);
       },
     };
 
     for (const calls of [[0, 0], [0, 1], [0, 2, 3], [4], []] as const) {
-      const run = Scheduler.execute(handler, [2, 1, 4, 6]).pipe(
+      const run = Scheduler.execute(
+        handler,
+        [2, 1, 4, 6].map((n) => ({ parity: n % 2 })),
+      ).pipe(
         Effect.provideService(Scheduler.Scheduler, {
           propose: () => Effect.succeed({ calls } as Scheduler.PhysicalCall),
         }),

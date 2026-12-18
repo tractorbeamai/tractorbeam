@@ -1,6 +1,6 @@
 import { encode } from "@tractorbeam/sdk/internal/value";
-import type { Fields, Node, Query } from "@tractorbeam/sdk/Query";
-import { ZSet } from "@tractorbeam/sdk/ZSet";
+import { Change, type Fields, type Node, type Query } from "@tractorbeam/sdk/Query";
+import * as Schema from "effect/Schema";
 
 export const pending = Symbol("pending");
 
@@ -8,7 +8,7 @@ export const pending = Symbol("pending");
 // remains ordinary data. Looking up a call never invokes the handler.
 export function evaluate(
   query: Query<Fields>,
-  input: ZSet<unknown>,
+  input: readonly unknown[],
   lookup: (name: string, value: unknown) => unknown,
 ) {
   function read(node: Node, row: unknown, original: unknown): unknown {
@@ -57,7 +57,7 @@ export function evaluate(
     }
   }
 
-  let rows = input.map(([row, weight]) => ({ row, original: row, weight }));
+  let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
     if ("where" in step) {
@@ -93,7 +93,7 @@ export function evaluate(
         }
       }
 
-      rows = [...latest.values()].map(({ item }) => ({ ...item, weight: 1n }));
+      rows = [...latest.values()].map(({ item }) => item);
     } else {
       const fields = "extend" in step ? step.extend : step.select;
 
@@ -114,5 +114,37 @@ export function evaluate(
     }
   }
 
-  return ZSet.consolidate(rows.map(({ row, weight }) => [row, weight]));
+  return rows.map(({ row }) => row);
+}
+
+const RowChange = Change(Schema.Unknown);
+
+// Match occurrences by value, not object identity. Replacing one copy of a
+// duplicated row removes just that copy, even after a storage round trip.
+export function difference(next: readonly unknown[], previous: readonly unknown[]) {
+  const remaining = new Map<string, unknown[]>();
+  const inserts: Change<unknown>[] = [];
+
+  for (const row of previous) {
+    const key = encode(row);
+    const copies = remaining.get(key) ?? [];
+    copies.push(row);
+    remaining.set(key, copies);
+  }
+
+  for (const row of next) {
+    const copies = remaining.get(encode(row));
+
+    if (copies?.length) {
+      copies.pop();
+    } else {
+      inserts.push(RowChange.cases.Insert.make({ row }));
+    }
+  }
+
+  const removes = [...remaining.values()].flatMap((copies) =>
+    copies.map((row) => RowChange.cases.Remove.make({ row })),
+  );
+
+  return [...removes, ...inserts];
 }

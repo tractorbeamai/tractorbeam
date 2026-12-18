@@ -8,6 +8,10 @@ import * as Schema from "effect/Schema";
 import { Execution, fields } from "../Execution.ts";
 import type { Handler } from "../Fn.ts";
 
+export function project(input: unknown, fields: readonly string[]) {
+  return fields.map((field) => Reflect.get(input as object, field));
+}
+
 // One RPC represents one physical invocation. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
 const Rejected = Schema.TaggedStruct("Rejected", {
@@ -34,8 +38,7 @@ export function procedure<const N extends string, I extends Schema.Top, O, E, R>
     error: Rejected,
   });
 
-  // Push calls this via RpcServer. A pull runner can pass the same decoded
-  // assignment directly, without manufacturing RPC request IDs or headers.
+  // Local and HTTP clients reach this handler with the same domain values.
   const execute = (assignment: Rpc.Payload<typeof rpc>) =>
     Effect.flatMap(implementation, (handler) => executeBatch(handler, assignment));
 
@@ -65,9 +68,9 @@ export function executeBatch<I, O, E>(
     const key = handler.batch?.key;
 
     if (key && inputs.length > 1) {
-      const group = key(inputs[0]);
+      const group = project(inputs[0], key);
 
-      if (inputs.slice(1).some((input) => !Equal.equals(group, key(input)))) {
+      if (inputs.slice(1).some((input) => !Equal.equals(group, project(input, key)))) {
         return yield* Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
       }
     }

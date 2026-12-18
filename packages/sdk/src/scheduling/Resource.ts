@@ -8,7 +8,7 @@ import type { PhysicalCall } from "./Scheduler.ts";
 
 // One snapshot per resource. Demand is per computation, consumption per physical call.
 // A batch can cost one slot, one request and the sum of its inputs' tokens. GPU memory
-// may instead depend on the longest padded input. Z-set multiplicity measures consumers;
+// may instead depend on the longest padded input. Row multiplicity measures consumers;
 // a single generic weight cannot express any of these costs reliably.
 export type State<D> = {
   readonly proposals: readonly (PhysicalCall & {

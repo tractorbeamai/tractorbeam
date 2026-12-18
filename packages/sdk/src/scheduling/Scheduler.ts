@@ -4,17 +4,19 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
-import type * as Schema from "effect/Schema";
 
 import type { Handler } from "../Fn.ts";
-import { executeBatch } from "../internal/procedure.ts";
+import { executeBatch, project } from "../internal/procedure.ts";
 
 // Local ids are positions within a single finite queue. The application graph owns demand.
 // Tractorbeam derives candidates by excluding terminal outcomes and active claims.
-// For shared work, consolidate Z-set weights by key before scheduling: +2 then -1 still
-// needs one result. At zero, withdraw pending work. A late result cannot recreate demand.
+// Two consumers sharing a key still need one result when one withdraws.
+// At zero, withdraw pending work. A late result cannot recreate demand.
 // TODO: Define cancellation of running work separately from retracting its last consumer.
-export type Computation = { readonly id: number; readonly batchKey?: Schema.Json };
+export type Computation = {
+  readonly id: number;
+  readonly batchKey?: readonly unknown[] | undefined;
+};
 
 // Each proposal describes one physical dispatch. A retry can regroup computations.
 // TODO: Give each admitted dispatch a fresh durable identity. Charge an attempt per computation
@@ -36,8 +38,8 @@ export type State = {
 // TODO: Allow zero or many proposals as a maintained relation. Feed committed reservations
 // back at the next logical time. Otherwise a proposal can consume the last slot, retract
 // itself, free the slot and repeat. Withdrawal never undoes a committed execution.
-// TODO: Explore user-defined relational operators with indexed partition state and Z-set
-// deltas for solvers that consume and retract many rows, beyond scalar Fn and batching.
+// TODO: Explore user-defined relational operators with indexed partition state and
+// change batches for solvers that consume and retract many rows, beyond scalar Fn and batching.
 export type Policy = { readonly propose: (state: State) => Effect.Effect<PhysicalCall> };
 
 // Strict FIFO stops at the first incompatible key. This finite queue is already closed,
@@ -79,25 +81,25 @@ export const Scheduler = Context.Reference<Policy>("tractorbeam/Scheduler", {
   defaultValue: () => fifo,
 });
 
-// Finite scheduling harness only. Deployed workers receive a batch that the
-// engine has already admitted, and never see the other pending computations.
-export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoInfer<I>[]) {
+// One finite wave of distinct misses for a single procedure. The worker sees
+// only admitted assignments. Its protocol also validates remote assignments.
+export function schedule(
+  scheduler: Policy,
+  inputs: readonly unknown[],
+  batch?: { maxSize: number; key?: readonly string[] },
+) {
   return Effect.gen(function* () {
-    const scheduler = yield* Scheduler;
-    const maxSize = handler.batch?.maxSize ?? 1;
+    const maxSize = batch?.maxSize ?? 1;
 
     if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
       return yield* Effect.die("Invalid batch size");
     }
 
     const pending = new Map(
-      inputs.map((input, id) => [
-        id,
-        { id, logicalCallId: SecureRandom.uuidV4Unsafe(), batchKey: handler.batch?.key?.(input) },
-      ]),
+      inputs.map((input, id) => [id, { id, batchKey: batch?.key && project(input, batch.key) }]),
     );
 
-    const results: O[] = [];
+    const batches: PhysicalCall[] = [];
     const state = { pending: { [Symbol.iterator]: () => pending.values() }, maxSize };
 
     while (pending.size) {
@@ -105,18 +107,40 @@ export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoI
 
       if (
         ids.length === 0 ||
+        ids.length > maxSize ||
         new Set(ids).size !== ids.length ||
-        ids.some((id) => !pending.has(id))
+        ids.some(
+          (id) =>
+            !pending.has(id) ||
+            !Equal.equals(pending.get(id)?.batchKey, pending.get(ids[0])?.batchKey),
+        )
       ) {
         return yield* Effect.die("Invalid physical call");
       }
 
-      // Invalid proposals are harness defects. Only declared Fn failures reach callers.
+      batches.push({ calls: ids });
+
+      for (const id of ids) {
+        pending.delete(id);
+      }
+    }
+
+    return batches;
+  });
+}
+
+export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoInfer<I>[]) {
+  return Effect.gen(function* () {
+    const scheduler = yield* Scheduler;
+    const batches = yield* schedule(scheduler, inputs, handler.batch);
+    const results: O[] = [];
+
+    for (const { calls: ids } of batches) {
       const outputs = yield* executeBatch(handler, {
         physicalCallId: SecureRandom.uuidV4Unsafe(),
         logicalCallIds: [
-          pending.get(ids[0])!.logicalCallId,
-          ...ids.slice(1).map((id) => pending.get(id)!.logicalCallId),
+          SecureRandom.uuidV4Unsafe(),
+          ...ids.slice(1).map(() => SecureRandom.uuidV4Unsafe()),
         ],
         attempt: 1,
         inputs: [inputs[ids[0]]!, ...ids.slice(1).map((id) => inputs[id]!)],
@@ -124,7 +148,6 @@ export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoI
 
       for (const [index, id] of ids.entries()) {
         results[id] = outputs[index]!;
-        pending.delete(id);
       }
     }
 

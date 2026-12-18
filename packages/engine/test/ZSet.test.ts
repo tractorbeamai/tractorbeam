@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
-import { ZSet } from "@tractorbeam/sdk";
+
+import { ZSet } from "../src/internal/tractorbeam/ZSet.ts";
 
 it("consolidates equal rows by value and drops zero weights", () => {
   const changes: ZSet<{ id: bigint; data: Uint8Array }> = [
@@ -9,6 +10,11 @@ it("consolidates equal rows by value and drops zero weights", () => {
   ];
 
   expect(ZSet.consolidate(changes)).toEqual([[{ id: 1n, data: new Uint8Array([43]) }, -2n]]);
+
+  expect(ZSet.changes(changes)).toEqual([
+    { _tag: "Remove", row: { id: 1n, data: new Uint8Array([43]) } },
+    { _tag: "Remove", row: { id: 1n, data: new Uint8Array([43]) } },
+  ]);
 });
 
 it("subtracts the previous snapshot to produce signed changes", () => {

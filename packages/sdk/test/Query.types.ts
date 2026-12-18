@@ -25,13 +25,13 @@ const input = Schema.Struct({
 const Length = Fn.make("Length", {
   input,
   output: Schema.Finite,
-  key: (value) => [value.model, value.text],
+  key: ["model", "text"],
   memo: false,
   run: (value) => Effect.succeed(value.text.length),
 });
 
-Length.layer({
-  batch: { key: (value) => value.model, maxSize: 32, maxWait: "100 millis" },
+Length.implement({
+  batch: { key: ["model"], maxSize: 32, maxWait: "100 millis" },
   run: (values) => Effect.succeed(values.map((value) => value.text.length)),
 });
 
@@ -42,16 +42,16 @@ export const failed: typeof AnalyzeTrace.outcome.Type = Option.some(
 // @ts-expect-error Worker defects are not declared failures.
 export const defect: typeof AnalyzeTrace.outcome.Type = Option.some(Result.fail(new Error()));
 
-AnalyzeTrace.layer({
-  // @ts-expect-error Retry filters must match a declared error tag.
-  retry: { maxAttempts: 2, when: ["Typo"] },
+AnalyzeTrace.implement({
+  // @ts-expect-error Only durable or recomputable execution is supported.
+  execution: "ephemeral",
   run: () => Effect.fail({ _tag: "RateLimited" as const }),
 });
 
 // @ts-expect-error A handler cannot introduce an undeclared error.
-EmbedTrace.layer(() => Effect.fail("timeout"));
+EmbedTrace.implement(() => Effect.fail("timeout"));
 // @ts-expect-error The key must reference an input field.
-Fn.make("Typo", { input, output: Schema.Finite, key: (value) => value.typo });
+Fn.make("Typo", { input, output: Schema.Finite, key: ["typo"] });
 // @ts-expect-error Only key accepts a projection.
 Fn.make("InvalidMemo", { input, output: Schema.Finite, memo: () => "shared" });
 // @ts-expect-error The inline implementation must return a number.
@@ -61,11 +61,8 @@ export const missingLive = EmbedTrace.Live;
 // @ts-expect-error The worker must supply Model before it can run the inline implementation.
 AnalyzeTrace.Live satisfies Layer.Layer<"Function/AnalyzeTrace">;
 
-AnalyzeTrace.layer((text) => Model.use((model) => model.classify(text))) satisfies Layer.Layer<
-  "Function/AnalyzeTrace",
-  never,
-  Model
->;
+AnalyzeTrace.implement((text) => Model.use((model) => model.classify(text)))
+  .Live satisfies Layer.Layer<"Function/AnalyzeTrace", never, Model>;
 
 Layer.succeed(EmbedTrace, { run: (text) => Effect.succeed([text.length]) });
 
@@ -76,15 +73,15 @@ Fn.make("BatchLength", {
   run: (texts) => Effect.succeed(texts.map((text) => text.length)),
 });
 
-EmbedTrace.layer({ run: (text) => Effect.succeed([text.trim().length]) });
+EmbedTrace.implement({ run: (text) => Effect.succeed([text.trim().length]) });
 
 // @ts-expect-error A batch implementation receives a non-empty array, not one text.
-EmbedTrace.layer({
+EmbedTrace.implement({
   batch: { maxSize: 10, maxWait: "1 second" },
   run: (text: string) => Effect.succeed([text.length]),
 });
 
-EmbedTrace.layer({
+EmbedTrace.implement({
   batch: { maxSize: 10, maxWait: "1 second" },
   // @ts-expect-error Batching still requires one vector per input, not a scalar.
   run: (texts) => Effect.succeed(texts.map((text) => text.length)),
@@ -139,7 +136,7 @@ FailedTraces.extend((t) => ({ id: t.messages }));
 // @ts-expect-error AnalyzeTrace requires text.
 Query.from(Embeddings).select((t) => ({ analysis: AnalyzeTrace.call(t.vector) }));
 // @ts-expect-error Writers receive the declared row, without the raw messages.
-Investigations.of((batch) => Effect.log(batch.changes[0]?.[0].messages));
+Investigations.of((batch) => Effect.log(batch.changes[0]?.row.messages));
 
 Query.from(Traces).where((t) =>
   and(eq(t.status, "failed"), gt(t.durationMs, 1000), isNotNull(t.messages)),
