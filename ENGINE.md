@@ -167,7 +167,31 @@ const results =
   ]);
 ```
 
-### Policies query the engine's accounting rows
+### Resource identity belongs to the function requirement, policy to the deployment
+
+`Resource.make(name, { demand })` declares an Effect service. Omit `demand` for a slot-only resource. A function implementation names its resources or maps input fields with `require`. A worker never acquires a resource inside `run`.
+
+`resource.layer(policy)` provides a query plan. An inline `policy` exposes the same Layer as `resource.Live`. Provision is explicit in both cases. The deployment constructs the plan once from symbolic inputs. A hosted engine receives the plan and never executes the customer's builder. Use `.layer` for a Layer alone and `.implement` when deployment also needs an RPC procedure, as with Fn and Outbox.
+
+The builder receives `{ call, pending, active, admitted, clock }` scoped to the resource. `call` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. A policy may use pure relational operators; evaluating it must never dispatch a Fn or spend capacity.
+
+### One policy answers one question about one physical call
+
+Return exactly one row per evaluation, even when the policy reads an empty history. `status` is required. A query can omit `preference` and `recheckAt`; the engine treats missing columns as zero and null respectively.
+
+| Status | Meaning | Scheduler action |
+| --- | --- | --- |
+| `ready` | The grouping fits this resource now. | Add its finite preference to the score, with higher scores first. |
+| `waiting` | A change in observed facts could make this grouping fit. | Leave it queued. A future `recheckAt` requests another observation at that absolute time. |
+| `impossible` | This grouping cannot fit under the deployed policy, regardless of time or other calls. | Split an unissued batch. Reject an impossible singleton as `Unschedulable`. Never split a redelivery. |
+
+Only `ready` contributes preference. Only `waiting` contributes a wakeup. Null or elapsed deadlines add no timer. A plan returning no rows, multiple rows, an unknown status or malformed values is an engine configuration error. Surface the error without issuing a grant. Never interpret a missing row as permission, a permanent rejection of the input or an indefinite wait.
+
+`Resource.all` and requirements across resources use the same rule: any `impossible` wins; otherwise any `waiting` wins with the earliest future wakeup; otherwise return `ready` with summed preference. FIFO breaks ties. A waiting policy cannot hide a permanent veto. An expired timer cannot grant permission. The engine rechecks all hard constraints and commits the grant and charges together.
+
+For example, with one slot left, two independently evaluated batches can both be `ready`. Only one may commit. The second must observe the first grant before it can proceed. A batch too large for the bucket is `impossible` even when every slot is occupied; a batch that fits a full bucket but exceeds its current balance is `waiting`.
+
+### The in-memory prototype queries the engine's accounting rows
 
 Each resource provides three typed inputs to `Query.from`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
 
@@ -191,11 +215,11 @@ const cumulative = Query.from(usage).select((u) => ({
 
 The same queries work on ordinary pipeline rows. Group keys become output columns alongside the metrics. With no input, grouped queries produce no rows. A global aggregate produces one row: counts return zero and numeric aggregates return null. `count()` counts rows. `count(column)` skips nulls. `count(distinct(column))` deduplicates only that aggregate's non-null inputs. `.distinct()` deduplicates whole projected rows.
 
-A policy receives `{ read, demands, now }`. `read` evaluates a plan against this resource's snapshot and caches it for the selection. It cannot dispatch a Fn. The policy returns `ready` with an optional preference, `waiting` with an optional absolute `recheckAt`, or `impossible` if the batch must split. `Resource.all` adds preferences, preserves vetoes and keeps the earliest future wakeup.
+The prototype still runs trusted callbacks with `{ read, demands, now }` per evaluation. `read` evaluates a plan against this resource's snapshot and caches it for the selection. It cannot dispatch a Fn. The query-valued Layer and single-row validation above are the target contract.
 
 The [examples](examples/Scheduling.ts) count physical slots, replay token usage in grant order, prefer the least recently served tenant, lock documents and prefer recently requested prefixes. Fairness and cache warmth are soft preferences. A document lock lasts only as long as the grant. The prototype scans history; a production engine can maintain grouped results incrementally. The token balance still requires an ordered calculation in trusted policy code.
 
-### Proposed boundary for parameterized policies
+### Lowering a parameterized policy
 
 Treat one physical call's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. Only admission writes a grant.
 
