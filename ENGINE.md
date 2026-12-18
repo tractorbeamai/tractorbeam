@@ -18,6 +18,18 @@ const program = Effect.gen(function* () {
 
 `handle.collect(query)` evaluates a one-shot query over a registered inbox or view. A new projection can dispatch expensive functions across the entire history. Calls share existing outcomes and can populate the durable memo cache. The engine drops one-shot demand when the query ends. It publishes no view or outbox delivery. Use `snapshot` and `subscribe` for passive reads of installed results. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
 
+## Run one pipeline in three placements
+
+The [analytics example](packages/e2e/src/Analytics.ts) counts three failed traces. Replaying the first page adds nothing. A new trace with the same message reuses its classification but still increases the timeout count. The [worker](packages/e2e/src/Handlers.ts) prints each model call and outbox delivery. The final line is the engine's materialized snapshot.
+
+| From the workspace root | Where the handlers run |
+| --- | --- |
+| `pnpm --filter @tractorbeam/e2e local` | `layerMemory(Analytics)` derives the handlers from the pipeline and runs them in process. |
+| `pnpm --filter @tractorbeam/e2e customer` | A separate Node process runs [Slot.ts](packages/e2e/src/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
+| `pnpm --filter @tractorbeam/e2e managed` | The [host](packages/e2e/src/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
+
+Both HTTP examples use one `Assignments.makeMemory(worker.rpcs)` instance. Provide `queue.engine` to the pipeline and `queue.layer` to the control RPC server. The engine schedules function calls and outbox deliveries. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier. They simulate placement locally and do not deploy to a cloud.
+
 ## What every engine owes a pipeline
 
 The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed revision, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
@@ -60,11 +72,11 @@ Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }
 
 | Engine | Evaluation | Lifetime and costs |
 | --- | --- | --- |
-| `layerMemory(worker)` | Full snapshots, in-process worker | Tests and examples. No SQL client. Closing the layer loses all state, including receipts. |
-| `SqlPipelineEngine.layer(worker)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a revision. Stores full versions and polls for changes. One writer. |
+| `layerMemory(pipeline)` | Full snapshots, in-process worker | Tests and examples. No SQL client. Closing the layer loses all state, including receipts. |
+| `SqlPipelineEngine.layer(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a revision. Stores full versions and polls for changes. One writer. |
 | Tractorbeam (design target) | Incremental DBSP on SlateDB | Maintain affected rows and distribute work. Requires persistent traces, claim coordination, recovery and compaction. |
 
-Import `layerMemory` and `SqlPipelineEngine` from `@tractorbeam/engine`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams. Supplying the worker to `layerMemory` keeps its handler requirements visible at the composition root. `SqlPipelineEngine.layer` additionally requires `SqlClient`. The running pipeline needs neither.
+Import `layerMemory` and `SqlPipelineEngine` from `@tractorbeam/engine`. Both accept a pipeline with inline handlers or `.implement(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. Pass an explicit worker instead to keep implementations separate from declarations. `SqlPipelineEngine.layer` additionally requires `SqlClient`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/Demo.ts) prints the same analysis both times. Only the first run sends the delivery.
 
@@ -137,7 +149,16 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 `PipelineEngine.register` returns a `PipelineHandle` directly. Each engine validates values at its own boundaries and guarantees admission, isolation and recovery. The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) checks inbox rows before appending and decodes query results and change frames against the requested schema.
 
-A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. `Worker.from(pipeline)` requires inline implementations for all functions and outboxes. `Worker.make(EmbedTrace.implement(...))` hosts just the embedding function. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets. The worker only requires its handlers' dependencies.
+A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.implement(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
+
+For outbound execution, `Worker.run(Analytics)` requires the handlers' dependencies and `Worker.Client`. [WorkerHttp.layer](packages/sdk/src/WorkerHttp.ts) supplies that typed control client using Fetch and JSON. To supply a different Effect RPC transport, provide its protocol to `Worker.layerClient`.
+
+```ts
+const Live = Layer.merge(ModelLive, WorkerHttp.layer({ url }));
+const slot = Worker.run(Analytics).pipe(Effect.provide(Live));
+```
+
+For push execution, acquire `yield* WorkerHttp.toHttpEffect(Analytics)` for an Effect server or `yield* WorkerHttp.toWebHandler(Analytics)` for a Web Request handler. Keep the enclosing scope open while serving requests. The host must authenticate callers before forwarding requests. The endpoint executes physical calls; the forwarding slot owns renewal and completion.
 
 ## Placement stays in the engine
 

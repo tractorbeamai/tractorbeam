@@ -1,0 +1,19 @@
+import { layerMemory } from "@tractorbeam/engine";
+import { Pipeline, type PipelineEngine } from "@tractorbeam/sdk";
+import type * as Layer from "effect/Layer";
+
+import { AgentAnalytics, EmbeddingsLive, type Model } from "../../../examples/Analytics.ts";
+
+// @ts-expect-error EmbedTrace is declared but has no local implementation.
+layerMemory(AgentAnalytics);
+
+const analytics = Pipeline.make("Local", {
+  inboxes: AgentAnalytics.inboxes,
+  functions: [AgentAnalytics.functions[0], AgentAnalytics.functions[1], EmbeddingsLive],
+  outboxes: AgentAnalytics.outboxes,
+});
+
+const Local = layerMemory(analytics);
+Local satisfies Layer.Layer<PipelineEngine.PipelineEngine, never, Model>;
+// @ts-expect-error Deriving the worker must preserve AnalyzeTrace's model dependency.
+Local satisfies Layer.Layer<PipelineEngine.PipelineEngine>;

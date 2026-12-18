@@ -3,7 +3,7 @@ import { project } from "@tractorbeam/sdk/internal/procedure";
 import { encode } from "@tractorbeam/sdk/internal/value";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import { Change, type Fields, Plan, type Query } from "@tractorbeam/sdk/Query";
-import type { Worker } from "@tractorbeam/sdk/Worker";
+import * as Worker from "@tractorbeam/sdk/Worker";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -30,8 +30,8 @@ type Delivery = {
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
 
-export function layerMemory<R extends Rpc.Any, E, Services>(worker: Worker<R, E, Services>) {
-  return layer(worker).pipe(Layer.provide(Snapshots.layerMemory));
+export function layerMemory<S extends Worker.Source>(source: S) {
+  return layer(Worker.from(source)).pipe(Layer.provide(Snapshots.layerMemory));
 }
 
 // One local writer per pipeline revision. Resolve the DAG against a private
@@ -39,13 +39,19 @@ export function layerMemory<R extends Rpc.Any, E, Services>(worker: Worker<R, E,
 export function layer<R extends Rpc.Any, E, Services>({
   rpcs,
   layer: handlers,
-}: Worker<R, E, Services>) {
+}: Worker.Worker<R, E, Services>) {
+  return rpcs.pipe(LocalDispatch.make, layerWithDispatch, Layer.provide(handlers));
+}
+
+export function layerWithDispatch<R>(
+  make: Effect.Effect<ReturnType<typeof LocalDispatch.from>, never, R>,
+) {
   return Layer.effect(
     PipelineEngine.PipelineEngine,
     Effect.gen(function* () {
       const db = yield* Database;
       const lock = yield* Semaphore.make(1);
-      const worker = yield* LocalDispatch.make(rpcs);
+      const worker = yield* make;
 
       const register: PipelineEngine.PipelineEngine["Service"]["register"] = (pipeline, revision) =>
         Effect.gen(function* () {
@@ -124,12 +130,14 @@ export function layer<R extends Rpc.Any, E, Services>({
 
               const rpc = yield* worker.lookup(target.id);
 
-              const result = yield* worker.dispatch(
+              const results = yield* worker.dispatch(
                 rpc,
                 [{ deliveryId: delivery.deliveryId, changes: delivery.changes }],
                 [logicalCallId],
                 attempt,
               );
+
+              const result = results[0]!;
 
               if (Result.isFailure(result)) {
                 return yield* Effect.fail(error(result.failure));
@@ -395,5 +403,5 @@ export function layer<R extends Rpc.Any, E, Services>({
 
       return PipelineEngine.PipelineEngine.of({ register });
     }),
-  ).pipe(Layer.provide(handlers));
+  );
 }

@@ -787,7 +787,7 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
     const unreadable = yield* Effect.flip(engine.snapshot(Send.query));
     expect(unreadable._tag).toBe("EngineError");
     return yield* engine.append(Requests, "one", [a]);
-  }).pipe(Effect.provide(SqlPipelineEngine.layer(Worker.from(pipeline))));
+  }).pipe(Effect.provide(SqlPipelineEngine.layer(pipeline)));
 
   return Effect.gen(function* () {
     yield* Effect.flip(run);

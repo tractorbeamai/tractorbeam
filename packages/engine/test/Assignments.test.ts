@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import * as Assignments from "@tractorbeam/engine/Assignments";
-import { Fn, Resource, Scheduler, Worker } from "@tractorbeam/sdk";
+import { Fn, Resource, Scheduler, Worker, WorkerHttp } from "@tractorbeam/sdk";
 import { exitCodec } from "@tractorbeam/sdk/internal/workerProtocol";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -10,7 +10,6 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
-import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as RpcTest from "effect/rpc/RpcTest";
@@ -48,12 +47,7 @@ it.effect("a real worker processes a closed wave through the engine control RPCs
     const serve = HttpEffect.toWebHandler(http);
 
     const slot = yield* Worker.run(worker).pipe(
-      Effect.provide(
-        RpcClient.layerProtocolHttp({ url: "https://engine.example/rpc" }).pipe(
-          Layer.provide(RpcSerialization.layerJson),
-          Layer.provide(FetchHttpClient.layer),
-        ),
-      ),
+      Effect.provide(WorkerHttp.layer({ url: "https://engine.example/rpc" })),
       Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
       Effect.forkChild,
     );

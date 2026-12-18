@@ -2,16 +2,17 @@ import type * as Context from "effect/Context";
 
 import { PipelineEngine } from "./PipelineEngine.ts";
 import type { Fields, Mode, Query } from "./Query.ts";
+import type { Target } from "./Worker.ts";
 
 export type Members = {
   inboxes: readonly (Context.Key<`Inbox/${string}`, unknown> & { id: string })[];
-  functions: readonly (Context.Key<`Function/${string}`, unknown> & {
+  functions: readonly ((Context.Key<`Function/${string}`, unknown> | Target) & {
     id: string;
     fields: readonly string[] | undefined;
     memo: boolean;
   })[];
   views?: readonly { id: string; query: Query<Fields> }[];
-  outboxes: readonly (Context.Key<`Outbox/${string}`, unknown> & {
+  outboxes: readonly ((Context.Key<`Outbox/${string}`, unknown> | Target) & {
     id: string;
     query: Query<Fields> & { mode: Mode };
   })[];

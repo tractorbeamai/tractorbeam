@@ -22,7 +22,52 @@ export type RecordedCall = {
   value: unknown;
 };
 
-// The reference engine places every assignment on one in-process worker.
+type Dispatch = (
+  rpc: PhysicalRpc,
+  inputs: readonly unknown[],
+  logicalCallIds: readonly string[],
+  attempt: number,
+) => Effect.Effect<readonly Result.Result<unknown, unknown>[], EngineError>;
+
+// Only the dispatcher forms batches. The queue may split or reorder a wave
+// according to shared capacity, so match outcomes by original input position.
+export function from<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>, dispatch: Dispatch) {
+  const lookup = (name: string) => {
+    const rpc = rpcs.requests.get(name) as PhysicalRpc | undefined;
+    return rpc
+      ? Effect.succeed(rpc)
+      : Effect.fail(EngineError.make({ cause: `Missing worker procedure: ${name}` }));
+  };
+
+  const execute = Effect.fnUntraced(function* (misses: Map<string, Miss>) {
+    const records: RecordedCall[] = [];
+
+    for (const [name, group] of Map.groupBy(misses, ([, miss]) => miss.target)) {
+      const rpc = yield* lookup(name);
+      const inputs = group.map(([, miss]) => miss.arg);
+      const ids = inputs.map(() => SecureRandom.uuidV4Unsafe());
+      const results = yield* dispatch(rpc, inputs, ids, 1);
+      const encodeFailure = Schema.encodeEffect(Schema.toCodecJson(rpc.successSchema.failure));
+
+      for (const [index, result] of results.entries()) {
+        const [key, { retain }] = group[index]!;
+
+        records.push({
+          key,
+          logicalCallId: ids[index]!,
+          retain,
+          success: Result.isSuccess(result),
+          value: Result.isSuccess(result) ? result.success : yield* encodeFailure(result.failure),
+        });
+      }
+    }
+
+    return records;
+  });
+
+  return { lookup, dispatch, execute };
+}
+
 // RpcTest skips wire codecs, so validate both sides of the erased boundary.
 export function make<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>) {
   return Effect.gen(function* () {
@@ -30,79 +75,35 @@ export function make<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>) {
     const typed = yield* RpcTest.makeClient(rpcs, { flatten: true });
     const client = typed as unknown as RpcClient.RpcClient.Flat<PhysicalRpc>;
 
-    const lookup = (name: string) => {
-      const rpc = rpcs.requests.get(name) as PhysicalRpc | undefined;
-      return rpc
-        ? Effect.succeed(rpc)
-        : Effect.fail(EngineError.make({ cause: `Missing worker procedure: ${name}` }));
-    };
-
-    const dispatch = Effect.fnUntraced(function* (
-      rpc: PhysicalRpc,
-      inputs: unknown[],
-      logicalCallIds: string[],
-      attempt: number,
-    ) {
-      const payload = yield* Schema.decodeUnknownEffect(rpc.payloadSchema)({
-        inputs,
-        logicalCallIds,
-        physicalCallId: SecureRandom.uuidV4Unsafe(),
-        attempt,
-      });
-
-      const result = yield* client(rpc._tag, payload);
-      return yield* Schema.decodeEffect(rpc.successSchema)(result);
-    });
-
-    const execute = Effect.fnUntraced(function* (misses: Map<string, Miss>) {
-      const records: RecordedCall[] = [];
-
-      for (const [name, group] of Map.groupBy(misses, ([, miss]) => miss.target)) {
-        const rpc = yield* lookup(name);
+    return from(rpcs, (rpc, inputs, logicalCallIds, attempt) =>
+      Effect.gen(function* () {
         const { batch, resources } = Context.get(rpc.annotations, Requirements);
 
         if (resources?.length) {
-          return yield* Effect.fail(
-            EngineError.make({ cause: "Resource admission requires an assignment queue" }),
-          );
+          return yield* Effect.fail("Resource admission requires an assignment queue");
         }
 
-        const inputs = group.map(([, miss]) => miss.arg);
         const assignments = yield* schedule(scheduler, inputs, batch);
+        const results: Result.Result<unknown, unknown>[] = [];
 
         for (const { calls } of assignments) {
-          const ids = calls.map(() => SecureRandom.uuidV4Unsafe());
+          const payload = yield* Schema.decodeUnknownEffect(rpc.payloadSchema)({
+            inputs: calls.map((i) => inputs[i]),
+            logicalCallIds: calls.map((i) => logicalCallIds[i]),
+            physicalCallId: SecureRandom.uuidV4Unsafe(),
+            attempt,
+          });
 
-          const result = yield* dispatch(
-            rpc,
-            calls.map((i) => inputs[i]),
-            ids,
-            1,
-          );
-
-          const failure = Result.isFailure(result)
-            ? yield* Schema.encodeEffect(Schema.toCodecJson(rpc.successSchema.failure))(
-                result.failure,
-              )
-            : undefined;
+          const reply = yield* client(rpc._tag, payload);
+          const result = yield* Schema.decodeEffect(rpc.successSchema)(reply);
 
           for (const [position, index] of calls.entries()) {
-            const [key, { retain }] = group[index]!;
-
-            records.push({
-              key,
-              logicalCallId: ids[position]!,
-              retain,
-              success: Result.isSuccess(result),
-              value: Result.isSuccess(result) ? result.success[position] : failure,
-            });
+            results[index] = Result.map(result, (values) => values[position]);
           }
         }
-      }
 
-      return records;
-    });
-
-    return { lookup, dispatch, execute };
+        return results;
+      }).pipe(Effect.mapError((cause) => EngineError.make({ cause }))),
+    );
   });
 }

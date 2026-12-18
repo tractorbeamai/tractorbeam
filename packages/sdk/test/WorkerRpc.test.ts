@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Worker } from "@tractorbeam/sdk";
+import { Fn, Pipeline, Worker, WorkerHttp } from "@tractorbeam/sdk";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -122,12 +122,7 @@ it.effect(
       const serve = HttpEffect.toWebHandler(http);
 
       const slot = yield* Worker.run(worker).pipe(
-        Effect.provide(
-          RpcClient.layerProtocolHttp({ url: "https://engine.example/rpc" }).pipe(
-            Layer.provide(RpcSerialization.layerJson),
-            Layer.provide(FetchHttpClient.layer),
-          ),
-        ),
+        Effect.provide(WorkerHttp.layer({ url: "https://engine.example/rpc" })),
         Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
         Effect.provideService(Model, {
           classify: () =>
@@ -245,6 +240,31 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
   );
 });
 
+it.effect("a Web handler hosts an implemented pipeline without a control client", () =>
+  Effect.gen(function* () {
+    const pipeline = Pipeline.make("Embeddings", {
+      inboxes: [],
+      functions: [EmbeddingsLive],
+      outboxes: [],
+    });
+
+    const serve = yield* WorkerHttp.toWebHandler(pipeline);
+
+    const client = yield* RpcClient.make(Worker.from(pipeline).rpcs).pipe(
+      Effect.provide(
+        RpcClient.layerProtocolHttp({ url: "https://worker.example/rpc" }).pipe(
+          Layer.provide(RpcSerialization.layerJson),
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
+    );
+
+    const result = yield* client.EmbedTrace({ ...assignmentIds(2), inputs: ["a", "four"] });
+    expect(result).toEqual(Result.succeed([[1], [4]]));
+  }),
+);
+
 it.effect("HTTP push and a forwarding slot invoke the same physical batch", () => {
   const batches: (readonly string[])[] = [];
   const traceId = "fedcba9876543210fedcba9876543210";
@@ -276,9 +296,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
   );
 
   return Effect.gen(function* () {
-    const http = yield* RpcServer.toHttpEffect(worker.rpcs).pipe(
-      Effect.provide(Layer.merge(worker.layer, RpcSerialization.layerJson)),
-    );
+    const http = yield* WorkerHttp.toHttpEffect(worker);
 
     // HttpEffect skips incoming trace extraction with its default no-export tracer.
     const tracer = Tracer.make({ span: (options) => new Tracer.NativeSpan(options) });

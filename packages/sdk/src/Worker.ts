@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Rpc from "effect/rpc/Rpc";
@@ -13,11 +14,36 @@ export type Worker<R extends Rpc.Any, E, Services> = {
   readonly layer: Layer.Layer<Rpc.ToHandler<R>, E, Services>;
 };
 
-export type Target = {
+export type Target<R extends Rpc.Any = Rpc.Any> = {
   readonly Live: Layer.Layer<never, never, object | string | symbol>;
-  readonly rpc: Rpc.Any;
+  readonly rpc: R;
   readonly execute: (payload: never) => Effect.Effect<unknown, unknown, unknown>;
 };
+
+type Implemented<R extends Rpc.Any> = {
+  readonly functions: readonly Target<R>[];
+  readonly outboxes: readonly Target<R>[];
+};
+
+export type Source<R extends Rpc.Any = Rpc.Any> =
+  | Implemented<R>
+  | {
+      readonly rpcs: RpcGroup.Any & { readonly requests: ReadonlyMap<string, R> };
+      readonly layer: Layer.Layer<never, unknown, unknown>;
+    };
+
+type Procedures<S extends Source> =
+  S extends Implemented<Rpc.Any>
+    ? S["functions" | "outboxes"][number]["rpc"]
+    : S extends { rpcs: RpcGroup.RpcGroup<infer R> }
+      ? R
+      : never;
+type Dependencies<S extends Source> =
+  S extends Implemented<Rpc.Any>
+    ? S["functions" | "outboxes"][number]["Live"]
+    : S extends { layer: infer L extends Layer.Any }
+      ? L
+      : never;
 
 export function make<const T extends readonly Target[]>(...targets: T) {
   type Procedure = T[number]["rpc"];
@@ -44,13 +70,22 @@ export function make<const T extends readonly Target[]>(...targets: T) {
   return { rpcs, layer };
 }
 
+export class Client extends Context.Service<Client, WorkerProtocol.Client>()(
+  "@tractorbeam/sdk/Worker/Client",
+) {}
+export const layerClient = Layer.effect(Client, RpcClient.make(WorkerProtocol.Control));
+
+export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
+  return runWorker(from(source));
+}
+
 // One outbound slot. Keep both clients and the handler layer alive across takes.
-export function run<R extends WorkerProtocol.Procedure, E, Services>(
+function runWorker<R extends WorkerProtocol.Procedure, E, Services>(
   worker: Worker<R, E, Services>,
 ) {
   return Effect.scoped(
     Effect.gen(function* () {
-      const engine = yield* RpcClient.make(WorkerProtocol.Control);
+      const engine = yield* Client;
       const handlers = yield* Layer.build(worker.layer);
 
       const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true }).pipe(
@@ -65,9 +100,10 @@ export function run<R extends WorkerProtocol.Procedure, E, Services>(
   );
 }
 
-export function from<
-  const F extends readonly Target[],
-  const O extends readonly Target[],
->(pipeline: { functions: F; outboxes: O }) {
-  return make(...pipeline.functions, ...pipeline.outboxes);
+export function from<S extends Source>(
+  source: S,
+): Worker<Procedures<S>, Layer.Error<Dependencies<S>>, Layer.Services<Dependencies<S>>>;
+
+export function from(source: Source) {
+  return "rpcs" in source ? source : make(...source.functions, ...source.outboxes);
 }

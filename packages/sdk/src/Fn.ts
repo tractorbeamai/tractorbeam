@@ -99,7 +99,22 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     service,
   );
 
-  type Implementation<R> = typeof target & { readonly Live: Live<N, R> };
+  const definition = {
+    id: name,
+    input,
+    output,
+    error,
+    outcome,
+    fields: key,
+    memo,
+    call,
+    ...target,
+  };
+
+  // TODO: Explore making implementations directly composable as Effect Layers.
+  // Keep RPC annotations inspectable so planners can read requirements without
+  // acquiring worker services, credentials or scoped resources.
+  type Implementation<R> = typeof definition & { readonly Live: Live<N, R> };
   function implement<R, Id extends string = never>(
     implementation: Batched<I, O["Type"], E, R, Id>,
   ): Implementation<R> & Scheduled<Id>;
@@ -142,21 +157,10 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
       ...(retry && { retry }),
     });
 
-    return { ...target, Live, rpc };
+    return { ...definition, Live, rpc };
   }
 
-  return Object.assign(service, {
-    id: name,
-    input,
-    output,
-    error,
-    outcome,
-    fields: key,
-    memo,
-    call,
-    implement,
-    ...target,
-  });
+  return Object.assign(service, definition, { implement });
 }
 
 type Declared<N extends string, I extends Schema.Top, O extends Schema.Top, E> = ReturnType<

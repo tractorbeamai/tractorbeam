@@ -68,17 +68,18 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     Effect.map(writer, (run) => ({ run })),
   );
 
-  const implement = <E, R>(to: Write<P, E, R>) => ({ ...target, Live: layer(to) });
-  return Object.assign(writer, {
+  const definition = {
     id: name,
     ...target,
     schema,
     query: options.query,
-    implement,
     input,
     output: Schema.Void,
     error: OutboxError,
-  });
+  };
+
+  const implement = <E, R>(to: Write<P, E, R>) => ({ ...definition, Live: layer(to) });
+  return Object.assign(writer, definition, { implement });
 }
 
 type Declared<N extends string, P extends Fields, F extends Fields> = ReturnType<

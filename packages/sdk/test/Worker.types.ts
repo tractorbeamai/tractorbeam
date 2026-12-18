@@ -1,9 +1,8 @@
-import { Worker } from "@tractorbeam/sdk";
+import { Worker, WorkerHttp } from "@tractorbeam/sdk";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type * as Result from "effect/Result";
-import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
 import type * as Schema from "effect/Schema";
@@ -30,12 +29,15 @@ type SlotError =
   | Schema.SchemaError
   | { _tag: "InvalidCompletion" }
   | { _tag: "UnknownProcedure"; tag: string };
-Worker.run(embeddings) satisfies Effect.Effect<never, SlotError, RpcClient.Protocol>;
+Worker.run(embeddings) satisfies Effect.Effect<never, SlotError, Worker.Client>;
 
 const outbound = Worker.run(AnalyticsWorker);
-outbound satisfies Effect.Effect<never, SlotError, RpcClient.Protocol | Model>;
-declare const required: RpcClient.Protocol | Model;
+outbound satisfies Effect.Effect<never, SlotError, Worker.Client | Model>;
+declare const required: Worker.Client | Model;
 required satisfies Effect.Services<typeof outbound>;
+const push = WorkerHttp.toWebHandler(AnalyticsWorker);
+declare const model: Model;
+model satisfies Effect.Services<typeof push>;
 
 Effect.gen(function* () {
   const client = yield* RpcTest.makeClient(embeddings.rpcs);

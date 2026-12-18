@@ -8,6 +8,7 @@ import {
   Stale,
   type Procedure,
 } from "@tractorbeam/sdk/internal/workerProtocol";
+import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
 import { Plan, type Fields, type Query } from "@tractorbeam/sdk/Query";
 import type * as Resource from "@tractorbeam/sdk/Resource";
 import * as Scheduler from "@tractorbeam/sdk/Scheduler";
@@ -20,6 +21,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
@@ -27,13 +29,18 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 
 import { evaluate } from "./internal/evaluate.ts";
+import * as LocalDispatch from "./internal/localDispatch.ts";
+import * as SnapshotEngine from "./internal/snapshotEngine.ts";
+import * as Snapshots from "./internal/snapshots.ts";
 
 export { Control };
 
 type Input<R> = Rpc.Payload<R> extends { inputs: readonly (infer I)[] } ? I : never;
 type Output<R> =
   Rpc.Success<R> extends Result.Result<readonly (infer O)[], infer E> ? Result.Result<O, E> : never;
-type Resources<R> = R extends { readonly resourceIds?: infer Id extends string } ? Id : never;
+type Resources<R> = R extends { readonly resourceIds?: string }
+  ? Extract<R["resourceIds"], string>
+  : never;
 type Demands = Arr.NonEmptyReadonlyArray<unknown>;
 type Budget = {
   key: string;
@@ -42,6 +49,8 @@ type Budget = {
 };
 type Wave = {
   rpc: Procedure;
+  logicalCallIds: readonly string[];
+  attempt: number;
   trace: { traceId: string; spanId: string; sampled: boolean } | undefined;
   withdrawn: boolean;
   remaining: number;
@@ -237,8 +246,8 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
               const encoded = yield* Effect.result(
                 Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))({
                   physicalCallId: SecureRandom.uuidV4Unsafe(),
-                  logicalCallIds: Arr.map(items, () => SecureRandom.uuidV4Unsafe()),
-                  attempt: 1,
+                  logicalCallIds: Arr.map(items, (item) => owner.logicalCallIds[item.index]!),
+                  attempt: owner.attempt,
                   inputs: Arr.map(items, (item) => item.input),
                 }),
               );
@@ -381,11 +390,12 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
         }),
     });
 
-    const run = Effect.fn("Assignments.run")(function* <Tag extends Rpc.Tag<R>>(
-      tag: Tag,
-      inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
+    const submit = Effect.fn("Assignments.run")(function* (
+      rpc: Procedure,
+      inputs: readonly unknown[],
+      logicalCallIds: readonly string[],
+      attempt: number,
     ) {
-      const rpc: Procedure = group.requests.get(tag)!;
       const { batch, resources } = Context.get(rpc.annotations, Requirements);
       const maxSize = batch?.maxSize ?? 1;
 
@@ -401,6 +411,8 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
 
       const owner: Wave = {
         rpc,
+        logicalCallIds,
+        attempt,
         trace,
         withdrawn: false,
         remaining: inputs.length,
@@ -438,7 +450,11 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
         const items = [{ index, input, demands }] as const;
 
         if (check(items, now).oversized) {
-          return yield* Effect.fail({ _tag: "Unschedulable" as const, tag, index });
+          return yield* Effect.fail({
+            _tag: "Unschedulable" as const,
+            tag: rpc._tag as string,
+            index,
+          });
         }
 
         jobs.push({ entry, items, owner });
@@ -455,7 +471,7 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
           yield* Deferred.await(owner.done);
         }
 
-        return owner.results as Output<Rpc.ExtractTag<R, Tag>>[];
+        return owner.results;
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
@@ -473,6 +489,29 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
       );
     });
 
-    return { layer, run };
+    const run = <Tag extends Rpc.Tag<R>>(
+      tag: Tag,
+      inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
+    ) =>
+      Effect.suspend(() =>
+        submit(
+          group.requests.get(tag)!,
+          inputs,
+          inputs.map(() => SecureRandom.uuidV4Unsafe()),
+          1,
+        ),
+      ).pipe(Effect.map((results) => results as Output<Rpc.ExtractTag<R, Tag>>[]));
+
+    const dispatch = LocalDispatch.from(group, (rpc, inputs, ids, attempt) =>
+      submit(rpc, inputs, ids, attempt).pipe(
+        Effect.mapError((cause) => EngineError.make({ cause })),
+      ),
+    );
+
+    const Engine = SnapshotEngine.layerWithDispatch(Effect.succeed(dispatch)).pipe(
+      Layer.provide(Snapshots.layerMemory),
+    );
+
+    return { layer, run, engine: Engine };
   });
 }
