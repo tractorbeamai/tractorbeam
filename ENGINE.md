@@ -192,11 +192,11 @@ const results =
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
-`Resource.make(name, { demand })` declares an Effect service. Omit `demand` for a slot-only resource. A function implementation names its resources or maps input fields with `require`. A worker never acquires a resource inside `run`.
+`Resource.make(name, demand?)` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Omit it for a slot-only resource. A function implementation names its resources or maps input fields with `require`. A worker never acquires a resource inside `run`.
 
-`resource.layer(policy)` provides a query plan. An inline `policy` exposes the same Layer as `resource.Live`. Provision is explicit in both cases. The deployment constructs the plan once from symbolic inputs. A hosted engine receives the plan and never executes the customer's builder. Use `.layer` for a Layer alone and `.implement` when deployment also needs an RPC procedure, as with Fn and Outbox.
+`resource.layer(policy)` provides the policy as a Layer. The deployment provides it explicitly; a resource has no inline policy and no `Live`. Today a policy is a trusted callback, `({ demands, now, read }) => Evaluation`, as the [prototype section](#the-in-memory-prototype-queries-the-engines-accounting-rows) describes.
 
-The builder receives `{ call, pending, active, admitted, clock }` scoped to the resource. `call` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. A policy may use pure relational operators; evaluating it must never dispatch a Fn or spend capacity.
+The target contract replaces the callback with a query plan. The deployment constructs the plan once from symbolic inputs, and a hosted engine receives the plan and never executes the customer's builder. The builder receives `{ call, pending, active, admitted, clock }` scoped to the resource. `call` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. A policy may use pure relational operators; evaluating it must never dispatch a Fn or spend capacity.
 
 ### One policy answers one question about one physical call
 
