@@ -91,7 +91,10 @@ export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoI
     }
 
     const pending = new Map(
-      inputs.map((input, id) => [id, { id, batchKey: handler.batch?.key?.(input) }]),
+      inputs.map((input, id) => [
+        id,
+        { id, logicalCallId: SecureRandom.uuidV4Unsafe(), batchKey: handler.batch?.key?.(input) },
+      ]),
     );
 
     const results: O[] = [];
@@ -110,7 +113,11 @@ export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoI
 
       // Invalid proposals are harness defects. Only declared Fn failures reach callers.
       const outputs = yield* executeBatch(handler, {
-        executionId: SecureRandom.uuidV4Unsafe(),
+        physicalCallId: SecureRandom.uuidV4Unsafe(),
+        logicalCallIds: [
+          pending.get(ids[0])!.logicalCallId,
+          ...ids.slice(1).map((id) => pending.get(id)!.logicalCallId),
+        ],
         attempt: 1,
         inputs: [inputs[ids[0]]!, ...ids.slice(1).map((id) => inputs[id]!)],
       }).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));

@@ -18,8 +18,20 @@ import type { Fields, Query } from "./Query.ts";
 import * as Worker from "./Worker.ts";
 import { ZSet } from "./ZSet.ts";
 
-type Outcome = { key: string; retain: boolean; success: boolean; value: unknown };
-type Delivery = { target: string; deliveryId: string; changes: ZSet<unknown>; attempt?: number };
+type Outcome = {
+  key: string;
+  logicalCallId: string;
+  retain: boolean;
+  success: boolean;
+  value: unknown;
+};
+type Delivery = {
+  target: string;
+  deliveryId: string;
+  changes: ZSet<unknown>;
+  attempt?: number;
+  logicalCallId?: string;
+};
 const error = (cause: unknown) => EngineError.make({ cause });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
 
@@ -44,7 +56,7 @@ export function layer<const P extends Members & { name: string }>(pipeline: P, r
       const run = Effect.fnUntraced(function* (
         key: string,
         input: unknown,
-        executionId: string,
+        logicalCallId: string,
         attempt: number,
       ) {
         const rpc = rpcs.requests.get(key) as PhysicalRpc | undefined;
@@ -55,7 +67,8 @@ export function layer<const P extends Members & { name: string }>(pipeline: P, r
 
         const payload = yield* Schema.decodeEffect(rpc.payloadSchema)({
           inputs: [input],
-          executionId,
+          logicalCallIds: [logicalCallId],
+          physicalCallId: SecureRandom.uuidV4Unsafe(),
           attempt,
         });
 
@@ -85,18 +98,19 @@ export function layer<const P extends Members & { name: string }>(pipeline: P, r
           // Record dispatch before sending. A crash can lose the acknowledgement,
           // so a replay keeps the delivery ID but consumes another attempt.
           const attempt = (delivery.attempt ?? 0) + 1;
+          const logicalCallId = delivery.logicalCallId ?? SecureRandom.uuidV4Unsafe();
           const tail = rows.slice(index + 1);
 
           yield* db.commit(
             Effect.flatMap(Transaction, (tx) =>
-              tx.replace(queue, [[{ ...delivery, attempt }, 1n], ...tail]),
+              tx.replace(queue, [[{ ...delivery, logicalCallId, attempt }, 1n], ...tail]),
             ),
           );
 
           const { result } = yield* run(
             target.rpc._tag,
             { deliveryId: delivery.deliveryId, changes: delivery.changes },
-            delivery.deliveryId,
+            logicalCallId,
             attempt,
           );
 
@@ -159,7 +173,6 @@ export function layer<const P extends Members & { name: string }>(pipeline: P, r
         }
 
         const live = new Set<string>();
-        const projections = new Map<string, string>();
         const outputs = new Map<string, ZSet<unknown>>();
         // Resolve a view before its dependents. A missing outcome suspends only
         // the affected rows. Re-evaluate after recording the distinct misses.
@@ -184,19 +197,12 @@ export function layer<const P extends Members & { name: string }>(pipeline: P, r
                   throw new Error(`Unknown function: ${fn}`);
                 }
 
-                const inputKey = encode([fn, arg]);
-                let key = inputKey;
-
-                if (typeof target.memo === "function") {
-                  key = projections.get(inputKey) ?? encode([fn, target.memo(arg as never)]);
-                  projections.set(inputKey, key);
-                }
-
+                const key = encode(target.memoKey(arg as never));
                 live.add(key);
                 const outcome = outcomes.get(key);
 
-                if (!outcome) {
-                  misses.set(key, { target: target.rpc._tag, arg, retain: target.memo !== false });
+                if (!outcome && !misses.has(key)) {
+                  misses.set(key, { target: target.rpc._tag, arg, retain: target.memo });
                 }
 
                 return outcome?.success ? outcome.value : pending;
@@ -205,15 +211,12 @@ export function layer<const P extends Members & { name: string }>(pipeline: P, r
           });
 
           for (const [key, { target, arg, retain }] of misses) {
-            const { result, failureSchema } = yield* run(
-              target,
-              arg,
-              SecureRandom.uuidV4Unsafe(),
-              1,
-            );
+            const logicalCallId = SecureRandom.uuidV4Unsafe();
+            const { result, failureSchema } = yield* run(target, arg, logicalCallId, 1);
 
             outcomes.set(key, {
               key,
+              logicalCallId,
               retain,
               success: Result.isSuccess(result),
               value: Result.isSuccess(result)

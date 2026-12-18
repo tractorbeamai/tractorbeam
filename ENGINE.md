@@ -14,7 +14,7 @@ With Node 26, run `npm ci` and `npm run demo` for an in-memory database. Run `np
 
 [LocalEngine](src/LocalEngine.ts) interprets declared view and outbox queries over full snapshots in TypeScript. [SqlDatabase](src/SqlDatabase.ts) uses Effect's generic `SqlClient` for transactions and versioned relation storage. Only the application chooses SQLite. Subscriptions poll for net differences. The toy keeps every version and accepts plain data, byte arrays and bigints.
 
-Use one writer per pipeline and revision. A different revision starts empty. Functions run serially outside SQL transactions and may repeat after a crash before commit. The local engine ignores `Fn` version, timeout and retry settings. It records every typed failure as terminal, including a transient rate limit. A hanging function blocks ingestion.
+Use one writer per pipeline and revision. A different revision starts empty. Functions run serially outside SQL transactions and may repeat after a crash before commit. The local engine ignores `Fn` timeout and retry settings. It records every typed failure as terminal, including a transient rate limit. A hanging function blocks ingestion.
 
 The engine commits the inbox receipt, inputs, outcomes, query results and pending deliveries together. On the next append, even a duplicate, it retries outstanding deliveries before accepting work. It records each dispatch before sending, keeping the delivery ID and incrementing the attempt. Destinations must deduplicate. There is no background dispatcher, lease recovery, multi-item batching or incremental evaluation.
 
@@ -42,7 +42,7 @@ For each lowering, test both laws independently. Shift the recorded inputs toget
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
-2. **Stable identities.** Preserve an execution or delivery ID across retries and physical regrouping. Distinguish a new occurrence from a retry even when the payload is identical. [GitHub's refresh input](src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](src/scheduling/Scheduler.ts#L12) cannot identify work across restarts. Keep optional result reuse separate from delivery identity.
+2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries and regrouping, in input order. Retiring a call ends its identity even if its memo key returns. [GitHub's refresh input](src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](src/scheduling/Scheduler.ts#L12) cannot identify work across restarts. Keep optional result reuse separate from delivery identity.
 
 3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [scheduler proposals](src/scheduling/Scheduler.ts#L33) can each observe the last [available slot](src/scheduling/Resource.ts#L33). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
 
@@ -77,7 +77,9 @@ Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3
 
 ## Fn maps values to values and preserves multiplicity
 
-Equal active inputs to [AnalyzeTrace](examples/Analytics.ts#L62) share one computation within a function version and authorized scope. Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each input.
+Within an authorized pipeline, [Fn](src/Fn.ts) prefixes the result of `key(input)` with the function ID. The default is `[functionId, input]`. Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a call or outcome, even when their projections match. TODO: let callers explicitly reuse a common child function through durable nested calls.
+
+Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
 
 The compiler takes `Distinct` over the integrated input keys across all uses of the function. The result joins directly to the original weighted rows. For one use of a function with non-null string inputs, the relational model is:
 
@@ -102,15 +104,11 @@ WHERE o.status = 'success';
 
 ### Memo controls reuse after demand ends
 
-| Policy           | Active key      | When the key returns after retirement    |
-| ---------------- | --------------- | ---------------------------------------- |
-| `true` (default) | Full input      | Reuse the recorded outcome.              |
-| `false`          | Full input      | Start a fresh execution.                 |
-| Projection       | Projected value | Reuse the recorded outcome for that key. |
+`memo` applies equally to default and custom keys. With `memo: true` (the default), the engine retains an outcome for reuse when demand returns. With `memo: false`, it shares work only for the current lifetime of the key.
 
 At weight 3 → 2, retract one output copy and keep the outcome. At zero, the join removes all output. For `memo: false`, retire the current outcome and invalidate any active claim in a transaction that verifies demand is still absent. Preserve historical records for recovery. If demand returns before retirement commits, the same execution can continue. A fresh execution gets a new ID. Accept a completion only for the current execution and attempt, even if the same key is demanded again.
 
-- A custom `memo` callback can close over a clock or mutable state. TODO: compile a deterministic key expression or persist the key assignment as input. Equal keys must designate interchangeable inputs. Choosing the first physical arrival as representative makes results depend on scheduling.
+- A `key` projection must be deterministic and designate interchangeable inputs. TODO: compile the expression or persist the key assignment as input. Warn at deployment when an implementation changes without a corresponding key change.
 - `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. TODO: specify per-item outcomes and retries. Output length alone cannot establish independence.
 
 ## An outbox records history before scheduling

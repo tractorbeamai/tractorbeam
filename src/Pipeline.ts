@@ -8,7 +8,8 @@ export type Members = {
   functions: readonly (Target &
     Context.Key<`Function/${string}`, unknown> & {
       id: string;
-      memo: boolean | ((input: never) => unknown);
+      memoKey: (input: never) => readonly [string, unknown];
+      memo: boolean;
     })[];
   views?: readonly { id: string; query: Query<Fields> }[];
   outboxes: readonly (Target &

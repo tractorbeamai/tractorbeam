@@ -44,9 +44,10 @@ it.effect("each scheduled batch shares one execution context across its inputs",
     output: Schema.String,
     batch: { maxSize: 2, maxWait: "100 millis" },
     run: (inputs) =>
-      Effect.map(Execution, ({ executionId, attempt }) => {
+      Effect.map(Execution, ({ physicalCallId, logicalCallIds, attempt }) => {
         expect(attempt).toBe(1);
-        return inputs.map(() => executionId);
+        expect(new Set(logicalCallIds).size).toBe(inputs.length);
+        return inputs.map(() => physicalCallId);
       }),
   });
 

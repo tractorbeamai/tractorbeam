@@ -1,3 +1,4 @@
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type * as Result from "effect/Result";
@@ -16,7 +17,13 @@ embeddings.layer satisfies Layer.Layer<never>;
 
 Effect.gen(function* () {
   const client = yield* RpcTest.makeClient(embeddings.rpcs);
-  const attempt = { executionId: "batch", attempt: 1 };
+
+  const attempt = {
+    physicalCallId: SecureRandom.uuidV4Unsafe(),
+    logicalCallIds: [SecureRandom.uuidV4Unsafe()],
+    attempt: 1,
+  } as const;
+
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
   output satisfies Result.Result<readonly (readonly number[])[], never>;
   // @ts-expect-error A worker only exposes its declared subset.

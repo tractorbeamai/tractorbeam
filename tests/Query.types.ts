@@ -35,12 +35,12 @@ const input = Schema.Struct({
 const Length = Fn.make("Length", {
   input,
   output: Schema.Finite,
-  memo: (value) => [value.model, value.text],
+  key: (value) => [value.model, value.text],
+  memo: false,
   run: (value) => Effect.succeed(value.text.length),
 });
 
 Length.layer({
-  version: "v1",
   batch: { key: (value) => value.model, maxSize: 32, maxWait: "100 millis" },
   run: (values) => Effect.succeed(values.map((value) => value.text.length)),
 });
@@ -61,7 +61,9 @@ AnalyzeTrace.layer({
 // @ts-expect-error A handler cannot introduce an undeclared error.
 EmbedTrace.layer(() => Effect.fail("timeout"));
 // @ts-expect-error The key must reference an input field.
-Fn.make("Typo", { input, output: Schema.Finite, memo: (value) => value.typo });
+Fn.make("Typo", { input, output: Schema.Finite, key: (value) => value.typo });
+// @ts-expect-error Only key accepts a projection.
+Fn.make("InvalidMemo", { input, output: Schema.Finite, memo: () => "shared" });
 // @ts-expect-error The inline implementation must return a number.
 Fn.make("Wrong", { input, output: Schema.Finite, run: (value) => Effect.succeed(value.text) });
 // @ts-expect-error An abstract function has no default implementation.

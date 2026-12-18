@@ -152,18 +152,71 @@ it.effect(
   },
 );
 
+it.effect("identical projections in different functions never share work or outcomes", () => {
+  const options = { input: Requests.schema, output: Schema.String, key: () => null };
+  const calls: string[] = [];
+
+  const Left = Fn.make("Left", {
+    ...options,
+    run: () =>
+      Effect.sync(() => {
+        calls.push("left");
+        return "left";
+      }),
+  });
+
+  const Right = Fn.make("Right", {
+    ...options,
+    run: () =>
+      Effect.sync(() => {
+        calls.push("right");
+        return "right";
+      }),
+  });
+
+  const query = Query.from(Requests).select((r) => ({ left: Left.call(r), right: Right.call(r) }));
+
+  const pipeline = Pipeline.make("Pair", {
+    inboxes: [Requests],
+    functions: [Left, Right],
+    views: [View.make("Pairs", { query })],
+    outboxes: [],
+  });
+
+  const Live = LocalEngine.layer(pipeline, "1").pipe(
+    Layer.provide(Sql),
+    Layer.provide(Worker.from(pipeline).layer),
+    Layer.provide(Layer.merge(Left.Live, Right.Live)),
+  );
+
+  return Effect.gen(function* () {
+    const engine = yield* Engine.Engine;
+
+    yield* engine.append(Requests, "1", [
+      [a, 1n],
+      [b, 1n],
+    ]);
+
+    yield* engine.append(Requests, "2", [[{ id: "c", text: "other" }, 1n]]);
+    const snapshot = yield* engine.snapshot(query);
+    expect(snapshot.rows).toEqual([[{ left: "left", right: "right" }, 3n]]);
+    expect(calls.toSorted()).toEqual(["left", "right"]);
+  }).pipe(Effect.provide(Live));
+});
+
 for (const memo of [true, false]) {
   it.effect(`shared demand preserves weights and retires according to memo=${memo}`, () => {
     let runs = 0;
 
     const Score = Fn.make("Score", {
-      input: Schema.String,
+      input: Requests.schema,
       output: Schema.Finite,
+      key: (request) => request.text,
       memo,
       run: () => Effect.sync(() => ++runs),
     });
 
-    const query = Query.from(Requests).select((r) => ({ id: r.id, score: Score.call(r.text) }));
+    const query = Query.from(Requests).select((r) => ({ id: r.id, score: Score.call(r) }));
     const Scores = View.make("Scores", { query });
 
     const pipeline = Pipeline.make("Scoring", {
@@ -227,7 +280,7 @@ for (const memo of [true, false]) {
 
 it.effect("a failed outbox delivery survives engine replacement with the original identity", () => {
   const ids: string[] = [];
-  const attempts: number[] = [];
+  const executions: Execution["Service"][] = [];
 
   const Send = Outbox.make("Send", {
     query: Query.from(Requests)
@@ -237,7 +290,7 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
       Effect.gen(function* () {
         ids.push(batch.deliveryId);
         const execution = yield* Execution;
-        attempts.push(execution.attempt);
+        executions.push(execution);
 
         if (ids.length === 1) {
           return yield* Effect.fail("lost acknowledgement");
@@ -270,7 +323,9 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
     expect(duplicate).toBe(accepted);
     expect(ids).toHaveLength(2);
     expect(ids[0]).toBe(ids[1]);
-    expect(attempts).toEqual([1, 2]);
+    expect(executions.map((e) => e.attempt)).toEqual([1, 2]);
+    expect(executions[0]!.logicalCallIds).toEqual(executions[1]!.logicalCallIds);
+    expect(executions[0]!.physicalCallId).not.toBe(executions[1]!.physicalCallId);
   }).pipe(Effect.provide(Sql));
 });
 

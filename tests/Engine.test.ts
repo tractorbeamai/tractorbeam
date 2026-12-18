@@ -1,4 +1,5 @@
 import { expect, it } from "@effect/vitest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
@@ -144,29 +145,39 @@ it.effect("a snapshot resumes at its refresh frontier and rejects malformed delt
   }),
 );
 
+const logicalCallId = SecureRandom.uuidV4Unsafe();
+const firstId = SecureRandom.uuidV4Unsafe();
+const secondId = SecureRandom.uuidV4Unsafe();
+
 it.effect("a worker runs attempts with fresh execution context without an engine or database", () =>
   Effect.gen(function* () {
     const client = yield* RpcTest.makeClient(Worker.make(AnalyzeTrace).rpcs);
 
     const first = yield* client.AnalyzeTrace({
       inputs: ["input"],
-      executionId: "call",
+      logicalCallIds: [logicalCallId],
+      physicalCallId: firstId,
       attempt: 1,
     });
 
     const second = yield* client.AnalyzeTrace({
       inputs: ["input"],
-      executionId: "call",
+      logicalCallIds: [logicalCallId],
+      physicalCallId: secondId,
       attempt: 2,
     });
 
     expect(first).toEqual(Result.fail({ _tag: "RateLimited" }));
-    expect(second).toEqual(Result.succeed([{ category: "call/2/input", severity: 1 }]));
+
+    expect(second).toEqual(
+      Result.succeed([{ category: `${logicalCallId}/${secondId}/2/input`, severity: 1 }]),
+    );
 
     const malformed = yield* Effect.flip(
       Schema.decodeUnknownEffect(AnalyzeTrace.rpc.payloadSchema)({
         inputs: [42],
-        executionId: "bad",
+        logicalCallIds: [logicalCallId],
+        physicalCallId: firstId,
         attempt: 1,
       }),
     );
@@ -180,7 +191,9 @@ it.effect("a worker runs attempts with fresh execution context without an engine
             Effect.gen(function* () {
               const model = yield* Model;
               const execution = yield* Execution;
-              return yield* model.classify(`${execution.executionId}/${execution.attempt}/${text}`);
+              return yield* model.classify(
+                `${execution.logicalCallIds[0]}/${execution.physicalCallId}/${execution.attempt}/${text}`,
+              );
             }),
           ),
         ),
@@ -188,7 +201,7 @@ it.effect("a worker runs attempts with fresh execution context without an engine
     ),
     Effect.provideService(Model, {
       classify: (text) =>
-        text === "call/1/input"
+        text === `${logicalCallId}/${firstId}/1/input`
           ? Effect.fail({ _tag: "RateLimited" as const })
           : Effect.succeed({ category: text, severity: 1 }),
     }),
@@ -203,7 +216,13 @@ it.effect("outbox dispatch preserves signed changes and the delivery identity", 
 
     yield* Effect.gen(function* () {
       const client = yield* RpcTest.makeClient(worker.rpcs);
-      yield* client.Investigations({ inputs: [batch], executionId: "d1", attempt: 2 });
+
+      yield* client.Investigations({
+        inputs: [batch],
+        physicalCallId: SecureRandom.uuidV4Unsafe(),
+        logicalCallIds: [SecureRandom.uuidV4Unsafe()],
+        attempt: 2,
+      });
     }).pipe(
       Effect.provide(
         worker.layer.pipe(

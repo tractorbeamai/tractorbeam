@@ -13,8 +13,6 @@ import { Expr, expression, type Expression } from "./Query.ts";
 type Key<I> = (input: I) => Schema.Json;
 
 type Execution<E> = {
-  // TODO: Derive a version from the bound implementation and model, excluding scheduling changes.
-  readonly version?: string;
   readonly timeout?: Duration.Input;
   // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
   readonly retry?: {
@@ -49,10 +47,11 @@ type Definition<I extends Schema.Top, O extends Schema.Top, E> = {
   input: I;
   output: O;
   error?: Schema.Schema<E>;
-  // Equal active inputs always share one outcome. False ends reuse at retirement.
-  // Include a sample or event ID in the input for independent observations.
-  // TODO: Lower key projections to DB expressions before dispatch.
-  memo?: boolean | Key<I["Type"]>;
+  // Equal keys within this function must designate interchangeable inputs.
+  // TODO: Lower deterministic projections to DB expressions before dispatch.
+  key?: Key<I["Type"]>;
+  // Active demand always shares work. False retires the outcome at zero demand.
+  memo?: boolean;
 };
 
 function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
@@ -60,7 +59,8 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
   options: Definition<S, O, E>,
 ) {
   type I = S["Type"];
-  const { input, output, memo = true, error = Schema.Never } = options;
+  const { input, output, key, memo = true, error = Schema.Never } = options;
+  const memoKey = (value: I) => [name, key ? key(value) : value] as const;
   // A demanded key has None while queued, running or waiting to retry. Only a terminal
   // typed outcome becomes Some. Retraction removes demand; a defect is not a typed failure.
   // TODO: Define sync/async projections over the outcome relation, including terminal
@@ -105,6 +105,7 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     output,
     error,
     outcome,
+    memoKey,
     memo,
     call,
     layer,

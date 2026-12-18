@@ -5,7 +5,7 @@ import * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
-import { Execution } from "../Execution.ts";
+import { Execution, fields } from "../Execution.ts";
 import type { Handler } from "../Fn.ts";
 
 // One RPC represents one physical invocation. The engine retains the ordered
@@ -27,8 +27,7 @@ export function procedure<const N extends string, I extends Schema.Top, O, E, R>
   // inbox envelope) must not run again when the transport decodes the request.
   const rpc = Rpc.make(name, {
     payload: {
-      executionId: Schema.String,
-      attempt: Schema.Int.check(Schema.isGreaterThan(0)),
+      ...fields,
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
     success: Schema.Result(fn.output.pipe(Schema.toType, Schema.Array), Schema.toType(fn.error)),
@@ -47,14 +46,19 @@ export function executeBatch<I, O, E>(
   handler: Handler<I, O, E>,
   {
     inputs,
-    executionId,
-    attempt,
+    ...execution
   }: Execution["Service"] & { readonly inputs: Arr.NonEmptyReadonlyArray<I> },
 ) {
   return Effect.gen(function* () {
     const limit = handler.batch?.maxSize ?? 1;
 
-    if (!Number.isSafeInteger(limit) || inputs.length < 1 || inputs.length > limit) {
+    if (
+      !Number.isSafeInteger(limit) ||
+      inputs.length < 1 ||
+      inputs.length > limit ||
+      execution.logicalCallIds.length !== inputs.length ||
+      new Set(execution.logicalCallIds).size !== inputs.length
+    ) {
       return yield* Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
     }
 
@@ -74,10 +78,7 @@ export function executeBatch<I, O, E>(
       ? handler.run(inputs)
       : Effect.map(handler.run(inputs[0]), (value) => [value]);
 
-    const outcome = yield* run.pipe(
-      Effect.provideService(Execution, { executionId, attempt }),
-      Effect.result,
-    );
+    const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
 
     if (Result.isSuccess(outcome) && outcome.success.length !== inputs.length) {
       return yield* Effect.fail(Rejected.make({ reason: "WrongResultCount" }));
