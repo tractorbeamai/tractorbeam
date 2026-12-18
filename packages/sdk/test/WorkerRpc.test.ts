@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { Fn, Pipeline, Worker, WorkerHttp } from "@tractorbeam/sdk";
+import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -31,10 +32,7 @@ import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
-  logicalCallIds: [
-    SecureRandom.uuidV4Unsafe(),
-    ...Array.from({ length: size - 1 }, () => SecureRandom.uuidV4Unsafe()),
-  ] as const,
+  logicalCallIds: Arr.makeBy(size, () => SecureRandom.uuidV4Unsafe()),
   attempt: 1,
 });
 

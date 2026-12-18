@@ -23,6 +23,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
@@ -101,8 +102,8 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
         throw new Error("Resource queries cannot invoke functions");
       });
 
-      const decode = query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownResult);
-      const rows = Result.getOrThrow(decode(result));
+      const decode = query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownSync);
+      const rows = decode(result);
       cache.set(query, rows);
       return rows;
     });
@@ -431,12 +432,7 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
         for (const { resource, fields } of resources ?? []) {
           demands.set(
             budgets.get(resource.key)!,
-            Object.fromEntries(
-              Object.entries(fields).map(([key, field]) => [
-                key,
-                Reflect.get(input as object, field),
-              ]),
-            ),
+            Rec.map(fields, (field) => Reflect.get(input as object, field)),
           );
         }
 

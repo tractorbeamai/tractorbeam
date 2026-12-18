@@ -1,5 +1,5 @@
 /** @stability unstable */
-import type * as Arr from "effect/Array";
+import * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -177,12 +177,9 @@ export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoI
     for (const { calls: ids } of batches) {
       const outputs = yield* executeBatch(handler, {
         physicalCallId: SecureRandom.uuidV4Unsafe(),
-        logicalCallIds: [
-          SecureRandom.uuidV4Unsafe(),
-          ...ids.slice(1).map(() => SecureRandom.uuidV4Unsafe()),
-        ],
+        logicalCallIds: Arr.map(ids, () => SecureRandom.uuidV4Unsafe()),
         attempt: 1,
-        inputs: [inputs[ids[0]]!, ...ids.slice(1).map((id) => inputs[id]!)],
+        inputs: Arr.map(ids, (id) => inputs[id]!),
       }).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));
 
       for (const [index, id] of ids.entries()) {

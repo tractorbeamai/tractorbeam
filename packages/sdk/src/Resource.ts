@@ -2,6 +2,7 @@
 import type * as Arr from "effect/Array";
 import type * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
+import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { named } from "./internal/service.ts";
@@ -49,7 +50,7 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
   type Id = `Resource/${N}`;
   const service = named<Policy<D>>()("Resource", name);
   const schema = Schema.Struct((demand?.fields ?? {}) as F);
-  const fields = Object.fromEntries(Object.keys(schema.fields).map((k) => [k, k]));
+  const fields = Rec.map(schema.fields, (_, key) => key);
   // Each logical input contributes a row. A grant groups the rows charged
   // together, including a fresh charge when the engine redelivers a batch.
   const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand: schema });

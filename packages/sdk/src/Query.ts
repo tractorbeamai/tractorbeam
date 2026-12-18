@@ -1,5 +1,7 @@
 import * as Pipeable from "effect/Pipeable";
+import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 export type Fields = Record<string, Schema.Schema<unknown>>;
 
@@ -303,9 +305,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const step: Step = { join: kind, on, right };
 
     const output = (
-      kind === "left"
-        ? Object.fromEntries(Object.entries(fields).map(([k, s]) => [k, Schema.NullOr(s)]))
-        : fields
+      kind === "left" ? Struct.map(fields, Schema.NullOr) : fields
     ) as K extends "left" ? Nullable<F> : F;
 
     const joined = columns(this.#from, { left: Schema.Struct(left), right: Schema.Struct(output) });
@@ -343,9 +343,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       ) => {
         const metrics: A = build(this.#row);
 
-        const aggregate = Object.fromEntries(
-          Object.entries(metrics).map(([k, m]) => [k, m.reduction]),
-        );
+        const aggregate = Rec.map(metrics, (m) => m.reduction);
 
         const fields = Object.fromEntries([
           ...Object.entries(group).map(([k, v]) => [k, v[Expr].schema]),

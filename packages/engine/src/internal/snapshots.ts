@@ -1,8 +1,9 @@
 import { decode, encode } from "@tractorbeam/sdk/internal/value";
 import { Plan } from "@tractorbeam/sdk/Query";
+import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -81,7 +82,7 @@ export function make(
         replace,
         insert: (name, row) => Effect.flatMap(rows(name), (old) => replace(name, [...old, row])),
         collect,
-        first: (query) => Effect.map(collect(query), (found) => Option.fromNullishOr(found[0])),
+        first: (query) => Effect.map(collect(query), (found) => Arr.head(found)),
       });
 
       const result = yield* Effect.provideService(body, Transaction, tx);
@@ -124,12 +125,12 @@ export function make(
 
           return Stream.unfold(start, (previous) =>
             Effect.gen(function* () {
-              let current = yield* load(name);
-
-              while (current.revision === previous.revision) {
-                yield* Effect.sleep("25 millis");
-                current = yield* load(name);
-              }
+              const current = yield* load(name).pipe(
+                Effect.repeat({
+                  schedule: Schedule.spaced("25 millis"),
+                  until: (latest) => latest.revision !== previous.revision,
+                }),
+              );
 
               return [
                 {

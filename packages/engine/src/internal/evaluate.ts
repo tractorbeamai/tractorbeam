@@ -1,5 +1,6 @@
 import { encode } from "@tractorbeam/sdk/internal/value";
 import { Change, type Reduction, type Node, type RelationPlan } from "@tractorbeam/sdk/Query";
+import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 export const pending = Symbol("pending");
@@ -219,7 +220,7 @@ export function evaluate(
         return [];
       }
 
-      const empty = Object.fromEntries(Object.keys(step.right.select).map((k) => [k, null]));
+      const empty = Rec.map(step.right.select, () => null);
 
       rows = rows.flatMap((item) => {
         const matches = [];
