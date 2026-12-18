@@ -6,7 +6,8 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./Assignments": "./src/Assignments.ts"
   },
   "scripts": {
     "check": "tsc --noEmit",

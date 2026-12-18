@@ -15,6 +15,7 @@
     "./PipelineEngine": "./src/PipelineEngine.ts",
     "./scheduling/Scheduler": "./src/scheduling/Scheduler.ts",
     "./internal/procedure": "./src/internal/procedure.ts",
+    "./internal/workerProtocol": "./src/internal/workerProtocol.ts",
     "./internal/value": "./src/internal/value.ts"
   },
   "scripts": {

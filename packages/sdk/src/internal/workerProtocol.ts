@@ -17,7 +17,8 @@ export type Procedure = Rpc.Rpc<
   Schema.Codec<Rpc.Success<PhysicalRpc>>,
   Schema.Codec<Rpc.Error<PhysicalRpc>>
 >;
-const Stale = Schema.TaggedStruct("StaleAssignment", {});
+export const Stale = Schema.TaggedStruct("StaleAssignment", {});
+export const InvalidCompletion = Schema.TaggedStruct("InvalidCompletion", {});
 const token = Schema.NonEmptyString;
 
 // Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
@@ -37,7 +38,10 @@ export const Control = RpcGroup.make(
   }),
   Rpc.make("Renew", { payload: { token }, error: Stale }),
   // Resolve the token first. Only the original procedure can decode this exit.
-  Rpc.make("Complete", { payload: { token, exit: Schema.Json }, error: Stale }),
+  Rpc.make("Complete", {
+    payload: { token, exit: Schema.Json },
+    error: Schema.Union([Stale, InvalidCompletion]),
+  }),
 );
 
 export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);

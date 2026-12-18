@@ -1,5 +1,6 @@
 /** @stability unstable */
 import type * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Schema from "effect/Schema";
 
@@ -31,6 +32,8 @@ export type State<D> = {
 export type Row =
   | {
       readonly available: number;
+      // Only a permanent ceiling justifies splitting a batch before admission.
+      readonly maximum?: number;
       readonly charges: readonly { call: PhysicalCall; amount: number }[];
     }
   | { readonly call: PhysicalCall; readonly eligible: boolean }
@@ -50,11 +53,10 @@ export function make<N extends string, D>(name: N, demand: Schema.Schema<D>) {
   return Object.assign(service, {
     demand,
     layer: (policy: Policy<D>) => Layer.succeed(service, policy),
-    request: <I>(fn: { id: string; input: Schema.Schema<I> }, project: (input: I) => D) => ({
-      fn: fn.id,
-      resource: service,
-      project,
-    }),
+    request: <I, const F extends string>(
+      fn: { id: F; input: Schema.Schema<I> },
+      project: (input: I) => D,
+    ) => Effect.map(service, (policy) => ({ fn: fn.id, resource: service.key, policy, project })),
   });
 }
 
@@ -68,6 +70,10 @@ export function all<D>(...policies: readonly Policy<D>[]): Policy<D> {
 
 /** @stability unstable */
 export function concurrency<D>(limit: number): Policy<D> {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new RangeError("Invalid concurrency");
+  }
+
   return ({ occupied, proposals }) => [
     {
       available: limit - occupied,
@@ -87,6 +93,10 @@ export function tokenBucket<D>(options: {
 }): Policy<D> {
   const { capacity, refillMs, cost } = options;
 
+  if (![capacity, refillMs].every((n) => Number.isFinite(n) && n > 0)) {
+    throw new RangeError("Invalid token bucket");
+  }
+
   return ({ consumption, now, proposals }) => {
     const events = consumption.toSorted((a, b) => a.at - b.at);
     let balance = capacity;
@@ -103,6 +113,7 @@ export function tokenBucket<D>(options: {
     return [
       {
         available: refill(now),
+        maximum: capacity,
         charges: proposals.map((call) => ({ call, amount: cost(call.demands) })),
       },
     ];

@@ -28,6 +28,7 @@ embeddings.layer satisfies Layer.Layer<never>;
 type SlotError =
   | RpcClientError.RpcClientError
   | Schema.SchemaError
+  | { _tag: "InvalidCompletion" }
   | { _tag: "UnknownProcedure"; tag: string };
 Worker.run(embeddings) satisfies Effect.Effect<never, SlotError, RpcClient.Protocol>;
 

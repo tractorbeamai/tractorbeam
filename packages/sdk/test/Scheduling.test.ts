@@ -138,7 +138,7 @@ it.effect("a physical batch costs one slot and the sum of its logical token dema
 
     expect(rows).toEqual([
       { available: 1, charges: [{ call, amount: 1 }] },
-      { available: 50_000, charges: [{ call, amount: 49 }] },
+      { available: 50_000, maximum: 100_000, charges: [{ call, amount: 49 }] },
     ]);
   }),
 );

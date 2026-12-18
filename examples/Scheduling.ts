@@ -3,7 +3,8 @@ import * as Schema from "effect/Schema";
 
 import { EmbedTrace } from "./Analytics.ts";
 
-// Execution-graph sketch only. The local FIFO runner has no reservation store.
+// Every deployment slot shares this budget. A batch pays for one slot and
+// the sum of its texts' estimated tokens before the worker receives it.
 export const Inference = Resource.make("Inference", Schema.Struct({ tokens: Schema.Finite }));
 export const embeddings = Inference.request(EmbedTrace, (text) => ({
   tokens: Math.ceil(text.length / 4),

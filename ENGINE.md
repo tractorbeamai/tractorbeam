@@ -122,6 +122,33 @@ A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its hand
 
 The engine forms a physical batch, reserves capacity and records the ordered mapping to logical calls before dispatch. An assignment names one physical attempt. Reuse its identity on a transport retry. Give a replacement assignment a fresh identity and reject stale completions. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
 
+### A worker can only acquire work that fits the shared budget
+
+The [in-memory assignment engine](packages/engine/src/Assignments.ts) runs a closed wave of distinct misses for a trusted deployment. It shares the [example quota](examples/Scheduling.ts) across all slots served by one queue. The snapshot engines still dispatch directly. This experiment isolates admission from database writes and from the worker's handler layer.
+
+```ts
+import * as Assignments from "@tractorbeam/engine/Assignments";
+import { Worker } from "@tractorbeam/sdk";
+import * as Effect from "effect/Effect";
+
+import { EmbeddingsLive } from "./examples/Analytics.ts";
+import { embeddings, InferenceLive } from "./examples/Scheduling.ts";
+
+const worker = Worker.make(EmbeddingsLive);
+const queue =
+  yield * Assignments.makeMemory(worker.rpcs, embeddings).pipe(Effect.provide(InferenceLive));
+
+// Serve Assignments.Control with queue.layer. Each connected Worker.run(worker)
+// provides one slot. The engine submits work and gets one Result per input.
+const results = yield * queue.run("EmbedTrace", ["one", "longer"]);
+```
+
+The [HTTP test](packages/engine/test/Assignments.test.ts) connects both sides. FIFO proposes adjacent compatible batches. If a batch costs more than a full bucket, the engine bisects it before dispatch. A single input above the ceiling fails the whole submission with `Unschedulable`. Temporary shortages leave the batch intact. The engine rechecks blocked proposals every 100 ms and on queue changes. Eligibility and capacity veto proposals before preference scores break ties between feasible calls. Equal scores preserve proposal order.
+
+Each grant occupies one concurrency slot and charges estimated usage. A worker renews every 10 seconds. At 30 seconds without renewal the grant expires, even if nobody has reclaimed it. Redelivery preserves the payload and physical ID but issues a fresh token and charges again because the first worker may have spent its quota. Completion releases concurrency. An identical report can be acknowledged again; an invalid result count or codec returns `InvalidCompletion` without settling the claim. Interrupting the submitter withdraws queued work and prevents renewal and redelivery of active work. An active slot stays reserved until completion or expiry.
+
+This experiment keeps all usage and receipts in process memory. It provides neither crash recovery nor exactly-once external effects. A custom eligibility policy can leave work queued indefinitely. Live batch windows, execution retry budgets and worker placement remain separate design questions.
+
 ### One assignment carries the right to report one physical call
 
 `Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/procedure.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
@@ -134,7 +161,7 @@ Both paths use a flat Effect RPC client. The outbound worker uses `RpcTest.makeC
 
 `Complete({ token, exit })` carries a JSON exit. The engine must resolve the authenticated claim first and decode with `Rpc.exitSchema` from the original procedure. Only a successful RPC exit carries a function `Result`, including declared failures. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
 
-TODO: Implement the engine handlers with authenticated deployment binding, atomic claim and reservation, expiry and idempotent completion before acknowledgement. Fence stale tokens even after a restart. Sign hosted push requests over the serialized HTTP body and verify before decoding. Test lost replies and bound renewal and completion deadlines against the remaining grant lifetime.
+TODO: Authenticate deployment binding and persist claims, reservations and completion receipts before acknowledgement. Fence stale tokens even after a restart. Sign hosted push requests over the serialized HTTP body and verify before decoding. Test lost replies across restarts and bound renewal and completion deadlines against the remaining grant lifetime.
 
 TODO: Keep per-call retry budgets in the engine when regrouping inputs. The example's `attempt` describes the physical invocation only. Specify how to report partial success before adding per-item retries. Verify assignment identity and authorization independently of RPC request IDs. Effect Cluster's persisted reply keys are a useful reference, but entity sharding would constrain placement before the scheduler compares available workers.
 
