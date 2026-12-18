@@ -1,7 +1,7 @@
+import * as GitHub from "@tractorbeam/github";
+import { eq, Pipeline, Query, Outbox } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { eq, Pipeline, Query, Outbox } from "tractorbeam-effect-draft";
-import * as GitHub from "tractorbeam-effect-draft/GitHub";
 
 export const Work = GitHub.make("Work");
 export const github = GitHub.issues(Work);

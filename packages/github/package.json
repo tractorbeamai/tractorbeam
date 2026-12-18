@@ -1,0 +1,26 @@
+{
+  "name": "@tractorbeam/github",
+  "version": "0.0.0",
+  "private": true,
+  "description": "GitHub's issue webhooks and API as a Tractorbeam connection.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/GitHub.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "oxlint --type-aware --quiet .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tractorbeam/sdk": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

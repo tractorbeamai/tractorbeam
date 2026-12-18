@@ -1,0 +1,33 @@
+{
+  "name": "@tractorbeam/sdk",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Tractorbeam's pipeline SDK: queries, functions, inboxes, outboxes, views, and workers.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./scheduling": "./src/scheduling/index.ts",
+    "./Pipeline": "./src/Pipeline.ts",
+    "./Query": "./src/Query.ts",
+    "./Worker": "./src/Worker.ts",
+    "./ZSet": "./src/ZSet.ts",
+    "./internal/Database": "./src/internal/Database.ts",
+    "./internal/procedure": "./src/internal/procedure.ts",
+    "./internal/value": "./src/internal/value.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "oxlint --type-aware --quiet .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

@@ -1,5 +1,5 @@
+import { Resource } from "@tractorbeam/sdk/scheduling";
 import * as Schema from "effect/Schema";
-import { Resource } from "tractorbeam-effect-draft/scheduling";
 
 import { EmbedTrace } from "./Analytics.ts";
 

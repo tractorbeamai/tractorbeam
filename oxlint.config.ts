@@ -5,13 +5,11 @@ export default defineConfig({
   options,
   plugins: [],
   overrides: [
-    // This package keeps tests in tests/ rather than the preset's singular test/.
-    { files: ["tests/*.ts"], rules: { "landmines/test-file-names": "off" } },
     // Each it.effect is a runtime entry point that provides the layers under test.
-    { files: ["tests/*.test.ts"], rules: { "effecttsgo/strict-effect-provide": "off" } },
+    { files: ["**/test/*.test.ts"], rules: { "effecttsgo/strict-effect-provide": "off" } },
     // Negative type fixtures deliberately construct invalid effects without executing them.
     {
-      files: ["tests/*.types.ts"],
+      files: ["**/test/*.types.ts"],
       rules: {
         "effecttsgo/floating-effect": "off",
         "effecttsgo/missing-layer-context": "off",

@@ -1,8 +1,3 @@
-import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import {
   Connection,
   eq,
@@ -14,7 +9,12 @@ import {
   Inbox,
   View,
   Worker,
-} from "tractorbeam-effect-draft";
+} from "@tractorbeam/sdk";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 const Trace = Schema.Struct({
   id: Schema.String,
@@ -56,7 +56,7 @@ export class Model extends Context.Service<
   {
     classify: (text: string) => Effect.Effect<typeof Analysis.Type, typeof AnalysisError.Type>;
   }
->()("tractorbeam-effect-draft/examples/Analytics/Model") {}
+>()("@tractorbeam/examples/Analytics/Model") {}
 
 export const AnalyzeTrace = Fn.make("AnalyzeTrace", {
   input: Schema.String,

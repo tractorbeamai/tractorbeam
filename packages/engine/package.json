@@ -1,0 +1,27 @@
+{
+  "name": "@tractorbeam/engine",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The Tractorbeam engine contract and its local SQL engine.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "oxlint --type-aware --quiet .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tractorbeam/sdk": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@effect/sql-sqlite-node": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

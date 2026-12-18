@@ -1,0 +1,36 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  // A task's hash covers only its declared inputs, by default its own
+  // package's files, so a task that reads a file outside its package lists
+  // that file in its `inputs`, or its cached result outlives a change to it.
+  // Tests and type fixtures import the shared examples by relative path.
+  "tasks": {
+    // Runs nothing: a task that depends on `^transit` keys on every
+    // dependency's files without waiting on their tasks. The packages export
+    // their TypeScript sources, so there is nothing to build first.
+    "transit": {
+      "dependsOn": ["^transit"]
+    },
+    "check": {
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/*.ts"]
+    },
+    "lint": {
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/oxlint.config.ts", "$TURBO_ROOT$/examples/*.ts"]
+    },
+    "test": {
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/*.ts"]
+    },
+    "demo": {
+      "cache": false,
+      "interactive": false
+    },
+    "//#check": {},
+    "//#lint": {},
+    "//#format": {
+      "inputs": ["**", "!**/node_modules/**", "!**/.turbo/**"]
+    }
+  }
+}

@@ -1,0 +1,26 @@
+configDependencies:
+  "@tractorbeam/pnpm-plugin-tractorbeam-defaults": ^0.4.0
+packages:
+  - examples
+  - packages/*
+
+catalog:
+  "@effect/sql-sqlite-node": 4.2.1
+  "@effect/tsgo": 0.70.0
+  "@effect/vitest": 4.2.1
+  "@tractorbeam/oxfmt-config": 0.3.0
+  "@tractorbeam/oxlint-config": 0.13.0
+  "@tractorbeam/typescript-config": 0.8.0
+  "@types/node": 26.6.12
+  effect: 4.2.1
+  oxfmt: 0.79.0
+  oxlint: 1.94.0
+  # Oxlint runs its type-aware rules on tsrs, whose `tsrs-lint` it prefers to
+  # tsgolint; `effect-tsgo patch --oxlint` still requires tsgolint installed.
+  oxlint-plugin-effect: 0.32.4
+  oxlint-tsgolint: 7.0.2007
+  tsrs: 0.25.0-ts7.1.0-beta
+  typescript: 7.0.2
+  vitest: 5.1.2
+
+catalogMode: prefer

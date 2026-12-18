@@ -1,9 +1,8 @@
 {
   "extends": [
     "@tractorbeam/typescript-config/node-bundler",
-    "@tractorbeam/typescript-config/effect",
     "@tractorbeam/typescript-config/strictest"
   ],
   "compilerOptions": { "erasableSyntaxOnly": true },
-  "include": ["src", "tests", "examples", "*.config.ts"]
+  "include": ["*.config.ts"]
 }
