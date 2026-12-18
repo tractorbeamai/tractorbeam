@@ -5,7 +5,7 @@ export * as Fn from "./Fn.ts";
 export * as Pipeline from "./Pipeline.ts";
 export * as Worker from "./Worker.ts";
 export * as Query from "./Query.ts";
-export { and, eq, gt, isNotNull } from "./Query.ts";
+export { and, count, countDistinct, eq, gt, isNotNull, max, min, sum } from "./Query.ts";
 export * as Inbox from "./Inbox.ts";
 export * as Outbox from "./Outbox.ts";
 export * as View from "./View.ts";

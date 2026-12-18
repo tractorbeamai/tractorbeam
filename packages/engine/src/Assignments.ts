@@ -8,6 +8,7 @@ import {
   Stale,
   type Procedure,
 } from "@tractorbeam/sdk/internal/workerProtocol";
+import { Plan, type Fields, type Query } from "@tractorbeam/sdk/Query";
 import type * as Resource from "@tractorbeam/sdk/Resource";
 import * as Scheduler from "@tractorbeam/sdk/Scheduler";
 import * as Arr from "effect/Array";
@@ -25,6 +26,8 @@ import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 
+import { evaluate } from "./internal/evaluate.ts";
+
 export { Control };
 
 type Input<R> = Rpc.Payload<R> extends { inputs: readonly (infer I)[] } ? I : never;
@@ -33,8 +36,9 @@ type Output<R> =
 type Resources<R> = R extends { readonly resourceIds?: infer Id extends string } ? Id : never;
 type Demands = Arr.NonEmptyReadonlyArray<unknown>;
 type Budget = {
+  key: string;
   policy: Resource.Policy<unknown>;
-  history: Array<{ at: number; demands: Demands }>;
+  history: Array<{ grant: number; at: number; demand: unknown }>;
 };
 type Wave = {
   rpc: Procedure;
@@ -54,15 +58,51 @@ type Job = {
 type Claim = { job: Job; expires: number };
 
 // One immutable read of usage for an entire selection, even if select suspends.
-function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>) {
-  const usage = new Map(
-    Array.from(budgets, (budget) => [budget, { consumption: budget.history.slice(), occupied: 0 }]),
-  );
+function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: Iterable<Job>) {
+  const grants = new Set(Array.from(active, ({ job }) => job.entry.wave));
+  const queued = Array.from(pending).flatMap((job) => job.items);
+  const readers = new Map<Budget, Resource.State<unknown>["read"]>();
 
-  for (const { job } of active) {
-    for (const budget of job.items[0].demands.keys()) {
-      usage.get(budget)!.occupied++;
-    }
+  for (const budget of budgets) {
+    const admitted = budget.history.slice();
+
+    const sources = new Map<string, readonly unknown[]>([
+      [`${budget.key}/active`, admitted.filter((row) => grants.has(row.grant))],
+      [`${budget.key}/admitted`, admitted],
+      [
+        `${budget.key}/pending`,
+        queued
+          .filter((item) => item.demands.has(budget))
+          .map((item) => ({ demand: item.demands.get(budget) })),
+      ],
+    ]);
+
+    // Cache only within this revision. All candidates see the same committed
+    // grants, and policy reads cannot dispatch a Fn to admit another Fn.
+    const cache = new Map<Query<Fields>, readonly unknown[]>();
+
+    readers.set(budget, <F extends Fields>(query: Query<F>) => {
+      const source = sources.get(query.from);
+
+      if (!source) {
+        throw new Error(`Unknown accounting input for ${budget.key}: ${query.from}`);
+      }
+
+      const cached = cache.get(query);
+
+      if (cached) {
+        return cached as readonly Schema.Struct.Type<F>[];
+      }
+
+      const result = evaluate(query, source, () => {
+        throw new Error("Resource queries cannot invoke functions");
+      });
+
+      const decode = query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownResult);
+      const rows = Result.getOrThrow(decode(result));
+      cache.set(query, rows);
+      return rows;
+    });
   }
 
   return (items: Job["items"], now: number) => {
@@ -76,27 +116,18 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>) {
       const demands = Arr.map(items, (item) => item.demands.get(budget));
       charges.set(budget, demands);
 
-      const rows = budget.policy({
-        ...usage.get(budget)!,
-        now,
-        demands,
-      });
+      const result = budget.policy({ read: readers.get(budget)!, now, demands });
 
-      for (const row of rows) {
-        if ("available" in row) {
-          if (!Number.isFinite(row.amount) || row.amount < 0) {
-            throw new RangeError("Invalid resource charge");
-          }
+      if (result.status === "impossible") {
+        oversized = true;
+      } else if (result.status === "waiting") {
+        eligible = false;
 
-          oversized ||= row.maximum !== undefined && row.amount > row.maximum;
-          eligible &&= row.amount <= row.available;
-        } else if ("eligible" in row) {
-          eligible &&= row.eligible;
-        } else if ("preference" in row) {
-          preference += row.preference;
-        } else if (row.recheckAt > now) {
-          deadline = Math.min(deadline, row.recheckAt);
+        if (result.recheckAt !== undefined && result.recheckAt > now) {
+          deadline = Math.min(deadline, result.recheckAt);
         }
+      } else {
+        preference += result.preference ?? 0;
       }
     }
 
@@ -131,7 +162,12 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
         if (!budgets.has(resource.key)) {
           // RPC annotations erase the function-specific demand and service types.
           const policy = Context.getUnsafe(context, resource);
-          budgets.set(resource.key, { policy: policy as Resource.Policy<unknown>, history: [] });
+
+          budgets.set(resource.key, {
+            key: resource.key,
+            policy: policy as Resource.Policy<unknown>,
+            history: [],
+          });
         }
       }
     }
@@ -172,7 +208,7 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
         if (pending.size) {
           const jobs = new Map(pending);
           const entries = new Map(Array.from(jobs, ([id, job]) => [id, job.entry]));
-          const check = snapshot(budgets.values(), active.values());
+          const check = snapshot(budgets.values(), active.values(), jobs.values());
 
           const batch = (call: Scheduler.PhysicalCall) => {
             Scheduler.validate(entries, call);
@@ -251,7 +287,9 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
               active.set(token, { job: { entry, items, owner, payload }, expires: at + lifetime });
 
               for (const [budget, demands] of facts.charges) {
-                budget.history.push({ at, demands });
+                for (const demand of demands) {
+                  budget.history.push({ grant: entry.wave, at, demand });
+                }
               }
 
               wake();
@@ -379,7 +417,7 @@ export function makeMemory<R extends Procedure>(group: RpcGroup.RpcGroup<R>) {
       const jobs: Job[] = [];
       const now = yield* Clock.currentTimeMillis;
       const wave = next;
-      const check = snapshot(budgets.values(), active.values());
+      const check = snapshot(budgets.values(), active.values(), pending.values());
 
       for (const [index, input] of inputs.entries()) {
         const demands = new Map<Budget, unknown>();

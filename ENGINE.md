@@ -146,6 +146,25 @@ const results =
   ]);
 ```
 
+### Policies query the engine's accounting rows
+
+Each resource provides three typed inputs to `Query.from`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
+
+```ts
+const occupancy = Query.from(Inference.active).aggregate((a) => ({
+  slots: countDistinct(a.grant),
+}));
+const usage = Query.from(Inference.admitted)
+  .groupBy((a) => ({ grant: a.grant, at: a.at }))
+  .aggregate((a) => ({ tokens: sum(a.demand.tokens) }));
+```
+
+The same queries work on ordinary pipeline rows. Group keys become output columns alongside the metrics. With no input, grouped queries produce no rows. A global aggregate produces one row: `count`, `countDistinct` and `sum` return zero, `min` and `max` return null.
+
+A policy receives `{ read, demands, now }`. `read` evaluates a plan against this resource's snapshot and caches it for the selection. It cannot dispatch a Fn. The policy returns `ready` with an optional preference, `waiting` with an optional absolute `recheckAt`, or `impossible` if the batch must split. `Resource.all` adds preferences, preserves vetoes and keeps the earliest future wakeup.
+
+The [examples](examples/Scheduling.ts) count physical slots, replay token usage in grant order, prefer the least recently served tenant, lock documents and prefer recently requested prefixes. Fairness and cache warmth are soft preferences. A document lock lasts only as long as the grant. The prototype scans history; a production engine can maintain grouped results incrementally. The token balance still requires an ordered calculation in trusted policy code.
+
 ### The scheduler selects one batch per free slot
 
 `Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`. It returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs are local to the queue. Combine only distinct entries from one closed wave with equal batch keys, up to `maxSize`. A redelivery occupies one indivisible entry. The [HTTP test](packages/engine/test/Assignments.test.ts) exercises the same contract as an in-process slot.

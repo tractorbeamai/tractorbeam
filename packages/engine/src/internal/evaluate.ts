@@ -62,6 +62,60 @@ export function evaluate(
   for (const step of [...query.steps, { select: query.select }]) {
     if ("where" in step) {
       rows = rows.filter(({ row, original }) => read(step.where, row, original) === true);
+    } else if ("groupBy" in step) {
+      const keys = Object.entries(step.groupBy);
+      const metrics = Object.entries(step.aggregate);
+      const groups = new Map<string, { key: Record<string, unknown>; members: unknown[][] }>();
+
+      // The empty global group has an identity even when no input survived.
+      if (!keys.length) {
+        groups.set(encode({}), { key: {}, members: [] });
+      }
+
+      for (const { row, original } of rows) {
+        const key = Object.fromEntries(
+          keys.map(([name, node]) => [name, read(node, row, original)]),
+        );
+
+        const values = metrics.map(([, metric]) =>
+          metric.op === "count" ? 1 : read(metric.value, row, original),
+        );
+
+        if (Object.values(key).includes(pending) || values.includes(pending)) {
+          continue;
+        }
+
+        const id = encode(key);
+        const group = groups.get(id) ?? { key, members: [] };
+        group.members.push(values);
+        groups.set(id, group);
+      }
+
+      rows = Array.from(groups.values(), ({ key, members }) => {
+        const result = Object.fromEntries(
+          metrics.map(([name, metric], i) => {
+            if (metric.op === "count") {
+              return [name, members.length];
+            }
+
+            if (metric.op === "countDistinct") {
+              return [name, new Set(members.map((values) => encode(values[i]))).size];
+            }
+
+            const values = members.map((member) => member[i] as number);
+
+            if (metric.op === "sum") {
+              return [name, values.reduce((a, b) => a + b, 0)];
+            }
+
+            const compare = metric.op === "min" ? Math.min : Math.max;
+            return [name, values.length ? values.reduce((a, b) => compare(a, b)) : null];
+          }),
+        );
+
+        const row = { ...key, ...result };
+        return { row, original: row };
+      });
     } else if ("latestBy" in step) {
       const latest = new Map<string, { order: number | bigint; item: (typeof rows)[number] }>();
       const seen = new Set<string>();

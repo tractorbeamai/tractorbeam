@@ -55,6 +55,55 @@ const current = Query.from(Events)
   .where((r) => eq(r.deleted, false));
 
 for (const backend of ["memory", "sqlite"]) {
+  it.effect(`${backend}: grouped summaries track replacements and preserve multiplicity`, () => {
+    const totals = current
+      .groupBy((e) => ({ label: e.value }))
+      .aggregate((e) => ({
+        copies: Query.count(),
+        total: Query.sum(e.at),
+        first: Query.min(e.at),
+        last: Query.max(e.at),
+      }));
+
+    const summary = Query.from(Events).aggregate((e) => ({
+      copies: Query.count(),
+      ids: Query.countDistinct(e.id),
+      total: Query.sum(e.at),
+      first: Query.min(e.at),
+      last: Query.max(e.at),
+    }));
+
+    const pipeline = Pipeline.make("Aggregate", {
+      inboxes: [Events],
+      functions: [],
+      views: [View.make("Totals", { query: totals })],
+      outboxes: [],
+    });
+
+    const worker = Worker.from(pipeline);
+
+    const live =
+      backend === "memory"
+        ? layerMemory(worker)
+        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+
+    return Effect.gen(function* () {
+      const handle = yield* pipeline.register("1");
+      const empty = yield* handle.collect(summary);
+      expect(empty).toEqual([{ copies: 0, ids: 0, total: 0, first: null, last: null }]);
+      const grouped = yield* handle.collect(totals);
+      expect(grouped).toEqual([]);
+      yield* handle.append(Events, "1", [row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]);
+      const before = yield* handle.snapshot(totals);
+      expect(before.rows).toContainEqual({ label: "x", copies: 2, total: 7, first: 2, last: 5 });
+      yield* handle.append(Events, "2", [row(6, "y"), row(7, "deleted", "b")]);
+      const after = yield* handle.snapshot(totals);
+      expect(after.rows).toEqual([{ label: "y", copies: 2, total: 7, first: 1, last: 6 }]);
+      const all = yield* handle.collect(summary);
+      expect(all).toEqual([{ copies: 5, ids: 3, total: 21, first: 1, last: 7 }]);
+    }).pipe(Effect.provide(live));
+  });
+
   it.effect(`${backend}: one-shot queries share demand without publishing results`, () => {
     const calls: string[] = [];
 

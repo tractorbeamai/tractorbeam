@@ -97,6 +97,25 @@ EmbedTrace.of({ batch: { maxSize: 32, maxWait: "1 second" }, run: () => Effect.s
 AnalyzeTrace.of({ run: (text) => Effect.succeed(text) });
 EmbedTrace.of({ run: (text) => Effect.succeed([text.length]) });
 const analyzed = FailedTraces.pipe(withAnalysis);
+
+const totals = FailedTraces.groupBy((t) => ({ status: t.status })).aggregate((t) => ({
+  requests: Query.count(),
+  duration: Query.sum(t.durationMs),
+  longest: Query.max(t.durationMs),
+}));
+
+export const totalSchema: Schema.Schema<{
+  status: string;
+  requests: number;
+  duration: number;
+  longest: number | null;
+}> = totals[Query.Plan];
+// @ts-expect-error An aggregate cannot overwrite a partition key.
+FailedTraces.groupBy((t) => ({ status: t.status })).aggregate(() => ({ status: Query.count() }));
+// @ts-expect-error Raw fields must be grouped or reduced.
+FailedTraces.aggregate((t) => ({ id: t.id }));
+// @ts-expect-error Text cannot be summed.
+FailedTraces.aggregate((t) => ({ total: Query.sum(t.messages) }));
 const missing = analyzed.select((t) => ({ traceId: t.id, severity: t.analysis.severity }));
 const extra = analyzed.select((t) => ({ traceId: t.id, ...t.analysis, messages: t.messages }));
 

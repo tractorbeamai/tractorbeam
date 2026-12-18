@@ -1,11 +1,9 @@
 import { expect, it } from "@effect/vitest";
-import { Execution, Fn, Scheduler } from "@tractorbeam/sdk";
+import { Execution, Fn, Resource, Scheduler } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-
-import { Inference, InferenceLive } from "../../../examples/Scheduling.ts";
 
 it("Fn defaults to retaining outcomes and accepts an explicit opt-out", () => {
   const schemas = { input: Schema.String, output: Schema.String };
@@ -119,23 +117,18 @@ it.effect("invalid scheduler selections never start a handler", () =>
   }),
 );
 
-it.effect("a physical batch costs one slot and the sum of its logical token demands", () =>
-  Effect.gen(function* () {
-    const policy = yield* Inference.pipe(Effect.provide(InferenceLive));
+it("composed policies keep the earliest future wakeup and permanent vetoes", () => {
+  const state: Resource.State<number> = { now: 10, demands: [1], read: () => [] };
 
-    const rows = policy({
-      demands: [{ tokens: 41 }, { tokens: 8 }],
-      occupied: 7,
-      now: 30_000,
-      consumption: [
-        { at: 30_000, demands: [{ tokens: 20_000 }] },
-        { at: 0, demands: [{ tokens: 80_000 }] },
-      ],
-    });
+  const blocked = Resource.all(
+    () => ({ status: "waiting", recheckAt: 35 }),
+    () => ({ status: "waiting", recheckAt: 11 }),
+    () => ({ status: "waiting", recheckAt: 9 }),
+  );
 
-    expect(rows).toEqual([
-      { available: 1, amount: 1 },
-      { available: 50_000, maximum: 100_000, amount: 49 },
-    ]);
-  }),
-);
+  expect(blocked(state)).toEqual({ status: "waiting", recheckAt: 11 });
+
+  expect(Resource.all(blocked, () => ({ status: "impossible" }))(state)).toEqual({
+    status: "impossible",
+  });
+});
