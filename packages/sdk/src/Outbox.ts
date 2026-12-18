@@ -1,11 +1,13 @@
+import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
 import type { Execution } from "./Execution.ts";
-import { procedure } from "./internal/procedure.ts";
+import { type Endpoint, procedure } from "./internal/procedure.ts";
 import { named } from "./internal/service.ts";
-import { Change, type Fields, type Mode, type Output, Plan } from "./Query.ts";
+import { Change, type Fields, type Mode, type Output, Plan, type Query } from "./Query.ts";
 
 // TODO: Commit the changes and their identity with the consumer checkpoint.
 // On a lost acknowledgment retry the same id. A destination must
@@ -29,10 +31,49 @@ type Options<P extends Fields, F extends Fields> = Output<P, F> & {
   query: { mode: Mode };
 };
 
+// The logical declaration and its physical procedure, without a writer.
+export interface Definition<N extends string, P extends Fields, F extends Fields> extends Endpoint<
+  N,
+  Schema.Codec<Delivery<P>>,
+  void,
+  OutboxError,
+  `Outbox/${N}`
+> {
+  readonly id: N;
+  readonly schema: Schema.Struct<P> | Schema.Struct<F>;
+  readonly query: Options<P, F>["query"];
+  readonly input: Schema.Codec<Delivery<P>>;
+  readonly output: Schema.Void;
+  readonly error: typeof OutboxError;
+}
+
+export interface Implementation<
+  N extends string,
+  P extends Fields,
+  F extends Fields,
+  R,
+> extends Definition<N, P, F> {
+  readonly Live: Live<N, R>;
+}
+
+export interface Outbox<N extends string, P extends Fields, F extends Fields>
+  extends
+    Context.Service<`Outbox/${N}`, (delivery: Delivery<P>) => Effect.Effect<void, OutboxError>>,
+    Definition<N, P, F> {
+  readonly implement: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
+}
+
+// Any declaration or implementation a pipeline can list.
+export interface Any {
+  readonly id: string;
+  readonly query: Query<Fields> & { readonly mode: Mode };
+  readonly rpc: Rpc.Any;
+}
+
 function declare<N extends string, P extends Fields, F extends Fields>(
   name: N,
   options: Options<P, F>,
-) {
+): Outbox<N, P, F> {
   const writer = named<(delivery: Delivery<P>) => Effect.Effect<void, OutboxError>>()(
     "Outbox",
     name,
@@ -57,7 +98,7 @@ function declare<N extends string, P extends Fields, F extends Fields>(
 
   const schema = options.schema ?? options.query[Plan];
 
-  const input = Schema.Struct({
+  const input: Schema.Codec<Delivery<P>> = Schema.Struct({
     deliveryId: Schema.String,
     changes: options.query[Plan].pipe(Change, Schema.Array),
   });
@@ -68,7 +109,7 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     Effect.map(writer, (run) => ({ run })),
   );
 
-  const definition = {
+  const definition: Definition<N, P, F> = {
     id: name,
     ...target,
     schema,
@@ -82,9 +123,6 @@ function declare<N extends string, P extends Fields, F extends Fields>(
   return Object.assign(writer, definition, { implement });
 }
 
-type Declared<N extends string, P extends Fields, F extends Fields> = ReturnType<
-  typeof declare<N, P, F>
->;
 export function make<
   N extends string,
   P extends Fields,
@@ -94,11 +132,11 @@ export function make<
 >(
   name: N,
   options: Options<P, F> & { to: Write<NoInfer<P>, E, R> },
-): Declared<N, P, F> & { readonly Live: Live<N, R> };
+): Outbox<N, P, F> & { readonly Live: Live<N, R> };
 export function make<N extends string, P extends Fields, F extends Fields = P>(
   name: N,
   options: Options<P, F> & { to?: never },
-): Declared<N, P, F>;
+): Outbox<N, P, F>;
 
 export function make<N extends string, P extends Fields, F extends Fields, E, R>(
   name: N,

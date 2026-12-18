@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as Assignments from "@tractorbeam/engine/Assignments";
 import { Fn, Resource, Scheduler, Worker, WorkerHttp } from "@tractorbeam/sdk";
-import { exitCodec } from "@tractorbeam/sdk/internal/workerProtocol";
+import { exitCodec, InvalidCompletion, StaleAssignment } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -88,7 +88,7 @@ it.effect(
       const second = yield* Fiber.join(waiting);
       expect(second.token).not.toBe(first.token);
       expect(second.payload).toEqual(first.payload);
-      const stale = { _tag: "StaleAssignment" };
+      const stale = StaleAssignment.make();
       const renewal = yield* Effect.flip(engine.Renew(first));
 
       const late = yield* report(first.token, [4]).pipe(
@@ -105,7 +105,7 @@ it.effect(
         Effect.flip,
       );
 
-      expect(malformed).toEqual({ _tag: "InvalidCompletion" });
+      expect(malformed).toEqual(InvalidCompletion.make());
       expect(shifted).toEqual(malformed);
       const reply = yield* report(second.token, [3]);
       yield* engine.Complete(reply);
@@ -194,11 +194,7 @@ it.effect(
 
       const impossible = yield* Effect.flip(queue.run("EmbedTrace", [row("a"), row("123456789")]));
 
-      expect(impossible).toEqual({
-        _tag: "Unschedulable",
-        tag: "EmbedTrace",
-        index: 1,
-      });
+      expect(impossible).toEqual(Assignments.Unschedulable.make({ tag: "EmbedTrace", index: 1 }));
 
       const wave = yield* queue.run("EmbedTrace", [row("12345"), row("x")]).pipe(Effect.forkChild);
       const first = yield* engine.Acquire();
@@ -258,7 +254,7 @@ it.effect(
       yield* TestClock.adjust(100);
       expect(waiting.pollUnsafe()).toBeUndefined();
       const renewal = yield* Effect.result(engine.Renew(first));
-      expect(renewal).toEqual(Result.fail({ _tag: "StaleAssignment" }));
+      expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
       const reply = Exit.succeed(Result.succeed([3]));
       const exit = yield* Schema.encodeEffect(exitCodec(single.rpc))(reply);
       yield* engine.Complete({ token: first.token, exit });

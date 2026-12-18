@@ -1,7 +1,7 @@
 import { Requirements } from "@tractorbeam/sdk/Fn";
-import type { procedure } from "@tractorbeam/sdk/internal/procedure";
 import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
 import { schedule, Scheduler } from "@tractorbeam/sdk/Scheduler";
+import type { PhysicalRpc } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -12,7 +12,6 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 
-type PhysicalRpc = ReturnType<typeof procedure>["rpc"];
 type Miss = { target: string; arg: unknown; retain: boolean };
 export type RecordedCall = {
   key: string;
@@ -32,11 +31,10 @@ type Dispatch = (
 // Only the dispatcher forms batches. The queue may split or reorder a wave
 // according to shared capacity, so match outcomes by original input position.
 export function from<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>, dispatch: Dispatch) {
+  // Registration checks every declaration, so a miss is a deployment mistake.
   const lookup = (name: string) => {
     const rpc = rpcs.requests.get(name) as PhysicalRpc | undefined;
-    return rpc
-      ? Effect.succeed(rpc)
-      : Effect.fail(EngineError.make({ cause: `Missing worker procedure: ${name}` }));
+    return rpc ? Effect.succeed(rpc) : Effect.die(`Missing worker procedure: ${name}`);
   };
 
   const execute = Effect.fnUntraced(function* (misses: Map<string, Miss>) {
@@ -69,41 +67,39 @@ export function from<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>, dispatch: Di
 }
 
 // RpcTest skips wire codecs, so validate both sides of the erased boundary.
-export function make<R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>) {
-  return Effect.gen(function* () {
-    const scheduler = yield* Scheduler;
-    const typed = yield* RpcTest.makeClient(rpcs, { flatten: true });
-    const client = typed as unknown as RpcClient.RpcClient.Flat<PhysicalRpc>;
+export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>) {
+  const scheduler = yield* Scheduler;
+  const typed = yield* RpcTest.makeClient(rpcs, { flatten: true });
+  const client = typed as unknown as RpcClient.RpcClient.Flat<PhysicalRpc>;
 
-    return from(rpcs, (rpc, inputs, logicalCallIds, attempt) =>
-      Effect.gen(function* () {
-        const { batch, resources } = Context.get(rpc.annotations, Requirements);
+  return from(rpcs, (rpc, inputs, logicalCallIds, attempt) =>
+    Effect.gen(function* () {
+      const { batch, resources } = Context.get(rpc.annotations, Requirements);
 
-        if (resources?.length) {
-          return yield* Effect.fail("Resource admission requires an assignment queue");
+      if (resources?.length) {
+        return yield* Effect.die("Resource admission requires an assignment queue");
+      }
+
+      const assignments = yield* schedule(scheduler, inputs, batch);
+      const results: Result.Result<unknown, unknown>[] = [];
+
+      for (const { calls } of assignments) {
+        const payload = yield* Schema.decodeUnknownEffect(rpc.payloadSchema)({
+          inputs: calls.map((i) => inputs[i]),
+          logicalCallIds: calls.map((i) => logicalCallIds[i]),
+          physicalCallId: SecureRandom.uuidV4Unsafe(),
+          attempt,
+        });
+
+        const reply = yield* client(rpc._tag, payload);
+        const result = yield* Schema.decodeEffect(rpc.successSchema)(reply);
+
+        for (const [position, index] of calls.entries()) {
+          results[index] = Result.map(result, (values) => values[position]);
         }
+      }
 
-        const assignments = yield* schedule(scheduler, inputs, batch);
-        const results: Result.Result<unknown, unknown>[] = [];
-
-        for (const { calls } of assignments) {
-          const payload = yield* Schema.decodeUnknownEffect(rpc.payloadSchema)({
-            inputs: calls.map((i) => inputs[i]),
-            logicalCallIds: calls.map((i) => logicalCallIds[i]),
-            physicalCallId: SecureRandom.uuidV4Unsafe(),
-            attempt,
-          });
-
-          const reply = yield* client(rpc._tag, payload);
-          const result = yield* Schema.decodeEffect(rpc.successSchema)(reply);
-
-          for (const [position, index] of calls.entries()) {
-            results[index] = Result.map(result, (values) => values[position]);
-          }
-        }
-
-        return results;
-      }).pipe(Effect.mapError((cause) => EngineError.make({ cause }))),
-    );
-  });
-}
+      return results;
+    }).pipe(EngineError.refail),
+  );
+});

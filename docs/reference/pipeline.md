@@ -22,7 +22,7 @@ const Analytics = Pipeline.make("Analytics", {
 | `views`     | Optional. Every [View](view.md), including views nothing else reads. |
 | `outboxes`  | Every [Outbox](outbox.md), declared or implemented.                  |
 
-List every declaration, even one no outbox reads. The engine fails to register a pipeline whose query reads an inbox or view it doesn't list, and it fails when a listed function or outbox has no implementation.
+List every declaration, even one no outbox reads. The local engines treat missing inputs, cyclic views and missing worker procedures as defects when building the pipeline layer.
 
 The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
 
@@ -121,6 +121,6 @@ Net changes can cancel out: a row inserted and removed between two frames does n
 
 | Error | Raised when |
 | --- | --- |
-| `EngineError` | Registration fails, a row fails its inbox schema, a query reads an unknown input, an outbox delivery fails, or storage fails. `cause` holds the detail. |
+| `EngineError` | A row fails its inbox schema, a query reads an unknown input, an outbox delivery fails, or storage fails. `cause` holds the detail. |
 | `SchemaError` | A result does not decode with the query's schema. |
 | `InvalidFrontier` | `subscribe` receives a frontier the engine cannot resume from. |

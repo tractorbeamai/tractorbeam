@@ -1,4 +1,4 @@
-import { Worker, WorkerHttp } from "@tractorbeam/sdk";
+import { Worker, WorkerHttp, WorkerProtocol } from "@tractorbeam/sdk";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
@@ -27,8 +27,8 @@ embeddings.layer satisfies Layer.Layer<never>;
 type SlotError =
   | RpcClientError.RpcClientError
   | Schema.SchemaError
-  | { _tag: "InvalidCompletion" }
-  | { _tag: "UnknownProcedure"; tag: string };
+  | WorkerProtocol.InvalidCompletion
+  | WorkerProtocol.UnknownProcedure;
 Worker.run(embeddings) satisfies Effect.Effect<never, SlotError, Worker.Client>;
 
 const outbound = Worker.run(AnalyticsWorker);

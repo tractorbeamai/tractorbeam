@@ -7,7 +7,8 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 
 import type { Handler } from "./Fn.ts";
-import { executeBatch, project } from "./internal/procedure.ts";
+import { executeBatch } from "./internal/procedure.ts";
+import { project } from "./WorkerProtocol.ts";
 
 // Local ids are positions within a single finite queue. The application graph owns demand.
 // Tractorbeam derives candidates by excluding terminal outcomes and active claims.
@@ -112,81 +113,80 @@ export const fifo: Policy = {
 };
 
 /** @stability unstable */
-export const Scheduler = Context.Reference<Policy>("tractorbeam/Scheduler", {
+export const Scheduler = Context.Reference<Policy>("@tractorbeam/sdk/Scheduler", {
   defaultValue: () => fifo,
 });
 
 // One finite wave of distinct misses for a single procedure. The worker sees
 // only admitted assignments. Its protocol also validates remote assignments.
-export function schedule(
+export const schedule = Effect.fnUntraced(function* (
   scheduler: Policy,
   inputs: readonly unknown[],
   batch?: { maxSize: number; key?: readonly string[] },
 ) {
-  return Effect.gen(function* () {
-    const maxSize = batch?.maxSize ?? 1;
+  const maxSize = batch?.maxSize ?? 1;
 
-    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
-      return yield* Effect.die("Invalid batch size");
+  if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+    return yield* Effect.die("Invalid batch size");
+  }
+
+  const pending = new Map(
+    inputs.map((input, id) => [
+      id,
+      { id, wave: 0, maxSize, batchKey: batch?.key && project(input, batch.key) },
+    ]),
+  );
+
+  const batches: PhysicalCall[] = [];
+  const now = yield* Clock.currentTimeMillis;
+
+  while (pending.size) {
+    const selected = yield* scheduler.select({
+      now,
+      pending: Array.from(pending.values()),
+      evaluate: () => ({ eligible: true, oversized: false, preference: 0 }),
+    });
+
+    if (!selected) {
+      return yield* Effect.die("Closed wave cannot wait for new facts");
     }
 
-    const pending = new Map(
-      inputs.map((input, id) => [
-        id,
-        { id, wave: 0, maxSize, batchKey: batch?.key && project(input, batch.key) },
-      ]),
-    );
+    validate(pending, selected);
+    batches.push(selected);
 
-    const batches: PhysicalCall[] = [];
-    const now = yield* Clock.currentTimeMillis;
-
-    while (pending.size) {
-      const selected = yield* scheduler.select({
-        now,
-        pending: Array.from(pending.values()),
-        evaluate: () => ({ eligible: true, oversized: false, preference: 0 }),
-      });
-
-      if (!selected) {
-        return yield* Effect.die("Closed wave cannot wait for new facts");
-      }
-
-      validate(pending, selected);
-      batches.push(selected);
-
-      for (const id of selected.calls) {
-        pending.delete(id);
-      }
+    for (const id of selected.calls) {
+      pending.delete(id);
     }
+  }
 
-    return batches;
-  });
-}
+  return batches;
+});
 
-export function execute<I, O, E>(handler: Handler<I, O, E>, inputs: readonly NoInfer<I>[]) {
-  return Effect.gen(function* () {
-    const scheduler = yield* Scheduler;
+export const execute = Effect.fnUntraced(function* <I, O, E>(
+  handler: Handler<I, O, E>,
+  inputs: readonly NoInfer<I>[],
+) {
+  const scheduler = yield* Scheduler;
 
-    if (handler.resources?.length) {
-      return yield* Effect.die("Resource admission requires an assignment queue");
+  if (handler.resources?.length) {
+    return yield* Effect.die("Resource admission requires an assignment queue");
+  }
+
+  const batches = yield* schedule(scheduler, inputs, handler.batch);
+  const results: O[] = [];
+
+  for (const { calls: ids } of batches) {
+    const outputs = yield* executeBatch(handler, {
+      physicalCallId: SecureRandom.uuidV4Unsafe(),
+      logicalCallIds: Arr.map(ids, () => SecureRandom.uuidV4Unsafe()),
+      attempt: 1,
+      inputs: Arr.map(ids, (id) => inputs[id]!),
+    }).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));
+
+    for (const [index, id] of ids.entries()) {
+      results[id] = outputs[index]!;
     }
+  }
 
-    const batches = yield* schedule(scheduler, inputs, handler.batch);
-    const results: O[] = [];
-
-    for (const { calls: ids } of batches) {
-      const outputs = yield* executeBatch(handler, {
-        physicalCallId: SecureRandom.uuidV4Unsafe(),
-        logicalCallIds: Arr.map(ids, () => SecureRandom.uuidV4Unsafe()),
-        attempt: 1,
-        inputs: Arr.map(ids, (id) => inputs[id]!),
-      }).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));
-
-      for (const [index, id] of ids.entries()) {
-        results[id] = outputs[index]!;
-      }
-    }
-
-    return results;
-  });
-}
+  return results;
+});

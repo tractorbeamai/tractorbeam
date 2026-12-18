@@ -35,3 +35,5 @@ export * as View from "./View.ts";
 export * as Resource from "./Resource.ts";
 /** @stability unstable */
 export * as Scheduler from "./Scheduler.ts";
+/** @stability unstable */
+export * as WorkerProtocol from "./WorkerProtocol.ts";

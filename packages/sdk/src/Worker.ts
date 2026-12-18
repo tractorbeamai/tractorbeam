@@ -7,7 +7,7 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Struct from "effect/Struct";
 
-import * as WorkerProtocol from "./internal/workerProtocol.ts";
+import * as WorkerProtocol from "./WorkerProtocol.ts";
 
 export type Worker<R extends Rpc.Any, E, Services> = {
   readonly rpcs: RpcGroup.RpcGroup<R>;
@@ -70,34 +70,32 @@ export function make<const T extends readonly Target[]>(...targets: T) {
   return { rpcs, layer };
 }
 
-export class Client extends Context.Service<Client, WorkerProtocol.Client>()(
-  "@tractorbeam/sdk/Worker/Client",
-) {}
-export const layerClient = Layer.effect(Client, RpcClient.make(WorkerProtocol.Control));
-
-export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
-  return runWorker(from(source));
+// The engine's control client. Provide an RpcClient.Protocol to Client.layer.
+export class Client extends Context.Service<Client>()("@tractorbeam/sdk/Worker/Client", {
+  make: RpcClient.make(WorkerProtocol.Control),
+}) {
+  static readonly layer = Layer.effect(this)(this.make);
 }
 
 // One outbound slot. Keep both clients and the handler layer alive across takes.
-function runWorker<R extends WorkerProtocol.Procedure, E, Services>(
+const runWorker = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure, E, Services>(
   worker: Worker<R, E, Services>,
 ) {
-  return Effect.scoped(
-    Effect.gen(function* () {
-      const engine = yield* Client;
-      const handlers = yield* Layer.build(worker.layer);
+  const engine = yield* Client;
+  const handlers = yield* Layer.build(worker.layer);
 
-      const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true }).pipe(
-        Effect.provideContext(handlers),
-      );
-
-      return yield* WorkerProtocol.take(engine, worker.rpcs, invoke).pipe(
-        Effect.catchTag("StaleAssignment", () => Effect.void),
-        Effect.forever,
-      );
-    }),
+  const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true }).pipe(
+    Effect.provideContext(handlers),
   );
+
+  return yield* WorkerProtocol.take(engine, worker.rpcs, invoke).pipe(
+    Effect.catchTag("StaleAssignment", () => Effect.void),
+    Effect.forever,
+  );
+}, Effect.scoped);
+
+export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
+  return runWorker(from(source));
 }
 
 export function from<S extends Source>(

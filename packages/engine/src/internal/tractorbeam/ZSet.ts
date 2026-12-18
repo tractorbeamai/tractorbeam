@@ -1,5 +1,6 @@
-import { encode } from "@tractorbeam/sdk/internal/value";
 import type { Change } from "@tractorbeam/sdk/Query";
+
+import { encode } from "../value.ts";
 
 // Match #3355's wire representation. An update carries both weights in one logical batch.
 export type ZSet<A> = readonly (readonly [row: A, weight: bigint])[];

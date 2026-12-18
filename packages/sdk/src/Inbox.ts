@@ -45,10 +45,31 @@ export function webhook<N extends string, I, E>(
   });
 }
 
+export interface Inbox<N extends string, F extends Fields> extends Context.Service<
+  `Inbox/${N}`,
+  Stream.Stream<Schema.Struct.Type<F>, InboxError>
+> {
+  readonly id: N;
+  readonly kind: "inbox";
+  readonly schema: Schema.Struct<F>;
+  readonly layer: <E, R>(
+    from: Stream.Stream<Schema.Struct.Type<F>, E, R>,
+  ) => Layer.Layer<`Inbox/${N}`, never, R>;
+}
+
+// Any inbox a pipeline can list.
+export interface Any extends Context.Key<`Inbox/${string}`, unknown> {
+  readonly id: string;
+  readonly kind: "inbox";
+}
+
 // Layers bind the transport. For pulls, emit triggers and model the read as a Fn.
 // TODO: Commit cursors with raw pages, preserve CDC transaction boundaries and
 // handle snapshot-to-log handoff and missing before-images.
-function declare<N extends string, F extends Fields>(name: N, schema: Schema.Struct<F>) {
+function declare<N extends string, F extends Fields>(
+  name: N,
+  schema: Schema.Struct<F>,
+): Inbox<N, F> {
   type A = Schema.Struct.Type<F>;
   const reader = named<Stream.Stream<A, InboxError>>()("Inbox", name);
 
@@ -66,18 +87,17 @@ function declare<N extends string, F extends Fields>(name: N, schema: Schema.Str
   return Object.assign(reader, { id: name, schema, kind: "inbox" as const, layer });
 }
 
-type Declared<N extends string, F extends Fields> = ReturnType<typeof declare<N, F>>;
 export function make<N extends string, F extends Fields, E, R>(
   name: N,
   options: {
     schema: Schema.Struct<F>;
     from: Stream.Stream<Schema.Struct.Type<NoInfer<F>>, E, R>;
   },
-): Declared<N, F> & { readonly Live: Layer.Layer<`Inbox/${N}`, never, R> };
+): Inbox<N, F> & { readonly Live: Layer.Layer<`Inbox/${N}`, never, R> };
 export function make<N extends string, F extends Fields>(
   name: N,
   options: { schema: Schema.Struct<F>; from?: never },
-): Declared<N, F>;
+): Inbox<N, F>;
 
 export function make<N extends string, F extends Fields, E, R>(
   name: N,

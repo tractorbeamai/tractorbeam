@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import * as Assignments from "@tractorbeam/engine/Assignments";
 import { Fn, Resource, Worker } from "@tractorbeam/sdk";
-import { exitCodec } from "@tractorbeam/sdk/internal/workerProtocol";
+import { exitCodec, Rejected } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -363,9 +363,11 @@ it.effect.prop(
               // The process dies holding the grant. A replacement starts idle.
               slots[w] = { state: "idle" };
             } else if (kind === 5) {
-              const exit = yield* Schema.encodeEffect(exitCodec(Job.rpc))(
-                Exit.fail({ _tag: "Rejected", reason: "InvalidBatch" } as const),
-              ).pipe(Effect.orDie);
+              const exit = yield* Rejected.make({ reason: "InvalidBatch" }).pipe(
+                Exit.fail,
+                Schema.encodeEffect(exitCodec(Job.rpc)),
+                Effect.orDie,
+              );
 
               yield* complete(grant, exit, true);
               slots[w] = { state: "idle" };

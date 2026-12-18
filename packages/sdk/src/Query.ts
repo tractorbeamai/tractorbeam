@@ -34,7 +34,10 @@ export type Node =
   | { readonly window: Reduction; readonly orderBy: Node; readonly partitionBy?: Node }
   | { readonly call: string; readonly argument: Node };
 
-export const Expr = Symbol("Expression");
+// Registered symbols, so two loaded copies of the SDK recognize each other's
+// expressions and queries. A string key would turn every row, which is both
+// an expression and a record of columns, into a column named after the ID.
+export const Expr: unique symbol = Symbol.for("@tractorbeam/sdk/Query/Expression");
 export type Expression<A, R extends string, S extends Schema.Schema<A> = Schema.Schema<A>> = {
   readonly [Expr]: { readonly relation: R; readonly schema: S; readonly node: Node };
 };
@@ -236,7 +239,7 @@ function project(fields: Selection<string>): Projection {
   return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value[Expr].node]));
 }
 
-export const Plan = Symbol("Query");
+export const Plan: unique symbol = Symbol.for("@tractorbeam/sdk/Query");
 
 type Selected<P extends Selection<string>> = {
   readonly [K in keyof P]: P[K][typeof Expr]["schema"];
@@ -434,7 +437,9 @@ export const Change = <A>(schema: Schema.Schema<A>) => {
   return Schema.TaggedUnion({ Insert: { row }, Remove: { row } });
 };
 
-export type Change<A> = ReturnType<typeof Change<A>>["Type"];
+export type Change<A> =
+  | { readonly _tag: "Insert"; readonly row: A }
+  | { readonly _tag: "Remove"; readonly row: A };
 
 // Both modes deliver changes. Materialization also promises a readable snapshot.
 export type Mode = { readonly kind: "stream" } | { readonly kind: "materialize" };

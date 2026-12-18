@@ -1,4 +1,4 @@
-import { decode, encode } from "@tractorbeam/sdk/internal/value";
+import { InvalidFrontier } from "@tractorbeam/sdk/PipelineEngine";
 import { Plan } from "@tractorbeam/sdk/Query";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
@@ -7,12 +7,11 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Database, Transaction, type Failure } from "./Database.ts";
+import { Database, DatabaseError, Transaction, type Failure } from "./Database.ts";
 import { difference, evaluate, inputs } from "./evaluate.ts";
+import { decode, encode } from "./value.ts";
 
-const DatabaseError = Schema.TaggedStruct("DatabaseError", { cause: Schema.Unknown });
-export const failure = (cause: unknown): Failure => DatabaseError.make({ cause });
-const invalid = Schema.TaggedStruct("InvalidFrontier", {}).make({});
+const failure = (cause: unknown) => DatabaseError.make({ cause });
 const frontier = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
 const parseFrontier = Schema.decodeUnknownEffect(frontier);
 const encodeFrontier = Schema.encodeEffect(frontier);
@@ -24,81 +23,79 @@ export function make(
   read: (name: string, revision?: number) => Effect.Effect<Version | undefined, Failure>,
   publish: (writes: ReadonlyMap<string, string>) => Effect.Effect<void, Failure>,
 ) {
-  const load = (name: string, revision?: number) =>
-    Effect.gen(function* () {
-      const record = yield* read(name, revision);
+  const load = Effect.fnUntraced(function* (name: string, revision?: number) {
+    const record = yield* read(name, revision);
 
-      return {
-        revision: record?.revision ?? 0,
-        rows: record
-          ? yield* Effect.try({
-              try: () => decode(record.payload) as readonly unknown[],
-              catch: failure,
-            })
-          : [],
-      };
-    });
+    return {
+      revision: record?.revision ?? 0,
+      rows: record
+        ? yield* Effect.try({
+            try: () => decode(record.payload) as readonly unknown[],
+            catch: failure,
+          })
+        : [],
+    };
+  });
 
   // A frontier must never identify a partial transaction, even when the
   // same relation receives several inserts in the body.
-  const commit = <A, E>(body: Effect.Effect<A, E, Transaction>) =>
-    Effect.gen(function* () {
-      const staged = new Map<string, readonly unknown[]>();
+  const commit = Effect.fnUntraced(function* <A, E>(body: Effect.Effect<A, E, Transaction>) {
+    const staged = new Map<string, readonly unknown[]>();
 
-      const rows = (name: string) =>
-        Effect.suspend(() => {
-          const written = staged.get(name);
-          return written ? Effect.succeed(written) : Effect.map(load(name), (data) => data.rows);
-        });
+    const rows = (name: string) =>
+      Effect.suspend(() => {
+        const written = staged.get(name);
+        return written ? Effect.succeed(written) : Effect.map(load(name), (data) => data.rows);
+      });
 
-      const replace = (name: string, data: readonly unknown[]) =>
-        Effect.sync(() => {
-          staged.set(name, data);
-        });
+    const replace = (name: string, data: readonly unknown[]) =>
+      Effect.sync(() => {
+        staged.set(name, data);
+      });
 
-      const collect: Transaction["Service"]["collect"] = (query) =>
-        Effect.flatMap(
-          Effect.forEach(
-            inputs(query),
-            (name) => Effect.map(rows(name), (data) => [name, data] as const),
-            { concurrency: 1 },
-          ),
-          (input) =>
-            Effect.try({
-              try: () =>
-                evaluate(query, new Map(input), () => {
-                  throw new Error("Transaction reads require materialized function results");
-                }),
-              catch: failure,
-            }).pipe(
-              Effect.flatMap(
-                query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
-              ),
+    const collect: Transaction["Service"]["collect"] = (query) =>
+      Effect.flatMap(
+        Effect.forEach(
+          inputs(query),
+          (name) => Effect.map(rows(name), (data) => [name, data] as const),
+          { concurrency: 1 },
+        ),
+        (input) =>
+          Effect.try({
+            try: () =>
+              evaluate(query, new Map(input), () => {
+                throw new Error("Transaction reads require materialized function results");
+              }),
+            catch: failure,
+          }).pipe(
+            Effect.flatMap(
+              query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
             ),
-        );
+          ),
+      );
 
-      const tx = Transaction.of({
-        rows,
-        replace,
-        insert: (name, row) => Effect.flatMap(rows(name), (old) => replace(name, [...old, row])),
-        collect,
-        first: (query) => Effect.map(collect(query), (found) => Arr.head(found)),
-      });
-
-      const result = yield* Effect.provideService(body, Transaction, tx);
-
-      const writes = yield* Effect.try({
-        try: () => new Map([...staged].map(([name, data]) => [name, encode(data)])),
-        catch: failure,
-      });
-
-      yield* publish(writes);
-
-      return result;
+    const tx = Transaction.of({
+      rows,
+      replace,
+      insert: (name, row) => Effect.flatMap(rows(name), (old) => replace(name, [...old, row])),
+      collect,
+      first: (query) => Effect.map(collect(query), (found) => Arr.head(found)),
     });
 
+    const result = yield* Effect.provideService(body, Transaction, tx);
+
+    const writes = yield* Effect.try({
+      try: () => new Map([...staged].map(([name, data]) => [name, encode(data)])),
+      catch: failure,
+    });
+
+    yield* publish(writes);
+
+    return result;
+  });
+
   const token = (name: string, revision: number) =>
-    encodeFrontier([name, revision]).pipe(Effect.mapError(failure));
+    encodeFrontier([name, revision]).pipe(DatabaseError.refail);
 
   return Database.of({
     commit,
@@ -110,17 +107,17 @@ export function make(
       Stream.unwrap(
         Effect.gen(function* () {
           const [relation, revision] = yield* parseFrontier(after).pipe(
-            Effect.mapError(() => invalid),
+            Effect.mapError((cause) => InvalidFrontier.make({ cause })),
           );
 
           if (relation !== name || revision < 0) {
-            return yield* Effect.fail(invalid);
+            return yield* InvalidFrontier.make();
           }
 
           const start = yield* load(name, revision);
 
           if (start.revision !== revision) {
-            return yield* Effect.fail(invalid);
+            return yield* InvalidFrontier.make();
           }
 
           return Stream.unfold(start, (previous) =>

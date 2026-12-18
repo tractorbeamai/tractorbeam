@@ -1,7 +1,8 @@
-import { encode } from "@tractorbeam/sdk/internal/value";
 import { Change, type Reduction, type Node, type RelationPlan } from "@tractorbeam/sdk/Query";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
+
+import { encode } from "./value.ts";
 
 export const pending = Symbol("pending");
 

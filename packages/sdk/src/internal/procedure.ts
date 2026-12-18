@@ -7,16 +7,15 @@ import * as Schema from "effect/Schema";
 
 import { Execution, fields } from "../Execution.ts";
 import type { Handler } from "../Fn.ts";
+import { type PhysicalRpc, project, Rejected } from "../WorkerProtocol.ts";
 
-export function project(input: unknown, fields: readonly string[]) {
-  return fields.map((field) => Reflect.get(input as object, field));
+// A declaration's physical procedure and the worker-side handler that runs it.
+export interface Endpoint<N extends string, I extends Schema.Top, O, E, R> {
+  readonly rpc: PhysicalRpc<N, I, O, E>;
+  readonly execute: (
+    assignment: Rpc.Payload<PhysicalRpc<N, I, O, E>>,
+  ) => Effect.Effect<Result.Result<readonly O[], E>, Rejected, R>;
 }
-
-// One RPC represents one physical invocation. The engine retains the ordered
-// mapping to logical calls, even if a retry splits the batch across workers.
-const Rejected = Schema.TaggedStruct("Rejected", {
-  reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]),
-});
 
 export function procedure<const N extends string, I extends Schema.Top, O, E, R>(
   name: N,
@@ -26,10 +25,8 @@ export function procedure<const N extends string, I extends Schema.Top, O, E, R>
     error: Schema.Schema<E>;
   },
   implementation: Effect.Effect<Handler<I["Type"], O, E>, never, R>,
-) {
-  // The engine sends domain values. Input transformations (e.g. parsing an
-  // inbox envelope) must not run again when the transport decodes the request.
-  const rpc = Rpc.make(name, {
+): Endpoint<N, I, O, E, R> {
+  const rpc: PhysicalRpc<N, I, O, E> = Rpc.make(name, {
     payload: {
       ...fields,
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
@@ -45,48 +42,46 @@ export function procedure<const N extends string, I extends Schema.Top, O, E, R>
   return { rpc, execute };
 }
 
-export function executeBatch<I, O, E>(
+export const executeBatch = Effect.fnUntraced(function* <I, O, E>(
   handler: Handler<I, O, E>,
   {
     inputs,
     ...execution
   }: Execution["Service"] & { readonly inputs: Arr.NonEmptyReadonlyArray<I> },
 ) {
-  return Effect.gen(function* () {
-    const limit = handler.batch?.maxSize ?? 1;
+  const limit = handler.batch?.maxSize ?? 1;
 
-    if (
-      !Number.isSafeInteger(limit) ||
-      inputs.length < 1 ||
-      inputs.length > limit ||
-      execution.logicalCallIds.length !== inputs.length ||
-      new Set(execution.logicalCallIds).size !== inputs.length
-    ) {
-      return yield* Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+  if (
+    !Number.isSafeInteger(limit) ||
+    inputs.length < 1 ||
+    inputs.length > limit ||
+    execution.logicalCallIds.length !== inputs.length ||
+    new Set(execution.logicalCallIds).size !== inputs.length
+  ) {
+    return yield* Rejected.make({ reason: "InvalidBatch" });
+  }
+
+  const key = handler.batch?.key;
+
+  if (key && inputs.length > 1) {
+    const group = project(inputs[0], key);
+
+    if (inputs.slice(1).some((input) => !Equal.equals(group, project(input, key)))) {
+      return yield* Rejected.make({ reason: "InvalidBatch" });
     }
+  }
 
-    const key = handler.batch?.key;
+  // The engine chooses the batch. A worker must never split, reorder or
+  // wait for additional inputs. TODO: distinguish partial provider failures.
+  const run = handler.batch
+    ? handler.run(inputs)
+    : Effect.map(handler.run(inputs[0]), (value) => [value]);
 
-    if (key && inputs.length > 1) {
-      const group = project(inputs[0], key);
+  const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
 
-      if (inputs.slice(1).some((input) => !Equal.equals(group, project(input, key)))) {
-        return yield* Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
-      }
-    }
+  if (Result.isSuccess(outcome) && outcome.success.length !== inputs.length) {
+    return yield* Rejected.make({ reason: "WrongResultCount" });
+  }
 
-    // The engine chooses the batch. A worker must never split, reorder or
-    // wait for additional inputs. TODO: distinguish partial provider failures.
-    const run = handler.batch
-      ? handler.run(inputs)
-      : Effect.map(handler.run(inputs[0]), (value) => [value]);
-
-    const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
-
-    if (Result.isSuccess(outcome) && outcome.success.length !== inputs.length) {
-      return yield* Effect.fail(Rejected.make({ reason: "WrongResultCount" }));
-    }
-
-    return outcome;
-  });
-}
+  return outcome;
+});

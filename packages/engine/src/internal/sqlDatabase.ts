@@ -3,8 +3,8 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { Database } from "./Database.ts";
-import { failure, make, type Version } from "./snapshots.ts";
+import { Database, DatabaseError } from "./Database.ts";
+import { make, type Version } from "./snapshots.ts";
 
 export const layer = Layer.effect(
   Database,
@@ -20,7 +20,8 @@ export const layer = Layer.effect(
         sql<Version>`SELECT revision, row_data AS payload FROM tb_versions
       WHERE relation = ${name} ${revision === undefined ? sql`` : sql`AND revision = ${revision}`}
       ORDER BY revision DESC LIMIT 1`.pipe(
-          Effect.mapBoth({ onSuccess: ([record]) => record, onFailure: failure }),
+          Effect.map(([record]) => record),
+          DatabaseError.refail,
         ),
       (writes) =>
         Effect.forEach(
@@ -28,7 +29,7 @@ export const layer = Layer.effect(
           ([name, payload]) =>
             sql`INSERT INTO tb_versions (relation,revision,row_data)
           SELECT ${name}, COALESCE(MAX(revision), 0) + 1, ${payload}
-          FROM tb_versions WHERE relation = ${name}`.pipe(Effect.mapError(failure)),
+          FROM tb_versions WHERE relation = ${name}`.pipe(DatabaseError.refail),
           { discard: true, concurrency: 1 },
         ),
     );
@@ -38,7 +39,11 @@ export const layer = Layer.effect(
       commit: (body) =>
         sql
           .withTransaction(db.commit(body))
-          .pipe(Effect.mapError((error) => (SqlError.isSqlError(error) ? failure(error) : error))),
+          .pipe(
+            Effect.mapError((error) =>
+              SqlError.isSqlError(error) ? DatabaseError.make({ cause: error }) : error,
+            ),
+          ),
     });
   }),
 );

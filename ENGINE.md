@@ -66,7 +66,7 @@ Like Effect Workflow, the SDK distinguishes the backend service from the operati
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
-Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }` from `@tractorbeam/sdk` or `* as PipelineEngine` from `@tractorbeam/sdk/PipelineEngine`. As in `effect/workflow`, each public concept has a module alongside the namespace index. Implementation details stay under `internal/`. `Resource` and `Scheduler` follow the same import conventions and remain experimental.
+Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }` from `@tractorbeam/sdk` or `* as PipelineEngine` from `@tractorbeam/sdk/PipelineEngine`. As in `effect/workflow`, each public concept has a module alongside the namespace index. Implementation details stay under `internal/`, which the packages do not export. `Resource`, `Scheduler` and `WorkerProtocol`, the contract between an engine and its workers, follow the same import conventions and remain experimental.
 
 ## Engines trade recovery and latency for simplicity
 
@@ -151,11 +151,11 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 ## Where the contracts belong
 
-`PipelineEngine.register` returns `Pipeline.Service`. Each engine validates values at its own boundaries and guarantees admission, isolation and recovery. The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) checks inbox rows before appending and decodes query results and change frames against the requested schema.
+`PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine validates values at its own boundaries and guarantees admission, isolation and recovery. The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) checks inbox rows before appending and decodes query results and change frames against the requested schema.
 
 A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.implement(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
 
-For outbound execution, `Worker.run(Analytics)` requires the handlers' dependencies and `Worker.Client`. [WorkerHttp.layer](packages/sdk/src/WorkerHttp.ts) supplies that typed control client using Fetch and JSON. To supply a different Effect RPC transport, provide its protocol to `Worker.layerClient`.
+For outbound execution, `Worker.run(Analytics)` requires the handlers' dependencies and `Worker.Client`. [WorkerHttp.layer](packages/sdk/src/WorkerHttp.ts) supplies that typed control client using Fetch and JSON. To supply a different Effect RPC transport, provide its protocol to `Worker.Client.layer`.
 
 ```ts
 const Live = Layer.merge(ModelLive, WorkerHttp.layer({ url }));
@@ -266,7 +266,7 @@ This experiment keeps all usage and receipts in process memory. It provides neit
 
 ### One assignment carries the right to report one physical call
 
-`Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/procedure.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
+`Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/WorkerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/procedure.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
 
 The token identifies the current grant. The [physical call ID](packages/sdk/src/Execution.ts) identifies the invocation. Effect RPC owns request IDs and headers for each hop. A delivery retry preserves the physical ID. Only the engine can authorize an execution retry with a new physical ID. The engine should capture `traceId`, `spanId` and `sampled` at dispatch. The worker restores that parent around invocation so the handler follows the originating trace even when a different connection polls for work.
 

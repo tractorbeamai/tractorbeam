@@ -15,9 +15,7 @@
     "./PipelineEngine": "./src/PipelineEngine.ts",
     "./Resource": "./src/Resource.ts",
     "./Scheduler": "./src/Scheduler.ts",
-    "./internal/procedure": "./src/internal/procedure.ts",
-    "./internal/workerProtocol": "./src/internal/workerProtocol.ts",
-    "./internal/value": "./src/internal/value.ts"
+    "./WorkerProtocol": "./src/WorkerProtocol.ts"
   },
   "scripts": {
     "check": "tsc --noEmit",

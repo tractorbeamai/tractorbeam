@@ -3,11 +3,12 @@ import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
 import type { Execution as Attempt } from "./Execution.ts";
-import { procedure } from "./internal/procedure.ts";
+import { type Endpoint, procedure } from "./internal/procedure.ts";
 import { named } from "./internal/service.ts";
 import { Expr, expression, type Expression } from "./Query.ts";
 import type { Requirement } from "./Resource.ts";
@@ -27,7 +28,7 @@ export const Requirements = Context.Reference<
         }
       | undefined;
   }
->("tractorbeam/Fn/Requirements", { defaultValue: () => ({ execution: "durable" }) });
+>("@tractorbeam/sdk/Fn/Requirements", { defaultValue: () => ({ execution: "durable" }) });
 
 type Execution = {
   readonly execution?: "durable" | "recomputable";
@@ -66,7 +67,7 @@ type Live<N extends string, R> = Layer.Layer<
   Exclude<R, Scope.Scope | Attempt>
 >;
 
-type Definition<I extends Schema.Top, O extends Schema.Top, E> = {
+type Options<I extends Schema.Top, O extends Schema.Top, E> = {
   input: I;
   output: O;
   error?: Schema.Schema<E>;
@@ -77,14 +78,66 @@ type Definition<I extends Schema.Top, O extends Schema.Top, E> = {
   memo?: boolean;
 };
 
-function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
-  name: N,
-  options: Definition<S, O, E>,
-) {
-  type I = S["Type"];
-  const { input, output, key, memo = true, error = Schema.Never } = options;
+// The logical declaration and its physical procedure, without a handler.
+export interface Definition<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E,
+> extends Endpoint<N, I, O["Type"], E, `Function/${N}`> {
+  readonly id: N;
+  readonly input: I;
+  readonly output: O;
+  readonly error: Schema.Schema<E>;
   // A demanded key has None while queued, running or waiting to retry. Only a terminal
   // typed outcome becomes Some. Retraction removes demand; a defect is not a typed failure.
+  readonly outcome: Schema.Option<Schema.Result<O, Schema.Schema<E>>>;
+  readonly fields: Key<I["Type"]> | undefined;
+  readonly memo: boolean;
+  readonly call: <R extends string>(arg: Expression<I["Type"], R>) => Expression<O["Type"], R, O>;
+}
+
+export interface Implementation<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E,
+  R,
+> extends Definition<N, I, O, E> {
+  readonly Live: Live<N, R>;
+}
+
+export interface Implement<N extends string, I extends Schema.Top, O extends Schema.Top, E> {
+  <R, Id extends string = never>(
+    implementation: Batched<I["Type"], O["Type"], E, R, Id>,
+  ): Implementation<N, I, O, E, R> & Scheduled<Id>;
+  <R, Id extends string = never>(
+    implementation: Run<I["Type"], O["Type"], E, R> | Single<I["Type"], O["Type"], E, R, Id>,
+  ): Implementation<N, I, O, E, R> & Scheduled<Id>;
+  <R>(implementation: Handler<I["Type"], O["Type"], E, R>): Implementation<N, I, O, E, R>;
+}
+
+export interface Fn<N extends string, I extends Schema.Top, O extends Schema.Top, E>
+  extends
+    Context.Service<`Function/${N}`, Handler<I["Type"], O["Type"], E>>,
+    Definition<N, I, O, E> {
+  readonly implement: Implement<N, I, O, E>;
+}
+
+// Any declaration or implementation a pipeline can list.
+export interface Any {
+  readonly id: string;
+  readonly fields: readonly string[] | undefined;
+  readonly memo: boolean;
+  readonly rpc: Rpc.Any;
+}
+
+function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
+  name: N,
+  options: Options<S, O, E>,
+): Fn<N, S, O, E> {
+  type I = S["Type"];
+  const { input, output, key, memo = true, error = Schema.Never } = options;
   // TODO: Define sync/async projections over the outcome relation, including terminal
   // failure propagation and handle lifetime when the last consumer retracts.
   const outcome = Schema.Option(Schema.Result(output, error));
@@ -99,7 +152,7 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     service,
   );
 
-  const definition = {
+  const definition: Definition<N, S, O, E> = {
     id: name,
     input,
     output,
@@ -111,18 +164,12 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     ...target,
   };
 
-  // TODO: Explore making implementations directly composable as Effect Layers.
-  // Keep RPC annotations inspectable so planners can read requirements without
-  // acquiring worker services, credentials or scoped resources.
-  type Implementation<R> = typeof definition & { readonly Live: Live<N, R> };
-  function implement<R, Id extends string = never>(
-    implementation: Batched<I, O["Type"], E, R, Id>,
-  ): Implementation<R> & Scheduled<Id>;
-  function implement<R, Id extends string = never>(
-    implementation: Run<I, O["Type"], E, R> | Single<I, O["Type"], E, R, Id>,
-  ): Implementation<R> & Scheduled<Id>;
-  function implement<R>(implementation: Handler<I, O["Type"], E, R>): Implementation<R>;
-
+  // TODO: Explore one identity per Fn, as Workflow and Entity keep theirs. Put
+  // plan-visible options (execution, batch, retry, timeout, resources) on the
+  // declaration as separate Context.Reference annotations with their own
+  // defaults, and have `toLayer(run)` return only Layer<Function/N>. Planners
+  // would still read requirements without acquiring worker services, and
+  // pipelines could stop accepting non-key implementation objects.
   function implement<R>(implementation: Run<I, O["Type"], E, R> | Handler<I, O["Type"], E, R>) {
     const handler = typeof implementation === "function" ? { run: implementation } : implementation;
 
@@ -160,13 +207,9 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     return { ...definition, Live, rpc };
   }
 
-  return Object.assign(service, definition, { implement });
+  return Object.assign(service, definition, { implement: implement as Implement<N, S, O, E> });
 }
 
-type Declared<N extends string, I extends Schema.Top, O extends Schema.Top, E> = ReturnType<
-  typeof declareFn<N, I, O, E>
->;
-
 function makeFn<
   N extends string,
   I extends Schema.Top,
@@ -176,8 +219,8 @@ function makeFn<
   Id extends string = never,
 >(
   name: N,
-  options: Definition<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E>, R, Id>,
-): Declared<N, I, O, E> & Scheduled<Id> & { readonly Live: Live<N, R> };
+  options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E>, R, Id>,
+): Fn<N, I, O, E> & Scheduled<Id> & { readonly Live: Live<N, R> };
 function makeFn<
   N extends string,
   I extends Schema.Top,
@@ -187,19 +230,19 @@ function makeFn<
   Id extends string = never,
 >(
   name: N,
-  options: Definition<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E>, R, Id>,
-): Declared<N, I, O, E> & Scheduled<Id> & { readonly Live: Live<N, R> };
+  options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E>, R, Id>,
+): Fn<N, I, O, E> & Scheduled<Id> & { readonly Live: Live<N, R> };
 function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, E = never>(
   name: N,
-  options: Definition<I, O, E> & {
+  options: Options<I, O, E> & {
     run?: never;
     batch?: never;
   },
-): Declared<N, I, O, E>;
+): Fn<N, I, O, E>;
 
 function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, R, E>(
   name: N,
-  options: Definition<I, O, E> & (Handler<I["Type"], O["Type"], E, R> | { run?: never }),
+  options: Options<I, O, E> & (Handler<I["Type"], O["Type"], E, R> | { run?: never }),
 ) {
   const fn = declareFn(name, options);
 

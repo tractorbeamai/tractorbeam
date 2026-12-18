@@ -1,3 +1,4 @@
+/** @stability unstable */
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Rpc from "effect/rpc/Rpc";
@@ -7,18 +8,60 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-import type { procedure } from "./procedure.ts";
+import { fields } from "./Execution.ts";
 
-type PhysicalRpc = ReturnType<typeof procedure>["rpc"];
+// The contract between an engine and the workers it dispatches to. Engines
+// implement the control group; workers expose one physical procedure per Fn
+// and outbox.
+
+// The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
+export class Rejected extends Schema.TaggedError<Rejected>(
+  "@tractorbeam/sdk/WorkerProtocol/Rejected",
+)("Rejected", { reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]) }) {}
+
+export class StaleAssignment extends Schema.TaggedError<StaleAssignment>(
+  "@tractorbeam/sdk/WorkerProtocol/StaleAssignment",
+)("StaleAssignment", {}) {}
+
+export class InvalidCompletion extends Schema.TaggedError<InvalidCompletion>(
+  "@tractorbeam/sdk/WorkerProtocol/InvalidCompletion",
+)("InvalidCompletion", { cause: Schema.optional(Schema.Defect()) }) {}
+
+export class UnknownProcedure extends Schema.TaggedError<UnknownProcedure>(
+  "@tractorbeam/sdk/WorkerProtocol/UnknownProcedure",
+)("UnknownProcedure", { tag: Schema.String }) {}
+
+// One RPC represents one physical invocation. The engine retains the ordered
+// mapping to logical calls, even if a retry splits the batch across workers.
+// The engine sends domain values, so the payload and replies use type schemas:
+// input transformations (e.g. parsing an inbox envelope) must not run again
+// when the transport decodes the request.
+export type PhysicalRpc<
+  N extends string = string,
+  I extends Schema.Top = Schema.Top,
+  O = unknown,
+  E = unknown,
+> = Rpc.Rpc<
+  N,
+  Schema.Struct<typeof fields & { readonly inputs: Schema.NonEmptyArray<Schema.toType<I>> }>,
+  Schema.Result<Schema.$Array<Schema.toType<Schema.Schema<O>>>, Schema.toType<Schema.Schema<E>>>,
+  typeof Rejected
+>;
+
 // RPC tags are invariant. A deployment may contain any mix of literal tags.
 export type Procedure = Rpc.Rpc<
   any,
   Schema.Codec<Rpc.Payload<PhysicalRpc>>,
   Schema.Codec<Rpc.Success<PhysicalRpc>>,
-  Schema.Codec<Rpc.Error<PhysicalRpc>>
+  Schema.Codec<Rejected, (typeof Rejected)["Encoded"]>
 >;
-export const Stale = Schema.TaggedStruct("StaleAssignment", {});
-export const InvalidCompletion = Schema.TaggedStruct("InvalidCompletion", {});
+
+// Batch and memo keys project an input onto named fields and compare the
+// resulting tuples with Equal.
+export function project(input: unknown, fields: readonly string[]) {
+  return fields.map((field) => Reflect.get(input as object, field));
+}
+
 const token = Schema.NonEmptyString;
 
 // Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
@@ -36,11 +79,11 @@ export const Control = RpcGroup.make(
       sampled: Schema.optional(Schema.Boolean),
     }),
   }),
-  Rpc.make("Renew", { payload: { token }, error: Stale }),
+  Rpc.make("Renew", { payload: { token }, error: StaleAssignment }),
   // Resolve the token first. Only the original procedure can decode this exit.
   Rpc.make("Complete", {
     payload: { token, exit: Schema.Json },
-    error: Schema.Union([Stale, InvalidCompletion]),
+    error: Schema.Union([StaleAssignment, InvalidCompletion]),
   }),
 );
 
@@ -54,7 +97,9 @@ export type Client = RpcClient.RpcClient<
 // One slot long-polls only when free. Renewal loss interrupts execution; finishing
 // execution stops renewal before reporting so a late renewal cannot race the ack.
 // TODO: Retry uncertain reports with the same token, never by re-running the handler.
-export const take = Effect.fn("Worker.take")(function* <R extends Procedure>(
+export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false })(function* <
+  R extends Procedure,
+>(
   engine: Client,
   group: RpcGroup.RpcGroup<R>,
   client: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
@@ -63,7 +108,7 @@ export const take = Effect.fn("Worker.take")(function* <R extends Procedure>(
   const rpc: Procedure | undefined = group.requests.get(tag);
 
   if (!rpc) {
-    return yield* Effect.fail({ _tag: "UnknownProcedure" as const, tag });
+    return yield* UnknownProcedure.make({ tag });
   }
 
   // The lookup and payload decoder establish the tag/input correlation that
@@ -87,7 +132,7 @@ export const take = Effect.fn("Worker.take")(function* <R extends Procedure>(
       : call
   ).pipe(
     Effect.map(Exit.succeed),
-    Effect.catchTag("Rejected", (rejection) => Effect.succeed(Exit.fail(rejection))),
+    Effect.catchTag("Rejected", (rejection) => rejection.pipe(Exit.fail, Effect.succeed)),
     Effect.raceFirst(renew),
   );
 

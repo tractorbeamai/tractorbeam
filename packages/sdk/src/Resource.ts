@@ -49,6 +49,8 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
   type D = Schema.Struct<F>["Type"];
   type Id = `Resource/${N}`;
   const service = named<Policy<D>>()("Resource", name);
+  // Assignments reads each resource's usage tables under its service key.
+  const key = service.key as `@tractorbeam/sdk/${Id}`;
   const schema = Schema.Struct((demand?.fields ?? {}) as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
   // Each logical input contributes a row. A grant groups the rows charged
@@ -62,11 +64,11 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
 
   return Object.assign(service, {
     demand: schema,
-    active: { kind: "table", id: `Resource/${name}/active`, schema: grant } as const,
-    admitted: { kind: "table", id: `Resource/${name}/admitted`, schema: grant } as const,
+    active: { kind: "table", id: `${key}/active`, schema: grant } as const,
+    admitted: { kind: "table", id: `${key}/admitted`, schema: grant } as const,
     pending: {
       kind: "table",
-      id: `Resource/${name}/pending`,
+      id: `${key}/pending`,
       schema: Schema.Struct({ demand: schema }),
     } as const,
     ...requirement,

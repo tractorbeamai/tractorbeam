@@ -8,9 +8,20 @@ import type * as Stream from "effect/Stream";
 
 // Storage for the snapshot interpreter. Other PipelineEngines can lower the
 // graph directly to their native operators without implementing this service.
-export type Failure =
-  | { readonly _tag: "DatabaseError"; readonly cause: unknown }
-  | { readonly _tag: "SerializationFailure" };
+export class DatabaseError extends Schema.TaggedError<DatabaseError>(
+  "@tractorbeam/engine/internal/Database/DatabaseError",
+)("DatabaseError", { cause: Schema.Defect() }) {
+  static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, DatabaseError, R> {
+    return Effect.mapError(effect, (cause) => DatabaseError.make({ cause }));
+  }
+}
+
+// Another commit invalidated this transaction's reads.
+export class SerializationFailure extends Schema.TaggedError<SerializationFailure>(
+  "@tractorbeam/engine/internal/Database/SerializationFailure",
+)("SerializationFailure", {}) {}
+
+export type Failure = DatabaseError | SerializationFailure;
 
 // Read current rows, including this transaction's own writes. Admission
 // requires authoritative reads. Never dispatch a Fn while resolving a query.

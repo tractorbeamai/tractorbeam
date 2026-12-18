@@ -28,7 +28,7 @@ import {
   Investigations,
   Model,
 } from "../../../examples/Analytics.ts";
-import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
+import * as WorkerProtocol from "../src/WorkerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
@@ -108,7 +108,7 @@ it.effect(
             reports.push({ token: report.token, exit });
 
             if (reports.length === 2) {
-              return yield* Effect.fail({ _tag: "StaleAssignment" as const });
+              return yield* WorkerProtocol.StaleAssignment.make();
             }
           }),
       });
@@ -151,7 +151,7 @@ it.effect(
         },
         {
           token: "t2",
-          exit: Exit.fail({ _tag: "Rejected", reason: "InvalidBatch" }),
+          exit: Exit.fail(WorkerProtocol.Rejected.make({ reason: "InvalidBatch" })),
         },
       ]);
     });
@@ -228,7 +228,7 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
               events.push(token);
 
               if (events.length === 2) {
-                return yield* Effect.fail({ _tag: "StaleAssignment" as const });
+                return yield* WorkerProtocol.StaleAssignment.make();
               }
             }),
           Complete: () => Effect.die("stale completion"),

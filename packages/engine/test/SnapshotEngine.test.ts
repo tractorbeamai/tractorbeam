@@ -15,6 +15,7 @@ import {
   gt,
 } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -528,12 +529,12 @@ it.effect(
   },
 );
 
-it.effect("registration detects missing workers even for unreferenced functions", () => {
+it.effect("registration dies on missing workers even for unreferenced functions", () => {
   const Unused = Fn.make("Unused", { input: Schema.String, output: Schema.String });
   const pipeline = Pipeline.make("Namespace", { inboxes: [], functions: [Unused], outboxes: [] });
   return Effect.gen(function* () {
-    const failure = yield* pipeline.layer.pipe(Layer.build, Effect.flip);
-    expect(failure.cause).toBe("Missing worker procedure: Unused");
+    const exit = yield* pipeline.layer.pipe(Layer.build, Effect.exit);
+    expect(exit).toEqual(Exit.die("Missing worker procedure: Unused"));
   }).pipe(Effect.provide(layerMemory(Worker.make())));
 });
 

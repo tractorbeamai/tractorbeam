@@ -1,10 +1,12 @@
-import type * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
 
+import type * as Fn from "./Fn.ts";
+import type * as Inbox from "./Inbox.ts";
 import { named } from "./internal/service.ts";
+import type * as Outbox from "./Outbox.ts";
 import {
   PipelineEngine,
   type EngineError,
@@ -13,20 +15,12 @@ import {
   type InvalidFrontier,
 } from "./PipelineEngine.ts";
 import type { Fields, Mode, Query } from "./Query.ts";
-import type { Target } from "./Worker.ts";
 
 export type Members = {
-  inboxes: readonly (Context.Key<`Inbox/${string}`, unknown> & { id: string })[];
-  functions: readonly ((Context.Key<`Function/${string}`, unknown> | Target) & {
-    id: string;
-    fields: readonly string[] | undefined;
-    memo: boolean;
-  })[];
+  inboxes: readonly Inbox.Any[];
+  functions: readonly Fn.Any[];
   views?: readonly { id: string; query: Query<Fields> }[];
-  outboxes: readonly ((Context.Key<`Outbox/${string}`, unknown> | Target) & {
-    id: string;
-    query: Query<Fields> & { mode: Mode };
-  })[];
+  outboxes: readonly Outbox.Any[];
 };
 
 // Only logical data crosses into the engine. Even inline handlers belong to

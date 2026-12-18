@@ -2,13 +2,13 @@ import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { layerMemory, SqlPipelineEngine } from "@tractorbeam/engine";
 import { Outbox, Pipeline } from "@tractorbeam/sdk";
-import { encode } from "@tractorbeam/sdk/internal/value";
 import type { Change } from "@tractorbeam/sdk/Query";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { encode } from "../src/internal/value.ts";
 import { choices, data, doubling, generate, L, normalize, R, sqlite } from "./generatedQueries.ts";
 
 // Apply changes one occurrence at a time. A removal must match a row by value.

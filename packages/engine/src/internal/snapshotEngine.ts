@@ -1,10 +1,9 @@
 import { Requirements } from "@tractorbeam/sdk/Fn";
-import { project } from "@tractorbeam/sdk/internal/procedure";
-import { encode } from "@tractorbeam/sdk/internal/value";
 import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import { Change, type Fields, Plan, type Query } from "@tractorbeam/sdk/Query";
 import * as Worker from "@tractorbeam/sdk/Worker";
+import { project } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -20,6 +19,7 @@ import { Database, Transaction } from "./Database.ts";
 import { difference, evaluate, inputs, pending } from "./evaluate.ts";
 import * as LocalDispatch from "./localDispatch.ts";
 import * as Snapshots from "./snapshots.ts";
+import { encode } from "./value.ts";
 
 type Delivery = {
   target: string;
@@ -76,185 +76,185 @@ export function layerWithDispatch<R>(
       const lock = yield* Semaphore.make(1);
       const worker = yield* make;
 
-      const register: PipelineEngine.PipelineEngine["Service"]["register"] = (pipeline) =>
-        Effect.gen(function* () {
-          const durable = new Set<string>();
+      const register = Effect.fnUntraced(function* (pipeline: Pipeline.Plan) {
+        const durable = new Set<string>();
 
-          for (const target of [...pipeline.functions, ...pipeline.outboxes]) {
+        for (const target of [...pipeline.functions, ...pipeline.outboxes]) {
+          const rpc = yield* worker.lookup(target.id);
+
+          if (Context.get(rpc.annotations, Requirements).execution === "durable") {
+            durable.add(target.id);
+          }
+        }
+
+        // TODO: Check plan compatibility and migrate retained state on upgrades.
+        // Deployment revisions must not reset receipts or pending deliveries.
+        const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
+        const published = (query: Query<Fields>) => name("query", planId(query));
+        // Plan once per registration, including views with no downstream consumer.
+        const pendingViews = new Set(pipeline.views);
+        const known = new Set(pipeline.inboxes.map((i) => i.id));
+        const queries: Array<{ id: string; query: Query<Fields> }> = [];
+
+        while (pendingViews.size) {
+          const view = [...pendingViews].find((v) => inputs(v.query).isSubsetOf(known));
+
+          if (!view) {
+            return yield* Effect.die("Missing input or cyclic view dependency");
+          }
+
+          queries.push(view);
+          known.add(view.id);
+          pendingViews.delete(view);
+        }
+
+        for (const outbox of pipeline.outboxes) {
+          for (const source of inputs(outbox.query)) {
+            if (!known.has(source)) {
+              return yield* Effect.die(`Missing input: ${source}`);
+            }
+          }
+
+          queries.push(outbox);
+        }
+
+        const installed = new Set(
+          [
+            ...pipeline.views,
+            ...pipeline.outboxes.filter((o) => o.mode.kind === "materialize"),
+          ].map((item) => published(item.query)),
+        );
+
+        // A failed delivery stays at the head. Reopening the same pipeline and
+        // replaying the append retries it with exactly the original delivery ID.
+        const flush = Effect.gen(function* () {
+          const queue = name("deliveries");
+          const { rows } = yield* db.snapshot(queue);
+
+          for (const [index, row] of rows.entries()) {
+            const delivery = row as Delivery;
+
+            const target = pipeline.outboxes.find((o) => `Outbox/${o.id}` === delivery.target);
+
+            if (!target) {
+              return yield* Effect.die(`Unknown outbox: ${delivery.target}`);
+            }
+
+            // Record dispatch before sending. A crash can lose the acknowledgement,
+            // so a replay keeps the delivery ID but consumes another attempt.
+            const attempt = (delivery.attempt ?? 0) + 1;
+            const logicalCallId = delivery.logicalCallId ?? SecureRandom.uuidV4Unsafe();
+            const tail = rows.slice(index + 1);
+
+            yield* db.commit(
+              Effect.flatMap(Transaction, (tx) =>
+                tx.replace(queue, [{ ...delivery, logicalCallId, attempt }, ...tail]),
+              ),
+            );
+
             const rpc = yield* worker.lookup(target.id);
 
-            if (Context.get(rpc.annotations, Requirements).execution === "durable") {
-              durable.add(target.id);
-            }
-          }
+            const results = yield* worker.dispatch(
+              rpc,
+              [{ deliveryId: delivery.deliveryId, changes: delivery.changes }],
+              [logicalCallId],
+              attempt,
+            );
 
-          // TODO: Check plan compatibility and migrate retained state on upgrades.
-          // Deployment revisions must not reset receipts or pending deliveries.
-          const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
-          const published = (query: Query<Fields>) => name("query", planId(query));
-          // Plan once per registration, including views with no downstream consumer.
-          const pendingViews = new Set(pipeline.views);
-          const known = new Set(pipeline.inboxes.map((i) => i.id));
-          const queries: Array<{ id: string; query: Query<Fields> }> = [];
+            const result = results[0]!;
 
-          while (pendingViews.size) {
-            const view = [...pendingViews].find((v) => inputs(v.query).isSubsetOf(known));
-
-            if (!view) {
-              return yield* Effect.fail(error("Missing input or cyclic view dependency"));
+            if (Result.isFailure(result)) {
+              return yield* error(result.failure);
             }
 
-            queries.push(view);
-            known.add(view.id);
-            pendingViews.delete(view);
+            yield* db.commit(Effect.flatMap(Transaction, (tx) => tx.replace(queue, tail)));
+          }
+        });
+
+        // A continuous pass owns the full set of live keys. A one-shot pass
+        // can add memoized outcomes but cannot retire another consumer's key.
+        const evaluation = Effect.gen(function* () {
+          const outcomes = new Map<string, LocalDispatch.RecordedCall>();
+          const recorded = yield* db.snapshot(name("outcomes"));
+
+          for (const row of recorded.rows) {
+            const outcome = row as LocalDispatch.RecordedCall;
+            outcomes.set(outcome.key, outcome);
           }
 
-          for (const outbox of pipeline.outboxes) {
-            for (const source of inputs(outbox.query)) {
-              if (!known.has(source)) {
-                return yield* Effect.fail(error(`Missing input: ${source}`));
-              }
-            }
+          const live = new Set<string>();
+          const added: LocalDispatch.RecordedCall[] = [];
 
-            queries.push(outbox);
-          }
+          const resolve = Effect.fnUntraced(function* (
+            query: Query<Fields>,
+            sources: ReadonlyMap<string, readonly unknown[]>,
+          ) {
+            while (true) {
+              const misses = new Map<string, { target: string; arg: unknown; retain: boolean }>();
 
-          const installed = new Set(
-            [
-              ...pipeline.views,
-              ...pipeline.outboxes.filter((o) => o.mode.kind === "materialize"),
-            ].map((item) => published(item.query)),
-          );
+              const rows = yield* Effect.try({
+                try: () =>
+                  evaluate(
+                    query,
+                    sources,
+                    (fn, arg) => {
+                      const target = pipeline.functions.find((f) => f.id === fn);
 
-          // A failed delivery stays at the head. Reopening the same pipeline and
-          // replaying the append retries it with exactly the original delivery ID.
-          const flush = Effect.gen(function* () {
-            const queue = name("deliveries");
-            const { rows } = yield* db.snapshot(queue);
+                      if (!target) {
+                        throw new Error(`Unknown function: ${fn}`);
+                      }
 
-            for (const [index, row] of rows.entries()) {
-              const delivery = row as Delivery;
+                      const key = encode([fn, target.key ? project(arg, target.key) : arg]);
 
-              const target = pipeline.outboxes.find((o) => `Outbox/${o.id}` === delivery.target);
+                      if (durable.has(fn)) {
+                        live.add(key);
+                      }
 
-              if (!target) {
-                return yield* Effect.fail(error(`Unknown outbox: ${delivery.target}`));
-              }
+                      const outcome = outcomes.get(key);
 
-              // Record dispatch before sending. A crash can lose the acknowledgement,
-              // so a replay keeps the delivery ID but consumes another attempt.
-              const attempt = (delivery.attempt ?? 0) + 1;
-              const logicalCallId = delivery.logicalCallId ?? SecureRandom.uuidV4Unsafe();
-              const tail = rows.slice(index + 1);
+                      if (!outcome && !misses.has(key)) {
+                        misses.set(key, {
+                          target: fn,
+                          arg,
+                          retain: target.memo && durable.has(fn),
+                        });
+                      }
 
-              yield* db.commit(
-                Effect.flatMap(Transaction, (tx) =>
-                  tx.replace(queue, [{ ...delivery, logicalCallId, attempt }, ...tail]),
-                ),
-              );
+                      return outcome?.success ? outcome.value : pending;
+                    },
+                    () => misses.size > 0,
+                  ),
+                catch: error,
+              });
 
-              const rpc = yield* worker.lookup(target.id);
-
-              const results = yield* worker.dispatch(
-                rpc,
-                [{ deliveryId: delivery.deliveryId, changes: delivery.changes }],
-                [logicalCallId],
-                attempt,
-              );
-
-              const result = results[0]!;
-
-              if (Result.isFailure(result)) {
-                return yield* Effect.fail(error(result.failure));
+              if (!misses.size) {
+                return rows;
               }
 
-              yield* db.commit(Effect.flatMap(Transaction, (tx) => tx.replace(queue, tail)));
+              for (const record of yield* worker.execute(misses)) {
+                outcomes.set(record.key, record);
+
+                if (record.retain) {
+                  added.push(record);
+                }
+              }
             }
           });
 
-          // A continuous pass owns the full set of live keys. A one-shot pass
-          // can add memoized outcomes but cannot retire another consumer's key.
-          const evaluation = Effect.gen(function* () {
-            const outcomes = new Map<string, LocalDispatch.RecordedCall>();
-            const recorded = yield* db.snapshot(name("outcomes"));
+          return {
+            resolve,
+            added,
+            retained: () => [...outcomes.values()].filter((o) => o.retain || live.has(o.key)),
+          };
+        });
 
-            for (const row of recorded.rows) {
-              const outcome = row as LocalDispatch.RecordedCall;
-              outcomes.set(outcome.key, outcome);
-            }
-
-            const live = new Set<string>();
-            const added: LocalDispatch.RecordedCall[] = [];
-
-            const resolve = Effect.fnUntraced(function* (
-              query: Query<Fields>,
-              sources: ReadonlyMap<string, readonly unknown[]>,
-            ) {
-              while (true) {
-                const misses = new Map<string, { target: string; arg: unknown; retain: boolean }>();
-
-                const rows = yield* Effect.try({
-                  try: () =>
-                    evaluate(
-                      query,
-                      sources,
-                      (fn, arg) => {
-                        const target = pipeline.functions.find((f) => f.id === fn);
-
-                        if (!target) {
-                          throw new Error(`Unknown function: ${fn}`);
-                        }
-
-                        const key = encode([fn, target.key ? project(arg, target.key) : arg]);
-
-                        if (durable.has(fn)) {
-                          live.add(key);
-                        }
-
-                        const outcome = outcomes.get(key);
-
-                        if (!outcome && !misses.has(key)) {
-                          misses.set(key, {
-                            target: fn,
-                            arg,
-                            retain: target.memo && durable.has(fn),
-                          });
-                        }
-
-                        return outcome?.success ? outcome.value : pending;
-                      },
-                      () => misses.size > 0,
-                    ),
-                  catch: error,
-                });
-
-                if (!misses.size) {
-                  return rows;
-                }
-
-                for (const record of yield* worker.execute(misses)) {
-                  outcomes.set(record.key, record);
-
-                  if (record.retain) {
-                    added.push(record);
-                  }
-                }
-              }
-            });
-
-            return {
-              resolve,
-              added,
-              retained: () => [...outcomes.values()].filter((o) => o.retain || live.has(o.key)),
-            };
-          });
-
-          const collect = Effect.fn("local.collect")(function* (query: Query<Fields>) {
+        const collect = Effect.fn(`${pipeline.name}.collect`, { captureStackTrace: false })(
+          function* (query: Query<Fields>) {
             const sources = new Map<string, readonly unknown[]>();
 
             for (const source of inputs(query)) {
               if (!known.has(source)) {
-                return yield* Effect.fail(error(`Unknown input: ${source}`));
+                return yield* error(`Unknown input: ${source}`);
               }
 
               const view = pipeline.views.find((v) => v.id === source);
@@ -281,13 +281,11 @@ export function layerWithDispatch<R>(
             }
 
             return rows;
-          });
+          },
+        );
 
-          const append = Effect.fn("local.append")(function* (
-            inbox: string,
-            id: string,
-            events: readonly unknown[],
-          ) {
+        const append = Effect.fn(`${pipeline.name}.append`, { captureStackTrace: false })(
+          function* (inbox: string, id: string, events: readonly unknown[]) {
             yield* flush;
             const receipt = name("receipt", encode([inbox, id]));
 
@@ -310,7 +308,7 @@ export function layerWithDispatch<R>(
             const previous = sources.get(inbox);
 
             if (!previous) {
-              return yield* Effect.fail(error(`Unknown inbox: ${inbox}`));
+              return yield* error(`Unknown inbox: ${inbox}`);
             }
 
             // Reject unsupported data before dispatching any external work.
@@ -365,66 +363,62 @@ export function layerWithDispatch<R>(
 
             yield* flush;
             return commit;
-          });
+          },
+        );
 
-          const exclusive = <A, E extends { _tag: string }>(work: Effect.Effect<A, E>) =>
-            work.pipe(
-              lock.withPermits(1),
-              Effect.mapError((e) =>
-                Predicate.isTagged(e, "EngineError") && "cause" in e ? e : error(e),
+        const exclusive = <A, E>(work: Effect.Effect<A, E>) =>
+          work.pipe(lock.withPermits(1), PipelineEngine.EngineError.refail);
+
+        return {
+          append: (inbox, id, rows) =>
+            inbox.schema
+              .pipe(
+                Schema.toType,
+                Schema.Array,
+                Schema.decodeEffect,
+              )(rows)
+              .pipe(
+                PipelineEngine.EngineError.refail,
+                Effect.flatMap((valid) => exclusive(append(inbox.id, id, valid))),
               ),
+          collect: (query) =>
+            Effect.flatMap(
+              exclusive(collect(query)),
+              query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
+            ),
+          snapshot: (q) =>
+            installed.has(published(q))
+              ? db.snapshot(published(q)).pipe(
+                  PipelineEngine.EngineError.refail,
+                  Effect.flatMap(
+                    Schema.decodeUnknownEffect(
+                      Schema.Struct({
+                        frontier: Schema.String,
+                        rows: q[Plan].pipe(Schema.toType, Schema.Array),
+                      }),
+                    ),
+                  ),
+                )
+              : Effect.fail(error("Query is not installed")),
+          subscribe: (q, after) => {
+            if (!installed.has(published(q))) {
+              return Stream.fail(error("Query is not installed"));
+            }
+
+            const decode = Schema.decodeUnknownEffect(
+              Schema.Struct({
+                frontier: Schema.String,
+                changes: q[Plan].pipe(Change, Schema.Array),
+              }),
             );
 
-          return {
-            append: (inbox, id, rows) =>
-              inbox.schema
-                .pipe(
-                  Schema.toType,
-                  Schema.Array,
-                  Schema.decodeEffect,
-                )(rows)
-                .pipe(
-                  Effect.mapError(error),
-                  Effect.flatMap((valid) => exclusive(append(inbox.id, id, valid))),
-                ),
-            collect: (query) =>
-              Effect.flatMap(
-                exclusive(collect(query)),
-                query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
-              ),
-            snapshot: (q) =>
-              installed.has(published(q))
-                ? db.snapshot(published(q)).pipe(
-                    Effect.mapError(error),
-                    Effect.flatMap(
-                      Schema.decodeUnknownEffect(
-                        Schema.Struct({
-                          frontier: Schema.String,
-                          rows: q[Plan].pipe(Schema.toType, Schema.Array),
-                        }),
-                      ),
-                    ),
-                  )
-                : Effect.fail(error("Query is not installed")),
-            subscribe: (q, after) => {
-              if (!installed.has(published(q))) {
-                return Stream.fail(error("Query is not installed"));
-              }
-
-              const decode = Schema.decodeUnknownEffect(
-                Schema.Struct({
-                  frontier: Schema.String,
-                  changes: q[Plan].pipe(Change, Schema.Array),
-                }),
-              );
-
-              return db.subscribe(published(q), after).pipe(
-                Stream.mapError((e) => (Predicate.isTagged(e, "InvalidFrontier") ? e : error(e))),
-                Stream.mapEffect((frame) => decode(frame)),
-              );
-            },
-          } satisfies Pipeline.Service;
-        });
+            return db.subscribe(published(q), after).pipe(
+              Stream.mapError((e) => (Predicate.isTagged(e, "InvalidFrontier") ? e : error(e))),
+              Stream.mapEffect((frame) => decode(frame)),
+            );
+          },
+        } satisfies Pipeline.Service;
+      });
 
       return PipelineEngine.PipelineEngine.of({ register });
     }),
