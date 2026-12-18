@@ -17,7 +17,7 @@ export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R
       const services = yield* Layer.build(
         Layer.mergeAll(
           queue.layer,
-          queue.engine,
+          Analytics.layer.pipe(Layer.provide(queue.engine)),
           RpcSerialization.layerJson,
           NodeHttpServer.layerTest,
         ),

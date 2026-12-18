@@ -1,22 +1,22 @@
 # Engine contract
 
-`PipelineEngine` takes responsibility for a continuous pipeline revision. The application registers the graph once and gets a handle for input and observation. The engine plans the graph, schedules work, dispatches it to workers and commits results. Only workers invoke user handlers.
+`Pipeline.make` declares a named Effect service. Building its layer registers the logical plan with `PipelineEngine`. The engine plans the graph, schedules work, dispatches it to workers and commits results. Only workers invoke user handlers.
 
 ```ts
 const program = Effect.gen(function* () {
-  const handle = yield* AgentAnalytics.register("v1");
-  yield* handle.append(Deliveries, delivery.id, [delivery]);
-  return yield* handle.collect(
+  const analytics = yield* AgentAnalytics;
+  yield* analytics.append(Deliveries, delivery.id, [delivery]);
+  return yield* analytics.collect(
     FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
   );
 });
 ```
 
-`PipelineHandle` gives callers access to one revision. Effect's `WorkflowInstance` gives executing code a scope and control over suspension and interruption. A handle can outlive any single execution.
+The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Rebuilding a layer against the same persistent storage reopens the named pipeline.
 
 `Query` describes a relation. Its Effect schema describes the logical row type. Each engine decides how to lower that schema and whether to serialize any part of the graph. A remote adapter might transmit a compiled plan or a registered identifier. The in-process interpreter can use the original objects.
 
-`handle.collect(query)` evaluates a one-shot query over a registered inbox or view. A new projection can dispatch expensive functions across the entire history. Calls share existing outcomes and can populate the durable memo cache. The engine drops one-shot demand when the query ends. It publishes no view or outbox delivery. Use `snapshot` and `subscribe` for passive reads of installed results. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
+`analytics.collect(query)` evaluates a one-shot query over a registered inbox or view. A new projection can dispatch expensive functions across the entire history. Calls share existing outcomes and can populate the durable memo cache. The engine drops one-shot demand when the query ends. It publishes no view or outbox delivery. Use `snapshot` and `subscribe` for passive reads of installed results. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
 
 ## Run one pipeline in three placements
 
@@ -32,9 +32,9 @@ Both HTTP examples use one `Assignments.makeMemory(worker.rpcs)` instance. Provi
 
 ## What every engine owes a pipeline
 
-The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed revision, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
+The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed plan, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
 
-- **Input:** An inbox emits a `Stream<A>`. `append(inbox, id, rows)` accepts a batch of immutable facts together. Retrying the same batch ID within a revision and inbox must not add copies. Distinct batches can contain identical facts. The ID identifies the batch, not a business entity.
+- **Input:** An inbox emits a `Stream<A>`. `append(inbox, id, rows)` accepts a batch of immutable facts together. Retrying the same batch ID within a pipeline and inbox must not add copies. Distinct batches can contain identical facts. The ID identifies the batch, not a business entity.
 - **Execution:** Share active demand by function and key. Keep the result for every consumer. Preserve durable observations for the engine's stated lifetime. Only a `recomputable` implementation may be rerun in place of a retained result. Neither handler placement nor batch composition may change the answer.
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its frontier. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidFrontier`.
 - **Delivery:** `stream()` requests change batches. `materialize()` additionally makes the result readable through `snapshot` and `subscribe`, as are named views. A retry must preserve the delivery ID and payload. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
@@ -58,11 +58,11 @@ The [shared test](packages/engine/test/SnapshotEngine.test.ts) appends a draft, 
 | Boundary | Owns | Example |
 | --- | --- | --- |
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/Pipeline.ts), [Query](packages/sdk/src/Query.ts), [Fn](packages/sdk/src/Fn.ts), views, inboxes and outboxes |
-| Engine contract | Register a revision. Return a typed handle for `append`, `collect`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/PipelineEngine.ts) and its [schema checks](packages/engine/test/PipelineEngine.test.ts) |
+| Engine contract | Register a plan. Provide `Pipeline.Service` for `append`, `collect`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/PipelineEngine.ts) and its [schema checks](packages/engine/test/PipelineEngine.test.ts) |
 | Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | The [snapshot interpreter](packages/engine/src/internal/snapshotEngine.ts) orders views, [schedules](packages/sdk/src/Scheduler.ts) each wave of misses and [dispatches](packages/engine/src/internal/localDispatch.ts) through Effect RPC. |
 | Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | The local interpreter uses TypeScript and [SQL](packages/engine/src/internal/sqlDatabase.ts). The production target uses #3355 circuits, traces and SlateDB. |
 
-Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. Making `plan`, `schedule` and `dispatch` mandatory public methods would force every backend to expose the same execution loop. A hosted adapter can delegate the whole revision to a remote service. A local adapter can drive execution from `append`. Both can implement `PipelineEngine` without implementing a shared database API.
+Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. Making `plan`, `schedule` and `dispatch` mandatory public methods would force every backend to expose the same execution loop. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `append`. Both can implement `PipelineEngine` without implementing a shared database API.
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
@@ -73,16 +73,18 @@ Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }
 | Engine | Evaluation | Lifetime and costs |
 | --- | --- | --- |
 | `layerMemory(pipeline)` | Full snapshots, in-process worker | Tests and examples. No SQL client. Closing the layer loses all state, including receipts. |
-| `SqlPipelineEngine.layer(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a revision. Stores full versions and polls for changes. One writer. |
+| `SqlPipelineEngine.layer(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores full versions and polls for changes. One writer. |
 | Tractorbeam (design target) | Incremental DBSP on SlateDB | Maintain affected rows and distribute work. Requires persistent traces, claim coordination, recovery and compaction. |
 
-Import `layerMemory` and `SqlPipelineEngine` from `@tractorbeam/engine`. Both accept a pipeline with inline handlers or `.implement(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. Pass an explicit worker instead to keep implementations separate from declarations. `SqlPipelineEngine.layer` additionally requires `SqlClient`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams.
+Import `layerMemory` and `SqlPipelineEngine` from `@tractorbeam/engine`. Both accept a pipeline with inline handlers or `.implement(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(layerMemory(worker)))`. `SqlPipelineEngine.layer` additionally requires `SqlClient`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/Demo.ts) prints the same analysis both times. Only the first run sends the delivery.
 
 Use a fresh SQLite file for this draft. The snapshot stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
-Use one writer per pipeline and revision. A different revision starts empty. Physical batches run serially outside SQL transactions and may repeat after a crash before commit. FIFO flushes each finite wave immediately. The local engine ignores `maxWait`, `Fn` timeout and retry settings. It records every typed failure as terminal, including a transient rate limit. A hanging function blocks ingestion.
+Use one writer per pipeline. The snapshot engine assumes compatible plans and does not detect or migrate incompatible changes. For incompatible plans or SQLite files keyed by deployment revision, migrate explicitly or start with a fresh file.
+
+Physical batches run serially outside SQL transactions and may repeat after a crash before commit. FIFO flushes each finite wave immediately. The local engine ignores `maxWait`, `Fn` timeout and retry settings. It records every typed failure as terminal, including a transient rate limit. A hanging function blocks ingestion.
 
 The engine commits the inbox receipt, inputs, durable outcomes, query results and pending deliveries together. On the next append, even a duplicate, it retries outstanding deliveries before accepting work. It records each delivery dispatch before sending, keeping the delivery ID and incrementing the attempt. Destinations must deduplicate. There is no background dispatcher, lease recovery or incremental evaluation.
 
@@ -111,7 +113,7 @@ These are production requirements. The local snapshot examples replace current s
 
 [DBSP §2.2.1, Definition 2.6](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf#page=3) imposes time invariance (TI): “DBSP only uses TI operators.” For a circuit operator `S`, require `S(delay(inputs)) = delay(S(inputs))`. Prepend one zero step to **all** input streams together. The output must gain exactly one leading zero step, with every subsequent row and signed weight unchanged. Delay moves a record without rewriting its fields. An operator that stamps rows with its current step fails this test. An operator that copies an input timestamp can pass it.
 
-Tractorbeam also requires **snapshot equivalence** for ordinary queries. At a fixed plan revision, equal snapshots of all declared and compiler-supplied input relations must produce equal result Z-sets. TI alone permits memory: a one-step delay is TI but can return different previous values for identical current inputs. A snapshot query must also respect TI at startup. If it produces a row on empty input, supply an explicit initialization input rather than synthesizing a row on step zero.
+Tractorbeam also requires **snapshot equivalence** for ordinary queries. For a fixed plan, equal snapshots of all declared and compiler-supplied input relations must produce equal result Z-sets. TI alone permits memory: a one-step delay is TI but can return different previous values for identical current inputs. A snapshot query must also respect TI at startup. If it produces a row on empty input, supply an explicit initialization input rather than synthesizing a row on step zero.
 
 The test applies to the compiled circuit. Workers, clocks, networks and delivery attempts live outside it. When their observations affect a query, persist those facts as inputs. Replay reads the recorded facts. Calling a model again is a new observation, even with the same prompt.
 
@@ -147,7 +149,7 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 ## Where the contracts belong
 
-`PipelineEngine.register` returns a `PipelineHandle` directly. Each engine validates values at its own boundaries and guarantees admission, isolation and recovery. The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) checks inbox rows before appending and decodes query results and change frames against the requested schema.
+`PipelineEngine.register` returns `Pipeline.Service`. Each engine validates values at its own boundaries and guarantees admission, isolation and recovery. The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) checks inbox rows before appending and decodes query results and change frames against the requested schema.
 
 A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.implement(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
 
@@ -320,7 +322,7 @@ WHERE o.status = 'success';
 
 `execution: "recomputable"` promises that every representative of a key produces the same value or typed failure under the fixed implementation. Repeating it must be safe. Decoding immutable bytes qualifies. Fetching current GitHub state, reading a clock or sending a notification does not. This promise comes from the author; TypeScript cannot verify it.
 
-The engine may discard execution progress and reconstruct results from retained inputs. The snapshot interpreter shares recomputable results within one evaluation and omits them from stored call records. It still stores published relations and outbox obligations. The [recovery test](packages/engine/test/SnapshotEngine.test.ts) reopens a revision and appends a deletion event. The query removes one of two copies, repeats normalization and reuses the durable analysis.
+The engine may discard execution progress and reconstruct results from retained inputs. The snapshot interpreter shares recomputable results within one evaluation and omits them from stored call records. It still stores published relations and outbox obligations. The [recovery test](packages/engine/test/SnapshotEngine.test.ts) reopens a named pipeline and appends a deletion event. The query removes one of two copies, repeats normalization and reuses the durable analysis.
 
 ### Memo controls reuse after demand ends
 

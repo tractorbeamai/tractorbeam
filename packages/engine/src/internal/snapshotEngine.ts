@@ -1,6 +1,7 @@
 import { Requirements } from "@tractorbeam/sdk/Fn";
 import { project } from "@tractorbeam/sdk/internal/procedure";
 import { encode } from "@tractorbeam/sdk/internal/value";
+import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import { Change, type Fields, Plan, type Query } from "@tractorbeam/sdk/Query";
 import * as Worker from "@tractorbeam/sdk/Worker";
@@ -30,13 +31,35 @@ type Delivery = {
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
 
-export function layerMemory<S extends Worker.Source>(source: S) {
-  return layer(Worker.from(source)).pipe(Layer.provide(Snapshots.layerMemory));
+export function withStorage<E, R>(storage: Layer.Layer<Database, E, R>) {
+  function local<P extends Worker.Implemented, Id>(
+    pipeline: P & {
+      layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
+    },
+  ): Layer.Layer<
+    Id,
+    E | PipelineEngine.EngineError,
+    R | Layer.Services<P["functions" | "outboxes"][number]["Live"]>
+  >;
+  function local<RpcType extends Rpc.Any, Err, Services>(
+    worker: Worker.Worker<RpcType, Err, Services>,
+  ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err, R | Services>;
+
+  function local<S extends Worker.Source, Id, Err, Services>(
+    source: S & { layer: Layer.Layer<Id, Err, Services> },
+  ) {
+    const Engine = layer(Worker.from(source)).pipe(Layer.provide(storage));
+    return "rpcs" in source ? Engine : source.layer.pipe(Layer.provide(Engine));
+  }
+
+  return local;
 }
 
-// One local writer per pipeline revision. Resolve the DAG against a private
+export const layerMemory = withStorage(Snapshots.layerMemory);
+
+// One local writer per pipeline. Resolve the DAG against a private
 // snapshot, then publish all relations and delivery obligations in one commit.
-export function layer<R extends Rpc.Any, E, Services>({
+function layer<R extends Rpc.Any, E, Services>({
   rpcs,
   layer: handlers,
 }: Worker.Worker<R, E, Services>) {
@@ -53,7 +76,7 @@ export function layerWithDispatch<R>(
       const lock = yield* Semaphore.make(1);
       const worker = yield* make;
 
-      const register: PipelineEngine.PipelineEngine["Service"]["register"] = (pipeline, revision) =>
+      const register: PipelineEngine.PipelineEngine["Service"]["register"] = (pipeline) =>
         Effect.gen(function* () {
           const durable = new Set<string>();
 
@@ -65,7 +88,9 @@ export function layerWithDispatch<R>(
             }
           }
 
-          const name = (kind: string, id = "") => encode([pipeline.name, revision, kind, id]);
+          // TODO: Check plan compatibility and migrate retained state on upgrades.
+          // Deployment revisions must not reset receipts or pending deliveries.
+          const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
           const published = (query: Query<Fields>) => name("query", planId(query));
           // Plan once per registration, including views with no downstream consumer.
           const pendingViews = new Set(pipeline.views);
@@ -101,7 +126,7 @@ export function layerWithDispatch<R>(
             ].map((item) => published(item.query)),
           );
 
-          // A failed delivery stays at the head. Reopening the same revision and
+          // A failed delivery stays at the head. Reopening the same pipeline and
           // replaying the append retries it with exactly the original delivery ID.
           const flush = Effect.gen(function* () {
             const queue = name("deliveries");
@@ -398,7 +423,7 @@ export function layerWithDispatch<R>(
                 Stream.mapEffect((frame) => decode(frame)),
               );
             },
-          } satisfies PipelineEngine.PipelineHandle;
+          } satisfies Pipeline.Service;
         });
 
       return PipelineEngine.PipelineEngine.of({ register });

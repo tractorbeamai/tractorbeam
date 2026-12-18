@@ -27,7 +27,7 @@ export const Analytics = Pipeline.make("Analytics", {
 });
 
 export const run = Effect.gen(function* () {
-  const pipeline = yield* Analytics.register("v1");
+  const pipeline = yield* Analytics;
 
   const first = [
     { traceId: "a", message: "Request timed out" },

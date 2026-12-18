@@ -90,7 +90,7 @@ it.effect(
     };
 
     return Effect.gen(function* () {
-      const service = yield* pipeline.register("test");
+      const service = yield* pipeline;
       const before = yield* service.snapshot(query);
       yield* service.append(Deliveries, "traces/e1", [delivery]);
       const snapshot = yield* service.snapshot(query);
@@ -115,7 +115,7 @@ it.effect(
       const expired = yield* service.subscribe(query, "expired").pipe(Stream.runDrain, Effect.flip);
 
       expect(expired._tag).toBe("InvalidFrontier");
-    }).pipe(Effect.provide(layerMemory(Worker.from(pipeline))));
+    }).pipe(Effect.provide(layerMemory(pipeline)));
   },
 );
 

@@ -81,12 +81,10 @@ for (const backend of ["memory", "sqlite"]) {
       outboxes: [],
     });
 
-    const worker = Worker.from(pipeline);
-
     const live =
       backend === "memory"
-        ? layerMemory(worker)
-        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
 
     const totals = Query.from(Requests).aggregate((r) => ({
       total: Query.sum(length.call(r.text)),
@@ -97,9 +95,9 @@ for (const backend of ["memory", "sqlite"]) {
     }));
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
-      yield* handle.append(Requests, "1", [a, b]);
-      const result = yield* handle.collect(query);
+      const service = yield* pipeline;
+      yield* service.append(Requests, "1", [a, b]);
+      const result = yield* service.collect(query);
       expect(result).toEqual([{ size: 10 }]);
       expect(seen).toEqual([10]);
     }).pipe(Effect.provide(live));
@@ -129,23 +127,21 @@ for (const backend of ["memory", "sqlite"]) {
       outboxes: [],
     });
 
-    const worker = Worker.from(pipeline);
-
     const live =
       backend === "memory"
-        ? layerMemory(worker)
-        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
-      yield* handle.append(Requests, "1", [a, b]);
-      const empty = yield* handle.snapshot(summary);
+      const service = yield* pipeline;
+      yield* service.append(Requests, "1", [a, b]);
+      const empty = yield* service.snapshot(summary);
       expect(empty.rows).toEqual([{ rows: 2, matched: 0, prices: 0, total: null, unique: null }]);
-      yield* handle.append(Events, "2", [row(3, "x"), row(3, "y"), row(8, "z", "c")]);
-      const result = yield* handle.snapshot(summary);
+      yield* service.append(Events, "2", [row(3, "x"), row(3, "y"), row(8, "z", "c")]);
+      const result = yield* service.snapshot(summary);
       expect(result.rows).toEqual([{ rows: 3, matched: 2, prices: 1, total: 6, unique: 3 }]);
 
-      const unique = yield* handle.collect(
+      const unique = yield* service.collect(
         Query.from(joined)
           .select((j) => ({ cost: j.cost }))
           .distinct(),
@@ -153,7 +149,7 @@ for (const backend of ["memory", "sqlite"]) {
 
       expect(unique).toEqual([{ cost: 3 }, { cost: null }]);
 
-      const matches = yield* handle.collect(
+      const matches = yield* service.collect(
         Query.from(Requests)
           .join(history, (r, h) => eq(r.id, h.id))
           .select(({ right }) => ({ cost: right.cost })),
@@ -161,13 +157,13 @@ for (const backend of ["memory", "sqlite"]) {
 
       expect(matches).toEqual([{ cost: 3 }, { cost: 3 }]);
 
-      const present = yield* handle.collect(
+      const present = yield* service.collect(
         Query.from(Requests)
           .semiJoin(history, (r, h) => eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
       );
 
-      const missing = yield* handle.collect(
+      const missing = yield* service.collect(
         Query.from(Requests)
           .antiJoin(history, (r, h) => eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
@@ -176,7 +172,7 @@ for (const backend of ["memory", "sqlite"]) {
       expect(present).toEqual([{ id: "a" }]);
       expect(missing).toEqual([{ id: "b" }]);
 
-      const pairs = yield* handle.collect(
+      const pairs = yield* service.collect(
         Query.from(Requests)
           .crossJoin(summary)
           .select(({ left, right }) => ({ id: left.id, rows: right.rows })),
@@ -197,12 +193,10 @@ for (const backend of ["memory", "sqlite"]) {
       outboxes: [],
     });
 
-    const worker = Worker.from(pipeline);
-
     const live =
       backend === "memory"
-        ? layerMemory(worker)
-        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
 
     const usage = Query.from(Events).select((e) => ({
       id: e.id,
@@ -224,17 +218,17 @@ for (const backend of ["memory", "sqlite"]) {
       }));
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
-      yield* handle.append(Events, "1", [row(3, "x"), row(3, "deleted", "b"), row(1, "y")]);
-      const result = yield* handle.collect(debt);
+      const service = yield* pipeline;
+      yield* service.append(Events, "1", [row(3, "x"), row(3, "deleted", "b"), row(1, "y")]);
+      const result = yield* service.collect(debt);
 
       expect(result).toEqual([
         { id: "a", debt: 5 },
         { id: "b", debt: 0 },
       ]);
 
-      yield* handle.append(Events, "2", [row(3, "tie")]);
-      const failed = yield* Effect.flip(handle.collect(debt));
+      yield* service.append(Events, "2", [row(3, "tie")]);
+      const failed = yield* Effect.flip(service.collect(debt));
       expect(failed._tag).toBe("EngineError");
     }).pipe(Effect.provide(live));
   });
@@ -264,26 +258,24 @@ for (const backend of ["memory", "sqlite"]) {
       outboxes: [],
     });
 
-    const worker = Worker.from(pipeline);
-
     const live =
       backend === "memory"
-        ? layerMemory(worker)
-        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
-      const empty = yield* handle.collect(summary);
+      const service = yield* pipeline;
+      const empty = yield* service.collect(summary);
       expect(empty).toEqual([{ copies: 0, ids: 0, total: null, first: null, last: null }]);
-      const grouped = yield* handle.collect(totals);
+      const grouped = yield* service.collect(totals);
       expect(grouped).toEqual([]);
-      yield* handle.append(Events, "1", [row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]);
-      const before = yield* handle.snapshot(totals);
+      yield* service.append(Events, "1", [row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]);
+      const before = yield* service.snapshot(totals);
       expect(before.rows).toContainEqual({ label: "x", copies: 2, total: 7, first: 2, last: 5 });
-      yield* handle.append(Events, "2", [row(6, "y"), row(7, "deleted", "b")]);
-      const after = yield* handle.snapshot(totals);
+      yield* service.append(Events, "2", [row(6, "y"), row(7, "deleted", "b")]);
+      const after = yield* service.snapshot(totals);
       expect(after.rows).toEqual([{ label: "y", copies: 2, total: 7, first: 1, last: 6 }]);
-      const all = yield* handle.collect(summary);
+      const all = yield* service.collect(summary);
       expect(all).toEqual([{ copies: 5, ids: 3, total: 21, first: 1, last: 7 }]);
     }).pipe(Effect.provide(live));
   });
@@ -330,36 +322,34 @@ for (const backend of ["memory", "sqlite"]) {
       outboxes: [Mirror],
     });
 
-    const worker = Worker.from(pipeline);
-
     const live =
       backend === "memory"
-        ? layerMemory(worker)
-        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
-      yield* handle.append(Requests, "1", [a, b]);
-      const before = yield* handle.snapshot(texts);
+      const service = yield* pipeline;
+      yield* service.append(Requests, "1", [a, b]);
+      const before = yield* service.snapshot(texts);
       expect(calls).toEqual([]);
       const result = { cached: "HELLO", fresh: "HELLO" };
-      const first = yield* handle.collect(query);
-      const second = yield* handle.collect(query);
+      const first = yield* service.collect(query);
+      const second = yield* service.collect(query);
       expect(first).toEqual([result, result]);
       expect(second).toEqual([result, result]);
 
-      const direct = yield* handle.collect(
+      const direct = yield* service.collect(
         Query.from(Requests).select((r) => ({ value: Cached.call(r.text) })),
       );
 
       expect(direct).toEqual([{ value: "HELLO" }, { value: "HELLO" }]);
 
       expect(calls.sort()).toEqual(["Cached", "Fresh", "Fresh"]);
-      const after = yield* handle.snapshot(texts);
+      const after = yield* service.snapshot(texts);
       expect(after).toEqual(before);
       expect(deliveries).toBe(1);
-      const unpublished = yield* Effect.flip(handle.snapshot(query));
-      const unknown = yield* Effect.flip(handle.collect(current.select((r) => ({ id: r.id }))));
+      const unpublished = yield* Effect.flip(service.snapshot(query));
+      const unknown = yield* Effect.flip(service.collect(current.select((r) => ({ id: r.id }))));
       expect(unpublished._tag).toBe("EngineError");
       expect(unknown._tag).toBe("EngineError");
     }).pipe(Effect.provide(live));
@@ -385,28 +375,26 @@ for (const backend of ["memory", "sqlite"]) {
       outboxes: [Mirror],
     });
 
-    const worker = Worker.from(pipeline);
-
     const Live =
       backend === "memory"
-        ? layerMemory(worker)
-        : SqlPipelineEngine.layer(worker).pipe(Layer.provide(Sql));
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
-      const empty = yield* handle.snapshot(latest);
-      yield* handle.append(Events, "1", [row(1, "draft")]);
-      yield* handle.append(Events, "3", [row(3, "published")]);
-      yield* handle.append(Events, "2", [row(2, "late")]);
+      const service = yield* pipeline;
+      const empty = yield* service.snapshot(latest);
+      yield* service.append(Events, "1", [row(1, "draft")]);
+      yield* service.append(Events, "3", [row(3, "published")]);
+      yield* service.append(Events, "2", [row(2, "late")]);
 
-      const frames = yield* handle
+      const frames = yield* service
         .subscribe(latest, empty.frontier)
         .pipe(Stream.take(1), Stream.runCollect);
 
       expect(frames[0]?.changes).toEqual([{ _tag: "Insert", row: { value: "published" } }]);
-      yield* handle.append(Events, "4", [row(4, "deleted")]);
-      const final = yield* handle.snapshot(latest);
-      const log = yield* handle.snapshot(history);
+      yield* service.append(Events, "4", [row(4, "deleted")]);
+      const final = yield* service.snapshot(latest);
+      const log = yield* service.snapshot(history);
       expect(final.rows).toEqual([]);
       expect(log.rows).toHaveLength(4);
 
@@ -448,12 +436,12 @@ it.effect(
     });
 
     return Effect.gen(function* () {
-      const handle = yield* pipeline.register("1");
+      const service = yield* pipeline;
 
-      yield* handle.append(Requests, "batch", [a, a, b, { id: "c", text: "other" }]);
+      yield* service.append(Requests, "batch", [a, a, b, { id: "c", text: "other" }]);
 
       expect(batches).toEqual([["a", "b"], ["c"]]);
-      const snapshot = yield* handle.snapshot(query);
+      const snapshot = yield* service.snapshot(query);
 
       expect(snapshot.rows).toEqual([
         { id: "a", label: "A" },
@@ -461,7 +449,7 @@ it.effect(
         { id: "b", label: "B" },
         { id: "c", label: "C" },
       ]);
-    }).pipe(Effect.provide(layerMemory(Worker.from(pipeline))));
+    }).pipe(Effect.provide(layerMemory(pipeline)));
   },
 );
 
@@ -505,26 +493,29 @@ it.effect(
       outboxes: [],
     });
 
-    const Engine = SqlPipelineEngine.layer(Worker.make(normalize, Analyze));
+    const Engine = pipeline.layer.pipe(
+      Layer.provide(SqlPipelineEngine.layer(Worker.make(normalize, Analyze))),
+    );
+
     return Effect.gen(function* () {
       const start = yield* Effect.gen(function* () {
-        const handle = yield* pipeline.register("1");
+        const service = yield* pipeline;
 
-        yield* handle.append(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
+        yield* service.append(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
 
-        return yield* handle.snapshot(query);
+        return yield* service.snapshot(query);
       }).pipe(Effect.provide(Engine));
 
       expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
       expect(decodes).toBe(1);
 
       yield* Effect.gen(function* () {
-        const handle = yield* pipeline.register("1");
-        const restored = yield* handle.snapshot(query);
+        const service = yield* pipeline;
+        const restored = yield* service.snapshot(query);
         expect(restored).toEqual(start);
-        yield* handle.append(Events, "two", [row(2, "deleted")]);
+        yield* service.append(Events, "two", [row(2, "deleted")]);
 
-        const changes = yield* handle
+        const changes = yield* service
           .subscribe(query, start.frontier)
           .pipe(Stream.take(1), Stream.runCollect);
 
@@ -541,19 +532,37 @@ it.effect("registration detects missing workers even for unreferenced functions"
   const Unused = Fn.make("Unused", { input: Schema.String, output: Schema.String });
   const pipeline = Pipeline.make("Namespace", { inboxes: [], functions: [Unused], outboxes: [] });
   return Effect.gen(function* () {
-    const failure = yield* Effect.flip(pipeline.register("1"));
+    const failure = yield* pipeline.layer.pipe(Layer.build, Effect.flip);
     expect(failure.cause).toBe("Missing worker procedure: Unused");
   }).pipe(Effect.provide(layerMemory(Worker.make())));
+});
+
+it.effect("named pipelines on one engine isolate inbox rows and receipts", () => {
+  const members = { inboxes: [Requests], functions: [], outboxes: [] };
+  const East = Pipeline.make("East", members);
+  const West = Pipeline.make("West", members);
+  const Live = Layer.merge(East.layer, West.layer).pipe(Layer.provide(layerMemory(Worker.make())));
+  const ids = Query.from(Requests).select((r) => ({ id: r.id }));
+  return Effect.gen(function* () {
+    const east = yield* East;
+    const west = yield* West;
+    yield* east.append(Requests, "one", [a]);
+    yield* west.append(Requests, "one", [b]);
+    const eastRows = yield* east.collect(ids);
+    const westRows = yield* west.collect(ids);
+    expect(eastRows).toEqual([{ id: "a" }]);
+    expect(westRows).toEqual([{ id: "b" }]);
+  }).pipe(Effect.provide(Live));
 });
 
 it.effect("non-finite inputs fail as EngineError without consuming the receipt", () => {
   const Raw = Inbox.make("Raw", { schema: Schema.Struct({ value: Schema.Unknown }) });
   const pipeline = Pipeline.make("Numbers", { inboxes: [Raw], functions: [], outboxes: [] });
 
-  const Live = layerMemory(Worker.from(pipeline));
+  const Live = layerMemory(pipeline);
 
   return Effect.gen(function* () {
-    const engine = yield* pipeline.register("1");
+    const engine = yield* pipeline;
 
     for (const value of [NaN, Infinity, -Infinity]) {
       const failed = yield* Effect.flip(engine.append(Raw, "one", [{ value }]));
@@ -583,10 +592,10 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = layerMemory(Worker.from(pipeline));
+    const Live = layerMemory(pipeline);
 
     return Effect.gen(function* () {
-      const engine = yield* pipeline.register("1");
+      const engine = yield* pipeline;
       const x = row(3, "x");
       const y = row(3, "y");
       const z = row(5, "z");
@@ -635,10 +644,10 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = layerMemory(Worker.from(pipeline));
+    const Live = layerMemory(pipeline);
 
     return Effect.gen(function* () {
-      const engine = yield* pipeline.register("1");
+      const engine = yield* pipeline;
       yield* engine.append(Requests, "skip", [{ ...b, text: "skip" }]);
       yield* engine.append(Requests, "deny", [a]);
       yield* engine.append(Requests, "deny", [a]);
@@ -681,10 +690,10 @@ it.effect("identical projections in different functions never share work or outc
     outboxes: [],
   });
 
-  const Live = layerMemory(Worker.from(pipeline));
+  const Live = layerMemory(pipeline);
 
   return Effect.gen(function* () {
-    const engine = yield* pipeline.register("1");
+    const engine = yield* pipeline;
 
     yield* engine.append(Requests, "1", [a, b]);
 
@@ -717,10 +726,10 @@ for (const memo of [true, false]) {
       outboxes: [],
     });
 
-    const Live = layerMemory(Worker.from(pipeline));
+    const Live = layerMemory(pipeline);
 
     return Effect.gen(function* () {
-      const engine = yield* pipeline.register("1");
+      const engine = yield* pipeline;
 
       const events = [row(1, "hello"), row(1, "hello", "b")];
       const commit = yield* engine.append(Events, "1", events);
@@ -783,7 +792,7 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
   });
 
   const run = Effect.gen(function* () {
-    const engine = yield* pipeline.register("1");
+    const engine = yield* pipeline;
     const unreadable = yield* Effect.flip(engine.snapshot(Send.query));
     expect(unreadable._tag).toBe("EngineError");
     return yield* engine.append(Requests, "one", [a]);

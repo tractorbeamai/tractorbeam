@@ -14,6 +14,8 @@ const analytics = Pipeline.make("Local", {
 });
 
 const Local = layerMemory(analytics);
-Local satisfies Layer.Layer<PipelineEngine.PipelineEngine, never, Model>;
+Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError, Model>;
+// @ts-expect-error Pipelines with the same operations have distinct service keys.
+Local satisfies Layer.Layer<"Pipeline/Other", PipelineEngine.EngineError, Model>;
 // @ts-expect-error Deriving the worker must preserve AnalyzeTrace's model dependency.
-Local satisfies Layer.Layer<PipelineEngine.PipelineEngine>;
+Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError>;

@@ -20,7 +20,7 @@ export type Target<R extends Rpc.Any = Rpc.Any> = {
   readonly execute: (payload: never) => Effect.Effect<unknown, unknown, unknown>;
 };
 
-type Implemented<R extends Rpc.Any> = {
+export type Implemented<R extends Rpc.Any = Rpc.Any> = {
   readonly functions: readonly Target<R>[];
   readonly outboxes: readonly Target<R>[];
 };
