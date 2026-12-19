@@ -16,6 +16,10 @@ The pipeline name identifies both the service and its state within an engine. Us
 
 `Query` describes a relation. Its Effect schema describes the logical row type. Each engine decides how to lower that schema and whether to serialize any part of the graph. A remote adapter might transmit a compiled plan or a registered identifier. The in-process interpreter can use the original objects.
 
+`pipeline.plan` exposes the same logical plan the engine receives at registration. A planner can inspect inboxes, function outputs, execution relations, views and outboxes without constructing a worker. The experimental [columnar compiler](packages/engine/src/Columnar.ts) derives their column types with `Columnar.catalog(pipeline.plan)`. For an ad hoc query, use `Columnar.compile(query[Query.Plan])`.
+
+The compiler reads the structural side of `Schema.toCodecIso` through `SchemaRepresentation`. A number parsed from text stays numeric. An outer join's missing row, `None` and `Some(Success(null))` remain distinct. A column describes the possible storage shape; the query predicates establish which cases can occur. Keep the codec to validate narrowed results and reconstruct native values. The compiler rejects unsupported shapes with their field paths. It does not select an Arrow layout or execute DataFusion plans.
+
 `analytics.collect(query)` evaluates a one-shot query over a registered inbox or view. A new projection can dispatch expensive functions across the entire history. Calls share existing outcomes and can populate the durable memo cache. The engine drops one-shot demand when the query ends. It publishes no view or outbox delivery. Use `snapshot` and `subscribe` for passive reads of installed results. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
 
 ## Run one pipeline in three placements

@@ -61,6 +61,7 @@ export interface Inbox<N extends string, F extends Fields> extends Context.Servi
 export interface Any extends Context.Key<`Inbox/${string}`, unknown> {
   readonly id: string;
   readonly kind: "inbox";
+  readonly schema: Schema.Top;
 }
 
 // Layers bind the transport. For pulls, emit triggers and model the read as a Fn.

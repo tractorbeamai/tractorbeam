@@ -1,4 +1,4 @@
-import { relationIds, Requirements } from "@tractorbeam/sdk/Fn";
+import { Requirements, type Plan as FunctionPlan } from "@tractorbeam/sdk/Fn";
 import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import type { Change, Fields, Query } from "@tractorbeam/sdk/Query";
@@ -112,11 +112,11 @@ export function layerWithDispatch<R>(
         // Plan once per registration, including views with no downstream consumer.
         const plans = [...pipeline.views, ...pipeline.outboxes];
         const remaining = new Map(plans.map((item) => [item, calls(item.query)]));
-        const tables = new Map<string, string>();
+        const tables = new Map<string, FunctionPlan>();
 
         for (const fn of pipeline.functions) {
-          for (const id of Object.values(relationIds(fn.id))) {
-            tables.set(id, fn.id);
+          for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts]) {
+            tables.set(table.id, fn);
           }
         }
 
@@ -135,7 +135,7 @@ export function layerWithDispatch<R>(
           const ready = [...remaining.keys()].find((item) =>
             [...inputs(item.query)].every((id) => {
               const target = tables.get(id);
-              return target === undefined ? known.has(id) : !demanded.has(target);
+              return target === undefined ? known.has(id) : !demanded.has(target.id);
             }),
           );
 
@@ -245,10 +245,10 @@ export function layerWithDispatch<R>(
             (call.retain || (continuous ? live.has(call.key) : active.has(call.logicalCallId)));
 
           const inspect = Effect.fnUntraced(function* (
-            fn: string,
+            declaration: FunctionPlan,
             sources: Map<string, readonly unknown[]>,
           ) {
-            const ids = relationIds(fn);
+            const fn = declaration.id;
             const logical = [];
             const physical = new Map<string, unknown>();
             const attempts = [];
@@ -305,9 +305,9 @@ export function layerWithDispatch<R>(
               });
             }
 
-            sources.set(ids.logicalCalls, logical);
-            sources.set(ids.physicalCalls, [...physical.values()]);
-            sources.set(ids.attempts, attempts);
+            sources.set(declaration.logicalCalls.id, logical);
+            sources.set(declaration.physicalCalls.id, [...physical.values()]);
+            sources.set(declaration.attempts.id, attempts);
           });
 
           const resolve = Effect.fnUntraced(function* (

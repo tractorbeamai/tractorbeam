@@ -179,6 +179,28 @@ const terminal = calls.where((c) => isSome(c.outcome));
 terminal.select((c) => ({ error: c.outcome.value.failure }));
 const failures = terminal.where((c) => isFailure(c.outcome.value));
 
+class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
+const Parse = Fn.make("Parse", { input: Schema.String, output: Schema.Int, error: BadTrace });
+
+const rejected = Query.from(Parse.logicalCalls)
+  .where((c) => isSome(c.outcome))
+  .where((c) => isFailure(c.outcome.value));
+
+rejected.select((c) => ({ detail: c.outcome.value.failure.detail }))[
+  Query.Plan
+] satisfies Schema.Schema<{
+  detail: string;
+}>;
+
+// @ts-expect-error The declared error has no status field.
+rejected.select((c) => ({ status: c.outcome.value.failure.status }));
+
+rejected
+  .where((c) => eq(c.outcome.value.failure.detail, "missing"))
+  .select((c) => ({ error: c.outcome.value.failure }))[Query.Plan] satisfies Schema.Schema<{
+  error: BadTrace & { detail: "missing" };
+}>;
+
 failures.select((c) => ({ error: c.outcome.value.failure }))[Query.Plan] satisfies Schema.Schema<{
   error: typeof AnalyzeTrace.error.Type;
 }>;

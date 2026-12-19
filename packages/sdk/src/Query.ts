@@ -4,6 +4,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import * as Struct from "effect/Struct";
 
 export type Fields = Record<string, Schema.Schema<unknown>>;
@@ -297,7 +298,7 @@ function columns<R extends string, F extends Fields>(
 
 // A narrowed native value is still an Option or Result, not a struct. Keep the
 // payload schema alongside it so a later where can refine the same branch.
-const Payload = Symbol.for("@tractorbeam/sdk/Query/Payload");
+declare const Payload: unique symbol;
 type Branch<K extends string, S extends Schema.Top> = Schema.Schema<
   K extends "value"
     ? Option.Some<S["Type"]>
@@ -326,11 +327,18 @@ type Narrow<S extends Schema.Top, T> = T extends { eq: infer V extends Scalar }
           : S
         : S;
 
+type WithFields<S extends Schema.Top, F extends Fields> = S["ast"]["_tag"] extends "Declaration"
+  ? Schema.Schema<S["Type"] & Schema.Struct.Type<F>> & {
+      readonly ast: S["ast"];
+      readonly fields: F;
+    }
+  : Schema.Struct<F>;
+
 type AtPath<S extends Schema.Top, P, T> = P extends [infer K, ...infer Rest]
   ? S extends { readonly [Payload]: infer Key extends string; fields: infer F extends Fields }
     ? Branch<Key, AtPath<F[Key], Rest, T>>
     : S extends { fields: infer F extends Fields }
-      ? Schema.Struct<Update<F, K, Rest, T>>
+      ? WithFields<S, Update<F, K, Rest, T>>
       : S extends { cases: infer Cases extends Fields }
         ? T extends { eq: infer V extends keyof Cases }
           ? Cases[V]
@@ -351,7 +359,9 @@ type Filtered<R extends string, C extends Selection<R>, B> =
           : unknown)
     : C;
 
-function payload(schema: Schema.Top, key: string, field: Schema.Top) {
+// mapFields on a class returns a struct, losing its constructor. Refine the
+// native declaration and expose its narrowed fields to subsequent expressions.
+function nativeField(schema: Schema.Top, key: string, field: Schema.Top, fields: Fields = {}) {
   const matches = Schema.is(field);
 
   const checked = schema.check(
@@ -361,7 +371,7 @@ function payload(schema: Schema.Top, key: string, field: Schema.Top) {
     ),
   );
 
-  return Object.assign(checked, { [Payload]: key, fields: { [key]: field } });
+  return Object.assign(checked, { fields: { ...fields, [key]: field } });
 }
 
 // Selecting a union member keeps the union's checks as well as the member's own.
@@ -390,8 +400,8 @@ function atPath(schema: Schema.Top, path: readonly string[], test: Check): Schem
 
     const field = atPath(fields[key]!, rest, test);
 
-    if (Payload in schema) {
-      return payload(schema, key, field);
+    if (SchemaAST.isDeclaration(schema.ast)) {
+      return nativeField(schema, key, field, fields);
     }
 
     // No fields change shape: a narrower row still satisfies the original checks' input type.
@@ -423,7 +433,7 @@ function atPath(schema: Schema.Top, path: readonly string[], test: Check): Schem
     default: {
       const key = payloadKeys[test];
       const field = (schema as Schema.Top & Partial<Fields>)[key];
-      return field ? payload(schema, key, field) : schema;
+      return field ? nativeField(schema, key, field) : schema;
     }
   }
 }

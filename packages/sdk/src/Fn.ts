@@ -58,10 +58,10 @@ type Batched<I, O, E, R, Id extends string = string> = Execution &
   };
 export type Handler<I, O, E, R = never> = Single<I, O, E, R> | Batched<I, O, E, R>;
 
-type Options<I extends Schema.Top, O extends Schema.Top, E> = {
+type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema.Top> = {
   input: I;
   output: O;
-  error?: Schema.Schema<E>;
+  error?: E;
   // Equal keys within this function must designate interchangeable inputs.
   // Omit for the whole input. An empty projection gives one key for all rows.
   key?: Key<NoInfer<I["Type"]>>;
@@ -77,12 +77,12 @@ export function relationIds<N extends string>(name: N) {
   } as const;
 }
 
-function relations<N extends string, I extends Schema.Top, O extends Schema.Top, E>(
-  name: N,
-  input: I,
-  output: O,
-  error: Schema.Schema<E>,
-) {
+function relations<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+>(name: N, input: I, output: O, error: E) {
   const ids = relationIds(name);
   const outcome = Schema.Option(Schema.Result(output, error));
   const key = Schema.String.pipe(Schema.brand("MemoKey"));
@@ -142,14 +142,14 @@ export interface Fn<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
-  E,
+  E extends Schema.Top,
 > extends ReturnType<typeof relations<N, I, O, E>> {
-  readonly rpc: PhysicalRpc<N, I, O["Type"], E>;
+  readonly rpc: PhysicalRpc<N, I, O["Type"], E["Type"]>;
   readonly toLayer: ToLayer<N, I, O, E>;
   readonly id: N;
   readonly input: I;
   readonly output: O;
-  readonly error: Schema.Schema<E>;
+  readonly error: E;
   readonly fields: Key<I["Type"]> | undefined;
   readonly memo: boolean;
   readonly call: <R extends string>(arg: Expression<I["Type"], R>) => Expression<O["Type"], R, O>;
@@ -159,40 +159,51 @@ export type Implementation<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
-  E,
+  E extends Schema.Top,
   R,
-> = Procedure.Implementation<Fn<N, I, O, E>, PhysicalRpc<N, I, O["Type"], E>, R>;
+> = Procedure.Implementation<Fn<N, I, O, E>, PhysicalRpc<N, I, O["Type"], E["Type"]>, R>;
 
-export interface ToLayer<N extends string, I extends Schema.Top, O extends Schema.Top, E> {
+export interface ToLayer<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+> {
   <R>(
-    implementation: Run<I["Type"], O["Type"], E, R>,
+    implementation: Run<I["Type"], O["Type"], E["Type"], R>,
   ): Implementation<N, I, O, E, R> & Scheduled<never>;
   <R, Id extends string = never>(
-    implementation: Batched<I["Type"], O["Type"], E, R, Id>,
+    implementation: Batched<I["Type"], O["Type"], E["Type"], R, Id>,
   ): Implementation<N, I, O, E, R> & Scheduled<Id>;
   <R, Id extends string = never>(
-    implementation: Single<I["Type"], O["Type"], E, R, Id>,
+    implementation: Single<I["Type"], O["Type"], E["Type"], R, Id>,
   ): Implementation<N, I, O, E, R> & Scheduled<Id>;
-  <R>(implementation: Handler<I["Type"], O["Type"], E, R>): Implementation<N, I, O, E, R>;
+  <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
-export type Any = Procedure.Member<{
+export type Plan = {
   readonly id: string;
-  readonly fields: readonly string[] | undefined;
+  readonly output: Schema.Top;
+  readonly logicalCalls: { id: string; schema: Schema.Top };
+  readonly physicalCalls: { id: string; schema: Schema.Top };
+  readonly attempts: { id: string; schema: Schema.Top };
+  readonly key: readonly string[] | undefined;
   readonly memo: boolean;
-}>;
+};
+
+export type Any = Procedure.Member<Omit<Plan, "key"> & { readonly fields: Plan["key"] }>;
 
 function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
   name: N,
-  options: Options<S, O, E>,
-): Fn<N, S, O, E> {
+  options: Options<S, O, Schema.Schema<E>>,
+): Fn<N, S, O, Schema.Schema<E>> {
   type I = S["Type"];
   const { input, output, key, memo = true, error = Schema.Never } = options;
 
   const call = <R extends string>(arg: Expression<I, R>) =>
     expression(arg[Expr].relation, output, { call: name, argument: arg[Expr].node });
 
-  const definition: Fn<N, S, O, E> = {
+  const definition: Fn<N, S, O, Schema.Schema<E>> = {
     id: name,
     input,
     output,
@@ -244,24 +255,29 @@ function makeFn<
   I extends Schema.Top,
   O extends Schema.Top,
   R,
-  E = never,
+  E extends Schema.Top = typeof Schema.Never,
   Id extends string = never,
 >(
   name: N,
-  options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E>, R, Id>,
+  options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
 ): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R> & Scheduled<Id> };
 function makeFn<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
   R,
-  E = never,
+  E extends Schema.Top = typeof Schema.Never,
   Id extends string = never,
 >(
   name: N,
-  options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E>, R, Id>,
+  options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
 ): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R> & Scheduled<Id> };
-function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, E = never>(
+function makeFn<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top = typeof Schema.Never,
+>(
   name: N,
   options: Options<I, O, E> & {
     run?: never;
@@ -271,7 +287,8 @@ function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, E 
 
 function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, R, E>(
   name: N,
-  options: Options<I, O, E> & (Handler<I["Type"], O["Type"], E, R> | { run?: never }),
+  options: Options<I, O, Schema.Schema<E>> &
+    (Handler<I["Type"], O["Type"], E, R> | { run?: never }),
 ) {
   const fn = declareFn(name, options);
 

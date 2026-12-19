@@ -27,8 +27,8 @@ export type Members = {
 // the worker, and a namespace includes declarations unreachable from outboxes.
 export type Plan = {
   readonly name: string;
-  readonly inboxes: readonly { id: string }[];
-  readonly functions: readonly { id: string; key: readonly string[] | undefined; memo: boolean }[];
+  readonly inboxes: readonly Pick<Inbox.Any, "id" | "schema">[];
+  readonly functions: readonly Fn.Plan[];
   readonly views: readonly { id: string; query: Query<Fields> }[];
   readonly outboxes: readonly { id: string; query: Query<Fields>; mode: Mode }[];
 };
@@ -78,10 +78,12 @@ export interface Service {
 export function make<const N extends string, const M extends Members>(name: N, members: M) {
   const plan: Plan = {
     name,
-    inboxes: members.inboxes.map(({ id }) => ({ id })),
+    inboxes: members.inboxes.map(({ id, schema }) => ({ id, schema })),
     functions: members.functions.map((member) => {
-      const { id, fields, memo } = "definition" in member ? member.definition : member;
-      return { id, key: fields, memo };
+      const { id, fields, memo, output, logicalCalls, physicalCalls, attempts } =
+        "definition" in member ? member.definition : member;
+
+      return { id, key: fields, memo, output, logicalCalls, physicalCalls, attempts };
     }),
     views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
     outboxes: members.outboxes.map((member) => {
@@ -97,5 +99,5 @@ export function make<const N extends string, const M extends Members>(name: N, m
     PipelineEngine.use((engine) => engine.register(plan)),
   );
 
-  return Object.assign(service, members, { id: name, layer: Live });
+  return Object.assign(service, members, { id: name, plan, layer: Live });
 }
