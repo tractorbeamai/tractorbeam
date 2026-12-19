@@ -151,7 +151,9 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 ## Where the contracts belong
 
-`PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine validates values at its own boundaries and guarantees admission, isolation and recovery. The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) checks inbox rows before appending and decodes query results and change frames against the requested schema.
+`PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
+
+Engines can implement the typed service directly or use [PipelineEngine.makeEncoded](packages/sdk/src/PipelineEngine.ts) like the [snapshot engine](packages/engine/src/internal/snapshotEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and frontier, which schema checks alone cannot establish.
 
 A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.implement(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
 

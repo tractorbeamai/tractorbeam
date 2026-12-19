@@ -35,6 +35,26 @@ export type Plan = {
 
 type ReadError = EngineError | Schema.SchemaError;
 
+/**
+ * Backend operations for one registered pipeline. Rows use the encoded side
+ * of `Schema.toType`: a number parsed from text stays a number on both paths.
+ *
+ * @stability unstable
+ */
+export interface Encoded {
+  readonly append: (
+    inbox: string,
+    id: string,
+    rows: readonly unknown[],
+  ) => Effect.Effect<string, EngineError>;
+  readonly collect: (query: Query<Fields>) => Effect.Effect<readonly unknown[], EngineError>;
+  readonly snapshot: (query: Query<Fields>) => Effect.Effect<Snapshot<unknown>, EngineError>;
+  readonly subscribe: (
+    query: Query<Fields>,
+    after: string,
+  ) => Stream.Stream<Frame<unknown>, EngineError | InvalidFrontier>;
+}
+
 export interface Service {
   readonly append: <A>(
     inbox: { kind: "inbox"; id: string; schema: Schema.Schema<A> },

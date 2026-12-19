@@ -1,9 +1,10 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import type * as Pipeline from "./Pipeline.ts";
-import type { Change } from "./Query.ts";
+import { Change, Plan } from "./Query.ts";
 
 export class EngineError extends Schema.TaggedError<EngineError>(
   "@tractorbeam/sdk/PipelineEngine/EngineError",
@@ -27,12 +28,62 @@ export type Frame<A> = { readonly frontier: string; readonly changes: readonly C
 // Like WorkflowEngine.register, this is where a backend takes responsibility
 // for planning, admission, dispatch and recovery. A remote engine may do all
 // four elsewhere. Neither its storage nor its worker transport is an SDK port.
-// TODO: Explore an untyped `PipelineEngine.Encoded` backend plus a typed
-// `makeUnsafe` adapter, as in WorkflowEngine and MessageStorage. The adapter
-// would own the schema decoding every engine repeats today.
 export class PipelineEngine extends Context.Service<
   PipelineEngine,
   {
     readonly register: (plan: Pipeline.Plan) => Effect.Effect<Pipeline.Service, EngineError>;
   }
 >()("@tractorbeam/sdk/PipelineEngine") {}
+
+/** @stability unstable */
+export interface Encoded {
+  readonly register: (plan: Pipeline.Plan) => Effect.Effect<Pipeline.Encoded, EngineError>;
+}
+
+/**
+ * Builds a typed service from a trusted backend. The adapter checks row
+ * shapes; the backend must bind them to the authorized pipeline, requested
+ * query and correct frontier.
+ *
+ * @stability unstable
+ */
+export const makeEncoded = (backend: Encoded): PipelineEngine["Service"] =>
+  PipelineEngine.of({
+    register: Effect.fnUntraced(function* (plan) {
+      const impl = yield* backend.register(plan);
+      return {
+        append: (inbox, id, rows) => {
+          const encode = inbox.schema.pipe(Schema.toType, Schema.Array, Schema.encodeEffect);
+          return encode(rows).pipe(
+            EngineError.refail,
+            Effect.flatMap((valid) => impl.append(inbox.id, id, valid)),
+          );
+        },
+        collect: (query) =>
+          Effect.flatMap(
+            impl.collect(query),
+            query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
+          ),
+        snapshot: (query) =>
+          Effect.flatMap(
+            impl.snapshot(query),
+            Schema.decodeUnknownEffect(
+              Schema.Struct({
+                frontier: Schema.String,
+                rows: query[Plan].pipe(Schema.toType, Schema.Array),
+              }),
+            ),
+          ),
+        subscribe: (query, after) => {
+          const decode = Schema.decodeUnknownEffect(
+            Schema.Struct({
+              frontier: Schema.String,
+              changes: query[Plan].pipe(Change, Schema.Array),
+            }),
+          );
+
+          return impl.subscribe(query, after).pipe(Stream.mapEffect((frame) => decode(frame)));
+        },
+      } satisfies Pipeline.Service;
+    }),
+  });

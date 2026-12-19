@@ -1,7 +1,7 @@
 import { Requirements } from "@tractorbeam/sdk/Fn";
 import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
-import { Change, type Fields, Plan, type Query } from "@tractorbeam/sdk/Query";
+import type { Change, Fields, Query } from "@tractorbeam/sdk/Query";
 import * as Worker from "@tractorbeam/sdk/Worker";
 import { project } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Context from "effect/Context";
@@ -11,7 +11,6 @@ import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -370,57 +369,27 @@ export function layerWithDispatch<R>(
           work.pipe(lock.withPermits(1), PipelineEngine.EngineError.refail);
 
         return {
-          append: (inbox, id, rows) =>
-            inbox.schema
-              .pipe(
-                Schema.toType,
-                Schema.Array,
-                Schema.decodeEffect,
-              )(rows)
-              .pipe(
-                PipelineEngine.EngineError.refail,
-                Effect.flatMap((valid) => exclusive(append(inbox.id, id, valid))),
-              ),
-          collect: (query) =>
-            Effect.flatMap(
-              exclusive(collect(query)),
-              query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
-            ),
+          append: (inbox, id, rows) => exclusive(append(inbox, id, rows)),
+          collect: (query) => exclusive(collect(query)),
           snapshot: (q) =>
             installed.has(published(q))
-              ? db.snapshot(published(q)).pipe(
-                  PipelineEngine.EngineError.refail,
-                  Effect.flatMap(
-                    Schema.decodeUnknownEffect(
-                      Schema.Struct({
-                        frontier: Schema.String,
-                        rows: q[Plan].pipe(Schema.toType, Schema.Array),
-                      }),
-                    ),
-                  ),
-                )
+              ? db.snapshot(published(q)).pipe(PipelineEngine.EngineError.refail)
               : Effect.fail(error("Query is not installed")),
           subscribe: (q, after) => {
             if (!installed.has(published(q))) {
               return Stream.fail(error("Query is not installed"));
             }
 
-            const decode = Schema.decodeUnknownEffect(
-              Schema.Struct({
-                frontier: Schema.String,
-                changes: q[Plan].pipe(Change, Schema.Array),
-              }),
-            );
-
-            return db.subscribe(published(q), after).pipe(
-              Stream.mapError((e) => (Predicate.isTagged(e, "InvalidFrontier") ? e : error(e))),
-              Stream.mapEffect((frame) => decode(frame)),
-            );
+            return db
+              .subscribe(published(q), after)
+              .pipe(
+                Stream.mapError((e) => (Predicate.isTagged(e, "InvalidFrontier") ? e : error(e))),
+              );
           },
-        } satisfies Pipeline.Service;
+        } satisfies Pipeline.Encoded;
       });
 
-      return PipelineEngine.PipelineEngine.of({ register });
+      return PipelineEngine.makeEncoded({ register });
     }),
   );
 }
