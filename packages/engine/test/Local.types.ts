@@ -2,7 +2,11 @@ import { layerMemory } from "@tractorbeam/engine";
 import { Pipeline, type PipelineEngine } from "@tractorbeam/sdk";
 import type * as Layer from "effect/Layer";
 
-import { AgentAnalytics, EmbeddingsLive, type Model } from "../../../examples/Analytics.ts";
+import {
+  AgentAnalytics,
+  EmbeddingsLive,
+  type Model,
+} from "../../../examples/analytics/Analytics.ts";
 
 // @ts-expect-error EmbedTrace is declared but has no local implementation.
 layerMemory(AgentAnalytics);

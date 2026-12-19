@@ -4,19 +4,16 @@ An **outbox** delivers a finished [query](query.md)'s changes to a destination y
 
 ## Declare an outbox
 
-Choose how the outbox consumes the query with `.stream()` or `.materialize()`, and give the destination as `to`:
+Pass a query and give the destination as `to`:
 
 ```ts
 const Metrics = Outbox.make("Metrics", {
-  query: totals.materialize(),
+  query: totals,
   to: ({ deliveryId, changes }) => Console.log("deliver", deliveryId, JSON.stringify(changes)),
 });
 ```
 
-| Mode                  | Delivers changes | Readable with `snapshot` and `subscribe` |
-| --------------------- | ---------------- | ---------------------------------------- |
-| `query.stream()`      | Yes              | No                                       |
-| `query.materialize()` | Yes              | Yes                                      |
+An outbox delivers changes even without readers. To read the result with `snapshot` or `subscribe`, register a [view](view.md) of the same query.
 
 `to` receives a batch and returns an Effect. Its requirements become requirements of `Metrics.Live`, as with a [Fn](fn.md). A failure becomes an `OutboxError` with the outbox name and delivery ID.
 
@@ -26,14 +23,13 @@ The batch has these fields:
 | --- | --- |
 | `deliveryId` | An opaque ID, the same on every retry of this delivery. |
 | `changes` | `Insert` and `Remove` changes, one per row occurrence. A replacement is a removal and an insertion in the same batch. |
-| `mode` | `{ kind: "stream" }` or `{ kind: "materialize" }`. |
 
 ## Implement it separately
 
 Leave out `to` to declare the outbox alone, then implement it where it runs:
 
 ```ts
-const Audit = Outbox.make("Audit", { query: totals.stream() });
+const Audit = Outbox.make("Audit", { query: totals });
 const AuditLive = Audit.toLayer((batch) => Effect.log(batch.changes));
 ```
 
@@ -41,10 +37,10 @@ List either in the pipeline's `outboxes`. [Worker](worker.md) shows how to host 
 
 ## When deliveries happen
 
-In the current engines, `append` computes each outbox's changes and commits them as pending deliveries together with the batch. It then sends them, in order, before it returns. Appends that change nothing deliver nothing.
+Each committed change to a query creates a pending delivery in the same transaction. As inference completes, one input batch can produce multiple deliveries. The local engines send them in order after draining demand.
 
-When a destination fails, `append` fails with `EngineError` and the delivery stays pending. The next `append` on the same pipeline, even of a duplicate batch, sends it again with the same delivery ID and changes before it accepts new rows. The SQLite engine keeps pending deliveries across restarts.
+When a destination fails, `receipt.await` fails with `EngineError` and the delivery stays pending. The next `send`, even of a duplicate batch, schedules another drain with the same delivery ID and changes. The SQLite engine keeps pending deliveries across restarts.
 
 A destination can receive a delivery more than once, for example when its acknowledgement is lost. Deduplicate by `deliveryId`, or write it in the same transaction as the changes.
 
-A delivery describes net changes. A row inserted and removed by the same append never appears. When every event matters, deliver a query over the immutable event rows.
+A delivery describes net changes. A row inserted and removed in the same commit never appears. When every event matters, deliver a query over the immutable event rows.

@@ -8,6 +8,28 @@ import { encode } from "./value.ts";
 
 export const pending = Symbol("pending");
 
+// Registration needs possible dependencies even for branches with no rows.
+// Only the evaluator knows which calls a particular input actually demands.
+export function targets({ steps, select }: RelationPlan) {
+  const names = new Set<string>();
+
+  function visit(value: unknown) {
+    if (value !== null && typeof value === "object") {
+      if ("call" in value && typeof value.call === "string" && "argument" in value) {
+        names.add(value.call);
+      }
+
+      for (const child of Object.values(value)) {
+        visit(child);
+      }
+    }
+  }
+
+  visit(steps);
+  visit(select);
+  return [...names];
+}
+
 export function inputs(plan: RelationPlan): Set<string> {
   const names = new Set([plan.from]);
 
@@ -66,8 +88,8 @@ export function evaluate(
   query: RelationPlan,
   sources: ReadonlyMap<string, readonly unknown[]>,
   lookup: (name: string, value: unknown) => unknown,
-  hasMisses: () => boolean = () => false,
   memoKey?: (name: string, value: unknown) => string,
+  suspended?: () => boolean,
 ): unknown[] {
   const input = sources.get(query.from);
 
@@ -116,6 +138,11 @@ export function evaluate(
         }));
 
         const groups = new Map<string, ReturnType<typeof accumulator>>();
+
+        if (suspended?.()) {
+          return pending;
+        }
+
         const positions = new Set<string>();
 
         const ready = ordered.filter(
@@ -224,9 +251,8 @@ export function evaluate(
   let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
-    // A partial aggregate or unmatched outer join could dispatch a downstream
-    // Fn with a value that never exists once the current wave completes.
-    if (hasMisses()) {
+    // Never request finite work on a partial aggregate or unmatched outer row.
+    if (suspended?.()) {
       return [];
     }
 
@@ -293,9 +319,9 @@ export function evaluate(
     } else if ("distinct" in step) {
       rows = [...new Map(rows.map((item) => [encode(item.row), item])).values()];
     } else if ("join" in step) {
-      const right = evaluate(step.right, sources, lookup, hasMisses, memoKey);
+      const right = evaluate(step.right, sources, lookup, memoKey, suspended);
 
-      if (hasMisses()) {
+      if (suspended?.()) {
         return [];
       }
 

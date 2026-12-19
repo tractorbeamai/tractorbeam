@@ -1,6 +1,6 @@
 # View
 
-A **view** gives a finished [query](query.md) a name in the pipeline. Other queries read it with `Query.from`, and the engine keeps its result, so you can `snapshot` and `subscribe` to it.
+A **view** is a named, materialized [query](query.md). Registering it asks the engine to keep the result up to date even with no readers. That can run expensive functions. If you only want to reuse a query, pass the TypeScript value to `Query.from(query)` instead.
 
 ```ts
 const Timeouts = View.make("Timeouts", {
@@ -29,12 +29,12 @@ Build on a view like an inbox:
 const timeoutCount = Query.from(Timeouts).aggregate(() => ({ timeouts: count() }));
 ```
 
-Snapshot it, or subscribe to it, with its `query`:
+Pass the view itself to `snapshot` or `subscribe`:
 
 ```ts
 const readTimeouts = Effect.gen(function* () {
   const pipeline = yield* WithViews;
-  const { rows } = yield* pipeline.snapshot(Timeouts.query);
+  const { rows } = yield* pipeline.snapshot(Timeouts);
   return rows;
 });
 ```

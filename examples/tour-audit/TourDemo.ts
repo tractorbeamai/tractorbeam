@@ -23,26 +23,40 @@ const Offline = Layer.effect(
 const demo = Effect.gen(function* () {
   const audit = yield* TourAudit;
 
-  yield* audit.append(Turns, "conversation", [
-    {
-      traceId: "tour-17",
-      turn: 6,
-      originalId: "3pm",
-      replacementId: "4pm",
-      conversation: {
-        request: "Can we move my 3 pm tour to 4?",
-        toolResult: "Appointment scheduled for 4 pm.",
-        reply: "I've moved your tour to 4 pm.",
+  yield* audit
+    .send(Turns, "conversation", [
+      {
+        traceId: "tour-17",
+        turn: 6,
+        originalId: "3pm",
+        replacementId: "4pm",
+        conversation: {
+          request: "Can we move my 3 pm tour to 4?",
+          toolResult: "Appointment scheduled for 4 pm.",
+          reply: "I've moved your tour to 4 pm.",
+        },
       },
-    },
-  ]);
+    ])
+    .pipe(Effect.flatMap((receipt) => receipt.await));
 
-  yield* audit.append(Tours, "new", [{ id: "4pm", revision: 1, status: "booked" }]);
-  const waiting = yield* audit.collect(AwaitingEvidence);
+  yield* audit
+    .send(Tours, "new", [{ id: "4pm", revision: 1, status: "booked" }])
+    .pipe(Effect.flatMap((receipt) => receipt.await));
+
+  const waiting = yield* audit.query(AwaitingEvidence);
   yield* Console.log("Waiting for booking records", waiting);
-  yield* audit.append(Tours, "original", [{ id: "3pm", revision: 2, status: "booked" }]);
-  yield* audit.append(Tours, "correction", [{ id: "3pm", revision: 3, status: "canceled" }]);
-  yield* audit.append(Tours, "late", [{ id: "3pm", revision: 1, status: "booked" }]);
+
+  yield* audit
+    .send(Tours, "original", [{ id: "3pm", revision: 2, status: "booked" }])
+    .pipe(Effect.flatMap((receipt) => receipt.await));
+
+  yield* audit
+    .send(Tours, "correction", [{ id: "3pm", revision: 3, status: "canceled" }])
+    .pipe(Effect.flatMap((receipt) => receipt.await));
+
+  yield* audit
+    .send(Tours, "late", [{ id: "3pm", revision: 1, status: "booked" }])
+    .pipe(Effect.flatMap((receipt) => receipt.await));
 });
 
 const Live = layerMemory(TourAudit).pipe(Layer.provide(Offline));

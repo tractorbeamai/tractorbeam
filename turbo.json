@@ -13,15 +13,19 @@
     },
     "check": {
       "dependsOn": ["^transit"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/*.ts"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/**/*.ts"]
     },
     "lint": {
       "dependsOn": ["^transit"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/oxlint.config.ts", "$TURBO_ROOT$/examples/*.ts"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/oxlint.config.ts",
+        "$TURBO_ROOT$/examples/**/*.ts"
+      ]
     },
     "test": {
       "dependsOn": ["^transit"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/*.ts"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/**/*.ts"]
     },
     // Property tests against generated inputs, seeded at random unless
     // FUZZ_SEED is set, so a run is never cached.

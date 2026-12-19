@@ -6,7 +6,7 @@ import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Stream from "effect/Stream";
 
-import { Handlers, Triage, Work } from "../../../examples/Triage.ts";
+import { Handlers, Triage, Work } from "../../../examples/github-triage/Triage.ts";
 
 it.effect("GitHub edits produce distinct refresh inputs and only the function reads GitHub", () => {
   const reads: string[] = [];

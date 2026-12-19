@@ -9,7 +9,12 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { AnalyzeTrace, Deliveries, Investigations, Model } from "../../../examples/Analytics.ts";
+import {
+  AnalyzeTrace,
+  Deliveries,
+  Investigations,
+  Model,
+} from "../../../examples/analytics/Analytics.ts";
 import * as Database from "../src/internal/database.ts";
 import * as Snapshots from "../src/internal/snapshots.ts";
 
@@ -74,11 +79,13 @@ it.effect(
   () => {
     const query = Query.from(Deliveries).select((d) => ({ body: d.body, offset: d.offset }));
 
+    const Bytes = View.make("Bytes", { query });
+
     const pipeline = Pipeline.make("Raw", {
       inboxes: [Deliveries],
       functions: [],
       outboxes: [],
-      views: [View.make("Bytes", { query })],
+      views: [Bytes],
     });
 
     const delivery = {
@@ -91,9 +98,13 @@ it.effect(
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const before = yield* service.snapshot(query);
-      yield* service.append(Deliveries, "traces/e1", [delivery]);
-      const snapshot = yield* service.snapshot(query);
+      const before = yield* service.snapshot(Bytes);
+
+      yield* service
+        .send(Deliveries, "traces/e1", [delivery])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
+
+      const snapshot = yield* service.snapshot(Bytes);
       expect(snapshot.rows).toEqual([{ body: delivery.body, offset: 3n }]);
 
       const incompatible = {
@@ -101,18 +112,19 @@ it.effect(
         schema: Schema.Struct({ body: Schema.String, offset: Schema.BigInt }),
       };
 
-      const malformed = yield* Effect.flip(service.collect(incompatible));
+      const malformed = yield* Effect.flip(service.query(incompatible));
       expect(malformed._tag).toBe("SchemaError");
-      const mismatch = yield* Effect.flip(service.snapshot(incompatible));
+      const WrongSchema = View.make("Bytes", { query: incompatible });
+      const mismatch = yield* Effect.flip(service.snapshot(WrongSchema));
       expect(mismatch._tag).toBe("SchemaError");
 
       const error = yield* service
-        .subscribe(incompatible, before.frontier)
+        .subscribe(WrongSchema, before.frontier)
         .pipe(Stream.take(1), Stream.runDrain, Effect.flip);
 
       expect(error._tag).toBe("SchemaError");
 
-      const expired = yield* service.subscribe(query, "expired").pipe(Stream.runDrain, Effect.flip);
+      const expired = yield* service.subscribe(Bytes, "expired").pipe(Stream.runDrain, Effect.flip);
 
       expect(expired._tag).toBe("InvalidFrontier");
     }).pipe(Effect.provide(layerMemory(pipeline)));
@@ -201,6 +213,6 @@ it.effect("outbox dispatch preserves removals and the delivery identity", () =>
       });
     }).pipe(Effect.provide(worker.layer));
 
-    expect(received).toEqual([{ ...batch, mode: Investigations.query.mode }]);
+    expect(received).toEqual([batch]);
   }),
 );

@@ -30,36 +30,38 @@ for (const placement of ["Local", "Customer", "Managed"]) {
       const code = yield* child.exitCode;
       expect(code).toBe(0);
 
-      expect(events).toHaveLength(5);
+      const rows = [
+        { traceId: "a", category: "timeout", severity: 3 },
+        { traceId: "b", category: "other", severity: 1 },
+        { traceId: "c", category: "timeout", severity: 3 },
+      ];
 
-      expect(events.slice(0, 2)).toEqual(
-        expect.arrayContaining([
-          { message: "Request timed out" },
-          { message: "Permission denied" },
+      // Initial classifications can arrive together or in separate commits.
+      const deliveries = yield* Schema.decodeUnknownEffect(
+        Schema.Array(
+          Schema.Struct({
+            deliveryId: Schema.String,
+            changes: Schema.NonEmptyArray(Schema.Unknown),
+          }),
+        ),
+      )(events.slice(0, -1));
+
+      expect(new Set(deliveries.map((d) => d.deliveryId)).size).toBe(deliveries.length);
+
+      const changes = deliveries.flatMap((d) => d.changes);
+      expect(changes).toHaveLength(3);
+      expect(changes).toEqual(expect.arrayContaining(rows.map((row) => ({ _tag: "Insert", row }))));
+
+      expect(events.at(-1)).toEqual({
+        rows: expect.arrayContaining(rows),
+        embeddings: expect.arrayContaining([
+          { traceId: "a", vector: [17] },
+          { traceId: "c", vector: [17] },
         ]),
-      );
-
-      const timeout = { reason: "timeout", failures: 1 };
-      const updated = { reason: "timeout", failures: 2 };
-      const other = { reason: "other", failures: 1 };
-
-      expect(events[2]).toEqual({
-        deliveryId: expect.any(String),
-        changes: expect.arrayContaining([
-          { _tag: "Insert", row: timeout },
-          { _tag: "Insert", row: other },
-        ]),
+        attempts: [{ attempt: 1 }, { attempt: 1 }],
       });
 
-      expect(events[3]).toEqual({
-        deliveryId: expect.any(String),
-        changes: expect.arrayContaining([
-          { _tag: "Remove", row: timeout },
-          { _tag: "Insert", row: updated },
-        ]),
-      });
-
-      expect(events[4]).toEqual({ rows: expect.arrayContaining([updated, other]) });
+      expect(events.at(-1)).toMatchObject({ rows: { length: 3 }, embeddings: { length: 2 } });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 }

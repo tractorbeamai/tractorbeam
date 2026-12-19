@@ -28,7 +28,7 @@ import {
   EmbeddingsLive,
   Investigations,
   Model,
-} from "../../../examples/Analytics.ts";
+} from "../../../examples/analytics/Analytics.ts";
 import * as WorkerProtocol from "../src/WorkerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({

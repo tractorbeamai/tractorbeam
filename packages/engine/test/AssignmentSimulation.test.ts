@@ -13,7 +13,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { concurrency, Inference, tokenBucket } from "../../../examples/Scheduling.ts";
+import { concurrency, Inference, tokenBucket } from "../../../examples/scheduling/Scheduling.ts";
 
 const Item = Schema.Struct({ id: Schema.Int, tokens: Schema.Finite, group: Schema.String });
 const maxAttempts = 2;

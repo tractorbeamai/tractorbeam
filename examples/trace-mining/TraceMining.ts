@@ -218,7 +218,7 @@ export const TopFailures = Query.from(FailureModes)
   .select((f) => f);
 
 const Dashboard = Outbox.make("Dashboard", {
-  query: TopFailures.materialize(),
+  query: TopFailures,
   to: ({ changes }) => Console.log("Dashboard", changes),
 });
 
@@ -226,8 +226,7 @@ const Dashboard = Outbox.make("Dashboard", {
 const Search = Outbox.make("Search", {
   query: Query.from(Failures)
     .extend((f) => ({ embedding: Embed.call(f.category) }))
-    .select((f) => f)
-    .materialize(),
+    .select((f) => f),
   to: ({ changes }) => Console.log("Search index changes", changes.length),
 });
 

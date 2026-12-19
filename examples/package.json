@@ -6,7 +6,7 @@
   "scripts": {
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet .",
-    "demo": "node Demo.ts"
+    "demo": "node analytics/Demo.ts"
   },
   "dependencies": {
     "@effect/sql-sqlite-node": "catalog:",

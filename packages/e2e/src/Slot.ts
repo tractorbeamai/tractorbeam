@@ -2,15 +2,14 @@ import { Worker, WorkerHttp } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { Analytics } from "./Analytics.ts";
-import { ModelLive } from "./Handlers.ts";
+import { ModelTest, worker } from "./Analytics.ts";
 
 export function slot(url: string) {
-  const Live = Layer.merge(ModelLive, WorkerHttp.layer({ url }));
+  const Live = Layer.merge(ModelTest, WorkerHttp.layer({ url }));
   return Effect.scoped(
     Effect.gen(function* () {
       const services = yield* Layer.build(Live);
-      return yield* Worker.run(Analytics).pipe(Effect.provideContext(services));
+      return yield* Worker.run(worker).pipe(Effect.provideContext(services));
     }),
   );
 }

@@ -5,5 +5,5 @@
     "@tractorbeam/typescript-config/strictest"
   ],
   "compilerOptions": { "erasableSyntaxOnly": true },
-  "include": ["*.ts"]
+  "include": ["**/*.ts"]
 }

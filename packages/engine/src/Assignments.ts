@@ -522,13 +522,11 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
   ) =>
     Effect.gen(function* () {
-      const calls = yield* LocalDispatch.retry(group.requests.get(tag)!, inputs, submit);
+      const reports = yield* LocalDispatch.retry(group.requests.get(tag)!, inputs, submit);
 
       const results: Output<Rpc.ExtractTag<R, Tag>>[] = [];
 
-      for (const { attempts } of calls) {
-        const { result } = attempts.at(-1)!;
-
+      for (const { result } of reports) {
         if (result === undefined) {
           return yield* new Cause.TimeoutError(`${tag} execution indeterminate`);
         }
@@ -539,8 +537,11 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       return results;
     });
 
-  const dispatch = LocalDispatch.from(group, (rpc, inputs, ids, attempt) =>
-    submit(rpc, inputs, ids, attempt).pipe(EngineError.refail),
+  const dispatch = LocalDispatch.from(group, (rpc, inputs, ids, attempt, progress) =>
+    submit(rpc, inputs, ids, attempt).pipe(
+      EngineError.refail,
+      Effect.tap((reports) => (progress ? progress(ids, reports) : Effect.void)),
+    ),
   );
 
   const Engine = SnapshotEngine.layerWithDispatch(Effect.succeed(dispatch)).pipe(

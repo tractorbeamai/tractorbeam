@@ -12,7 +12,7 @@ import {
   FailedTraces,
   LocalInbox,
   ModelTest,
-  analysisRows,
+  Analyses,
 } from "./Analytics.ts";
 
 const filename = process.argv[2];
@@ -28,15 +28,17 @@ const demo = Effect.gen(function* () {
   const deliveries = yield* Deliveries;
 
   yield* Stream.runForEach(deliveries, (delivery) =>
-    analytics.append(Deliveries, delivery.id, [delivery]),
+    analytics
+      .send(Deliveries, delivery.id, [delivery])
+      .pipe(Effect.flatMap((receipt) => receipt.await)),
   );
 
-  const failures = yield* analytics.collect(
+  const failures = yield* analytics.query(
     FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
   );
 
   yield* Effect.log(failures);
-  const snapshot = yield* analytics.snapshot(analysisRows);
+  const snapshot = yield* analytics.snapshot(Analyses);
   yield* Effect.log(snapshot.rows);
 });
 

@@ -29,12 +29,12 @@ Given a pipeline, they return the pipeline's own layer and require the services 
 
 ## How the local engines run
 
-- `append` evaluates every view and outbox query over the full inbox history, calls the functions those queries need and commits the receipt, inputs, outcomes, results and pending deliveries together. It then sends the deliveries.
-- One `append` or `collect` runs at a time per pipeline. Use one process per pipeline and storage.
+- `send` commits the receipt, inputs, demand, current results and delivery obligations together. Workers run outside that transaction. Each execution transition recomputes the installed queries over the full inbox history.
+- Use one process per pipeline and storage. A slow worker can delay other calls and deliveries. Ingestion and passive reads continue.
 - `subscribe` polls storage for new versions.
 - The engines store every version of each relation. They don't compact.
 - They don't check or migrate stored state when the pipeline's declarations change. Start with fresh storage after a change.
-- They enforce [function timeouts and retries](fn.md#implementation-options) in process. Backoff delays other work on the pipeline. An unbounded function can block `append`.
+- They enforce [function timeouts and retries](fn.md#implementation-options) in process. An unbounded function can block `receipt.await`.
 - They flush finite batches immediately, regardless of `batch.maxWait`.
 - A function with `resources` fails dispatch, because only the assignment queue admits resources.
 
@@ -86,6 +86,6 @@ const InferenceLive = Inference.layer(({ read }) =>
 );
 ```
 
-`Resource.all(...policies)` combines policies: any `impossible` wins, then any `waiting`, otherwise `ready` with the preferences summed. Provide the resource layers to `Assignments.makeMemory`. [examples/Scheduling.ts](../../examples/Scheduling.ts) has policies for concurrency, a token bucket, tenant fair share, document locks and prompt cache warmth.
+`Resource.all(...policies)` combines policies: any `impossible` wins, then any `waiting`, otherwise `ready` with the preferences summed. Provide the resource layers to `Assignments.makeMemory`. [examples/scheduling/Scheduling.ts](../../examples/scheduling/Scheduling.ts) has policies for concurrency, a token bucket, tenant fair share, document locks and prompt cache warmth.
 
 `Scheduler.Scheduler` selects which pending calls form the next batch. The default, `Scheduler.fifo`, packs adjacent compatible calls up to `batch.maxSize` and picks the eligible batch with the highest preference.

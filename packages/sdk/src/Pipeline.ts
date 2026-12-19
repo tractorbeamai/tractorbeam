@@ -15,12 +15,13 @@ import {
   type Frame,
   type InvalidFrontier,
 } from "./PipelineEngine.ts";
-import type { Fields, Mode, Query } from "./Query.ts";
+import type { Fields, Query } from "./Query.ts";
+import type { View } from "./View.ts";
 
 export type Members = {
   inboxes: readonly Inbox.Any[];
   functions: readonly Fn.Any[];
-  views?: readonly { id: string; query: Query<Fields> }[];
+  views?: readonly View<Fields>[];
   outboxes: readonly Outbox.Any[];
 };
 
@@ -31,10 +32,22 @@ export type LogicalPlan = {
   readonly inboxes: readonly Pick<Inbox.Any, "id" | "schema">[];
   readonly functions: readonly Fn.Logical[];
   readonly views: readonly { id: string; query: Query<Fields> }[];
-  readonly outboxes: readonly { id: string; query: Query<Fields>; mode: Mode }[];
+  readonly outboxes: readonly { id: string; query: Query<Fields> }[];
 };
 
 type ReadError = EngineError | Schema.SchemaError;
+
+export type Receipt = {
+  readonly id: string;
+  readonly await: Effect.Effect<void, EngineError>;
+};
+
+export type Evaluation<A, E = ReadError> = { readonly await: Effect.Effect<readonly A[], E> };
+
+export type QueryResult<F extends Fields, Wait extends boolean> = Effect.Effect<
+  Wait extends false ? Evaluation<Schema.Struct.Type<F>> : readonly Schema.Struct.Type<F>[],
+  Wait extends false ? EngineError : ReadError
+>;
 
 /**
  * Backend operations for one registered pipeline. Rows use the encoded side
@@ -43,35 +56,41 @@ type ReadError = EngineError | Schema.SchemaError;
  * @stability unstable
  */
 export interface Encoded {
-  readonly append: (
+  readonly send: (
     inbox: string,
     id: string,
     rows: readonly unknown[],
-  ) => Effect.Effect<string, EngineError>;
-  readonly collect: (query: Query<Fields>) => Effect.Effect<readonly unknown[], EngineError>;
-  readonly snapshot: (query: Query<Fields>) => Effect.Effect<Snapshot<unknown>, EngineError>;
-  readonly subscribe: (
+  ) => Effect.Effect<Receipt, EngineError>;
+  readonly submit: (
     query: Query<Fields>,
+  ) => Effect.Effect<Evaluation<unknown, EngineError>, EngineError>;
+  readonly snapshot: (view: string) => Effect.Effect<Snapshot<unknown>, EngineError>;
+  readonly subscribe: (
+    view: string,
     after: string,
   ) => Stream.Stream<Frame<unknown>, EngineError | InvalidFrontier>;
 }
 
 export interface Service {
-  readonly append: <A>(
+  readonly send: <A>(
     inbox: { kind: "inbox"; id: string; schema: Schema.Schema<A> },
     id: string,
     rows: readonly NoInfer<A>[],
-  ) => Effect.Effect<string, EngineError>;
+  ) => Effect.Effect<Receipt, EngineError>;
   // One-shot demand can run workers. Only snapshot and subscribe are passive.
-  readonly collect: <F extends Fields>(
-    query: Query<F>,
-  ) => Effect.Effect<readonly Schema.Struct.Type<F>[], ReadError>;
+  readonly query: {
+    <F extends Fields>(query: Query<F>): QueryResult<F, true>;
+    <F extends Fields, Wait extends boolean>(
+      query: Query<F>,
+      options: { readonly wait: Wait },
+    ): QueryResult<F, Wait>;
+  };
   readonly snapshot: <F extends Fields>(
-    query: Query<F>,
+    view: View<F>,
   ) => Effect.Effect<Snapshot<Schema.Struct.Type<F>>, ReadError>;
   // Resume state by net changes. For every occurrence, query immutable event rows.
   readonly subscribe: <F extends Fields>(
-    query: Query<F>,
+    view: View<F>,
     after: string,
   ) => Stream.Stream<Frame<Schema.Struct.Type<F>>, ReadError | InvalidFrontier>;
 }
@@ -108,7 +127,7 @@ export function make<const N extends string, const M extends Members>(name: N, m
     views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
     outboxes: members.outboxes.map((member) => {
       const { id, query } = "definition" in member ? member.definition : member;
-      return { id, query, mode: query.mode };
+      return { id, query };
     }),
   };
 

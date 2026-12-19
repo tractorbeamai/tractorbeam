@@ -30,8 +30,8 @@ import {
   Model,
   Traces,
   withAnalysis,
-} from "../../../examples/Analytics.ts";
-import { Suspicious } from "../../../examples/TraceMining.ts";
+} from "../../../examples/analytics/Analytics.ts";
+import { Suspicious } from "../../../examples/trace-mining/TraceMining.ts";
 
 const flagged = Query.from(Suspicious);
 // @ts-expect-error A scalar cannot produce element rows.
@@ -273,11 +273,11 @@ const wrongType = analyzed.select((t) => ({
 }));
 
 // @ts-expect-error The schema requires a category.
-Outbox.make("Missing", { schema, query: missing.stream() });
+Outbox.make("Missing", { schema, query: missing });
 // @ts-expect-error Raw messages cannot leak through a prebuilt projection.
-Outbox.make("Extra", { schema, query: extra.stream() });
+Outbox.make("Extra", { schema, query: extra });
 // @ts-expect-error A number cannot supply a string column.
-Outbox.make("WrongType", { schema, query: wrongType.stream() });
+Outbox.make("WrongType", { schema, query: wrongType });
 // @ts-expect-error Views enforce the same row contract.
 View.make("WrongView", { schema, query: wrongType });
 // @ts-expect-error Analysis belongs to a different branch.
@@ -319,7 +319,5 @@ Pipeline.make("Direct", {
 
 Outbox.make("VectorIndex", {
   schema: Schema.Struct({ id: Schema.String, embedding: Schema.Array(Schema.Finite) }),
-  query: Query.from(Embeddings)
-    .select((t) => ({ id: t.traceId, embedding: t.vector }))
-    .stream(),
+  query: Query.from(Embeddings).select((t) => ({ id: t.traceId, embedding: t.vector })),
 });

@@ -12,15 +12,16 @@ By the end you will have a pipeline that classifies failure messages, counts the
 git clone https://github.com/tractorbeamai/tractorbeam
 cd tractorbeam
 pnpm install
+mkdir -p examples/failures
 ```
 
-Add each snippet below to the end of `examples/Failures.ts`, in order. Together they make the whole file.
+Add each snippet below to the end of `examples/failures/Failures.ts`, in order. Together they make the whole file.
 
 ## Import the SDK
 
-```ts title="examples/Failures.ts"
+```ts title="examples/failures/Failures.ts"
 import { layerMemory } from "@tractorbeam/engine";
-import { count, eq, Fn, Inbox, Outbox, Pipeline, Query } from "@tractorbeam/sdk";
+import { count, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -48,7 +49,7 @@ const Reason = Schema.Literals(["timeout", "other"]);
 class Model extends Context.Service<
   Model,
   { classify: (message: string) => Effect.Effect<typeof Reason.Type> }
->()("examples/Failures/Model") {}
+>()("@tractorbeam/examples/failures/Failures/Model") {}
 
 const Classify = Fn.make("Classify", {
   input: Schema.String,
@@ -69,11 +70,12 @@ const totals = Query.from(Failures)
 
 ## Deliver the changes
 
-An outbox sends a query's changes to a destination. `materialize()` also keeps the result readable with `snapshot`. This destination prints each delivery.
+Use the same query twice. A view keeps the totals readable. An outbox prints each change.
 
 ```ts
+const Totals = View.make("Totals", { query: totals });
 const Metrics = Outbox.make("Metrics", {
-  query: totals.materialize(),
+  query: totals,
   to: ({ deliveryId, changes }) => Console.log("deliver", deliveryId, JSON.stringify(changes)),
 });
 ```
@@ -86,15 +88,16 @@ A pipeline lists every declaration. Its name identifies both the Effect service 
 const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
+  views: [Totals],
   outboxes: [Metrics],
 });
 ```
 
 ## Append and read
 
-`yield* Analytics` gives you the running pipeline. `append` takes a batch ID and its rows. The program appends `page-1` twice to show that a repeated batch ID adds nothing.
+`yield* Analytics` gives you the running pipeline. `send` accepts a batch ID and its rows. Sending `page-1` twice adds it once. Wait for processing before reading the final totals.
 
-`snapshot` reads the materialized totals. `collect` answers a one-off question. It can call functions, and it reuses every outcome the pipeline already recorded.
+`snapshot` reads the materialized totals. `query` answers a one-off question. It can call functions and reuse recorded outcomes.
 
 ```ts
 const program = Effect.gen(function* () {
@@ -105,14 +108,18 @@ const program = Effect.gen(function* () {
     { traceId: "b", message: "Permission denied" },
   ];
 
-  yield* analytics.append(Failures, "page-1", page);
-  yield* analytics.append(Failures, "page-1", page);
-  yield* analytics.append(Failures, "page-2", [{ traceId: "c", message: "Request timed out" }]);
+  const first = yield* analytics.send(Failures, "page-1", page);
+  yield* first.await;
+  yield* analytics.send(Failures, "page-1", page);
+  const second = yield* analytics.send(Failures, "page-2", [
+    { traceId: "c", message: "Request timed out" },
+  ]);
+  yield* second.await;
 
-  const { rows } = yield* analytics.snapshot(totals);
+  const { rows } = yield* analytics.snapshot(Totals);
   yield* Console.log("totals", JSON.stringify(rows));
 
-  const timeouts = yield* analytics.collect(
+  const timeouts = yield* analytics.query(
     Query.from(Failures)
       .where((f) => eq(Classify.call(f.message), "timeout"))
       .select((f) => ({ traceId: f.traceId })),
@@ -139,19 +146,20 @@ await Effect.runPromise(program.pipe(Effect.provide(Live)));
 ```
 
 ```sh
-node examples/Failures.ts
+node examples/failures/Failures.ts
 ```
 
 ```text
 classify Request timed out
 classify Permission denied
-deliver ["a",["f727e9e9-…","Metrics"]] [{"_tag":"Insert","row":{"reason":"timeout","failures":1}},{"_tag":"Insert","row":{"reason":"other","failures":1}}]
+deliver ["a",["f727e9e9-…","Metrics"]] [{"_tag":"Insert","row":{"reason":"timeout","failures":1}}]
+deliver ["a",["a7434245-…","Metrics"]] [{"_tag":"Insert","row":{"reason":"other","failures":1}}]
 deliver ["a",["66a42cf6-…","Metrics"]] [{"_tag":"Remove","row":{"reason":"timeout","failures":1}},{"_tag":"Insert","row":{"reason":"timeout","failures":2}}]
 totals [{"reason":"timeout","failures":2},{"reason":"other","failures":1}]
 timeouts [{"traceId":"a"},{"traceId":"c"}]
 ```
 
-The model runs twice for three traces. Trace `c` has the same message as `a`, so it reuses that outcome, but it still raises the timeout count. The second `page-1` produced no delivery. The update to the timeout count arrives as one removal and one insertion in the same delivery. The `collect` query called no model, because it found both outcomes recorded. Delivery IDs are opaque and differ on every run.
+The model runs twice for three traces. Trace `c` has the same message as `a`, so it reuses that outcome, but it still raises the timeout count. The second `page-1` produced no delivery. The update to the timeout count arrives as one removal and one insertion in the same delivery. The one-off query found both outcomes recorded and skipped inference. Delivery IDs are opaque and differ on every run.
 
 ## Keep state in SQLite
 
@@ -171,10 +179,10 @@ Swap the in-memory engine for `SqlPipelineEngine`, backed by an Effect SQL clien
 +);
 ```
 
-Run it twice from the `examples` directory:
+Run it twice from the `examples/failures` directory:
 
 ```sh
-cd examples
+cd examples/failures
 node Failures.ts
 node Failures.ts
 ```

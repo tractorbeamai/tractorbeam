@@ -78,10 +78,12 @@ it.effect(
 
     const query = Query.from(normalized).select((r) => ({ analysis: Analyze.call(r.text) }));
 
+    const Results = View.make("Results", { query });
+
     const pipeline = Pipeline.make("Recovery", {
       inboxes: [Events],
       functions: [Normalize, Analyze],
-      views: [View.make("Results", { query }), normalized],
+      views: [Results, normalized],
       outboxes: [],
     });
 
@@ -93,9 +95,10 @@ it.effect(
       const start = yield* Effect.gen(function* () {
         const service = yield* pipeline;
 
-        yield* service.append(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
+        const receipt = yield* service.send(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
+        yield* receipt.await;
 
-        return yield* service.snapshot(query);
+        return yield* service.snapshot(Results);
       }).pipe(Effect.provide(Engine));
 
       expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
@@ -103,12 +106,13 @@ it.effect(
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const restored = yield* service.snapshot(query);
+        const restored = yield* service.snapshot(Results);
         expect(restored).toEqual(start);
-        yield* service.append(Events, "two", [row(2, "deleted")]);
+        const receipt = yield* service.send(Events, "two", [row(2, "deleted")]);
+        yield* receipt.await;
 
         const changes = yield* service
-          .subscribe(query, start.frontier)
+          .subscribe(Results, start.frontier)
           .pipe(Stream.take(1), Stream.runCollect);
 
         expect(changes[0]?.changes).toEqual([{ _tag: "Remove", row: { analysis: "HELLO/1" } }]);
@@ -125,9 +129,7 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
   const executions: Execution["Service"][] = [];
 
   const Send = Outbox.make("Send", {
-    query: Query.from(Requests)
-      .select((r) => ({ id: r.id }))
-      .stream(),
+    query: Query.from(Requests).select((r) => ({ id: r.id })),
     to: (batch) =>
       Effect.gen(function* () {
         ids.push(batch.deliveryId);
@@ -148,9 +150,15 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
 
   const run = Effect.gen(function* () {
     const engine = yield* pipeline;
-    const unreadable = yield* Effect.flip(engine.snapshot(Send.query));
+
+    const unreadable = yield* Effect.flip(
+      engine.snapshot(View.make("Send", { query: Send.query })),
+    );
+
     expect(unreadable._tag).toBe("EngineError");
-    return yield* engine.append(Requests, "one", [a]);
+    const receipt = yield* engine.send(Requests, "one", [a]);
+    yield* receipt.await;
+    return receipt.id;
   }).pipe(Effect.provide(SqlPipelineEngine.layer(pipeline)));
 
   return Effect.gen(function* () {

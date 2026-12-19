@@ -2,8 +2,11 @@ import { layerMemory } from "@tractorbeam/engine";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { Analytics, run } from "./Analytics.ts";
-import { ModelLive } from "./Handlers.ts";
+import { AgentAnalytics, ModelTest, run, worker } from "./Analytics.ts";
 
-const Live = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
+const Live = AgentAnalytics.layer.pipe(
+  Layer.provide(layerMemory(worker)),
+  Layer.provide(ModelTest),
+);
+
 await Effect.runPromise(run.pipe(Effect.provide(Live)));

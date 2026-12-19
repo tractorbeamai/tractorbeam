@@ -109,8 +109,12 @@ it.effect.prop(
     const query = Query.from(Requests).select((r) => ({ label: Label.call(r) }));
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.append(Requests, "inputs", inputs);
-      const rows = yield* service.collect(query);
+
+      yield* service
+        .send(Requests, "inputs", inputs)
+        .pipe(Effect.flatMap((receipt) => receipt.await));
+
+      const rows = yield* service.query(query);
       expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
       expect(started).toEqual(planned);
       expect(physical.size).toBe(planned.length);
@@ -137,20 +141,24 @@ it.effect(
 
     const query = Query.from(Requests).select((r) => ({ id: r.id, label: Label.call(r) }));
 
+    const Labeled = View.make("Labeled", { query });
+
     const pipeline = Pipeline.make("Labels", {
       inboxes: [Requests],
       functions: [Label],
-      views: [View.make("Labeled", { query })],
+      views: [Labeled],
       outboxes: [],
     });
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service.append(Requests, "batch", [a, a, b, { id: "c", text: "other" }]);
+      yield* service
+        .send(Requests, "batch", [a, a, b, { id: "c", text: "other" }])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
 
       expect(batches).toEqual([["a", "b"], ["c"]]);
-      const snapshot = yield* service.snapshot(query);
+      const snapshot = yield* service.snapshot(Labeled);
 
       expect(snapshot.rows).toEqual([
         { id: "a", label: "A" },
@@ -194,12 +202,14 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
   return Effect.gen(function* () {
     const service = yield* pipeline;
 
-    yield* service.append(Requests, "1", [
-      a,
-      { ...b, text: "slow" },
-      { id: "c", text: "bad" },
-      { id: "d", text: "bad" },
-    ]);
+    yield* service
+      .send(Requests, "1", [
+        a,
+        { ...b, text: "slow" },
+        { id: "c", text: "bad" },
+        { id: "d", text: "bad" },
+      ])
+      .pipe(Effect.flatMap((receipt) => receipt.await));
 
     expect(batches).toEqual([
       ["hello", "slow", "bad"],
@@ -218,11 +228,14 @@ it.effect("non-finite inputs fail as EngineError without consuming the receipt",
     const engine = yield* pipeline;
 
     for (const value of [NaN, Infinity, -Infinity]) {
-      const failed = yield* Effect.flip(engine.append(Raw, "one", [{ value }]));
+      const failed = yield* Effect.flip(
+        engine.send(Raw, "one", [{ value }]).pipe(Effect.flatMap((receipt) => receipt.await)),
+      );
+
       expect(failed.cause).toBeInstanceOf(TypeError);
     }
 
-    yield* engine.append(Raw, "one", [{ value: 1 }]);
+    yield* engine.send(Raw, "one", [{ value: 1 }]).pipe(Effect.flatMap((receipt) => receipt.await));
   }).pipe(Effect.provide(Live));
 });
 
@@ -252,22 +265,28 @@ it.effect(
       const x = row(3, "x");
       const y = row(3, "y");
       const z = row(5, "z");
-      yield* engine.append(Events, "ok", [row(3, "other", "b")]);
+
+      yield* engine
+        .send(Events, "ok", [row(3, "other", "b")])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
 
       for (const delta of [
         [z, x, y],
         [x, y, z],
       ]) {
-        const failed = yield* Effect.flip(engine.append(Events, "tie", delta));
+        const failed = yield* Effect.flip(
+          engine.send(Events, "tie", delta).pipe(Effect.flatMap((receipt) => receipt.await)),
+        );
+
         expect(failed.cause).toEqual(new Error("latestBy needs a unique order"));
       }
 
-      yield* engine.append(Events, "tie", [x, z]);
+      yield* engine.send(Events, "tie", [x, z]).pipe(Effect.flatMap((receipt) => receipt.await));
     }).pipe(Effect.provide(Live));
   },
 );
 
-it.effect("a malformed batch reply fails the append without retrying the handler", () => {
+it.effect("a malformed batch reply fails processing without retrying the handler", () => {
   let calls = 0;
 
   const score = Fn.make("Score", {
@@ -294,11 +313,16 @@ it.effect("a malformed batch reply fails the append without retrying the handler
   return Effect.gen(function* () {
     const service = yield* pipeline;
 
-    const failure = yield* service
-      .append(Requests, "1", [a, { ...b, text: "other" }])
-      .pipe(Effect.flip);
+    const receipt = yield* service.send(Requests, "1", [a, { ...b, text: "other" }]);
+    const failure = yield* Effect.flip(receipt.await);
 
     expect(failure).toMatchObject({ _tag: "EngineError", cause: { reason: "WrongResultCount" } });
+
+    const history = yield* service.query(
+      Query.from(score.logicalCalls).select((c) => ({ status: c.status })),
+    );
+
+    expect(history).toEqual([{ status: "indeterminate" }, { status: "indeterminate" }]);
     expect(calls).toBe(1);
   }).pipe(Effect.provide(layerMemory(pipeline)));
 });
@@ -326,10 +350,12 @@ it.effect(
       .where((r) => and(eq(r.id, "a"), gt(Score.call(r.text), 0)))
       .select((r) => ({ text: r.text }));
 
+    const Scores = View.make("Scores", { query });
+
     const pipeline = Pipeline.make("Scoring", {
       inboxes: [Requests],
       functions: [Score],
-      views: [View.make("Scores", { query })],
+      views: [Scores],
       outboxes: [],
     });
 
@@ -337,12 +363,20 @@ it.effect(
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
-      yield* engine.append(Requests, "skip", [{ ...b, text: "skip" }]);
-      yield* engine.append(Requests, "deny", [a]);
-      yield* engine.append(Requests, "deny", [a]);
-      yield* engine.append(Requests, "accept", [{ ...a, text: "pass" }]);
+
+      yield* engine
+        .send(Requests, "skip", [{ ...b, text: "skip" }])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
+
+      yield* engine.send(Requests, "deny", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.send(Requests, "deny", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
+
+      yield* engine
+        .send(Requests, "accept", [{ ...a, text: "pass" }])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
+
       expect(calls).toEqual(["hello", "pass"]);
-      const snapshot = yield* engine.snapshot(query);
+      const snapshot = yield* engine.snapshot(Scores);
       expect(snapshot.rows).toEqual([{ text: "pass" }]);
     }).pipe(Effect.provide(Live));
   },

@@ -380,7 +380,7 @@ const lColumns: Column[] = [
 ];
 
 export type Generated = {
-  readonly query: Query.Query<any> & { readonly materialize: () => any };
+  readonly query: Query.Query<any>;
   readonly sql: string;
   readonly text: string;
   readonly columns: readonly { readonly name: string; readonly kind: Kind }[];

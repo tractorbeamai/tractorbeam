@@ -509,14 +509,6 @@ type On<R extends string, C extends Selection<R>, F extends Fields> = (
   right: Columns<R, F>,
 ) => Expression<boolean, R>;
 
-function finish<F extends Fields>(query: Query<F>) {
-  return {
-    ...query,
-    stream: () => ({ ...query, mode: { kind: "stream" } as const }),
-    materialize: () => ({ ...query, mode: { kind: "materialize" } as const }),
-  };
-}
-
 class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   readonly #from: R;
   readonly #row: C;
@@ -700,13 +692,12 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     };
 
     return {
-      ...finish(query),
-      distinct: () =>
-        finish({
-          ...query,
-          steps: [...query.steps, { select: query.select }, { distinct: true }],
-          select: project(columns(this.#from, schemas)),
-        }),
+      ...query,
+      distinct: (): Query<Selected<P>> => ({
+        ...query,
+        steps: [...query.steps, { select: query.select }, { distinct: true }],
+        select: project(columns(this.#from, schemas)),
+      }),
     };
   }
 }
@@ -735,9 +726,6 @@ export const Change = <A>(schema: Schema.Schema<A>) => {
 export type Change<A> =
   | { readonly _tag: "Insert"; readonly row: A }
   | { readonly _tag: "Remove"; readonly row: A };
-
-// Both modes deliver changes. Materialization also promises a readable snapshot.
-export type Mode = { readonly kind: "stream" } | { readonly kind: "materialize" };
 
 export type Output<P extends Fields, F extends Fields> =
   | { schema?: never; query: Query<P> & Query<NoInfer<F>> }

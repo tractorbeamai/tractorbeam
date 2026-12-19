@@ -2,7 +2,7 @@
 
 ## Make pipeline results trustworthy
 
-- [x] [P0] Create the [flagship agent analytics example](examples/TraceMining.ts) to show how continuous queries share expensive inference.
+- [x] [P0] Create the [flagship agent analytics example](examples/trace-mining/TraceMining.ts) to show how continuous queries share expensive inference.
 - [x] [P0] Add typed array expansion and deterministic top-k queries to rank recurring failures as traces arrive.
 - [x] [P0] Enforce local retries and timeouts so transient failures have a bounded recovery path.
 - [x] [P0] Expose `Option<Result<Success, Error>>` and call status to distinguish typed failures, unknown outcomes and successful results.
@@ -14,18 +14,28 @@
 
 ## Drive execution from materialized demand (B1)
 
-- [ ] [P0] Settle the names and guarantees of `ingest`, `snapshot`, `subscribe`, `evaluate` and the derived `collect` so callers know which operations wait for work.
-- [ ] [P0] Document pending computation as a valid snapshot state so readers can distinguish incremental publication from finite evaluation.
-- [ ] [P0] Lower `Fn.call` into demand relations and successful outcome lookups so queries share memo keys, preserve duplicate rows and drive chained calls.
-- [ ] [P0] Define the internal execution relations and schemas so users can inspect queued, running and retrying calls during inference.
-- [ ] [P0] Identify the writes that must commit together before deciding whether a separate `ExecutionStorage` service earns its place.
-- [ ] [P0] Materialize demand in memory and SQLite. Recompute relations from scratch on each transition to keep reference semantics clear, even when that costs more.
-- [ ] [P0] Acknowledge deduplicated inbox writes without waiting for inference or delivery so long calls cannot block ingestion.
-- [ ] [P0] Test both engines against the same generated workloads to catch differences in completion order, partial failures, retries and recovery.
+- [x] [P0] Define `send`, `snapshot`, `subscribe` and `query` so callers know which operations wait for work.
+- [x] [P0] Document pending computation as a valid snapshot state so readers can distinguish incremental publication from finite evaluation.
+- [x] [P0] Lower `Fn.call` into demand relations and successful outcome lookups so queries share memo keys, preserve duplicate rows and drive chained calls.
+- [x] [P0] Define the internal execution relations and schemas so users can inspect queued, running and retrying calls during inference.
+- [x] [P0] Identify the writes that must commit together before deciding whether a separate `ExecutionStorage` service earns its place.
+- [x] [P0] Materialize demand in memory and SQLite. Recompute relations from scratch on each transition to keep reference semantics clear, even when that costs more.
+- [x] [P0] Acknowledge deduplicated inbox writes without waiting for inference or delivery so long calls cannot block ingestion.
+- [x] [P0] Generate overlapping input, finite evaluation, replay and delivery workloads on both engines to check sharing and snapshot consistency.
+- [x] [P0] Vary batch sizes and per-input failure counts to check both engines against the same attempt budgets.
+
+## Simplify execution
+
+- [x] [P0] Publish every execution fact through one commit path so installed history and direct reads agree.
+- [x] [P0] Share calls between finite and continuous demand while keeping finite inputs fixed and results private.
+- [x] [P0] Remove the separate in-flight index and finite persistence path so each call has one owner.
+- [x] [P0] Give retry accounting one owner so the status and remaining budget cannot disagree.
+- [x] [P0] Offer one query operation with a wait option so callers can choose rows or a handle without changing execution semantics.
+- [ ] [P0] Revisit receipt waiting so a producer can finish without waiting for unrelated future inputs.
 
 ## Explain work and cost
 
-- [ ] [P1] Explain logical dependencies and shared calls without executing them so users can preview an expensive `collect`.
+- [ ] [P1] Explain logical dependencies and shared calls without executing them so users can preview an expensive query.
 - [ ] [P1] Report actual attempts, memo hits, latency and token usage so users can identify expensive stages.
 - [ ] [P1] Make AI functions logically inspectable so planners can recognize shared prompt prefixes and compatible implementations.
 - [ ] [P1] Estimate [physical plan costs](OPTIMIZATION.md) so users can compare steady-state spend, GPU demand and backfill costs before deployment.
@@ -44,6 +54,7 @@
 
 ## Connect real data and onboard users
 
+- [ ] [P1] Move incidental SDK and engine fixtures into their owning test packages so teaching examples can change independently. Keep intentional example coverage in E2E.
 - [ ] [P1] Run the flagship with live inference, persistent state and a real destination so users can adapt it to their own traces.
 - [ ] [P1] Support direct TypeScript ingestion, webhooks and OTLP so applications can submit completed traces with minimal setup.
 - [ ] [P1] Connect Postgres and Parquet object storage so users can read and publish data where it already lives.

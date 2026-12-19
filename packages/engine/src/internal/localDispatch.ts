@@ -15,35 +15,45 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
-type Miss = { target: string; arg: unknown; retain: boolean };
+export type Demand = { target: string; input: unknown; key: string };
+
 export type Report = {
   physicalCallId: string;
   startedAt: number;
-  completedAt: number;
+  completedAt?: number;
   result: Result.Result<unknown, unknown> | undefined;
 };
-export type RecordedCall = {
-  key: string;
-  target: string;
-  input: unknown;
+export type RecordedCall = Demand & {
   logicalCallId: string;
   retain: boolean;
   attempts: readonly Report[];
+  status?: "queued" | "running" | "retrying";
 };
+
+type Progress = (
+  ids: readonly string[],
+  reports: readonly Report[],
+) => Effect.Effect<void, EngineError>;
 
 type Dispatch<P, E> = (
   rpc: P,
   inputs: readonly unknown[],
   logicalCallIds: readonly string[],
   attempt: number,
+  progress?: Progress,
 ) => Effect.Effect<readonly Report[], E>;
 
-// All calls in a round have the same remaining budget. Keep their histories
-// in input order even when retries change physical batch boundaries.
+// Keep final replies in input order even when retries regroup the failures.
 export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
   rpc: P,
   inputs: readonly unknown[],
   dispatch: Dispatch<P, E>,
+  ids?: readonly string[],
+  progress?: (
+    ids: readonly string[],
+    reports: readonly Report[],
+    retrying: (report: Report) => boolean,
+  ) => Effect.Effect<void, EngineError>,
 ) {
   const policy = Context.get(rpc.annotations, Requirements).retry;
   const cap = Duration.fromInputUnsafe(policy?.maxDelay ?? Duration.infinity);
@@ -52,37 +62,43 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
     Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, cap))),
   );
 
-  const calls = inputs.map((input) => ({
+  const results: Report[] = [];
+
+  let remaining = inputs.map((input, i) => ({
     input,
-    logicalCallId: SecureRandom.uuidV4Unsafe(),
-    attempts: [] as Report[],
+    logicalCallId: ids?.[i] ?? SecureRandom.uuidV4Unsafe(),
+    index: i,
   }));
 
-  let remaining = calls;
-  let attempt = 1;
+  let attempt = 0;
 
   const round = Effect.gen(function* () {
+    attempt++;
+
+    const retrying = (report: Report) =>
+      attempt < (policy?.maxAttempts ?? 1) && (!report.result || Result.isFailure(report.result));
+
     const reports = yield* dispatch(
       rpc,
       remaining.map((call) => call.input),
       remaining.map((call) => call.logicalCallId),
-      attempt++,
+      attempt,
+      progress && ((ids, reports) => progress(ids, reports, retrying)),
     );
 
     remaining = remaining.filter((call, position) => {
       const report = reports[position]!;
-      call.attempts.push(report);
-      return !report.result || Result.isFailure(report.result);
+      results[call.index] = report;
+      return retrying(report);
     });
   });
 
   yield* Effect.repeat(round, {
-    times: (policy?.maxAttempts ?? 1) - 1,
     until: () => remaining.length === 0,
     schedule: backoff,
   });
 
-  return calls;
+  return results;
 });
 
 // Only the dispatcher forms batches. The queue may split or reorder a wave
@@ -97,33 +113,61 @@ export function from<R extends Rpc.Any>(
     return rpc ? Effect.succeed(rpc) : Effect.die(`Missing worker procedure: ${name}`);
   };
 
-  const execute = Effect.fnUntraced(function* (misses: Map<string, Miss>) {
-    const records: RecordedCall[] = [];
-
-    for (const [name, group] of Map.groupBy(misses, ([, miss]) => miss.target)) {
+  const execute = Effect.fnUntraced(function* (
+    calls: readonly RecordedCall[],
+    publish: (updates: readonly RecordedCall[]) => Effect.Effect<void, EngineError>,
+  ) {
+    for (const [name, group] of Map.groupBy(calls, (call) => call.target)) {
       const rpc = yield* lookup(name);
-      const inputs = group.map(([, miss]) => miss.arg);
-      const calls = yield* retry(rpc, inputs, dispatch);
+      const byId = new Map(group.map((call) => [call.logicalCallId, call]));
 
       const encodeFailure = Schema.encodeEffect(
         Schema.toCodecJson(rpc.successSchema.value.failure),
       );
 
-      for (const [index, call] of calls.entries()) {
-        const [key, { retain }] = group[index]!;
+      const progress = Effect.fnUntraced(function* (
+        ids: readonly string[],
+        reports: readonly Report[],
+        retrying: (report: Report) => boolean,
+      ) {
+        const updates: RecordedCall[] = [];
 
-        for (const report of call.attempts) {
-          if (report.result && Result.isFailure(report.result)) {
-            const failure = yield* encodeFailure(report.result.failure);
-            report.result = Result.fail(failure);
+        for (const [i, raw] of reports.entries()) {
+          const call = byId.get(ids[i]!)!;
+
+          let report = raw;
+
+          if (raw.result && Result.isFailure(raw.result)) {
+            const failure = yield* encodeFailure(raw.result.failure).pipe(EngineError.refail);
+            report = { ...raw, result: Result.fail(failure) };
           }
+
+          const updated: RecordedCall = {
+            ...call,
+            attempts: [...call.attempts, report],
+            status: retrying(report) ? "retrying" : undefined,
+          };
+
+          if (report.completedAt === undefined) {
+            updated.status = "running";
+          } else {
+            byId.set(call.logicalCallId, updated);
+          }
+
+          updates.push(updated);
         }
 
-        records.push({ ...call, key, target: name, retain });
-      }
-    }
+        yield* publish(updates);
+      });
 
-    return records;
+      yield* retry(
+        rpc,
+        group.map((call) => call.input),
+        dispatch,
+        group.map((call) => call.logicalCallId),
+        progress,
+      );
+    }
   });
 
   return { lookup, dispatch, execute };
@@ -135,7 +179,7 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
   const typed = yield* RpcTest.makeClient(rpcs, { flatten: true });
   const client = typed as unknown as RpcClient.RpcClient.Flat<PhysicalRpc>;
 
-  return from(rpcs, (rpc, inputs, logicalCallIds, attempt) =>
+  return from(rpcs, (rpc, inputs, logicalCallIds, attempt, progress) =>
     Effect.gen(function* () {
       const { batch, resources, timeout } = Context.get(rpc.annotations, Requirements);
 
@@ -157,6 +201,15 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
 
         const startedAt = yield* Clock.currentTimeMillis;
 
+        const ids = calls.map((i) => logicalCallIds[i]!);
+
+        if (progress) {
+          yield* progress(
+            ids,
+            ids.map(() => ({ physicalCallId, startedAt, result: undefined })),
+          );
+        }
+
         const call = client(rpc._tag, payload).pipe(
           Effect.flatMap(Schema.decodeEffect(rpc.successSchema)),
         );
@@ -169,6 +222,13 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
 
         for (const [position, index] of calls.entries()) {
           results[index] = { physicalCallId, startedAt, completedAt, result: reply?.[position] };
+        }
+
+        if (progress) {
+          yield* progress(
+            ids,
+            calls.map((i) => results[i]!),
+          );
         }
       }
 

@@ -1,23 +1,22 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as Assignments from "@tractorbeam/engine/Assignments";
-import { Worker } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
-import { Analytics, run } from "./Analytics.ts";
+import { AgentAnalytics, run, worker } from "./Analytics.ts";
 
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
   return Effect.scoped(
     Effect.gen(function* () {
-      const queue = yield* Assignments.makeMemory(Worker.from(Analytics).rpcs);
+      const queue = yield* Assignments.makeMemory(worker.rpcs);
 
       const services = yield* Layer.build(
         Layer.mergeAll(
           queue.layer,
-          Analytics.layer.pipe(Layer.provide(queue.engine)),
+          AgentAnalytics.layer.pipe(Layer.provide(queue.engine)),
           RpcSerialization.layerJson,
           NodeHttpServer.layerTest,
         ),

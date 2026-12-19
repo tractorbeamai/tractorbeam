@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import type * as Pipeline from "./Pipeline.ts";
-import { Change } from "./Query.ts";
+import { Change, type Fields, type Query } from "./Query.ts";
 
 export class EngineError extends Schema.TaggedError<EngineError>(
   "@tractorbeam/sdk/PipelineEngine/EngineError",
@@ -51,38 +51,54 @@ export const makeEncoded = (backend: Encoded): PipelineEngine["Service"] =>
   PipelineEngine.of({
     register: Effect.fnUntraced(function* (plan) {
       const impl = yield* backend.register(plan);
+
+      function query<F extends Fields>(plan: Query<F>): Pipeline.QueryResult<F, true>;
+      function query<F extends Fields, Wait extends boolean>(
+        plan: Query<F>,
+        options: { readonly wait: Wait },
+      ): Pipeline.QueryResult<F, Wait>;
+
+      function query<F extends Fields>(plan: Query<F>, options?: { readonly wait: boolean }) {
+        const started = Effect.map(impl.submit(plan), (evaluation) => ({
+          await: Effect.flatMap(
+            evaluation.await,
+            plan.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
+          ),
+        }));
+
+        return options?.wait === false
+          ? started
+          : Effect.flatMap(started, (evaluation) => evaluation.await);
+      }
+
       return {
-        append: (inbox, id, rows) => {
+        send: (inbox, id, rows) => {
           const encode = inbox.schema.pipe(Schema.toType, Schema.Array, Schema.encodeEffect);
           return encode(rows).pipe(
             EngineError.refail,
-            Effect.flatMap((valid) => impl.append(inbox.id, id, valid)),
+            Effect.flatMap((valid) => impl.send(inbox.id, id, valid)),
           );
         },
-        collect: (query) =>
+        query,
+        snapshot: (view) =>
           Effect.flatMap(
-            impl.collect(query),
-            query.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
-          ),
-        snapshot: (query) =>
-          Effect.flatMap(
-            impl.snapshot(query),
+            impl.snapshot(view.id),
             Schema.decodeUnknownEffect(
               Schema.Struct({
                 frontier: Schema.String,
-                rows: query.schema.pipe(Schema.toType, Schema.Array),
+                rows: view.schema.pipe(Schema.toType, Schema.Array),
               }),
             ),
           ),
-        subscribe: (query, after) => {
+        subscribe: (view, after) => {
           const decode = Schema.decodeUnknownEffect(
             Schema.Struct({
               frontier: Schema.String,
-              changes: query.schema.pipe(Change, Schema.Array),
+              changes: view.schema.pipe(Change, Schema.Array),
             }),
           );
 
-          return impl.subscribe(query, after).pipe(Stream.mapEffect((frame) => decode(frame)));
+          return impl.subscribe(view.id, after).pipe(Stream.mapEffect((frame) => decode(frame)));
         },
       } satisfies Pipeline.Service;
     }),

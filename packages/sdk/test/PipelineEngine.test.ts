@@ -13,7 +13,7 @@ it.prop(
     const inbox = Inbox.make(id, { schema });
     const query = Query.from(inbox).select((r) => r);
     const view = View.make(id, { query });
-    const outbox = Outbox.make(id, { query: query.materialize() });
+    const outbox = Outbox.make(id, { query });
     const fn = Fn.make(id, { input: schema, output: Schema.Int });
     const layer = fn.toLayer(({ value }) => Effect.succeed(value));
     const members = { inboxes: [inbox], functions: [layer], outboxes: [] };
@@ -70,12 +70,12 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
   const engine = PipelineEngine.makeEncoded({
     register: (plan) =>
       Effect.succeed({
-        append: (inbox, id, rows) =>
+        send: (inbox, id, rows) =>
           Effect.sync(() => {
             writes.push([plan.name, inbox, id, rows]);
-            return "first";
+            return { id: "first", await: Effect.void };
           }),
-        collect: () => Effect.succeed([{ count: 7, id: 1 }]),
+        submit: () => Effect.succeed({ await: Effect.succeed([{ count: 7, id: 1 }]) }),
         snapshot: () => Effect.succeed({ frontier: "first", rows: [{ count: "7", id: 1 }] }),
         subscribe: () => Stream.empty,
       } satisfies Pipeline.Encoded),
@@ -83,13 +83,16 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
 
   return Effect.gen(function* () {
     const stats = yield* Stats;
-    const invalid = yield* stats.append(Counts, "a", [{ count: 7, id: 1.5 }]).pipe(Effect.flip);
+    const invalid = yield* stats.send(Counts, "a", [{ count: 7, id: 1.5 }]).pipe(Effect.flip);
     expect(invalid._tag).toBe("EngineError");
-    yield* stats.append(Counts, "a", [{ count: 7, id: 1 }]);
+    yield* stats.send(Counts, "a", [{ count: 7, id: 1 }]);
     expect(writes).toEqual([["Stats", "Counts", "a", [{ count: 7, id: 1 }]]]);
-    const rows = yield* stats.collect(query);
+    const rows = yield* stats.query(query);
     expect(rows).toEqual([{ count: 7, id: 1 }]);
-    const mismatch = yield* stats.snapshot(query).pipe(Effect.flip);
+    const handle = yield* stats.query(query, { wait: false });
+    const later = yield* handle.await;
+    expect(later).toEqual(rows);
+    const mismatch = yield* stats.snapshot(View.make("Totals", { query })).pipe(Effect.flip);
     expect(mismatch._tag).toBe("SchemaError");
   }).pipe(
     Effect.provide(Stats.layer),

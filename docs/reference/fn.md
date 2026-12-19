@@ -65,11 +65,11 @@ const failed = Query.from(Classify.logicalCalls)
   .select((c) => ({ message: c.input, error: c.outcome.value.failure }));
 ```
 
-- `logicalCalls` records the representative input, memo key, status and `Option<Result<Success, Error>>` for each logical call. `succeeded` and `failed` have a result. `indeterminate` means the budget ran out without a known final result. Like `queued`, `running` and `retrying`, it has `None`. The snapshot engines publish only terminal states.
+- `logicalCalls` records the representative input, memo key, status and `Option<Result<Success, Error>>` for each logical call. `succeeded` and `failed` have a result. `indeterminate` means the engine has no known final result. Like `queued`, `running` and `retrying`, it has `None`. Install a view over this relation to observe continuous work during inference.
 - `physicalCalls` records each authorized invocation, including its authorization time and optional completion time. One invocation can serve many logical calls.
 - `attempts` links the two UUIDs. Each row has a one-based attempt number within its logical call and that input's optional result.
 
-To count affected input rows, join on `Classify.memoKey(message)` and filter calls by `isEligibleMemoTarget`. Eligibility means the engine would use that record for matching demand. It does not prove a cache hit. Retired calls remain in history. See [trace coverage](../../examples/TraceMining.ts).
+To count affected input rows, join on `Classify.memoKey(message)` and filter calls by `isEligibleMemoTarget`. Eligibility means the engine would use that record for matching demand. It does not prove a cache hit. Retired calls remain in history. See [trace coverage](../../examples/trace-mining/TraceMining.ts).
 
 ## Call it from a query
 
@@ -82,7 +82,7 @@ const reasons = Query.from(Failures).select((f) => ({
 }));
 ```
 
-Pass the row itself to call with the whole row, as in `DecodeTrace.call(d)` in [examples/Analytics.ts](../../examples/Analytics.ts).
+Pass the row itself to call with the whole row, as in `DecodeTrace.call(d)` in [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts).
 
 A row whose call has not completed successfully is left out of the result. That covers a typed failure too: the current engines record it as the outcome, don't call the function again for that key, and leave its rows out.
 

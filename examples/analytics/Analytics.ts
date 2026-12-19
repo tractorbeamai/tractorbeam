@@ -58,7 +58,7 @@ export class Model extends Context.Service<
   {
     classify: (text: string) => Effect.Effect<typeof Analysis.Type, typeof AnalysisError.Type>;
   }
->()("@tractorbeam/examples/Analytics/Model") {}
+>()("@tractorbeam/examples/analytics/Analytics/Model") {}
 
 export const AnalyzeTrace = Fn.make("AnalyzeTrace", {
   input: Schema.String,
@@ -87,8 +87,10 @@ export const analysisRows = FailedTraces.pipe(withAnalysis).select((t) => ({
   severity: t.analysis.severity,
 }));
 
+export const Analyses = View.make("Analyses", { query: analysisRows });
+
 export const Investigations = Outbox.make("Investigations", {
-  query: analysisRows.materialize(),
+  query: analysisRows,
   to: (batch) => Effect.log(batch),
 });
 
@@ -102,7 +104,7 @@ export const Embeddings = View.make("Embeddings", {
 export const AgentAnalytics = Pipeline.make("AgentAnalytics", {
   inboxes: [Deliveries],
   functions: [DecodeTrace, AnalyzeTrace, EmbedTrace],
-  views: [Traces, Embeddings],
+  views: [Traces, Analyses, Embeddings],
   outboxes: [Investigations],
 });
 

@@ -10,7 +10,7 @@ The examples on this page use the declarations from [Getting started](../getting
 const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
-  views: [],
+  views: [Totals],
   outboxes: [Metrics],
 });
 ```
@@ -48,37 +48,42 @@ const FromWorker = Analytics.layer.pipe(Layer.provide(layerMemory(worker)));
 ```ts
 const program = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  yield* analytics.append(Failures, "page-1", [{ traceId: "a", message: "Request timed out" }]);
-  return yield* analytics.snapshot(totals);
+  const receipt = yield* analytics.send(Failures, "page-1", [
+    { traceId: "a", message: "Request timed out" },
+  ]);
+  yield* receipt.await;
+  return yield* analytics.snapshot(Totals);
 });
 ```
 
-The service has four operations.
-
-### append
+### send
 
 ```ts
-analytics.append(inbox, batchId, rows): Effect<string, EngineError>
+analytics.send(inbox, batchId, rows): Effect<Receipt, EngineError>
 ```
 
-Adds `rows` to `inbox` as one batch and returns the ID of the commit that accepted it. Retrying a batch ID within the same pipeline and inbox adds nothing and returns the original commit ID. Distinct batches can contain identical rows; the batch ID identifies the batch, not a business entity.
+`send` returns when the engine commits the input. Retrying a batch ID within the same pipeline and inbox adds nothing and returns the original `receipt.id`. Distinct batches can contain identical rows.
 
-The engine validates the rows against the inbox schema before it calls any function. A row that fails validation fails the append with `EngineError`, and the batch ID stays unused.
+Invalid input fails with `EngineError` and leaves the batch ID unused. A worker or [destination](outbox.md#when-deliveries-happen) can fail after acceptance. In a finite script, `yield* receipt.await` waits for the local engine to drain outstanding work and deliver changes. This can include later sends. Continuous producers should keep the pipeline layer open and send without waiting for the drain.
 
-In the current engines, `append` also evaluates every view and outbox, calls the functions they need and sends outbox deliveries before it returns. See [Outbox](outbox.md#when-deliveries-happen).
+### query
 
-### collect
+`query` runs a plan against the inbox rows present when it starts. It waits for rows by default. Pass `{ wait: false }` to start the same work and get a handle immediately.
 
 ```ts
-analytics.collect(query): Effect<rows, EngineError | SchemaError>
+const program = Effect.gen(function* () {
+  const analytics = yield* Analytics;
+  const evaluation = yield* analytics.query(totals, { wait: false });
+  return yield* evaluation.await;
+});
 ```
 
-Evaluates a one-off query over the pipeline's inboxes and views and returns its rows. It can call functions. Calls reuse recorded outcomes and record new ones, as continuous queries do. `collect` publishes no view and sends no delivery. Reading an inbox or view the pipeline doesn't list fails with `EngineError`.
+Later inputs do not extend the evaluation. You can await the handle repeatedly within the engine's scope. A query can run expensive functions, reuse outcomes and record new ones. Its rows stay private. Installed views and outboxes over execution history see those calls. Reading an inbox or view the pipeline doesn't list fails with `EngineError`.
 
 ```ts
 const timeouts = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  return yield* analytics.collect(
+  return yield* analytics.query(
     Query.from(Failures)
       .where((f) => eq(Classify.call(f.message), "timeout"))
       .select((f) => ({ traceId: f.traceId })),
@@ -89,31 +94,31 @@ const timeouts = Effect.gen(function* () {
 ### snapshot
 
 ```ts
-analytics.snapshot(query): Effect<{ frontier: string; rows }, EngineError | SchemaError>
+analytics.snapshot(view): Effect<{ frontier: string; rows }, EngineError | SchemaError>
 ```
 
-Reads an installed result without calling any function. A query is installed when it is a view's query or an outbox query declared with `.materialize()`. Pass the same query object: `analytics.snapshot(totals)`, or a view's `.query`, as in `analytics.snapshot(Timeouts.query)` on the [View](view.md) page. Any other query fails with `EngineError`; use `collect` for those.
+Reads a registered [view](view.md) by name without calling any function. A snapshot can include pending work. An unknown view name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.query(totals)` to evaluate a query directly.
 
 Rows have no defined order. The `frontier` is an opaque position you can pass to `subscribe`.
 
 ### subscribe
 
 ```ts
-analytics.subscribe(query, after): Stream<{ frontier: string; changes }, EngineError | SchemaError | InvalidFrontier>
+analytics.subscribe(view, after): Stream<{ frontier: string; changes }, EngineError | SchemaError | InvalidFrontier>
 ```
 
-Streams the net changes to an installed query after a `frontier`. Each frame holds `Insert` and `Remove` changes, one per row occurrence, and the frontier it reaches. Applying a frame to the rows at its preceding frontier gives the rows at its own frontier. A frame can combine several commits, but never splits a replacement.
+Streams net changes to a registered view after a `frontier`. Each frame holds `Insert` and `Remove` changes, one per row occurrence, and the frontier it reaches. Applying a frame to the rows at its preceding frontier gives the rows at its own frontier. A frame can combine several commits, but never splits a replacement.
 
 ```ts
 const firstChange = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  const start = yield* analytics.snapshot(totals);
-  yield* analytics.append(Failures, "page-3", [{ traceId: "d", message: "Disk full" }]);
-  return yield* analytics.subscribe(totals, start.frontier).pipe(Stream.take(1), Stream.runCollect);
+  const start = yield* analytics.snapshot(Totals);
+  yield* analytics.send(Failures, "page-3", [{ traceId: "d", message: "Disk full" }]);
+  return yield* analytics.subscribe(Totals, start.frontier).pipe(Stream.take(1), Stream.runCollect);
 });
 ```
 
-The stream does not end on its own. A frontier from another query, or one the engine no longer has, fails with `InvalidFrontier`.
+The stream does not end on its own. Resume from the same view's frontier. If the engine cannot resume, it fails with `InvalidFrontier`.
 
 Net changes can cancel out: a row inserted and removed between two frames does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows.
 

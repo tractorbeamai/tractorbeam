@@ -28,7 +28,7 @@ import {
   DocumentLockLive,
   PromptCache,
   PromptCacheLive,
-} from "../../../examples/Scheduling.ts";
+} from "../../../examples/scheduling/Scheduling.ts";
 
 const worker = Worker.make(EmbeddingsLive);
 const makeQueue = Assignments.makeMemory(worker.rpcs);

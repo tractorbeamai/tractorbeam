@@ -5,8 +5,8 @@
 ```ts
 const program = Effect.gen(function* () {
   const analytics = yield* AgentAnalytics;
-  yield* analytics.append(Deliveries, delivery.id, [delivery]);
-  return yield* analytics.collect(
+  yield* analytics.send(Deliveries, delivery.id, [delivery]);
+  return yield* analytics.query(
     FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
   );
 });
@@ -24,15 +24,17 @@ Each query describes its operations through `from`, `steps` and `select`. `query
 
 TODO: At the DataFusion boundary, lower `SchemaRepresentation` directly to Arrow. Choose layouts for DateTime, bigint and bytes. Preserve struct presence separately from nullable fields so an unmatched join, `None` and `Some(Success(null))` stay distinct. Reject ambiguous tags and unsupported shapes with their field paths. Query predicates can narrow the possible cases beyond what the layout alone expresses.
 
-`analytics.collect(query)` evaluates a one-shot query over a registered inbox or view. A new projection can dispatch expensive functions across the entire history. Calls share existing outcomes and can populate the durable memo cache. The engine drops one-shot demand when the query ends. It publishes no view or outbox delivery. Use `snapshot` and `subscribe` for passive reads of installed results. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
+`send` acknowledges a committed input. A snapshot with pending calls is valid even if inference takes twenty minutes. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. In the reference engines, `receipt.await` waits for a drain of the pipeline and its deliveries, which can include later sends.
+
+Building a query does no work. Registering a view or outbox requests continuous maintenance, even without a subscriber. Running `pipeline.query(plan)` captures finite inbox inputs and waits for rows. `{ wait: false }` starts the same work and returns a handle. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
 
 ## Run one pipeline in three placements
 
-The [analytics example](packages/e2e/src/Analytics.ts) counts three failed traces. Replaying the first page adds nothing. A new trace with the same message reuses its classification but still increases the timeout count. The [worker](packages/e2e/src/Handlers.ts) prints each model call and outbox delivery. The final line is the engine's materialized snapshot.
+The [E2E runner](packages/e2e/src/Analytics.ts) feeds webhook deliveries into the [analytics example](examples/analytics/Analytics.ts). Replaying the first page adds nothing. Three failed traces share two classifications. Only the two slow traces produce embeddings. The runner prints each outbox delivery, then the materialized analyses, embeddings and classification attempts.
 
 | From the workspace root | Where the handlers run |
 | --- | --- |
-| `pnpm --filter @tractorbeam/e2e local` | `layerMemory(Analytics)` derives the handlers from the pipeline and runs them in process. |
+| `pnpm --filter @tractorbeam/e2e local` | `layerMemory(worker)` runs the example's handlers in process. |
 | `pnpm --filter @tractorbeam/e2e customer` | A separate Node process runs [Slot.ts](packages/e2e/src/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
 | `pnpm --filter @tractorbeam/e2e managed` | The [host](packages/e2e/src/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
 
@@ -42,10 +44,10 @@ Both HTTP examples use one `Assignments.makeMemory(worker.rpcs)` instance. Provi
 
 The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed plan, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
 
-- **Input:** An inbox emits a `Stream<A>`. `append(inbox, id, rows)` accepts a batch of immutable facts together. Retrying the same batch ID within a pipeline and inbox must not add copies. Distinct batches can contain identical facts. The ID identifies the batch, not a business entity.
+- **Input:** An inbox emits a `Stream<A>`. `send(inbox, id, rows)` accepts a batch of immutable facts together. Retrying the same batch ID within a pipeline and inbox must not add copies. Distinct batches can contain identical facts. The ID identifies the batch, not a business entity.
 - **Execution:** Share active demand by function and key. Keep the result for every consumer. Preserve durable observations for the engine's stated lifetime. Only a `recomputable` implementation may be rerun in place of a retained result. Neither handler placement nor batch composition may change the answer.
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its frontier. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidFrontier`.
-- **Delivery:** `stream()` requests change batches. `materialize()` additionally makes the result readable through `snapshot` and `subscribe`, as are named views. A retry must preserve the delivery ID and payload. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
+- **Delivery:** An outbox requests change batches. A retry must preserve the delivery ID and payload. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
 CDC belongs to the connector. For example, [@tractorbeam/connect-github](packages/connect-github/src/GitHub.ts) selects the latest event **before** filtering deletes. Filtering first would resurrect the previous issue. A different connector might order by source revision instead of arrival offset. Neither requires an inbox mutation API.
 
@@ -68,11 +70,11 @@ The shared suite appends a draft, a replacement, a late revision and a deletion.
 | Boundary | Owns | Example |
 | --- | --- | --- |
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/Pipeline.ts), [Query](packages/sdk/src/Query.ts), [Fn](packages/sdk/src/Fn.ts), views, inboxes and outboxes |
-| Engine contract | Register a plan. Provide `Pipeline.Service` for `append`, `collect`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/PipelineEngine.ts) and its [schema checks](packages/engine/test/PipelineEngine.test.ts) |
+| Engine contract | Register a plan. Provide `Pipeline.Service` for `send`, `query`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/PipelineEngine.ts) and its [schema checks](packages/engine/test/PipelineEngine.test.ts) |
 | Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | The [snapshot interpreter](packages/engine/src/internal/snapshotEngine.ts) orders views, [schedules](packages/sdk/src/Scheduler.ts) each wave of misses and [dispatches](packages/engine/src/internal/localDispatch.ts) through Effect RPC. |
 | Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | The local interpreter uses TypeScript and [SQL](packages/engine-sql/src/internal/sqlDatabase.ts). The production target uses #3355 circuits, traces and SlateDB. |
 
-Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. Making `plan`, `schedule` and `dispatch` mandatory public methods would force every backend to expose the same execution loop. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `append`. Both can implement `PipelineEngine` without implementing a shared database API.
+Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `send`. Both can implement `PipelineEngine` without implementing a shared database API.
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
@@ -88,7 +90,7 @@ Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }
 
 Import `layerMemory` from `@tractorbeam/engine` or `SqlPipelineEngine` from `@tractorbeam/engine-sql`. Both accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(layerMemory(worker)))`. `SqlPipelineEngine.layer` additionally requires `SqlClient`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
-With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/Demo.ts) prints the same analysis both times. Only the first run sends the delivery.
+With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/analytics/Demo.ts) prints the same analysis both times. Only the first run sends the delivery.
 
 Use a fresh SQLite file for this draft. The snapshot stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
@@ -96,13 +98,15 @@ Use one writer per pipeline. The snapshot engine assumes compatible plans and do
 
 Physical batches run outside SQL transactions. FIFO flushes each finite wave immediately. [Local and queued dispatch](packages/engine/src/internal/localDispatch.ts) retry only failed or uncertain inputs. A final timeout leaves the call `indeterminate` with no typed outcome. Retaining that record prevents a later read from silently restarting its budget. A crash before commit can still repeat work and reset uncommitted budgets.
 
-`Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.attempts` expose settled records as relations. Reading them or computing a memo key creates no demand. The snapshot engine orders history readers after all registered queries that call the function and rejects cycles. Its history and results publish together, so inspecting live work requires a separate execution journal.
+The [snapshot evaluator](packages/engine/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.attempts` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
-The engine commits the inbox receipt, inputs, durable outcomes, query results and pending deliveries together. On the next append, even a duplicate, it retries outstanding deliveries before accepting work. It records each delivery dispatch before sending, keeping the delivery ID and incrementing the attempt. Destinations must deduplicate. There is no background dispatcher, lease recovery or incremental evaluation.
+Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), demand, retained outcome references, history, view rows and outbox changes. Splitting execution storage would require coordinating those writes across stores. Keep that decision open until another engine needs it.
+
+One scoped driver drains committed demand outside the writer lock, then flushes deliveries. A duplicate send also wakes the driver. It records each delivery dispatch before sending, keeping the delivery ID and incrementing the attempt. Destinations must deduplicate. The reference engines do not autonomously recover abandoned attempts or dispatch deliveries independently of inference.
 
 ## Architectural invariants
 
-- A pipeline is a namespace. Register every declaration, including views unreachable from outboxes. Start each query with `Query.from`, including queries over other queries. A view gives a query a pipeline identity.
+- Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a view to promise continuous maintenance and passive reads by name. Like function memoization, this is a logical commitment: a view determines which results stay observable, while a memo key determines which calls can share an answer. The engine chooses physical arrangements independently of both. An outbox may share a view's storage but never publishes a readable name.
 - The SDK describes relations. Tractorbeam Database will analyze them as DataFusion logical plans and lower supported operators to incremental circuits. Z-sets, indexes and SlateDB belong to that implementation. Other engines can evaluate snapshots. Reject unsupported plans rather than silently changing semantics.
 - Workers run arbitrary customer computations as Fns. Effect services and Layers supply implementations, Schema describes values, and RPC transports work. Resource checks happen before dispatch. The engine owns accounting and conditionally commits admission outside the circuit.
 - A memo key defines interchangeability within a function. A logical UUID identifies one call across retries. A physical UUID identifies one authorized invocation. An attempt links one logical call to one physical call and carries its ordinal within the logical call. A batch of three inputs followed by a retry of one input produces three logical calls, two physical calls and four attempts.
@@ -137,7 +141,7 @@ The test applies to the compiled circuit. Workers, clocks, networks and delivery
 | [Inbox](packages/sdk/src/Inbox.ts), [Connection](packages/sdk/src/Connection.ts) | Ingress records bytes, scoped identity and receipt offset. Bind credentials and clients outside the circuit. The [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) records a separate observation; a webhook cannot reconstruct what the API returned later. |
 | [Fn.call](packages/sdk/src/Fn.ts), [Execution](packages/sdk/src/Execution.ts) | Compile demand and join the recorded outcome. Pending, failure and success depend on input facts. Never invoke `run`, consult a process cache or allocate a fresh ID while evaluating a query. |
 | [Scheduler](packages/sdk/src/Scheduler.ts), [Resource](packages/sdk/src/Resource.ts) | Keep effectful selection outside. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
-| [Outbox](packages/sdk/src/Outbox.ts) | `stream()` and `materialize()` select output handling. Neither turns circuit ticks into queryable rows. Commit obligations at a defined boundary. Use immutable occurrence inputs when every event matters; a net frame can omit canceled changes. |
+| [Outbox](packages/sdk/src/Outbox.ts) | Commit delivery obligations at a defined boundary. Use immutable occurrence inputs when every event matters; a net frame can omit canceled changes. |
 
 For each lowering, test both laws independently. Shift the recorded inputs together and compare every output step. Then compare the integrated output with a fresh evaluation at each snapshot, including after a retraction. A fresh evaluation must never dispatch work.
 
@@ -184,14 +188,14 @@ The engine forms a physical batch, reserves capacity and records the ordered map
 
 ### A worker can only acquire work that fits the shared budget
 
-The [in-memory assignment engine](packages/engine/src/Assignments.ts) shares the [example quota](examples/Scheduling.ts) across every function and worker slot using the same resource in one queue. Declare `resources: [Inference]` on the implementation when its input has a numeric `tokens` field. Use `Inference.require({ tokens: "estimatedTokens" })` to rename it. A slot-only resource like `Resource.make("GPU")` needs no fields. Compute estimates upstream in a recomputable Fn. Only trusted engine layers run policy code. Direct snapshot dispatch rejects resource requirements because it has no shared admission queue.
+The [in-memory assignment engine](packages/engine/src/Assignments.ts) shares the [example quota](examples/scheduling/Scheduling.ts) across every function and worker slot using the same resource in one queue. Declare `resources: [Inference]` on the implementation when its input has a numeric `tokens` field. Use `Inference.require({ tokens: "estimatedTokens" })` to rename it. A slot-only resource like `Resource.make("GPU")` needs no fields. Compute estimates upstream in a recomputable Fn. Only trusted engine layers run policy code. Direct snapshot dispatch rejects resource requirements because it has no shared admission queue.
 
 ```ts
 import * as Assignments from "@tractorbeam/engine/Assignments";
 import { Worker } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 
-import { EmbeddingsLive, InferenceLive } from "./examples/Scheduling.ts";
+import { EmbeddingsLive, InferenceLive } from "./examples/scheduling/Scheduling.ts";
 
 const worker = Worker.make(EmbeddingsLive);
 const queue = yield * Assignments.makeMemory(worker.rpcs).pipe(Effect.provide(InferenceLive));
@@ -256,7 +260,7 @@ The same queries work on ordinary pipeline rows. Group keys become output column
 
 The prototype still runs trusted callbacks with `{ read, demands, now }` per evaluation. `read` evaluates a plan against this resource's snapshot and caches it for the selection. It cannot dispatch a Fn. The query-valued Layer and single-row validation above are the target contract.
 
-The [examples](examples/Scheduling.ts) count physical slots, replay token usage in grant order, prefer the least recently served tenant, lock documents and prefer recently requested prefixes. Fairness and cache warmth are soft preferences. A document lock lasts only as long as the grant. The prototype scans history; a production engine can maintain grouped results incrementally. The token balance still requires an ordered calculation in trusted policy code.
+The [examples](examples/scheduling/Scheduling.ts) count physical slots, replay token usage in grant order, prefer the least recently served tenant, lock documents and prefer recently requested prefixes. Fairness and cache warmth are soft preferences. A document lock lasts only as long as the grant. The prototype scans history; a production engine can maintain grouped results incrementally. The token balance still requires an ordered calculation in trusted policy code.
 
 ### Lowering a parameterized policy
 
@@ -290,9 +294,9 @@ Both paths use a flat Effect RPC client. The outbound worker uses `RpcTest.makeC
 
 `Complete({ token, exit })` carries a JSON exit. The engine resolves the claim and decodes with `Rpc.exitSchema` from the original procedure. A successful RPC exit carries one `Result` per input in order. A declared failure of the whole handler produces a failure for each input. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
 
-`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both are protocol errors. Surface the reason to `append` as an engine error. Do not split or automatically retry the batch, or record a declared function failure for its inputs.
+`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both are protocol errors. Surface the reason to the waiting caller as an engine error. Do not split or automatically retry the batch, or record a declared function failure for its inputs.
 
-The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) commits outcomes with the append, so retrying a failed append can repeat successful work. The [in-memory queue](packages/engine/src/Assignments.ts) withdraws the entire submission on rejection because it cannot retain sibling results. It removes queued work and stops renewing or redelivering sibling claims. Active slots stay reserved until completion or expiry because withdrawal cannot stop a remote handler.
+The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) preserves committed sibling outcomes. The [in-memory queue](packages/engine/src/Assignments.ts) withdraws the entire submission on rejection because it cannot retain sibling results. It removes queued work and stops renewing or redelivering sibling claims. Active slots stay reserved until completion or expiry because withdrawal cannot stop a remote handler.
 
 TODO: Authenticate deployment binding and persist claims, reservations and completion receipts before acknowledgement. Fence stale tokens even after a restart. Sign hosted push requests over the serialized HTTP body and verify before decoding. Test lost replies across restarts and bound renewal and completion deadlines against the remaining grant lifetime.
 
@@ -355,7 +359,7 @@ At weight 3 → 2, retract one output copy and keep the outcome. At zero, the jo
 
 ## An outbox records history before scheduling
 
-For [Investigations](examples/Analytics.ts#L88), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
+For [Investigations](examples/analytics/Analytics.ts#L88), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
 
 ```sql
 CREATE VIEW outstanding AS
@@ -408,7 +412,7 @@ Start with the existing local Effect binding. `packages/database/src/database.ts
 
 ### Snapshot and subscribe maintain state
 
-`snapshot(query)` returns rows and an opaque frontier from one read. `subscribe(query, after)` returns net deltas. `src/sessions.rs:170–185` sums changes; `src/client.rs:303–344` can reconstruct the difference between two results. The reopen case in `tests/workflows/storage.rs:342–378` expects one combined delta across many commits. Use this for mirrors and candidate discovery.
+`snapshot(view)` returns rows and an opaque frontier from one read. `subscribe(view, after)` returns net deltas. `src/sessions.rs:170–185` sums changes; `src/client.rs:303–344` can reconstruct the difference between two results. The reopen case in `tests/workflows/storage.rs:342–378` expects one combined delta across many commits. Use this for mirrors and candidate discovery.
 
 The live `ReadPoint` tracks commit and refresh time (`src/sessions.rs:87–93`), while `Subscription::offset` exposes only a commit and reconnect sets `refreshed: None` (`src/client.rs:82–86,151–164`). An eventual view can refresh twice at one commit. Round-trip the full read position, scoped to the query, branch, revision and authorized reader. Return `InvalidFrontier` if it cannot be reconstructed. A mirror can explicitly reconcile against a fresh snapshot.
 

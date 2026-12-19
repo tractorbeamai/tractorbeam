@@ -13,7 +13,7 @@ import {
   EmbedTrace,
   EmbeddingsLive,
   type Model,
-} from "../../../examples/Analytics.ts";
+} from "../../../examples/analytics/Analytics.ts";
 
 const embeddings = Worker.make(EmbeddingsLive);
 // @ts-expect-error A worker only hosts functions and outboxes.

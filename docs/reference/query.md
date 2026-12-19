@@ -48,7 +48,7 @@ const failures = Query.from(AnalyzeTrace.logicalCalls)
   .select((c) => ({ error: c.outcome.value.failure }));
 ```
 
-`isSuccess` exposes `.success` instead. Selecting the entire `outcome` keeps the native Effect value. See [Analytics](../../examples/Analytics.ts) for `AnalyzeTrace`.
+`isSuccess` exposes `.success` instead. Selecting the entire `outcome` keeps the native Effect value. See [Analytics](../../examples/analytics/Analytics.ts) for `AnalyzeTrace`.
 
 Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. Use `extend` to name a computed value before testing it.
 
@@ -73,11 +73,11 @@ const serious = Query.from(Suspicious)
   .select((t) => ({ traceId: t.traceId, quote: t.failure.evidence }));
 ```
 
-See [TraceMining](../../examples/TraceMining.ts) for `Suspicious`.
+See [TraceMining](../../examples/trace-mining/TraceMining.ts) for `Suspicious`.
 
 ### orderBy and limit
 
-Use `orderBy` with `limit` to choose which rows belong to a relation. The output has no presentation order. When a new order enters the top 20, a materialized outbox removes the displaced order and inserts the newcomer.
+Use `orderBy` with `limit` to choose which rows belong to a relation. The output has no presentation order. When a new order enters the top 20, an outbox removes the displaced order and inserts the newcomer.
 
 ```ts
 const largest = Query.from(Orders)
@@ -166,7 +166,7 @@ const running = Query.from(Orders).select((o) => ({
 
 ### Outputs
 
-A finished query has `.stream()` and `.materialize()`, which choose how an [Outbox](outbox.md) delivers it. Both deliver changes. `.materialize()` also keeps the result readable with `snapshot` and `subscribe`.
+Pass a finished query to `pipeline.query` for a finite evaluation, to a [View](view.md) for a continuously readable result, or to an [Outbox](outbox.md) for continuous delivery. You can reuse one query for all three.
 
 ### Queries over queries
 

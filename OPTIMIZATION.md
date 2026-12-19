@@ -1,6 +1,6 @@
 # Planning expensive continuous queries
 
-At 10 completed traces per second, one extra inference per trace means 864,000 more model inputs per day. A user deciding whether to deploy [TraceMining](examples/TraceMining.ts) needs to know which stages drive that cost and how the bill changes if they add another consumer.
+At 10 completed traces per second, one extra inference per trace means 864,000 more model inputs per day. A user deciding whether to deploy [TraceMining](examples/trace-mining/TraceMining.ts) needs to know which stages drive that cost and how the bill changes if they add another consumer.
 
 The local engines evaluate snapshots, share function work by key and publish changes. They do not estimate costs, optimize inference or maintain an incremental top-k index. The opportunities below describe a target for physical planners. See [ENGINE.md](ENGINE.md) for the execution contract.
 
@@ -16,11 +16,16 @@ The local engines evaluate snapshots, share function work by key and publish cha
 | Variable-length LLM output | Relational fan-out | Estimate the distribution of findings per trace before sizing downstream batches. |
 | Different inference workloads | Heterogeneous workers | Compare API calls on serverless workers with compatible batches on serverless GPUs. |
 | Multiple consumers | Shared computation | Dashboard and search share diagnosis. Only search needs embeddings. |
+| Reusable queries | Share common subplans | Compare inlining a TypeScript query with maintaining a private arrangement for several consumers. Neither choice publishes a view or extends a function's memo lifetime. |
+| Unused columns | Prune expensive projections | A downstream count may ignore an embedding, but a pending or failed embedding can withhold the row. Skip the call only if row membership, multiplicity and observable execution facts are preserved. |
+| Selective joins and limits | Delay inference | Consider joining or taking the top 20 before inference. Prove that missing results cannot change the winners, ordering or retractions before moving the call. |
 | Continuous ingestion | Incremental maintenance | Lower a DataFusion logical plan to a DBSP circuit that updates affected groups. Keep clocks, scheduling and external calls outside the circuit. |
 | Changing rankings | Incremental top-k and retractions | Keep candidates below the cutoff so a displaced winner has a replacement. Use the full group key to break ties. |
 | Failed inference | Durable retries | Estimate extra attempts separately from new demand. The local retry budget only survives one dispatch. |
 
 ## Estimate demand before pricing it
+
+Start with registered views and outboxes, plus the requested query for a finite run. Reading a snapshot, subscribing or inspecting call history adds no inference demand. Estimate each root's marginal cost against the others. A registered embedding view still costs money when its last reader disconnects. Optimizers may discard private indexes or recompute intermediates, but must honor that maintenance promise.
 
 This example covers **both outboxes**. These are hypothetical rates, independent of the offline fixtures. Assume unique inputs except for embeddings, no failures and all three detectors evaluated. The 15% is the measured or assumed fraction passing their combined predicate. Detector outcomes can overlap.
 

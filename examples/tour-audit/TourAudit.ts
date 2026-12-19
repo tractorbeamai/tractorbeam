@@ -97,7 +97,7 @@ export const AwaitingEvidence = Query.from(Promises)
   .select((p) => ({ traceId: p.traceId, turn: p.turn }));
 
 export const DoubleBookings = Outbox.make("DoubleBookings", {
-  query: withBothTours(booked).materialize(),
+  query: withBothTours(booked),
   to: ({ changes }) => Console.log("Review queue", changes),
 });
 

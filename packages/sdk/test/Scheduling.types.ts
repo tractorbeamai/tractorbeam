@@ -2,8 +2,8 @@ import { Fn } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { EmbedTrace } from "../../../examples/Analytics.ts";
-import { Inference } from "../../../examples/Scheduling.ts";
+import { EmbedTrace } from "../../../examples/analytics/Analytics.ts";
+import { Inference } from "../../../examples/scheduling/Scheduling.ts";
 
 const Count = Fn.make("Count", {
   input: Schema.Struct({ text: Schema.String, tokens: Schema.Finite }),

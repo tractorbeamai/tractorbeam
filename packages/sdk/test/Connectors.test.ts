@@ -9,7 +9,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/Analytics.ts";
+import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/analytics/Analytics.ts";
 
 const assignment = <A>(input: A) =>
   ({
@@ -61,7 +61,7 @@ it.effect("a malformed webhook fails its own call without stopping subsequent de
 
 it.effect("a triggered pull preserves change batches through an outbox layer", () =>
   Effect.gen(function* () {
-    type Batch = Outbox.Batch<{ id: typeof Schema.String }>;
+    type Batch = Outbox.Delivery<{ id: typeof Schema.String }>;
 
     class Database extends Context.Service<
       Database,
@@ -87,7 +87,7 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
     });
 
     const query = Query.from(rows).select((r) => ({ id: r.id }));
-    const mirror = Outbox.make("Mirror", { query: query.materialize() });
+    const mirror = Outbox.make("Mirror", { query });
     const received: Batch[] = [];
 
     const worker = Worker.make(
@@ -118,10 +118,7 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
       deltas.map((changes, i) => ({
         changes,
         deliveryId: String(i),
-        mode: { kind: "materialize" },
       })),
     );
-
-    expect(query.stream().mode).toEqual({ kind: "stream" });
   }),
 );

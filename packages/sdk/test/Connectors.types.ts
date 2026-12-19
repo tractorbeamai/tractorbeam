@@ -1,10 +1,10 @@
-import { Outbox, Inbox, View } from "@tractorbeam/sdk";
+import { Outbox, Inbox, View, type Pipeline } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { analysisRows, Deliveries, Telemetry } from "../../../examples/Analytics.ts";
+import { analysisRows, Deliveries, Telemetry } from "../../../examples/analytics/Analytics.ts";
 
 // @ts-expect-error Missing telemetry connection.
 Deliveries.Live satisfies Layer.Layer<"Inbox/Deliveries">;
@@ -17,13 +17,19 @@ Inbox.make("Bad", {
   from: Stream.make({ n: "bad" }),
 });
 
-// @ts-expect-error Every outbox chooses how to consume the relation.
-Outbox.make("Implicit", { query: analysisRows });
-// @ts-expect-error Terminals are mutually exclusive.
-analysisRows.materialize().stream();
-View.make("ByTrace", { query: analysisRows.materialize() });
+declare const pipeline: Pipeline.Service;
+const ByTrace = View.make("ByTrace", { query: analysisRows });
+
+pipeline
+  .snapshot(ByTrace)
+  .pipe(Effect.map(({ rows }) => rows[0]?.traceId satisfies string | undefined));
+
+// @ts-expect-error Only a registered view has a readable frontier.
+pipeline.snapshot(analysisRows);
+// @ts-expect-error A query alone does not identify a subscription.
+pipeline.subscribe(analysisRows, "start");
 
 Outbox.make("Log", {
-  query: analysisRows.stream(),
+  query: analysisRows,
   to: (batch) => Effect.log(batch.changes[0]?.row.severity),
 });

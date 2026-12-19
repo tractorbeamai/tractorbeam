@@ -12,7 +12,7 @@ The SDK checks that every function and outbox has an implementation and tracks t
 
 ## Which failures keep showing up in agent traces?
 
-Run `node examples/TraceDemo.ts` from the workspace root after `pnpm install`. The [offline demo](../examples/TraceDemo.ts) feeds the [trace mining pipeline](../examples/TraceMining.ts) 20 completed coding sessions, one every 100 ms. It uses synthetic Effect AI providers and needs no API key.
+Run `node examples/trace-mining/TraceDemo.ts` from the workspace root after `pnpm install`. The [offline demo](../examples/trace-mining/TraceDemo.ts) feeds the [trace mining pipeline](../examples/trace-mining/TraceMining.ts) 20 completed coding sessions, one every 100 ms. It uses synthetic Effect AI providers and needs no API key.
 
 Four short traces skip inference. Three detectors inspect the other 16 transcripts. Eight trigger extraction. Trace 18 returns malformed model output three times. The coverage query shows seven successes and one failure, and the failure query returns its input and error. The seven successful traces yield 14 serious findings that share one label, so the search index needs just one embedding call.
 
@@ -20,7 +20,7 @@ The console stands in for both destinations. Replace the demo's `LanguageModel` 
 
 ## Did the agent actually move the tour?
 
-Run `node examples/TourDemo.ts` from the workspace root after `pnpm install`. The [audit](../examples/TourAudit.ts) asks a model what the agent promised, then checks live booking records. The [offline demo](../examples/TourDemo.ts) supplies one synthetic conversation and a fixed Effect AI response. No API key is needed.
+Run `node examples/tour-audit/TourDemo.ts` from the workspace root after `pnpm install`. The [audit](../examples/tour-audit/TourAudit.ts) asks a model what the agent promised, then checks live booking records. The [offline demo](../examples/tour-audit/TourDemo.ts) supplies one synthetic conversation and a fixed Effect AI response. No API key is needed.
 
 The agent says it moved a tour from 3 pm to 4 pm. The new booking alone leaves the claim unresolved. When both bookings appear active, the review queue gains the exact reply and its trace location. A cancellation removes the item. A stale booking event cannot reopen it. Only the conversation goes to the model, so the four booking updates cost no further inference.
 
@@ -46,8 +46,8 @@ The packages are private to this repository and unpublished. The table lists wha
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Works in both local engines |
 | Batch deduplication by ID, shared function calls by key, `memo` and `recomputable` | Works in both local engines |
-| `append`, `collect`, `snapshot` and `subscribe` | Works in both local engines |
-| Outbox delivery with a stable delivery ID across retries | Works. Delivery happens during `append`, and a failed delivery is retried on the next `append` |
+| `send`, `query`, `snapshot` and `subscribe` | Work in both local engines |
+| Outbox delivery with a stable delivery ID across retries | The next `send` retries a failed delivery |
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
 | Workers over Effect RPC, outbound (`Worker.run`) or push (`WorkerHttp.toWebHandler`) | Works over loopback HTTP, without authentication |
 | Shared admission queue with resource policies (`Assignments.makeMemory`) | Experimental. State lives in process memory |

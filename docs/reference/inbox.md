@@ -1,6 +1,6 @@
 # Inbox
 
-An **inbox** is an append-only relation of immutable facts. Rows enter through `append` on the [Pipeline](pipeline.md), in batches with an ID, and never change afterwards. To model an update or a deletion, append a new fact and derive the current state with a query, such as [`latestBy`](query.md#latestby).
+An **inbox** is an append-only relation of immutable facts. Rows enter through `send` on the [Pipeline](pipeline.md), in batches with an ID, and never change afterwards. To model an update or a deletion, append a new fact and derive the current state with a query, such as [`latestBy`](query.md#latestby).
 
 ## Declare an inbox
 
@@ -14,7 +14,7 @@ const Failures = Inbox.make("Failures", {
 
 ## Read from a source
 
-An inbox is also an Effect service that streams rows from a source. Pass `from` to get a `Live` layer for that stream. Reading the stream does not append anything: run it and call `append` for each batch.
+An inbox is also an Effect service that streams rows from a source. Pass `from` to get a `Live` layer for that stream. Reading the stream does not append anything: run it and call `send` for each batch.
 
 ```ts
 const Seeded = Inbox.make("Seeded", {
@@ -27,7 +27,7 @@ const Ingest = Pipeline.make("Ingest", { inboxes: [Seeded], functions: [], outbo
 const forward = Effect.gen(function* () {
   const ingest = yield* Ingest;
   const rows = yield* Seeded;
-  yield* Stream.runForEach(rows, (row) => ingest.append(Seeded, row.traceId, [row]));
+  yield* Stream.runForEach(rows, (row) => ingest.send(Seeded, row.traceId, [row]));
 }).pipe(Effect.provide(Seeded.Live));
 ```
 
@@ -68,6 +68,6 @@ const TelemetryLive = Layer.succeed(Telemetry, {
 const DeliveriesLive = Deliveries.Live.pipe(Layer.provide(TelemetryLive));
 ```
 
-Decode the bytes with a [Fn](fn.md) in a query, so a decoder change can replay the stored deliveries. Declare it `recomputable`, because decoding the same bytes always gives the same answer. [examples/Analytics.ts](../../examples/Analytics.ts) decodes traces this way.
+Decode the bytes with a [Fn](fn.md) in a query, so a decoder change can replay the stored deliveries. Declare it `recomputable`, because decoding the same bytes always gives the same answer. [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts) decodes traces this way.
 
 The SDK does not yet receive HTTP requests, verify signatures or persist deliveries before acknowledging them. You supply the stream.
