@@ -30,8 +30,8 @@ import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 
+import * as Dispatch from "./internal/dispatch.ts";
 import { evaluate } from "./internal/evaluate.ts";
-import * as LocalDispatch from "./internal/localDispatch.ts";
 import * as SnapshotEngine from "./internal/snapshotEngine.ts";
 import * as Snapshots from "./internal/snapshots.ts";
 
@@ -56,7 +56,8 @@ type Wave = {
   trace: { traceId: string; spanId: string; sampled: boolean } | undefined;
   withdrawn: boolean;
   remaining: number;
-  results: LocalDispatch.Report[];
+  starts: { ids: readonly string[]; report: Dispatch.Started }[];
+  results: Dispatch.Report[];
   failure?: Cause.Cause<Rpc.Error<Procedure> | Schema.SchemaError>;
 };
 type Item = { index: number; input: unknown; demands: Map<Budget, unknown> };
@@ -316,6 +317,11 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
             const grant = next++;
 
+            owner.starts.push({
+              ids: items.map((item) => owner.logicalCallIds[item.index]!),
+              report: { physicalCallId, startedAt: at },
+            });
+
             active.set(token, {
               grant,
               items,
@@ -422,6 +428,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     inputs: readonly unknown[],
     logicalCallIds: readonly string[],
     attempt: number,
+    started?: Dispatch.OnStart,
   ) {
     const { batch, resources, timeout } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
@@ -444,6 +451,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       trace,
       withdrawn: false,
       remaining: inputs.length,
+      starts: [],
       results: [],
     };
 
@@ -487,6 +495,16 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
       // A lost worker may be the last one. Expiry cannot depend on another Acquire.
       while (true) {
+        // Publish in the submitting engine's fiber. A grant and a reply can
+        // arrive before it wakes, so consume starts before checking completion.
+        if (started && owner.starts.length) {
+          for (const { ids, report } of owner.starts.splice(0)) {
+            yield* started(ids, report);
+          }
+
+          continue;
+        }
+
         const currentTime = yield* Clock.currentTimeMillis;
         const deadline = expire(currentTime);
 
@@ -522,7 +540,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
   ) =>
     Effect.gen(function* () {
-      const reports = yield* LocalDispatch.retry(group.requests.get(tag)!, inputs, submit);
+      const reports = yield* Dispatch.retry(group.requests.get(tag)!, inputs, submit);
 
       const results: Output<Rpc.ExtractTag<R, Tag>>[] = [];
 
@@ -537,11 +555,12 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       return results;
     });
 
-  const dispatch = LocalDispatch.from(group, (rpc, inputs, ids, attempt, progress) =>
-    submit(rpc, inputs, ids, attempt).pipe(
-      EngineError.refail,
-      Effect.tap((reports) => (progress ? progress(ids, reports) : Effect.void)),
-    ),
+  const dispatch = Dispatch.from(
+    group,
+    (rpc, inputs, ids, attempt, started) =>
+      submit(rpc, inputs, ids, attempt, started).pipe(EngineError.refail),
+    // Admit the whole wave together. Only Acquire knows the available capacity.
+    (_, inputs) => Effect.succeed([{ calls: inputs.map((_, i) => i) }]),
   );
 
   const Engine = SnapshotEngine.layerWithDispatch(Effect.succeed(dispatch)).pipe(

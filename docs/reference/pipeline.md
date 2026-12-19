@@ -64,7 +64,7 @@ analytics.send(inbox, batchId, rows): Effect<Receipt, EngineError>
 
 `send` returns when the engine commits the input. Retrying a batch ID within the same pipeline and inbox adds nothing and returns the original `receipt.id`. Distinct batches can contain identical rows.
 
-Invalid input fails with `EngineError` and leaves the batch ID unused. A worker or [destination](outbox.md#when-deliveries-happen) can fail after acceptance. In a finite script, `yield* receipt.await` waits for the local engine to drain outstanding work and deliver changes. This can include later sends. Continuous producers should keep the pipeline layer open and send without waiting for the drain.
+Invalid input fails with `EngineError` and leaves the batch ID unused. A worker or [destination](outbox.md#when-deliveries-happen) can fail after acceptance. `yield* receipt.await` waits for outstanding work through this batch, including downstream calls and deliveries. If you send A and then B, A can finish while B is still running. B waits for both. Continuous producers can keep the pipeline layer open and send without awaiting each receipt.
 
 ### query
 

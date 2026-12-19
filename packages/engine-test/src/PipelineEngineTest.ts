@@ -302,6 +302,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
     `${name}: exhausted timeouts leave an indeterminate call without a typed failure`,
     () => {
       const attempts: number[] = [];
+      const started = Effect.runSync(Queue.unbounded<number>());
 
       const score = Fn.make("Score", {
         input: Schema.String,
@@ -312,6 +313,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
           Effect.gen(function* () {
             const execution = yield* Execution;
             attempts.push(execution.attempts[0].attempt);
+            yield* Queue.offer(started, execution.attempts[0].attempt);
             return attempts.length > 2 ? 42 : yield* Effect.never;
           }),
       });
@@ -328,7 +330,12 @@ export function suite<E>(name: string, layer: Engine<E>) {
         const service = yield* pipeline;
         yield* service.send(Requests, "1", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
         const reading = yield* service.query(query).pipe(Effect.forkChild);
-        yield* TestClock.adjust(99);
+        const initial = yield* Queue.take(started);
+        expect(initial).toBe(1);
+        yield* TestClock.adjust(50);
+        const retry = yield* Queue.take(started);
+        expect(retry).toBe(2);
+        yield* TestClock.adjust(49);
         expect(reading.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust(1);
         const first = yield* Fiber.join(reading);

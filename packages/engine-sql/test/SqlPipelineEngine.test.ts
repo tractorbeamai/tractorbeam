@@ -4,6 +4,7 @@ import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
 import { PipelineEngineTest } from "@tractorbeam/engine-test";
 import { Database, table, Transaction, withStorage } from "@tractorbeam/engine/SnapshotStorage";
 import { Execution, Fn, Inbox, Outbox, Pipeline, Query, View, Worker, eq } from "@tractorbeam/sdk";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -124,7 +125,82 @@ it.effect(
   },
 );
 
+for (const maxAttempts of [1, 2]) {
+  it.effect(
+    `reopening a running call respects its ${maxAttempts}-attempt budget without new input`,
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const resumed = yield* Deferred.make<void>();
+        const executions: Execution["Service"][] = [];
+
+        const analyze = Fn.make("Analyze", {
+          input: Schema.String,
+          output: Schema.String,
+          retry: { maxAttempts },
+          run: (text) =>
+            Effect.gen(function* () {
+              const execution = yield* Execution;
+              executions.push(execution);
+
+              if (executions.length === 1) {
+                yield* Deferred.succeed(started, undefined);
+                return yield* Effect.never;
+              }
+
+              yield* Deferred.succeed(resumed, undefined);
+              return text;
+            }),
+        });
+
+        const results = View.make("Results", {
+          query: Query.from(Requests).select((r) => ({ text: analyze.call(r.text) })),
+        });
+
+        const pipeline = Pipeline.make("Resume", {
+          inboxes: [Requests],
+          functions: [analyze],
+          views: [results],
+          outboxes: [],
+        });
+
+        const Engine = SqlPipelineEngine.layer(pipeline);
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          yield* service.send(Requests, "one", [a]);
+          yield* Deferred.await(started);
+        }).pipe(Effect.provide(Engine));
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+
+          if (maxAttempts === 2) {
+            yield* Deferred.await(resumed);
+          }
+
+          const calls = yield* service.query(Query.from(analyze.logicalCalls).select((r) => r));
+          expect(calls).toHaveLength(1);
+
+          if (maxAttempts === 1) {
+            expect(calls[0]!.status).toBe("indeterminate");
+          } else {
+            const rows = yield* service.query(Query.from(results).select((r) => r));
+            expect(rows).toEqual([{ text: a.text }]);
+          }
+
+          expect(executions.map((e) => e.attempts[0].attempt)).toEqual(
+            [1, 2].slice(0, maxAttempts),
+          );
+
+          expect(new Set(executions.map((e) => e.attempts[0].logicalCallId)).size).toBe(1);
+        }).pipe(Effect.provide(Engine));
+      }).pipe(Effect.provide(Sql)),
+  );
+}
+
 it.effect("a failed outbox delivery survives engine replacement with the original identity", () => {
+  const replayed = Deferred.makeUnsafe<void>();
   const ids: string[] = [];
   const executions: Execution["Service"][] = [];
 
@@ -139,6 +215,8 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
         if (ids.length === 1) {
           return yield* Effect.fail("lost acknowledgement");
         }
+
+        yield* Deferred.succeed(replayed, undefined);
       }),
   });
 
@@ -150,6 +228,10 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
 
   const run = Effect.gen(function* () {
     const engine = yield* pipeline;
+
+    if (ids.length === 1) {
+      yield* Deferred.await(replayed);
+    }
 
     const unreadable = yield* Effect.flip(
       engine.snapshot(View.make("Send", { query: Send.query })),

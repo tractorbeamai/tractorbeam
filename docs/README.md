@@ -47,7 +47,7 @@ The packages are private to this repository and unpublished. The table lists wha
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Works in both local engines |
 | Batch deduplication by ID, shared function calls by key, `memo` and `recomputable` | Works in both local engines |
 | `send`, `query`, `snapshot` and `subscribe` | Work in both local engines |
-| Outbox delivery with a stable delivery ID across retries | The next `send` retries a failed delivery |
+| Outbox delivery with a stable delivery ID across retries | Each outbox retries automatically while the engine runs |
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
 | Workers over Effect RPC, outbound (`Worker.run`) or push (`WorkerHttp.toWebHandler`) | Works over loopback HTTP, without authentication |
 | Shared admission queue with resource policies (`Assignments.makeMemory`) | Experimental. State lives in process memory |

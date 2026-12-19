@@ -30,7 +30,8 @@ Given a pipeline, they return the pipeline's own layer and require the services 
 ## How the local engines run
 
 - `send` commits the receipt, inputs, demand, current results and delivery obligations together. Workers run outside that transaction. Each execution transition recomputes the installed queries over the full inbox history.
-- Use one process per pipeline and storage. A slow worker can delay other calls and deliveries. Ingestion and passive reads continue.
+- Use one writer per pipeline and storage. Local batches retry independently. Each outbox delivers in order and retries without another input.
+- Reopening a SQLite pipeline resumes unfinished work. A started attempt counts even if the worker never replied. If no attempts remain, the call is `indeterminate`.
 - `subscribe` polls storage for new versions.
 - The engines store every version of each relation. They don't compact.
 - They don't check or migrate stored state when the pipeline's declarations change. Start with fresh storage after a change.

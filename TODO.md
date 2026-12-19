@@ -31,7 +31,7 @@
 - [x] [P0] Remove the separate in-flight index and finite persistence path so each call has one owner.
 - [x] [P0] Give retry accounting one owner so the status and remaining budget cannot disagree.
 - [x] [P0] Offer one query operation with a wait option so callers can choose rows or a handle without changing execution semantics.
-- [ ] [P0] Revisit receipt waiting so a producer can finish without waiting for unrelated future inputs.
+- [x] [P0] Bound receipt waiting to work through the accepted input so a producer can finish without waiting for unrelated future inputs.
 
 ## Explain work and cost
 
@@ -47,9 +47,9 @@
 
 ## Recover work and keep pipelines moving
 
-- [ ] [P1] Recover unfinished demand and reuse completed calls after a restart so unrelated work never has to finish first.
-- [ ] [P1] Let independent calls progress during retries so one slow provider cannot stall the pipeline.
-- [ ] [P1] Retry pending outbox deliveries without another append so the last update reaches its destination.
+- [x] [P1] Recover unfinished demand and reuse completed calls after a restart so unrelated work never has to finish first.
+- [x] [P1] Let independent calls progress during retries so one slow provider cannot stall the pipeline.
+- [x] [P1] Retry pending outbox deliveries without another append so the last update reaches its destination.
 - [ ] [P1] Exercise resource admission end to end and reject unsupported requirements so users can rely on declared limits.
 
 ## Connect real data and onboard users

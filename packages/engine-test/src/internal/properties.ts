@@ -8,10 +8,12 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { choices, data, doubling, generate, L, normalize, R, sqlite } from "./generatedQueries.ts";
 import { apply, encode } from "./rows.ts";
@@ -52,6 +54,169 @@ function suite<E, R, SE>(
   reopen: boolean,
 ) {
   const durable = Effect.provide(storage);
+
+  it.effect.prop(
+    `${name}: a receipt follows downstream work but excludes a later blocked call`,
+    {
+      copies: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
+      memo: Schema.Boolean,
+    },
+    ({ copies, memo }) =>
+      Effect.gen(function* () {
+        const source = Inbox.make("Source", { schema: Schema.Struct({ value: Schema.Int }) });
+        const first = yield* Deferred.make<void>();
+        const later = yield* Deferred.make<void>();
+        const started = yield* Deferred.make<void>();
+
+        const classify = Fn.make("Classify", {
+          input: Schema.Int,
+          output: Schema.Int,
+          memo,
+          run: (value) =>
+            Effect.gen(function* () {
+              if (value === 2) {
+                yield* Deferred.succeed(started, undefined);
+              }
+
+              yield* Deferred.await(value === 1 ? first : later);
+              return value;
+            }),
+        });
+
+        const double = Fn.make("Double", {
+          input: Schema.Int,
+          output: Schema.Int,
+          run: (n) => Effect.succeed(n * 2),
+        });
+
+        const query = Query.from(source).select((row) => ({
+          value: double.call(classify.call(row.value)),
+        }));
+
+        const delivered: number[] = [];
+
+        const mirror = Outbox.make("Mirror", {
+          query,
+          to: ({ changes }) =>
+            Effect.sync(() => {
+              for (const change of changes) {
+                delivered.push(change.row.value);
+              }
+            }),
+        });
+
+        const pipeline = Pipeline.make("Progress", {
+          inboxes: [source],
+          functions: [classify, double],
+          outboxes: [mirror],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+
+          const receipt = yield* service.send(
+            source,
+            "one",
+            Array.from({ length: copies }, () => ({ value: 1 })),
+          );
+
+          const next = yield* service.send(source, "two", [{ value: 2 }]);
+          yield* Deferred.await(started);
+          yield* Deferred.succeed(first, undefined);
+          yield* receipt.await;
+          const duplicate = yield* service.send(source, "one", []);
+          yield* duplicate.await;
+          expect(delivered).toEqual(Array(copies).fill(2));
+          yield* Deferred.succeed(later, undefined);
+          yield* next.await;
+          expect(delivered).toEqual([...Array(copies).fill(2), 4]);
+        }).pipe(Effect.provide(engine(pipeline)), durable);
+      }),
+  );
+
+  it.effect.prop(
+    `${name}: a retry reaches a healthy destination while a peer and another destination wait`,
+    {
+      failures: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 })),
+      reverse: Schema.Boolean,
+    },
+    ({ failures, reverse }) =>
+      Effect.gen(function* () {
+        const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+        const release = yield* Deferred.make<void>();
+        const healthy = yield* Deferred.make<number>();
+        const recovered = yield* Deferred.make<void>();
+        let calls = 0;
+
+        const process = Fn.make("Process", {
+          input: Schema.Int,
+          output: Schema.Int,
+          error: Schema.Literal("busy"),
+          retry: { maxAttempts: 4 },
+          run: (id) =>
+            Effect.gen(function* () {
+              if (id === 1) {
+                yield* Deferred.await(release);
+              } else if (++calls <= failures) {
+                return yield* Effect.fail("busy" as const);
+              }
+
+              return id;
+            }),
+        });
+
+        const query = Query.from(source).select((r) => ({ id: process.call(r.id) }));
+        const deliveries: string[] = [];
+
+        const flaky = Outbox.make("Flaky", {
+          query,
+          to: ({ deliveryId }) =>
+            Effect.gen(function* () {
+              deliveries.push(deliveryId);
+
+              if (deliveries.length === 1) {
+                return yield* Effect.fail("offline");
+              }
+
+              yield* Deferred.succeed(recovered, undefined);
+            }),
+        });
+
+        const mirror = Outbox.make("Mirror", {
+          query,
+          to: ({ changes }) => Deferred.succeed(healthy, changes[0]!.row.id).pipe(Effect.asVoid),
+        });
+
+        const pipeline = Pipeline.make("Independent", {
+          inboxes: [source],
+          functions: [process],
+          outboxes: [flaky, mirror],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+
+          const receipt = yield* service.send(
+            source,
+            "jobs",
+            (reverse ? [2, 1] : [1, 2]).map((id) => ({ id })),
+          );
+
+          const failure = yield* Effect.flip(receipt.await);
+          const delivered = yield* Deferred.await(healthy);
+          expect(failure._tag).toBe("EngineError");
+          expect(delivered).toBe(2);
+          expect(calls).toBe(failures + 1);
+          yield* TestClock.adjust("1 second");
+          yield* Deferred.await(recovered);
+          expect(deliveries).toEqual([deliveries[0], deliveries[0]]);
+          yield* Deferred.succeed(release, undefined);
+          const duplicate = yield* service.send(source, "jobs", []);
+          yield* duplicate.await;
+          expect(deliveries).toHaveLength(3);
+        }).pipe(Effect.provide(engine(pipeline)), durable);
+      }),
+  );
 
   it.effect.prop(
     `${name}: only the selected branch creates demand, with or without an installed view`,
@@ -229,16 +394,62 @@ function suite<E, R, SE>(
           yield* Deferred.await(started);
           const during = yield* service.snapshot(History);
           expect(during.rows).toEqual([{ status: "running" }]);
+          const unrelated = yield* service.send(source, "unrelated", []);
+          yield* unrelated.await;
           const next = yield* service.send(live, "2", [{ value }]);
+          const waiting = yield* next.await.pipe(Effect.forkChild);
+          yield* Effect.yieldNow;
+          expect(waiting.pollUnsafe()).toBeUndefined();
           yield* Deferred.succeed(release, undefined);
           const rows = yield* evaluation.await;
-          yield* next.await;
+          yield* Fiber.join(waiting);
           const snapshot = yield* service.snapshot(Results);
           expect(multiset(snapshot.rows)).toEqual(multiset([{ value }]));
           expect(multiset(rows)).toEqual(multiset(snapshot.rows));
           expect(calls).toBe(1);
           const after = yield* service.snapshot(History);
           expect(after.rows).toEqual([{ status: "succeeded" }]);
+        }).pipe(Effect.provide(engine(pipeline)), durable);
+      }),
+  );
+
+  it.effect.prop(
+    `${name}: an interrupted worker consumes its attempt without stranding the receipt`,
+    { budget: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 })) },
+    ({ budget }) =>
+      Effect.gen(function* () {
+        const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+        let attempts = 0;
+
+        const fn = Fn.make("Interrupt", {
+          input: Schema.Int,
+          output: Schema.Int,
+          retry: { maxAttempts: budget },
+          run: (id) => (++attempts === 1 ? Effect.interrupt : Effect.succeed(id)),
+        });
+
+        const output = View.make("Output", {
+          query: Query.from(jobs).select((r) => ({ id: fn.call(r.id) })),
+        });
+
+        const pipeline = Pipeline.make("Interrupt", {
+          inboxes: [jobs],
+          functions: [fn],
+          views: [output],
+          outboxes: [],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const receipt = yield* service.send(jobs, "one", [{ id: 1 }]);
+          yield* receipt.await;
+
+          const calls = yield* service.query(
+            Query.from(fn.logicalCalls).select((r) => ({ status: r.status })),
+          );
+
+          expect(calls).toEqual([{ status: budget === 1 ? "indeterminate" : "succeeded" }]);
+          expect(attempts).toBe(Math.min(2, budget));
         }).pipe(Effect.provide(engine(pipeline)), durable);
       }),
   );
@@ -402,16 +613,23 @@ function suite<E, R, SE>(
             id: `left-${i}`,
             send: (service: Pipeline.Service) => service.send(L, `left-${i}`, rows),
           })),
-          // A final empty batch drains any delivery that failed on the last append.
-          { id: "drain", send: (service: Pipeline.Service) => service.send(L, "drain", []) },
         ];
 
         const appendUntilAccepted = (service: Pipeline.Service, item: (typeof appends)[number]) =>
-          item.send(service).pipe(
-            Effect.flatMap((receipt) => Effect.as(receipt.await, receipt.id)),
-            Effect.retry({ times: 20 }),
-            Effect.orDie,
-          );
+          Effect.gen(function* () {
+            const receipt = yield* item.send(service).pipe(
+              Effect.flatMap((accepted) => Effect.as(accepted.await, accepted.id)),
+              Effect.retry({ times: failures.length }),
+              Effect.orDie,
+              Effect.forkChild,
+            );
+
+            yield* TestClock.adjust("1 second").pipe(
+              Effect.repeat({ until: () => receipt.pollUnsafe() !== undefined }),
+            );
+
+            return yield* Fiber.join(receipt);
+          });
 
         const receipts = new Map<string, string>();
         const snapshots: { frontier: string; rows: readonly unknown[] }[] = [];

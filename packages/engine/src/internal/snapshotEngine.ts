@@ -1,36 +1,45 @@
 import * as Fn from "@tractorbeam/sdk/Fn";
 import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
-import type { Change, Fields, Query } from "@tractorbeam/sdk/Query";
+import type { Fields, Query } from "@tractorbeam/sdk/Query";
 import * as Worker from "@tractorbeam/sdk/Worker";
 import { project } from "@tractorbeam/sdk/WorkerProtocol";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { Database, Transaction } from "./database.ts";
+import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, targets as callTargets } from "./evaluate.ts";
-import * as LocalDispatch from "./localDispatch.ts";
+import * as Execution from "./execution.ts";
+import type { RecordedCall } from "./execution.ts";
+import * as Outbox from "./outbox.ts";
+import type { Delivery } from "./outbox.ts";
 import * as Snapshots from "./snapshots.ts";
 import { encode } from "./value.ts";
 
-type Delivery = {
-  target: string;
-  deliveryId: string;
-  changes: readonly Change<unknown>[];
-  attempt?: number;
-  logicalCallId?: string;
-};
+function earliest(calls: readonly RecordedCall[]) {
+  let first: number | undefined;
+
+  for (const { since } of calls) {
+    if (since !== undefined && (first === undefined || since < first)) {
+      first = since;
+    }
+  }
+
+  return first;
+}
+
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
 
@@ -61,22 +70,20 @@ function layer<R extends Rpc.Any, E, Services>({
   rpcs,
   layer: handlers,
 }: Worker.Worker<R, E, Services>) {
-  return rpcs.pipe(LocalDispatch.make, layerWithDispatch, Layer.provide(handlers));
+  return rpcs.pipe(Dispatch.make, layerWithDispatch, Layer.provide(handlers));
 }
 
 export function layerWithDispatch<R>(
-  make: Effect.Effect<ReturnType<typeof LocalDispatch.from>, never, R>,
+  make: Effect.Effect<ReturnType<typeof Dispatch.from>, never, R>,
 ) {
   return Layer.effect(
     PipelineEngine.PipelineEngine,
     Effect.gen(function* () {
       const db = yield* Database;
       const scope = yield* Effect.scope;
-      const lock = yield* Semaphore.make(1);
       const worker = yield* make;
 
       const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
-        const driver = yield* Semaphore.make(1);
         const durable = new Set<string>();
 
         for (const target of [...pipeline.functions, ...pipeline.outboxes]) {
@@ -134,61 +141,98 @@ export function layerWithDispatch<R>(
         // A view and an outbox can share stored rows. Only the view names a readable result.
         const views = new Map(pipeline.views.map(({ id, query }) => [id, published(query)]));
 
-        // A concurrent send can append deliveries while the destination runs.
-        // Update only the head of the current queue, never a captured tail.
-        const flush = Effect.gen(function* () {
-          const queue = name("deliveries");
-          const { rows } = yield* db.snapshot(queue);
+        // Waiting for the permit is interruptible; publishing a commit and
+        // registering the work it exposes must finish together.
+        const writer = yield* Semaphore.make(1);
 
-          for (const row of rows) {
-            const delivery = row as Delivery;
+        const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
+          work.pipe(
+            Effect.uninterruptible,
+            writer.withPermits(1),
+            PipelineEngine.EngineError.refail,
+          );
 
-            const target = pipeline.outboxes.find((o) => `Outbox/${o.id}` === delivery.target);
+        // A receipt fences an input prefix. Descendants inherit the position of
+        // the work that unlocked them, even when newer inputs have arrived.
+        const cursor = yield* db.snapshot(name("position")).pipe(PipelineEngine.EngineError.refail);
+        let position = (cursor.rows[0] as number | undefined) ?? 0;
 
-            if (!target) {
-              return yield* Effect.die(`Unknown outbox: ${delivery.target}`);
-            }
+        const calls = new Map<
+          string,
+          { call: RecordedCall; done: Deferred.Deferred<RecordedCall, PipelineEngine.EngineError> }
+        >();
 
-            // Record dispatch before sending. A crash can lose the acknowledgement,
-            // so a replay keeps the delivery ID but consumes another attempt.
-            const attempt = (delivery.attempt ?? 0) + 1;
-            const logicalCallId = delivery.logicalCallId ?? SecureRandom.uuidV4Unsafe();
+        const outstanding = new Map<
+          number,
+          { count: number; done: Deferred.Deferred<void, PipelineEngine.EngineError> }
+        >();
 
-            const replaceHead = (head: Delivery[]) =>
-              db
-                .commit(
-                  Effect.gen(function* () {
-                    const tx = yield* Transaction;
-                    const current = yield* tx.rows(queue);
-                    yield* tx.replace(queue, [...head, ...current.slice(1)]);
-                  }),
-                )
-                .pipe(lock.withPermits(1));
-
-            yield* replaceHead([{ ...delivery, logicalCallId, attempt }]);
-
-            const rpc = yield* worker.lookup(target.id);
-
-            const results = yield* worker.dispatch(
-              rpc,
-              [{ deliveryId: delivery.deliveryId, changes: delivery.changes }],
-              [logicalCallId],
-              attempt,
-            );
-
-            const result = results[0]!.result;
-
-            if (!result) {
-              return yield* error("Indeterminate outbox delivery");
-            }
-
-            if (Result.isFailure(result)) {
-              return yield* error(result.failure);
-            }
-
-            yield* replaceHead([]);
+        const track = (since: number | undefined) => {
+          if (since === undefined) {
+            return;
           }
-        });
+
+          const work = outstanding.get(since);
+
+          if (work) {
+            work.count++;
+          } else {
+            outstanding.set(since, { count: 1, done: Deferred.makeUnsafe() });
+          }
+        };
+
+        const notifyFailure = (
+          since: number | undefined,
+          cause: Cause.Cause<PipelineEngine.EngineError>,
+        ) => {
+          if (since === undefined) {
+            return;
+          }
+
+          const work = outstanding.get(since)!;
+          // A waiter can resend synchronously when we wake it.
+          const previous = work.done;
+          work.done = Deferred.makeUnsafe();
+          Deferred.doneUnsafe(previous, Effect.failCause(cause));
+        };
+
+        const finish = (since: number | undefined) => {
+          if (since === undefined) {
+            return;
+          }
+
+          const work = outstanding.get(since)!;
+
+          if (--work.count === 0) {
+            outstanding.delete(since);
+            Deferred.doneUnsafe(work.done, Effect.void);
+          }
+        };
+
+        // The table owns delivery. A scoped FIFO per destination keeps an
+        // unavailable sink from delaying inference or another destination.
+        const queues = new Map<string, Queue.Queue<Delivery>>();
+        const deliveries = name("deliveries");
+
+        const enqueue = (delivery: Delivery) => {
+          track(delivery.since);
+          return Queue.offer(queues.get(delivery.target)!, delivery);
+        };
+
+        for (const target of pipeline.outboxes) {
+          const { queue, run } = yield* Outbox.make(
+            target.id,
+            deliveries,
+            db,
+            worker,
+            withWriterLock,
+            notifyFailure,
+            finish,
+          );
+
+          queues.set(`Outbox/${target.id}`, queue);
+          yield* Effect.forkIn(run, scope);
+        }
 
         // A continuous pass owns the full set of live keys. A one-shot pass
         // can add memoized outcomes but cannot retire another consumer's key.
@@ -204,21 +248,19 @@ export function layerWithDispatch<R>(
           return encode([fn, target.key ? project(arg, target.key) : arg]);
         }
 
-        let temporary: LocalDispatch.RecordedCall[] = [];
+        let temporary: RecordedCall[] = [];
 
         const evaluation = Effect.fnUntraced(function* (
           continuous: boolean,
-          updates: readonly LocalDispatch.RecordedCall[] = [],
+          since: number | undefined,
+          updates: readonly RecordedCall[] = [],
         ) {
-          const outcomes = new Map<string, LocalDispatch.RecordedCall>();
+          const outcomes = new Map<string, RecordedCall>();
 
           const records = yield* db.snapshot(name("history"));
 
           const history = new Map(
-            (records.rows as readonly LocalDispatch.RecordedCall[]).map((call) => [
-              call.logicalCallId,
-              call,
-            ]),
+            (records.rows as readonly RecordedCall[]).map((call) => [call.logicalCallId, call]),
           );
 
           for (const call of [...temporary, ...updates]) {
@@ -239,89 +281,15 @@ export function layerWithDispatch<R>(
             }
           }
 
-          const live = new Map<string, LocalDispatch.Demand>();
+          const live = new Set<string>();
 
-          const eligible = (call: LocalDispatch.RecordedCall) =>
+          const eligible = (call: RecordedCall) =>
             outcomes.get(call.key)?.logicalCallId === call.logicalCallId &&
             (call.retain ||
               call.status !== undefined ||
               (continuous ? live.has(call.key) : active.has(call.logicalCallId)));
 
-          const inspect = Effect.fnUntraced(function* (
-            fn: Fn.Logical,
-            sources: Map<string, readonly unknown[]>,
-          ) {
-            const logical = [];
-            const physical = new Map<string, unknown>();
-            const attempts = [];
-
-            const decode = fn.error.pipe(
-              Schema.toType,
-              Schema.toCodecJson,
-              Schema.decodeUnknownEffect,
-            );
-
-            for (const call of history.values()) {
-              if (call.target !== fn.id || !durable.has(call.target)) {
-                continue;
-              }
-
-              let outcome = Option.none<Result.Result<unknown, unknown>>();
-
-              for (const [i, report] of call.attempts.entries()) {
-                const { physicalCallId, result } = report;
-
-                if (result && Result.isFailure(result)) {
-                  const failure = yield* decode(result.failure);
-                  outcome = Option.some(Result.fail(failure));
-                } else {
-                  outcome = Option.fromUndefinedOr(result);
-                }
-
-                attempts.push({
-                  logicalCallId: call.logicalCallId,
-                  physicalCallId,
-                  attempt: i + 1,
-                  result: outcome,
-                });
-
-                const settled = result ? "completed" : "indeterminate";
-
-                physical.set(physicalCallId, {
-                  physicalCallId,
-                  status:
-                    call.status === "running" && i === call.attempts.length - 1
-                      ? "running"
-                      : settled,
-                  authorizedAt: DateTime.makeUnsafe(report.startedAt),
-                  completedAt:
-                    result && report.completedAt !== undefined
-                      ? Option.some(DateTime.makeUnsafe(report.completedAt))
-                      : Option.none(),
-                });
-              }
-
-              logical.push({
-                logicalCallId: call.logicalCallId,
-                input: call.input,
-                memoKey: call.key,
-                isEligibleMemoTarget: eligible(call),
-                outcome: call.status ? Option.none() : outcome,
-                status:
-                  call.status ??
-                  Option.match(outcome, {
-                    onNone: () => "indeterminate",
-                    onSome: (result) => (Result.isSuccess(result) ? "succeeded" : "failed"),
-                  }),
-              });
-            }
-
-            sources.set(fn.logicalCalls.id, logical);
-            sources.set(fn.physicalCalls.id, [...physical.values()]);
-            sources.set(fn.attempts.id, attempts);
-          });
-
-          const queued: LocalDispatch.RecordedCall[] = [];
+          const queued: RecordedCall[] = [];
 
           const resolve = Effect.fnUntraced(function* (
             query: Query<Fields>,
@@ -331,7 +299,12 @@ export function layerWithDispatch<R>(
               const fn = tables.get(id);
 
               if (fn !== undefined && !sources.has(id)) {
-                yield* inspect(fn, sources);
+                yield* Execution.inspect(
+                  fn,
+                  durable.has(fn.id) ? history.values() : [],
+                  eligible,
+                  sources,
+                );
               }
             }
 
@@ -340,12 +313,14 @@ export function layerWithDispatch<R>(
               let call = outcomes.get(key);
 
               if (!live.has(key)) {
-                const demand = { target, input, key };
-                live.set(key, demand);
+                live.add(key);
 
                 if (!call) {
                   call = {
-                    ...demand,
+                    target,
+                    input,
+                    key,
+                    since,
                     logicalCallId: SecureRandom.uuidV4Unsafe(),
                     attempts: [],
                     status: "queued",
@@ -356,7 +331,15 @@ export function layerWithDispatch<R>(
                   history.set(call.logicalCallId, call);
                 }
 
-                if (!continuous && call.status === "queued") {
+                if (call.status !== undefined) {
+                  // A private invocation joins a receipt only when an installed
+                  // query actually demands its value.
+                  if (continuous && call.since === undefined && since !== undefined) {
+                    call = { ...call, since };
+                    outcomes.set(key, call);
+                    history.set(call.logicalCallId, call);
+                  }
+
                   queued.push(call);
                 }
               }
@@ -366,7 +349,8 @@ export function layerWithDispatch<R>(
             };
 
             return yield* Effect.try({
-              try: () => evaluate(query, sources, lookup, memoKey, () => queued.length > 0),
+              try: () =>
+                evaluate(query, sources, lookup, memoKey, () => !continuous && queued.length > 0),
               catch: error,
             });
           });
@@ -376,13 +360,6 @@ export function layerWithDispatch<R>(
             queued,
             temporary: () =>
               [...outcomes.values()].filter((call) => !durable.has(call.target) && eligible(call)),
-            complete: (calls: readonly LocalDispatch.RecordedCall[]) =>
-              Effect.sync(() => {
-                for (const call of calls) {
-                  outcomes.set(call.key, call);
-                  history.set(call.logicalCallId, call);
-                }
-              }),
             save: Effect.gen(function* () {
               const tx = yield* Transaction;
 
@@ -391,7 +368,10 @@ export function layerWithDispatch<R>(
                 [...history.values()].filter((call) => durable.has(call.target)),
               );
 
-              yield* tx.replace(name("demand"), [...live.values()]);
+              yield* tx.replace(
+                name("demand"),
+                queued.filter((call) => !durable.has(call.target)),
+              );
 
               yield* tx.replace(
                 name("outcomes"),
@@ -400,9 +380,6 @@ export function layerWithDispatch<R>(
             }),
           };
         });
-
-        const exclusive = <A, E>(work: Effect.Effect<A, E>) =>
-          work.pipe(lock.withPermits(1), PipelineEngine.EngineError.refail);
 
         const submit = Effect.fn(`${pipeline.name}.submit`, { captureStackTrace: false })(
           function* (query: Query<Fields>) {
@@ -439,181 +416,267 @@ export function layerWithDispatch<R>(
 
             const targets = [...ancestors.map((item) => item.query), query];
 
-            const passive = targets.every(
-              (target) => !(dependencies.get(target) ?? callTargets(target)).length,
-            );
+            // Keep private answers across steps (including memo:false). Each
+            // step joins already running calls before claiming any new ones.
+            const answers: RecordedCall[] = [];
+
+            const evaluateStep = Effect.fnUntraced(function* (target: Query<Fields>) {
+              const pass = yield* evaluation(false, undefined, answers);
+              const rows = yield* pass.resolve(target, sources);
+              const fresh = pass.queued.filter((call) => !calls.has(call.logicalCallId));
+
+              if (fresh.length) {
+                yield* publish(fresh, undefined);
+              }
+
+              return {
+                rows,
+                waiting: pass.queued.map((call) => calls.get(call.logicalCallId)!.done),
+              };
+            });
 
             const run = Effect.gen(function* () {
-              const pass = yield* exclusive(evaluation(false));
+              for (let index = 0; ;) {
+                const step = yield* withWriterLock(evaluateStep(targets[index]!));
 
-              let index = 0;
-              let publishedCalls = false;
-
-              while (true) {
-                const rows = yield* pass.resolve(targets[index]!, sources);
-
-                if (!pass.queued.length) {
-                  if (index === ancestors.length) {
-                    // History consumers may now have their own work. They
-                    // must progress even if no further inbox batch arrives.
-                    if (publishedCalls) {
-                      yield* Effect.forkIn(drain, scope);
-                    }
-
-                    return rows;
+                if (step.waiting.length) {
+                  for (const done of step.waiting) {
+                    const answer = yield* Deferred.await(done);
+                    answers.push(answer);
                   }
-
-                  sources.set(ancestors[index++]!.id, rows);
-                  continue;
+                } else if (index === ancestors.length) {
+                  return step.rows;
+                } else {
+                  sources.set(ancestors[index++]!.id, step.rows);
                 }
-
-                const batch = pass.queued.splice(0);
-
-                yield* exclusive(publish(batch));
-                publishedCalls = true;
-                yield* execute(batch, pass.complete);
               }
             });
 
-            const fiber = yield* (passive ? run : driver.withPermits(1)(run)).pipe(
-              PipelineEngine.EngineError.refail,
-              Effect.forkIn(scope),
-            );
+            const fiber = yield* Effect.forkIn(run, scope);
 
             return { await: Fiber.join(fiber) };
           },
         );
 
-        const publish = Effect.fnUntraced(function* (
-          updates: readonly LocalDispatch.RecordedCall[],
+        function publish(
+          updates: readonly RecordedCall[],
+          since: number | undefined,
           input?: { inbox: string; receipt: string; events: readonly unknown[] },
-        ) {
-          const commit = SecureRandom.uuidV4Unsafe();
-          const sources = new Map<string, readonly unknown[]>();
+        ): Effect.Effect<string, PipelineEngine.EngineError> {
+          return Effect.gen(function* () {
+            const commit = SecureRandom.uuidV4Unsafe();
+            const outgoing: Delivery[] = [];
+            const sources = new Map<string, readonly unknown[]>();
 
-          for (const source of pipeline.inboxes) {
-            const { rows } = yield* db.snapshot(name("input", source.id));
-            sources.set(source.id, rows);
-          }
-
-          if (input) {
-            const previous = sources.get(input.inbox);
-
-            if (!previous) {
-              return yield* error(`Unknown inbox: ${input.inbox}`);
+            for (const source of pipeline.inboxes) {
+              const { rows } = yield* db.snapshot(name("input", source.id));
+              sources.set(source.id, rows);
             }
 
-            yield* Effect.try({ try: () => encode(input.events), catch: error });
-            sources.set(input.inbox, [...previous, ...input.events]);
-          }
+            if (input) {
+              const previous = sources.get(input.inbox);
 
-          const pass = yield* evaluation(true, updates);
-          const outputs = new Map<string, readonly unknown[]>();
-
-          for (const item of queries) {
-            const rows = yield* pass.resolve(item.query, sources);
-            outputs.set(published(item.query), rows);
-
-            if (pipeline.views.includes(item)) {
-              sources.set(item.id, rows);
-            }
-          }
-
-          yield* db.commit(
-            Effect.gen(function* () {
-              const tx = yield* Transaction;
-
-              if (input) {
-                yield* tx.insert(input.receipt, commit);
-                yield* tx.replace(name("input", input.inbox), sources.get(input.inbox)!);
+              if (!previous) {
+                return yield* error(`Unknown inbox: ${input.inbox}`);
               }
 
-              yield* pass.save;
+              yield* Effect.try({ try: () => encode(input.events), catch: error });
+              sources.set(input.inbox, [...previous, ...input.events]);
+            }
 
-              for (const target of pipeline.outboxes) {
-                const relation = published(target.query);
-                const before = yield* tx.rows(relation);
+            const pass = yield* evaluation(true, since, updates);
+            const outputs = new Map<string, readonly unknown[]>();
 
-                const changes = yield* Effect.try({
-                  try: () => difference(outputs.get(relation)!, before),
-                  catch: error,
-                });
+            for (const item of queries) {
+              const rows = yield* pass.resolve(item.query, sources);
+              outputs.set(published(item.query), rows);
 
-                if (changes.length) {
-                  yield* tx.insert(name("deliveries"), {
-                    target: `Outbox/${target.id}`,
-                    deliveryId: encode([commit, target.id]),
-                    changes,
-                  });
+              if (pipeline.views.includes(item)) {
+                sources.set(item.id, rows);
+              }
+            }
+
+            yield* db.commit(
+              Effect.gen(function* () {
+                const tx = yield* Transaction;
+
+                if (input) {
+                  yield* tx.replace(name("position"), [since]);
+                  yield* tx.insert(input.receipt, { id: commit, since });
+                  yield* tx.replace(name("input", input.inbox), sources.get(input.inbox)!);
                 }
+
+                yield* pass.save;
+
+                for (const target of pipeline.outboxes) {
+                  const relation = published(target.query);
+                  const before = yield* tx.rows(relation);
+
+                  const changes = yield* Effect.try({
+                    try: () => difference(outputs.get(relation)!, before),
+                    catch: error,
+                  });
+
+                  if (changes.length) {
+                    const delivery = {
+                      target: `Outbox/${target.id}`,
+                      deliveryId: encode([commit, target.id]),
+                      logicalCallId: SecureRandom.uuidV4Unsafe(),
+                      attempt: 0,
+                      since,
+                      changes,
+                    };
+
+                    outgoing.push(delivery);
+                    yield* tx.insert(deliveries, delivery);
+                  }
+                }
+
+                for (const [relation, rows] of outputs) {
+                  yield* tx.replace(relation, rows);
+                }
+              }),
+            );
+
+            temporary = pass.temporary();
+
+            for (const delivery of outgoing) {
+              yield* enqueue(delivery);
+            }
+
+            yield* start([...pass.queued, ...updates.filter((call) => call.status === "queued")]);
+            return commit;
+          }).pipe(PipelineEngine.EngineError.refail);
+        }
+
+        // Register children before completing their parents. The writer is
+        // the only place a call can acquire an owner, including on restart.
+        const start = Effect.fnUntraced(function* (batch: readonly RecordedCall[]) {
+          const fresh = batch.filter((call) => {
+            const owner = calls.get(call.logicalCallId);
+
+            if (owner) {
+              if (owner.call.since === undefined && call.since !== undefined) {
+                track(call.since);
+                owner.call = call;
               }
 
-              for (const [relation, rows] of outputs) {
-                yield* tx.replace(relation, rows);
-              }
-            }),
-          );
+              return false;
+            }
 
-          temporary = pass.temporary();
-          return commit;
+            track(call.since);
+            calls.set(call.logicalCallId, { call, done: Deferred.makeUnsafe() });
+            return true;
+          });
+
+          for (const [, group] of Map.groupBy(fresh, (c) =>
+            encode([c.target, c.since, c.attempts.length]),
+          )) {
+            const rpc = yield* worker.lookup(group[0]!.target);
+
+            const record = Execution.record(functions.get(group[0]!.target)!);
+
+            const report = (
+              updates: readonly RecordedCall[],
+              failure?: Cause.Cause<PipelineEngine.EngineError>,
+            ) => {
+              const commit = publish(updates, earliest(updates));
+
+              const settle = Effect.sync(() => {
+                for (const call of updates) {
+                  const owner = calls.get(call.logicalCallId)!;
+
+                  if (call.status) {
+                    owner.call = call;
+                  } else {
+                    if (failure) {
+                      notifyFailure(call.since, failure);
+                    }
+
+                    calls.delete(call.logicalCallId);
+
+                    Deferred.doneUnsafe(
+                      owner.done,
+                      failure ? Effect.failCause(failure) : Effect.succeed(call),
+                    );
+
+                    finish(call.since);
+                  }
+                }
+              });
+
+              // Never expose an uncommitted answer. On dispatch failure wake
+              // waiters even if recording the abandoned attempts also fails.
+              return failure ? Effect.ensuring(commit, settle) : Effect.andThen(commit, settle);
+            };
+
+            const progress: Dispatch.Progress = (reports) =>
+              withWriterLock(
+                Effect.gen(function* () {
+                  const updates = yield* Effect.forEach(
+                    reports,
+                    (update) => record(calls.get(update.logicalCallId)!.call, update),
+                    { concurrency: 1 },
+                  );
+
+                  yield* report(updates);
+                }),
+              );
+
+            yield* worker.execute(rpc, group, group[0]!.attempts.length, progress).pipe(
+              Effect.onErrorIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  withWriterLock(
+                    Effect.gen(function* () {
+                      const abandoned = group.flatMap(({ logicalCallId }) => {
+                        const owner = calls.get(logicalCallId);
+                        return owner ? [{ ...owner.call, status: undefined }] : [];
+                      });
+
+                      if (abandoned.length) {
+                        yield* report(abandoned, cause);
+                      }
+                    }),
+                  ).pipe(Effect.orDie),
+              ),
+              Effect.forkIn(scope),
+            );
+          }
         });
 
-        // The committed demand relation is the source of work. A wakeup is
-        // only a hint: a duplicate input can also resume an interrupted run.
-        const work = Effect.gen(function* () {
-          const demand = yield* db.snapshot(name("demand"));
-          const active = yield* db.snapshot(name("outcomes"));
-          const history = yield* db.snapshot(name("history"));
-          const ids = new Set(active.rows);
-          const keys = new Set((demand.rows as LocalDispatch.Demand[]).map((row) => row.key));
-          return [...(history.rows as LocalDispatch.RecordedCall[]), ...temporary].filter(
-            (call) => ids.has(call.logicalCallId) && keys.has(call.key) && call.status === "queued",
-          );
-        });
-
-        // Only the sole driver can own an in-flight attempt. Once it exits,
-        // preserve its last report: an unanswered RPC may have run remotely.
-        const settleAbandoned = exclusive(
+        yield* withWriterLock(
           Effect.gen(function* () {
+            const queue = yield* db.snapshot(deliveries);
+
+            for (const delivery of queue.rows as Delivery[]) {
+              yield* enqueue(delivery);
+            }
+
             const history = yield* db.snapshot(name("history"));
+            const demand = yield* db.snapshot(name("demand"));
+            const unfinished = [...history.rows, ...demand.rows] as RecordedCall[];
+            const resume: RecordedCall[] = [];
 
-            const abandoned = [...(history.rows as LocalDispatch.RecordedCall[]), ...temporary]
-              .filter((call) => call.status === "running" || call.status === "retrying")
-              .map((call) => ({ ...call, status: undefined }));
+            for (const call of unfinished) {
+              if (!call.status) {
+                continue;
+              }
 
-            if (abandoned.length) {
-              yield* publish(abandoned);
+              const rpc = yield* worker.lookup(call.target);
+              const budget = Context.get(rpc.annotations, Fn.Requirements).retry?.maxAttempts ?? 1;
+
+              resume.push({
+                ...call,
+                status: call.attempts.length < budget ? "queued" : undefined,
+              });
+            }
+
+            if (resume.length) {
+              yield* publish(resume, earliest(resume));
             }
           }),
         );
-
-        yield* settleAbandoned;
-
-        const execute = (
-          batch: readonly LocalDispatch.RecordedCall[],
-          observe?: (calls: readonly LocalDispatch.RecordedCall[]) => Effect.Effect<void>,
-        ) =>
-          worker
-            .execute(batch, (updates) =>
-              exclusive(publish(updates)).pipe(
-                Effect.flatMap(() => (observe ? observe(updates) : Effect.void)),
-              ),
-            )
-            .pipe(Effect.tapError(() => settleAbandoned));
-
-        const drain = Effect.gen(function* () {
-          while (true) {
-            const queued = yield* exclusive(work);
-
-            if (!queued.length) {
-              break;
-            }
-
-            yield* execute(queued);
-          }
-
-          yield* flush;
-        }).pipe(driver.withPermits(1), PipelineEngine.EngineError.refail);
 
         const send = Effect.fnUntraced(function* (
           inbox: string,
@@ -626,16 +689,28 @@ export function layerWithDispatch<R>(
             rows: [seen],
           } = yield* db.snapshot(receipt);
 
-          const accepted =
-            (seen as string | undefined) ?? (yield* publish([], { inbox, receipt, events }));
+          let accepted = seen as { id: string; since: number } | undefined;
 
-          const fiber = yield* Effect.forkIn(drain, scope);
-          return { id: accepted, await: Fiber.join(fiber) };
+          if (!accepted) {
+            const since = position + 1;
+            const acceptedId = yield* publish([], since, { inbox, receipt, events });
+            position = since;
+            accepted = { id: acceptedId, since };
+          }
+
+          const waits = [...outstanding]
+            .filter(([at]) => at <= accepted.since)
+            .map(([, work]) => Deferred.await(work.done));
+
+          return {
+            id: accepted.id,
+            await: Effect.all(waits, { discard: true, concurrency: 1 }),
+          };
         });
 
         return {
-          send: (inbox, id, rows) => exclusive(send(inbox, id, rows)),
-          submit: (query) => exclusive(submit(query)),
+          send: (inbox, id, rows) => withWriterLock(send(inbox, id, rows)),
+          submit: (query) => withWriterLock(submit(query)),
           snapshot: (id) => {
             const relation = views.get(id);
             return relation === undefined

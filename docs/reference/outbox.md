@@ -37,9 +37,9 @@ List either in the pipeline's `outboxes`. [Worker](worker.md) shows how to host 
 
 ## When deliveries happen
 
-Each committed change to a query creates a pending delivery in the same transaction. As inference completes, one input batch can produce multiple deliveries. The local engines send them in order after draining demand.
+Each committed change to a query creates a pending delivery in the same transaction. As inference completes, one input batch can produce multiple deliveries. The local engines deliver in commit order within each outbox. Other outboxes and inference continue independently.
 
-When a destination fails, `receipt.await` fails with `EngineError` and the delivery stays pending. The next `send`, even of a duplicate batch, schedules another drain with the same delivery ID and changes. The SQLite engine keeps pending deliveries across restarts.
+When a destination fails, `receipt.await` fails with `EngineError` and the delivery stays pending. While the layer stays open, the engine retries after one second with the same delivery ID and changes. Reopening the SQLite pipeline resumes pending deliveries automatically. Send the original batch ID again to get a fresh wait on the same receipt.
 
 A destination can receive a delivery more than once, for example when its acknowledgement is lost. Deduplicate by `deliveryId`, or write it in the same transaction as the changes.
 

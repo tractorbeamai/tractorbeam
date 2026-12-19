@@ -1,6 +1,16 @@
 import { expect, it } from "@effect/vitest";
 import * as Assignments from "@tractorbeam/engine/Assignments";
-import { Fn, Resource, Scheduler, Worker, WorkerHttp } from "@tractorbeam/sdk";
+import {
+  Fn,
+  Inbox,
+  Pipeline,
+  Query,
+  Resource,
+  Scheduler,
+  View,
+  Worker,
+  WorkerHttp,
+} from "@tractorbeam/sdk";
 import { exitCodec, InvalidCompletion, StaleAssignment } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -35,6 +45,65 @@ const makeQueue = Assignments.makeMemory(worker.rpcs);
 const required: Effect.Services<typeof makeQueue> = "Resource/Inference";
 required satisfies "Resource/Inference";
 const row = (text: string) => ({ text, estimatedTokens: Math.ceil(text.length / 4) });
+
+it.effect.prop(
+  "an acquired assignment exposes one running attempt until the worker replies",
+  {
+    value: Schema.Int,
+  },
+  ({ value }) =>
+    Effect.gen(function* () {
+      const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+      const echo = Fn.make("Echo", { input: Schema.Int, output: Schema.Int, run: Effect.succeed });
+
+      const results = View.make("Results", {
+        query: Query.from(jobs).select((r) => ({ id: echo.call(r.id) })),
+      });
+
+      const pipeline = Pipeline.make("Queued", {
+        inboxes: [jobs],
+        functions: [echo],
+        views: [results],
+        outboxes: [],
+      });
+
+      const queue = yield* Assignments.makeMemory(Worker.make(echo).rpcs);
+
+      const client = yield* RpcTest.makeClient(Assignments.Control).pipe(
+        Effect.provide(queue.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const receipt = yield* service.send(jobs, "one", [{ id: value }]);
+        const grant = yield* client.Acquire();
+
+        const payload = yield* Schema.decodeEffect(Schema.toCodecJson(echo.Live.rpc.payloadSchema))(
+          grant.payload,
+        );
+
+        const physical = Query.from(echo.physicalCalls).select((r) => ({
+          id: r.physicalCallId,
+          status: r.status,
+        }));
+
+        const running = yield* service
+          .query(physical)
+          .pipe(Effect.repeat({ until: (rows) => rows.length > 0 }));
+
+        expect(running).toEqual([{ id: payload.physicalCallId, status: "running" }]);
+
+        const exit = yield* Schema.encodeEffect(exitCodec(echo.Live.rpc))(
+          Exit.succeed([Result.succeed(value)]),
+        );
+
+        yield* client.Complete({ token: grant.token, exit });
+        yield* receipt.await;
+        const completed = yield* service.query(physical);
+        expect(completed).toEqual([{ id: payload.physicalCallId, status: "completed" }]);
+      }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(queue.engine))));
+    }),
+);
 
 it.effect("a real worker processes a closed wave through the engine control RPCs", () =>
   Effect.gen(function* () {
