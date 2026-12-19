@@ -1,0 +1,107 @@
+name: Fuzz
+
+# Checks every property test against freshly seeded inputs each night. A
+# failure records its shrunk input in the test file's `.regressions.json`,
+# which `pnpm run ci` replays as an ordinary test, and this job proposes those
+# cases in a pull request on fuzz/regressions. Until a fix lands with them,
+# the cases fail Checks on that pull request.
+on:
+  schedule:
+    # 02:00 in New York during standard time.
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Generated inputs per property
+        default: "50000"
+      seed:
+        description: Seed, or blank for a random one
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Only this job writes fuzz/regressions.
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      BRANCH: fuzz/regressions
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # A pull request still open from an earlier night keeps its cases, so a
+      # failure found again adds to it instead of opening another.
+      - name: Start from the open regressions branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin "$BRANCH" 2>/dev/null; then
+            git checkout -B "$BRANCH" FETCH_HEAD
+            git rebase origin/main || { git rebase --abort; git checkout -B "$BRANCH" origin/main; }
+          else
+            git checkout -B "$BRANCH"
+          fi
+
+      # pnpm's version comes from package.json's packageManager.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      # Node's version comes from package.json's engines.node.
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Fuzz
+        id: fuzz
+        continue-on-error: true
+        env:
+          FUZZ_RUNS: ${{ inputs.runs || '50000' }}
+          FUZZ_SEED: ${{ inputs.seed }}
+        run: pnpm run fuzz 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+
+      - name: Propose the new cases
+        if: steps.fuzz.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          pnpm run fmt
+          git add -- '*.regressions.json'
+          if git diff --cached --quiet; then
+            echo "Fuzzing failed without recording a case; see the Fuzz step's log."
+            exit 0
+          fi
+          git commit --quiet -m "test: record fuzz failures from run ${{ github.run_id }}"
+          git push --force origin "$BRANCH"
+          {
+            echo "The [nightly fuzz run]($RUN_URL) found inputs that falsify these properties:"
+            echo
+            grep -oE '× fuzz: .*' "$RUNNER_TEMP/fuzz.log" | sed -E 's/^× fuzz: (.*) [0-9]+ms$/- \1/' | sort -u || true
+            echo
+            echo "Each shrunk input is recorded in its test file's \`.regressions.json\`, which \`pnpm run ci\` replays. Push the fix to this branch."
+          } > "$RUNNER_TEMP/body.md"
+          if [ "$(gh pr view "$BRANCH" --json state --jq .state 2>/dev/null)" = OPEN ]; then
+            gh pr comment "$BRANCH" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --head "$BRANCH" --base main --title "test: record fuzz failures" --body-file "$RUNNER_TEMP/body.md"
+          fi
+
+      - name: Fail when a property failed
+        if: steps.fuzz.outcome == 'failure'
+        run: exit 1

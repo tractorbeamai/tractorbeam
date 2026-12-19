@@ -42,5 +42,4 @@ it.effect.prop(
         calls.length,
       );
     }),
-  { arbitrary: { runs: 1000 } },
 );

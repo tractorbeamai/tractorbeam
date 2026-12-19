@@ -23,6 +23,13 @@
       "dependsOn": ["^transit"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/*.ts"]
     },
+    // Property tests against generated inputs, seeded at random unless
+    // FUZZ_SEED is set, so a run is never cached.
+    "test:fuzz": {
+      "dependsOn": ["^transit"],
+      "cache": false,
+      "passThroughEnv": ["FUZZ_RUNS", "FUZZ_SEED"]
+    },
     "demo": {
       "cache": false,
       "interactive": false

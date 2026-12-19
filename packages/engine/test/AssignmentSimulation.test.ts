@@ -441,5 +441,4 @@ it.effect.prop(
         }
       }
     }),
-  { timeout: 60_000, arbitrary: { runs: 300 } },
 );

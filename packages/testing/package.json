@@ -1,0 +1,24 @@
+{
+  "name": "@tractorbeam/testing",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Vitest setup that replays recorded property test failures and fuzzes on demand.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./setup": "./src/setup.ts"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "oxlint --type-aware --quiet ."
+  },
+  "dependencies": {
+    "@effect/vitest": "catalog:",
+    "effect": "catalog:",
+    "vitest": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

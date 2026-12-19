@@ -185,6 +185,5 @@ for (const backend of ["memory", "sqlite"] as const) {
           calls.length,
         );
       }),
-    { timeout: 60_000, arbitrary: { runs: 200 } },
   );
 }
