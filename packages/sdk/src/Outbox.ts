@@ -1,13 +1,9 @@
-import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
-import type { Execution } from "./Execution.ts";
-import { type Endpoint, procedure } from "./internal/procedure.ts";
-import { named } from "./internal/service.ts";
+import * as Procedure from "./internal/procedure.ts";
 import { Change, type Fields, type Mode, type Output, Plan, type Query } from "./Query.ts";
+import type { PhysicalRpc } from "./WorkerProtocol.ts";
 
 // TODO: Commit the changes and their identity with the consumer checkpoint.
 // On a lost acknowledgment retry the same id. A destination must
@@ -21,7 +17,6 @@ export type Batch<F extends Fields> = Delivery<F> & {
   readonly mode: Mode;
 };
 type Write<F extends Fields, E, R> = (batch: Batch<F>) => Effect.Effect<void, E, R>;
-type Live<N extends string, R> = Layer.Layer<`Outbox/${N}`, never, Exclude<R, Execution>>;
 export class OutboxError extends Schema.TaggedError<OutboxError>()("OutboxError", {
   outbox: Schema.String,
   deliveryId: Schema.String,
@@ -32,13 +27,9 @@ type Options<P extends Fields, F extends Fields> = Output<P, F> & {
 };
 
 // The logical declaration and its physical procedure, without a writer.
-export interface Definition<N extends string, P extends Fields, F extends Fields> extends Endpoint<
-  N,
-  Schema.Codec<Delivery<P>>,
-  void,
-  OutboxError,
-  `Outbox/${N}`
-> {
+export interface Outbox<N extends string, P extends Fields, F extends Fields> {
+  readonly rpc: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;
+  readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
   readonly schema: Schema.Struct<P> | Schema.Struct<F>;
   readonly query: Options<P, F>["query"];
@@ -47,55 +38,23 @@ export interface Definition<N extends string, P extends Fields, F extends Fields
   readonly error: typeof OutboxError;
 }
 
-export interface Implementation<
+export type Implementation<
   N extends string,
   P extends Fields,
   F extends Fields,
   R,
-> extends Definition<N, P, F> {
-  readonly Live: Live<N, R>;
-}
-
-export interface Outbox<N extends string, P extends Fields, F extends Fields>
-  extends
-    Context.Service<`Outbox/${N}`, (delivery: Delivery<P>) => Effect.Effect<void, OutboxError>>,
-    Definition<N, P, F> {
-  readonly implement: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
-}
+> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>["rpc"], R>;
 
 // Any declaration or implementation a pipeline can list.
-export interface Any {
+export type Any = Procedure.Member<{
   readonly id: string;
   readonly query: Query<Fields> & { readonly mode: Mode };
-  readonly rpc: Rpc.Any;
-}
+}>;
 
 function declare<N extends string, P extends Fields, F extends Fields>(
   name: N,
   options: Options<P, F>,
 ): Outbox<N, P, F> {
-  const writer = named<(delivery: Delivery<P>) => Effect.Effect<void, OutboxError>>()(
-    "Outbox",
-    name,
-  );
-
-  function layer<E, R>(to: Write<P, E, R>): Live<N, R>;
-
-  function layer<E, R>(to: Write<P, E, R>) {
-    return Layer.effect(
-      writer,
-      Effect.map(
-        Effect.context<R>(),
-        (context) => (delivery: Delivery<P>) =>
-          Effect.provideContext(to({ ...delivery, mode: options.query.mode }), context).pipe(
-            Effect.mapError((cause) =>
-              OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
-            ),
-          ),
-      ),
-    );
-  }
-
   const schema = options.schema ?? options.query[Plan];
 
   const input: Schema.Codec<Delivery<P>> = Schema.Struct({
@@ -103,15 +62,18 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     changes: options.query[Plan].pipe(Change, Schema.Array),
   });
 
-  const target = procedure(
-    name,
-    { input, output: Schema.Void, error: OutboxError },
-    Effect.map(writer, (run) => ({ run })),
-  );
-
-  const definition: Definition<N, P, F> = {
+  const definition: Outbox<N, P, F> = {
     id: name,
-    ...target,
+    rpc: Procedure.procedure(name, { input, output: Schema.Void, error: OutboxError }),
+    toLayer: (to) =>
+      Procedure.toLayer(definition, definition.rpc, {
+        run: (delivery: Delivery<P>) =>
+          to({ ...delivery, mode: options.query.mode }).pipe(
+            Effect.mapError((cause) =>
+              OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
+            ),
+          ),
+      }),
     schema,
     query: options.query,
     input,
@@ -119,8 +81,7 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     error: OutboxError,
   };
 
-  const implement = <E, R>(to: Write<P, E, R>) => ({ ...definition, Live: layer(to) });
-  return Object.assign(writer, definition, { implement });
+  return definition;
 }
 
 export function make<
@@ -132,7 +93,7 @@ export function make<
 >(
   name: N,
   options: Options<P, F> & { to: Write<NoInfer<P>, E, R> },
-): Outbox<N, P, F> & { readonly Live: Live<N, R> };
+): Outbox<N, P, F> & { readonly Live: Implementation<N, P, F, R> };
 export function make<N extends string, P extends Fields, F extends Fields = P>(
   name: N,
   options: Options<P, F> & { to?: never },
@@ -143,5 +104,5 @@ export function make<N extends string, P extends Fields, F extends Fields, E, R>
   options: Options<P, F> & { to?: Write<P, E, R> },
 ) {
   const outbox = declare<N, P, F>(name, options);
-  return options.to ? Object.assign(outbox, outbox.implement(options.to)) : outbox;
+  return options.to ? Object.assign(outbox, { Live: outbox.toLayer(options.to) }) : outbox;
 }

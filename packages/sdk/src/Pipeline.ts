@@ -79,9 +79,15 @@ export function make<const N extends string, const M extends Members>(name: N, m
   const plan: Plan = {
     name,
     inboxes: members.inboxes.map(({ id }) => ({ id })),
-    functions: members.functions.map(({ id, fields, memo }) => ({ id, key: fields, memo })),
+    functions: members.functions.map((member) => {
+      const { id, fields, memo } = "definition" in member ? member.definition : member;
+      return { id, key: fields, memo };
+    }),
     views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
-    outboxes: members.outboxes.map(({ id, query }) => ({ id, query, mode: query.mode })),
+    outboxes: members.outboxes.map((member) => {
+      const { id, query } = "definition" in member ? member.definition : member;
+      return { id, query, mode: query.mode };
+    }),
   };
 
   const service = named<Service>()("Pipeline", name);

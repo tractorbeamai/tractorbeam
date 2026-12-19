@@ -1,6 +1,8 @@
 import { expect, it } from "@effect/vitest";
-import { Scheduler } from "@tractorbeam/sdk";
+import { Worker } from "@tractorbeam/sdk";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as Stream from "effect/Stream";
 
 import { Handlers, Triage, Work } from "../../../examples/Triage.ts";
@@ -18,14 +20,27 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
 
   return Effect.gen(function* () {
     const events = yield* Triage.inboxes[0];
-    const decode = yield* Triage.functions[0];
-    const fetch = yield* Triage.functions[1];
+    const client = yield* RpcTest.makeClient(Worker.from(Triage).rpcs);
+
+    const assignment = <A>(input: A) =>
+      ({
+        physicalCallId: SecureRandom.uuidV4Unsafe(),
+        logicalCallIds: [SecureRandom.uuidV4Unsafe()],
+        attempt: 1,
+        inputs: [input],
+      }) as const;
+
     const deliveries = yield* Stream.runCollect(events);
     expect(deliveries.map((d) => d.id)).toEqual(["ignore", "first", "edit", "delete"]);
 
-    const rows = yield* Scheduler.execute(
-      decode,
+    const rows = yield* Effect.forEach(
       deliveries.filter((d) => d.event === "issues"),
+      (d) =>
+        client["Work/DecodeIssue"](assignment(d)).pipe(
+          Effect.flatMap(Effect.fromResult),
+          Effect.map(([row]) => row!),
+        ),
+      { concurrency: 1 },
     );
 
     expect(reads).toEqual([]);
@@ -36,7 +51,10 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       ["delete", true],
     ]);
 
-    const issues = yield* Scheduler.execute(fetch, [rows[1]!.refresh]);
+    const issues = yield* client["Work/FetchIssue"](assignment(rows[1]!.refresh)).pipe(
+      Effect.flatMap(Effect.fromResult),
+    );
+
     expect(reads).toEqual(["I_7"]);
     expect(issues).toEqual([{ title: "Edited", state: "open" }]);
   }).pipe(

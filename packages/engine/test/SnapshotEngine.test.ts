@@ -466,7 +466,7 @@ it.effect(
       output: Schema.String,
     });
 
-    const normalize = Normalize.implement({
+    const normalize = Normalize.toLayer({
       execution: "recomputable",
       run: (input) =>
         Effect.sync(() => {

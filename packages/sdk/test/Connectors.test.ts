@@ -1,24 +1,37 @@
 import { expect, it } from "@effect/vitest";
-import { Connection, Fn, Query, Outbox, Inbox, Scheduler } from "@tractorbeam/sdk";
+import { Connection, Fn, Query, Outbox, Inbox, Worker } from "@tractorbeam/sdk";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/Analytics.ts";
 
+const assignment = <A>(input: A) =>
+  ({
+    physicalCallId: SecureRandom.uuidV4Unsafe(),
+    logicalCallIds: [SecureRandom.uuidV4Unsafe()],
+    attempt: 1,
+    inputs: [input],
+  }) as const;
+
 it.effect("a malformed webhook fails its own call without stopping subsequent deliveries", () =>
   Effect.gen(function* () {
     const trace = { id: "42", status: "ok", messages: "hi", durationMs: 2 };
     const stream = yield* Deliveries;
-    const decode = yield* DecodeTrace;
+    const client = yield* RpcTest.makeClient(Worker.make(DecodeTrace).rpcs);
     const seen: string[] = [];
 
     yield* Stream.runForEach(stream, (delivery) =>
       Effect.gen(function* () {
         seen.push(delivery.id);
-        const call = Scheduler.execute(decode, [delivery]);
+
+        const call = client
+          .DecodeTrace(assignment(delivery))
+          .pipe(Effect.flatMap(Effect.fromResult));
 
         if (delivery.id === "bad") {
           const failure = yield* Effect.flip(call);
@@ -81,22 +94,23 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
     const mirror = Outbox.make("Mirror", { query: query.materialize() });
     const received: Batch[] = [];
 
-    const Live = Layer.merge(
+    const worker = Worker.make(
       Read.Live,
-      mirror.implement((batch) => Warehouse.use((client) => client.write(batch))).Live,
+      mirror.toLayer((batch) => Warehouse.use((client) => client.write(batch))),
     );
 
     yield* Effect.gen(function* () {
-      const write = yield* mirror;
+      const client = yield* RpcTest.makeClient(worker.rpcs);
 
-      const read = yield* Read;
-      const pages = yield* Scheduler.execute(read, [0, 1]);
+      for (const i of [0, 1] as const) {
+        const [changes] = yield* client.Read(assignment(i)).pipe(Effect.flatMap(Effect.fromResult));
 
-      yield* Effect.forEach(pages, (changes, i) => write({ changes, deliveryId: String(i) }), {
-        concurrency: 1,
-      });
+        yield* client
+          .Mirror(assignment({ changes: changes!, deliveryId: String(i) }))
+          .pipe(Effect.flatMap(Effect.fromResult));
+      }
     }).pipe(
-      Effect.provide(Live),
+      Effect.provide(worker.layer),
       Effect.provideService(Warehouse, {
         write: (batch) =>
           Effect.sync(() => {

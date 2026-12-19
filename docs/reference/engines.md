@@ -48,7 +48,7 @@ const Embed = Fn.make("Embed", {
   output: Schema.Array(Schema.Finite),
 });
 
-const EmbedLive = Embed.implement({
+const EmbedLive = Embed.toLayer({
   resources: [Inference.require({ tokens: "estimatedTokens" })],
   run: ({ text }) => Effect.succeed([text.length]),
 });

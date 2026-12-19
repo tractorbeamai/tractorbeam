@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Pipeline, Worker, WorkerHttp } from "@tractorbeam/sdk";
+import { Execution, Fn, Pipeline, Worker, WorkerHttp } from "@tractorbeam/sdk";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -12,6 +12,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as RpcTest from "effect/rpc/RpcTest";
@@ -48,6 +49,57 @@ it("a worker exposes only its chosen procedures and rejects duplicate names", ()
 
   expect(() => Worker.make(AnalyzeTrace, AnalyzeTrace)).toThrow("unique");
 });
+
+it.effect(
+  "workers choose independent batching for one declaration and scope each invocation",
+  () => {
+    const released: string[] = [];
+
+    const size = Fn.make("Size", {
+      input: Schema.String,
+      output: Schema.Int,
+      run: (s) => Effect.succeed(s.length),
+    });
+
+    const batched = size.toLayer({
+      batch: { maxSize: 2, maxWait: "1 second" },
+      run: (inputs) =>
+        Effect.gen(function* () {
+          const { physicalCallId } = yield* Execution;
+
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              released.push(physicalCallId);
+            }),
+          );
+
+          return inputs.map((s) => s.length);
+        }),
+    });
+
+    const one = Worker.make(size);
+    const many = Worker.make(batched);
+
+    expect(
+      Context.get(one.rpcs.requests.get("Size")!.annotations, Fn.Requirements).batch,
+    ).toBeUndefined();
+
+    expect(
+      Context.get(many.rpcs.requests.get("Size")!.annotations, Fn.Requirements).batch?.maxSize,
+    ).toBe(2);
+
+    return Effect.gen(function* () {
+      const request = { ...assignmentIds(2), inputs: ["x", "four"] as const };
+      const single = yield* RpcTest.makeClient(one.rpcs).pipe(Effect.provide(one.layer));
+      const batch = yield* RpcTest.makeClient(many.rpcs).pipe(Effect.provide(many.layer));
+      const rejection = yield* Effect.flip(single.Size(request));
+      const result = yield* batch.Size(request);
+      expect(rejection).toMatchObject({ reason: "InvalidBatch" });
+      expect(result).toEqual(Result.succeed([1, 4]));
+      expect(released).toEqual([request.physicalCallId]);
+    });
+  },
+);
 
 it.effect(
   "one outbound slot reports function failures separately from rejected batches over HTTP",
@@ -159,7 +211,7 @@ it.effect(
 );
 
 it.effect("a handler defect stays out of the completion RPC", () => {
-  const worker = Worker.make(EmbedTrace.implement(() => Effect.die("private diagnostic")));
+  const worker = Worker.make(EmbedTrace.toLayer(() => Effect.die("private diagnostic")));
   const protocol = WorkerProtocol.Control;
 
   const handlers = protocol.toLayer({
@@ -186,7 +238,7 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
   const events: string[] = [];
 
   const worker = Worker.make(
-    EmbedTrace.implement(() =>
+    EmbedTrace.toLayer(() =>
       Effect.never.pipe(
         Effect.onInterrupt(() =>
           Effect.sync(() => {
@@ -268,7 +320,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
   const traceId = "fedcba9876543210fedcba9876543210";
   const traces: string[] = [];
 
-  const embed = EmbedTrace.implement({
+  const embed = EmbedTrace.toLayer({
     batch: { maxSize: 2, maxWait: "100 millis" },
     run: (texts) =>
       Effect.gen(function* () {
@@ -283,7 +335,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
     DecodeTrace,
     AnalyzeTrace,
     embed,
-    Investigations.implement(({ changes }) =>
+    Investigations.toLayer(({ changes }) =>
       Effect.sync(() => {
         expect(changes[0]).toEqual({
           _tag: "Remove",
@@ -427,8 +479,10 @@ it.effect("workers reject incompatible structural batch keys before invoking use
   });
 
   return Effect.gen(function* () {
+    const client = yield* RpcTest.makeClient(Worker.make(grouped).rpcs);
+
     const mixed = yield* Effect.flip(
-      grouped.execute({
+      client.Grouped({
         ...assignmentIds(2),
         inputs: [
           { model: "a", org: "1" },
@@ -443,17 +497,20 @@ it.effect("workers reject incompatible structural batch keys before invoking use
 
 it.effect("a partial response cannot silently shift the logical result mapping", () =>
   Effect.gen(function* () {
+    const group = RpcGroup.make(EmbedTrace.rpc);
+    const client = yield* RpcTest.makeClient(group);
+
     const failure = yield* Effect.flip(
-      EmbedTrace.execute({ ...assignmentIds(2), inputs: ["a", "bc"] }),
+      client.EmbedTrace({ ...assignmentIds(2), inputs: ["a", "bc"] }),
     );
 
     expect(failure).toMatchObject({ _tag: "Rejected", reason: "WrongResultCount" });
   }).pipe(
     Effect.provide(
-      EmbedTrace.implement({
+      EmbedTrace.toLayer({
         batch: { maxSize: 2, maxWait: "100 millis" },
         run: () => Effect.succeed([[2]]),
-      }).Live,
+      }),
     ),
   ),
 );

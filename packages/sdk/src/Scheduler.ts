@@ -162,8 +162,8 @@ export const schedule = Effect.fnUntraced(function* (
   return batches;
 });
 
-export const execute = Effect.fnUntraced(function* <I, O, E>(
-  handler: Handler<I, O, E>,
+export const execute = Effect.fnUntraced(function* <I, O, E, R>(
+  handler: Handler<I, O, E, R>,
   inputs: readonly NoInfer<I>[],
 ) {
   const scheduler = yield* Scheduler;

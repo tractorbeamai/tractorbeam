@@ -11,7 +11,7 @@ const EmbedTrace = Fn.make("EmbedTrace", {
   output: Schema.Array(Schema.Finite),
 });
 
-export const EmbeddingsLive = EmbedTrace.implement({
+export const EmbeddingsLive = EmbedTrace.toLayer({
   resources: [Inference.require({ tokens: "estimatedTokens" })],
   batch: { maxSize: 32, maxWait: "100 millis" },
   run: (rows) => Effect.succeed(rows.map(({ text }) => [text.length])),

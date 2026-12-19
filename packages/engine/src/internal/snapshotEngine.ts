@@ -35,11 +35,7 @@ export function withStorage<E, R>(storage: Layer.Layer<Database, E, R>) {
     pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
     },
-  ): Layer.Layer<
-    Id,
-    E | PipelineEngine.EngineError,
-    R | Layer.Services<P["functions" | "outboxes"][number]["Live"]>
-  >;
+  ): Layer.Layer<Id, E | PipelineEngine.EngineError, R | Layer.Services<Worker.Dependencies<P>>>;
   function local<RpcType extends Rpc.Any, Err, Services>(
     worker: Worker.Worker<RpcType, Err, Services>,
   ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err, R | Services>;

@@ -105,7 +105,7 @@ export const AgentAnalytics = Pipeline.make("AgentAnalytics", {
   outboxes: [Investigations],
 });
 
-export const EmbeddingsLive = EmbedTrace.implement({
+export const EmbeddingsLive = EmbedTrace.toLayer({
   batch: { maxSize: 128, maxWait: "100 millis" },
   run: (texts) => Effect.succeed(texts.map((text) => [text.length])),
 });

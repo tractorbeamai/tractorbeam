@@ -16,7 +16,7 @@ const Classify = Fn.make("Classify", {
 
 `run` returns an Effect. Its requirements, such as `Model`, become requirements of `Classify.Live`, and the engine layer passes them on, so TypeScript reports any service you forget to provide.
 
-Leave out `run` to declare the function's contract alone, and implement it where it runs. `implement` returns a new value with `Live`; the declaration stays unimplemented.
+Leave out `run` to declare the function's contract alone. `toLayer` returns an Effect RPC handler layer, the same kind of layer that an inline `run` supplies as `Live`.
 
 ```ts
 const Embed = Fn.make("Embed", {
@@ -24,7 +24,7 @@ const Embed = Fn.make("Embed", {
   output: Schema.Array(Schema.Finite),
 });
 
-const EmbedLive = Embed.implement((text) => Effect.succeed([text.length]));
+const EmbedLive = Embed.toLayer((text) => Effect.succeed([text.length]));
 ```
 
 List the declaration or an implementation in the [Pipeline](pipeline.md). An engine given the pipeline directly needs implementations. To host implementations separately, pass them to a [Worker](worker.md).
@@ -41,7 +41,7 @@ List the declaration or an implementation in the [Pipeline](pipeline.md). An eng
 
 ## Implementation options
 
-Pass these to `Fn.make` alongside `run`, or to `implement` as an object.
+Pass these to `Fn.make` alongside `run`, or to `toLayer` as an object.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

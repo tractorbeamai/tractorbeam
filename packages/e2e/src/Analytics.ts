@@ -23,7 +23,7 @@ const Metrics = Outbox.make("Metrics", { query: totals.materialize() });
 export const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
-  outboxes: [Metrics.implement(({ deliveryId, changes }) => print({ deliveryId, changes }))],
+  outboxes: [Metrics.toLayer(({ deliveryId, changes }) => print({ deliveryId, changes }))],
 });
 
 export const run = Effect.gen(function* () {

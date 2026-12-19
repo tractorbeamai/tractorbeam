@@ -4,7 +4,7 @@ A **worker** hosts function and outbox implementations and runs them when an eng
 
 ## Make a worker
 
-`Worker.make` takes implementations. Procedure names must be unique.
+`Worker.make` takes `toLayer` results or declarations with an inline implementation. Procedure names must be unique. Assemble the worker before providing dependencies: `Layer.provide` and `Layer.merge` return ordinary layers without the procedure metadata the worker needs.
 
 ```ts
 const worker = Worker.make(Classify, Metrics);

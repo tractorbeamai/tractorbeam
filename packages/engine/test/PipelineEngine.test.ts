@@ -160,7 +160,7 @@ it.effect("a worker runs attempts with fresh execution context without an engine
   }).pipe(
     Effect.provide(
       Worker.make(
-        AnalyzeTrace.implement((text) =>
+        AnalyzeTrace.toLayer((text) =>
           Effect.gen(function* () {
             const model = yield* Model;
             const execution = yield* Execution;
@@ -186,7 +186,7 @@ it.effect("outbox dispatch preserves removals and the delivery identity", () =>
     const batch = { deliveryId: "d1", changes: [{ _tag: "Remove", row }] } as const;
 
     const worker = Worker.make(
-      Investigations.implement((delivery) =>
+      Investigations.toLayer((delivery) =>
         Effect.sync(() => {
           received.push(delivery);
         }),

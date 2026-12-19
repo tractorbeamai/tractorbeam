@@ -1,32 +1,26 @@
 import type * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import type * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 
 import { Execution, fields } from "../Execution.ts";
 import type { Handler } from "../Fn.ts";
 import { type PhysicalRpc, project, Rejected } from "../WorkerProtocol.ts";
 
-// A declaration's physical procedure and the worker-side handler that runs it.
-export interface Endpoint<N extends string, I extends Schema.Top, O, E, R> {
-  readonly rpc: PhysicalRpc<N, I, O, E>;
-  readonly execute: (
-    assignment: Rpc.Payload<PhysicalRpc<N, I, O, E>>,
-  ) => Effect.Effect<Result.Result<readonly O[], E>, Rejected, R>;
-}
-
-export function procedure<const N extends string, I extends Schema.Top, O, E, R>(
+export function procedure<const N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: {
     input: I;
     output: Schema.Schema<O>;
     error: Schema.Schema<E>;
   },
-  implementation: Effect.Effect<Handler<I["Type"], O, E>, never, R>,
-): Endpoint<N, I, O, E, R> {
-  const rpc: PhysicalRpc<N, I, O, E> = Rpc.make(name, {
+): PhysicalRpc<N, I, O, E> {
+  return Rpc.make(name, {
     payload: {
       ...fields,
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
@@ -34,16 +28,49 @@ export function procedure<const N extends string, I extends Schema.Top, O, E, R>
     success: Schema.Result(fn.output.pipe(Schema.toType, Schema.Array), Schema.toType(fn.error)),
     error: Rejected,
   });
-
-  // Local and HTTP clients reach this handler with the same domain values.
-  const execute = (assignment: Rpc.Payload<typeof rpc>) =>
-    Effect.flatMap(implementation, (handler) => executeBatch(handler, assignment));
-
-  return { rpc, execute };
 }
 
-export const executeBatch = Effect.fnUntraced(function* <I, O, E>(
-  handler: Handler<I, O, E>,
+export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
+  never,
+  never,
+  object | string | symbol
+> & {
+  readonly definition: D;
+  readonly rpc: P;
+};
+
+export type Member<D> = (D & { readonly rpc: Rpc.Any }) | AnyImplementation<D>;
+
+export type Implementation<D, P extends Rpc.Any, R> = Layer.Layer<
+  Rpc.Handler<P["_tag"]>,
+  never,
+  Exclude<Exclude<R, Execution>, Scope.Scope>
+> & {
+  readonly definition: D;
+  readonly rpc: P;
+};
+
+export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
+  definition: D,
+  rpc: PhysicalRpc<N, I, O, E>,
+  handler: Handler<I["Type"], O, E, R>,
+): Implementation<D, PhysicalRpc<N, I, O, E>, R> {
+  const execute = (assignment: Rpc.Payload<typeof rpc>) =>
+    Effect.scoped(executeBatch(handler, assignment));
+
+  // Specialize RpcGroup's union lookup to this single, non-streaming procedure.
+  const group = RpcGroup.make(rpc) as RpcGroup.RpcGroup<typeof rpc> & {
+    toLayerHandler: (
+      tag: N,
+      run: typeof execute,
+    ) => Layer.Layer<Rpc.Handler<N>, never, Effect.Services<ReturnType<typeof execute>>>;
+  };
+
+  return Object.assign(group.toLayerHandler(rpc._tag, execute), { definition, rpc });
+}
+
+export const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
+  handler: Handler<I, O, E, R>,
   {
     inputs,
     ...execution

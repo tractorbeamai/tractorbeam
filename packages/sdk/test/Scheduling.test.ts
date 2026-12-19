@@ -43,24 +43,21 @@ it.effect("FIFO batches only adjacent compatible inputs and flushes a partial ba
 );
 
 it.effect("each scheduled batch shares one execution context across its inputs", () => {
-  const Identify = Fn.make("Identify", {
-    input: Schema.String,
-    output: Schema.String,
+  const handler: Fn.Handler<string, string, never, Execution> = {
     batch: { maxSize: 2, maxWait: "100 millis" },
-    run: (inputs) =>
+    run: (inputs: readonly string[]) =>
       Effect.map(Execution, ({ physicalCallId, logicalCallIds, attempt }) => {
         expect(attempt).toBe(1);
         expect(new Set(logicalCallIds).size).toBe(inputs.length);
         return inputs.map(() => physicalCallId);
       }),
-  });
+  };
 
   return Effect.gen(function* () {
-    const handler = yield* Identify;
     const [a, b, c] = yield* Scheduler.execute(handler, ["a", "b", "c"]);
     expect(a).toBe(b);
     expect(c).not.toBe(a);
-  }).pipe(Effect.provide(Identify.Live));
+  });
 });
 
 it.effect("a scheduler layer can reorder execution without reordering results", () =>

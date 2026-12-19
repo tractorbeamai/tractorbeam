@@ -38,7 +38,7 @@ export const Double = Fn.make("Double", { input: Schema.Finite, output: Schema.F
 export function doubling() {
   const calls: number[] = [];
 
-  const implementation = Double.implement((x) =>
+  const implementation = Double.toLayer((x) =>
     Effect.sync(() => {
       calls.push(x);
       return x * 2;

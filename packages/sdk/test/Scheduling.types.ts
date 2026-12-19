@@ -11,17 +11,18 @@ const Count = Fn.make("Count", {
 });
 
 const run = () => Effect.succeed(1);
-Count.implement({ resources: [Inference], run });
+Count.toLayer({ resources: [Inference], run });
 // @ts-expect-error Token demand is numeric.
-Count.implement({ resources: [Inference.require({ tokens: "text" })], run });
+Count.toLayer({ resources: [Inference.require({ tokens: "text" })], run });
 // @ts-expect-error Missing field.
-Count.implement({ resources: [Inference.require({ tokens: "missing" })], run });
+Count.toLayer({ resources: [Inference.require({ tokens: "missing" })], run });
 // @ts-expect-error No implicit tokens field on a string.
-EmbedTrace.implement({ resources: [Inference], run: () => Effect.succeed([1]) });
+EmbedTrace.toLayer({ resources: [Inference], run: () => Effect.succeed([1]) });
 
-Effect.gen(function* () {
-  const embed = yield* EmbedTrace;
-  Scheduler.execute(embed, ["text"]) satisfies Effect.Effect<Array<readonly number[]>>;
-  // @ts-expect-error A logical call must match the function input.
-  Scheduler.execute(embed, [42]);
-});
+const embed: Fn.Handler<string, readonly number[], never> = {
+  run: (text: string) => Effect.succeed([text.length]),
+};
+
+Scheduler.execute(embed, ["text"]) satisfies Effect.Effect<Array<readonly number[]>>;
+// @ts-expect-error A logical call must match the function input.
+Scheduler.execute(embed, [42]);

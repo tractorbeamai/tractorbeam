@@ -34,7 +34,7 @@ Leave out `to` to declare the outbox alone, then implement it where it runs:
 
 ```ts
 const Audit = Outbox.make("Audit", { query: totals.stream() });
-const AuditLive = Audit.implement((batch) => Effect.log(batch.changes));
+const AuditLive = Audit.toLayer((batch) => Effect.log(batch.changes));
 ```
 
 List either in the pipeline's `outboxes`. [Worker](worker.md) shows how to host implementations in another process.
