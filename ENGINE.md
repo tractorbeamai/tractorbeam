@@ -84,7 +84,9 @@ Use a fresh SQLite file for this draft. The snapshot stores accept plain data, b
 
 Use one writer per pipeline. The snapshot engine assumes compatible plans and does not detect or migrate incompatible changes. For incompatible plans or SQLite files keyed by deployment revision, migrate explicitly or start with a fresh file.
 
-Physical batches run serially outside SQL transactions and may repeat after a crash before commit. FIFO flushes each finite wave immediately. The local engine ignores `maxWait`, `Fn` timeout and retry settings. It records every typed failure as terminal, including a transient rate limit. A hanging function blocks ingestion.
+Physical batches run outside SQL transactions. FIFO flushes each finite wave immediately. [Local and queued dispatch](packages/engine/src/internal/localDispatch.ts) retry only failed or uncertain inputs. A final timeout leaves the call `indeterminate` with no typed outcome. Retaining that record prevents a later read from silently restarting its budget. A crash before commit can still repeat work and reset uncommitted budgets.
+
+`Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.attempts` expose settled records as relations. Reading them or computing a memo key creates no demand. The snapshot engine orders history readers after all registered queries that call the function and rejects cycles. Its history and results publish together, so inspecting live work requires a separate execution journal.
 
 The engine commits the inbox receipt, inputs, durable outcomes, query results and pending deliveries together. On the next append, even a duplicate, it retries outstanding deliveries before accepting work. It records each delivery dispatch before sending, keeping the delivery ID and incrementing the attempt. Destinations must deduplicate. There is no background dispatcher, lease recovery or incremental evaluation.
 
@@ -93,7 +95,7 @@ The engine commits the inbox receipt, inputs, durable outcomes, query results an
 - A pipeline is a namespace. Register every declaration, including views unreachable from outboxes. Start each query with `Query.from`, including queries over other queries. A view gives a query a pipeline identity.
 - The SDK describes relations. Tractorbeam Database will analyze them as DataFusion logical plans and lower supported operators to incremental circuits. Z-sets, indexes and SlateDB belong to that implementation. Other engines can evaluate snapshots. Reject unsupported plans rather than silently changing semantics.
 - Workers run arbitrary customer computations as Fns. Effect services and Layers supply implementations, Schema describes values, and RPC transports work. Resource checks happen before dispatch. The engine owns accounting and conditionally commits admission outside the circuit.
-- A memo key defines interchangeability within an authorized function. A logical call UUID identifies one lifetime of demand. An ordered grouping of logical calls is a physical call. Evaluating a grouping needs no durable candidate identity. A committed execution retry gets a new physical UUID; redelivery keeps the physical UUID and issues a fresh grant.
+- A memo key defines interchangeability within a function. A logical UUID identifies one call across retries. A physical UUID identifies one authorized invocation. An attempt links one logical call to one physical call and carries its ordinal within the logical call. A batch of three inputs followed by a retry of one input produces three logical calls, two physical calls and four attempts.
 - Record committed execution facts in append-only relations. Derive current state with ordinary queries. Keep hypothetical batches and scores ephemeral. Feed clock observations in as data and delay committed execution feedback by a logical step.
 
 ### Execution history outlives derived state
@@ -210,7 +212,7 @@ Return exactly one row per evaluation, even when the policy reads an empty histo
 | --- | --- | --- |
 | `ready` | The grouping fits this resource now. | Add its finite preference to the score, with higher scores first. |
 | `waiting` | A change in observed facts could make this grouping fit. | Leave it queued. A future `recheckAt` requests another observation at that absolute time. |
-| `impossible` | This grouping cannot fit under the deployed policy, regardless of time or other calls. | Split an unissued batch. Reject an impossible singleton as `Unschedulable`. Never split a redelivery. |
+| `impossible` | This grouping cannot fit under the deployed policy, regardless of time or other calls. | Split an unissued batch. Reject an impossible singleton as `Unschedulable`. |
 
 Only `ready` contributes preference. Only `waiting` contributes a wakeup. Null or elapsed deadlines add no timer. A plan returning no rows, multiple rows, an unknown status or malformed values is an engine configuration error. Surface the error without issuing a grant. Never interpret a missing row as permission, a permanent rejection of the input or an indefinite wait.
 
@@ -254,7 +256,7 @@ DataFusion 55 binds [scalar placeholders](https://docs.rs/datafusion-expr/55.0.0
 
 ### The scheduler selects one batch per free slot
 
-`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`. It returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs are local to the queue. Combine only distinct entries from one closed wave with equal batch keys, up to `maxSize`. A redelivery occupies one indivisible entry. The [HTTP test](packages/engine/test/Assignments.test.ts) exercises the same contract as an in-process slot.
+`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`. It returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs are local to the queue. Combine only distinct entries from one closed wave with equal batch keys, up to `maxSize`. The [HTTP test](packages/engine/test/Assignments.test.ts) exercises the same contract as an in-process slot.
 
 The scheduler compares alternatives. Each resource sees the typed demands of one batch, occupied slots, committed usage and the same clock observation. Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO picks the highest total preference, breaking ties by queue order.
 
@@ -262,9 +264,9 @@ Only the engine can admit work. If another acquisition, completion or withdrawal
 
 For outside-TI, supply time as data. When a policy depends on time, emit `{ recheckAt }` with the next absolute timestamp. The engine waits for a queue change, lease expiry or the earliest future deadline it observed while evaluating candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
 
-Each grant occupies one concurrency slot and charges estimated usage. A worker renews every 10 seconds. At 30 seconds without renewal the grant expires, even if nobody has reclaimed it. Redelivery preserves the payload and physical ID but issues a fresh token and charges again because the first worker may have spent its quota. Completion releases concurrency. An identical report can be acknowledged again; an invalid result count or codec returns `InvalidCompletion` without settling the claim. Interrupting the submitter withdraws queued work and prevents renewal and redelivery of active work. An active slot stays reserved until completion or expiry.
+Each grant occupies a slot and charges usage and one attempt per input. A worker renews every 10 seconds. The grant expires after 30 seconds without renewal or at the execution deadline, whichever comes first. Expiry leaves the result unknown. Even a graceful shutdown can follow an external side effect, so the engine never refunds an authorization. A retry requires remaining budget, fresh admission, a new physical ID and a new token. Repeating an identical completion report is free. An invalid count or codec returns `InvalidCompletion` without settling the claim. Withdrawal stops renewals. An active slot stays reserved until completion or expiry.
 
-This experiment keeps all usage and receipts in process memory. It provides neither crash recovery nor exactly-once external effects. A custom eligibility policy can leave work queued indefinitely. Live batch windows, execution retry budgets and worker placement remain separate design questions.
+This experiment keeps all usage and receipts in process memory. It provides neither crash recovery nor exactly-once external effects. A custom eligibility policy can leave work queued indefinitely. Live batch windows and worker placement remain open questions.
 
 ### One assignment carries the right to report one physical call
 
@@ -276,7 +278,7 @@ The slot repeats one Effect, like Effect's `PersistedQueue.take` with a handler.
 
 Both paths use a flat Effect RPC client. The outbound worker uses `RpcTest.makeClient` to connect to its local handlers without wire serialization. A hosted forwarder uses `RpcClient.make` with the endpoint’s HTTP transport. Configure a tracer on the receiving HTTP server: Effect skips inbound trace extraction with its default no-export tracer. The [tests](packages/sdk/test/WorkerRpc.test.ts) exercise both paths against in-process peers. The snapshot engines invoke local procedures directly through RPC and need no distributed claims.
 
-`Complete({ token, exit })` carries a JSON exit. The engine must resolve the authenticated claim first and decode with `Rpc.exitSchema` from the original procedure. Only a successful RPC exit carries a function `Result`, including declared failures. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
+`Complete({ token, exit })` carries a JSON exit. The engine resolves the claim and decodes with `Rpc.exitSchema` from the original procedure. A successful RPC exit carries one `Result` per input in order. A declared failure of the whole handler produces a failure for each input. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
 
 `InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both are protocol errors. Surface the reason to `append` as an engine error. Do not split or automatically retry the batch, or record a declared function failure for its inputs.
 
@@ -284,7 +286,7 @@ The [snapshot engine](packages/engine/src/internal/snapshotEngine.ts) commits ou
 
 TODO: Authenticate deployment binding and persist claims, reservations and completion receipts before acknowledgement. Fence stale tokens even after a restart. Sign hosted push requests over the serialized HTTP body and verify before decoding. Test lost replies across restarts and bound renewal and completion deadlines against the remaining grant lifetime.
 
-TODO: Keep per-call retry budgets in the engine when regrouping inputs. The example's `attempt` describes the physical invocation only. Specify how to report partial success before adding per-item retries. Verify assignment identity and authorization independently of RPC request IDs. Effect Cluster's persisted reply keys are a useful reference, but entity sharding would constrain placement before the scheduler compares available workers.
+TODO: Verify assignment identity and authorization independently of RPC request IDs. Effect Cluster's persisted reply keys are a useful reference, but entity sharding would constrain placement before the scheduler compares available workers.
 
 ## Tractorbeam's database owns the operator graph and storage
 
@@ -339,7 +341,7 @@ The engine may discard execution progress and reconstruct results from retained 
 At weight 3 → 2, retract one output copy and keep the outcome. At zero, the join removes all output. For `memo: false`, retire the current outcome and invalidate any active claim in a transaction that verifies demand is still absent. Preserve historical records for recovery. If demand returns before retirement commits, the same execution can continue. A fresh execution gets a new ID. Accept a completion only for the current execution and attempt, even if the same key is demanded again.
 
 - TODO: Warn at deployment when an implementation changes without a corresponding key change.
-- `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. TODO: specify per-item outcomes and retries. Output length alone cannot establish independence.
+- `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. Output length alone cannot establish independence.
 
 ## An outbox records history before scheduling
 

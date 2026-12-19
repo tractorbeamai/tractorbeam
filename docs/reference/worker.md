@@ -73,4 +73,4 @@ The endpoint does not authenticate callers. Put it behind your own authenticatio
 
 - Assignments, grants and receipts live in the host's memory. A host restart loses queued and running work.
 - Nothing authenticates slots or signs requests. The examples use loopback HTTP.
-- A grant lasts 30 seconds without renewal, and a slot renews every 10 seconds. An expired grant is redelivered with the same physical call ID and a new token.
+- A slot renews every 10 seconds. A grant expires after 30 seconds without renewal or at the execution timeout, whichever comes first. If the budget permits, the engine retries with a fresh physical call ID and token. Repeating a completion report costs no attempt.

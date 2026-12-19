@@ -13,6 +13,7 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -107,7 +108,7 @@ export const AgentAnalytics = Pipeline.make("AgentAnalytics", {
 
 export const EmbeddingsLive = EmbedTrace.toLayer({
   batch: { maxSize: 128, maxWait: "100 millis" },
-  run: (texts) => Effect.succeed(texts.map((text) => [text.length])),
+  run: (texts) => Effect.succeed(texts.map((text) => Result.succeed([text.length]))),
 });
 
 const TelemetryTest = Layer.succeed(Telemetry, {

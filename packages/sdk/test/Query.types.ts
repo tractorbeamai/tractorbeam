@@ -1,4 +1,19 @@
-import { and, eq, Fn, gt, isNotNull, Pipeline, Query, Outbox, View } from "@tractorbeam/sdk";
+import {
+  and,
+  eq,
+  Fn,
+  gt,
+  isFailure,
+  isNotNull,
+  isNull,
+  isSome,
+  isSuccess,
+  or,
+  Pipeline,
+  Query,
+  Outbox,
+  View,
+} from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -16,6 +31,18 @@ import {
   Traces,
   withAnalysis,
 } from "../../../examples/Analytics.ts";
+import { Suspicious } from "../../../examples/TraceMining.ts";
+
+const flagged = Query.from(Suspicious);
+// @ts-expect-error A scalar cannot produce element rows.
+flagged.unnest((t) => ({ item: t.traceId }));
+// @ts-expect-error Unnest cannot shadow an input column.
+flagged.unnest((t) => ({ traceId: t.findings.failures }));
+const findings = flagged.unnest((t) => ({ failure: t.findings.failures }));
+// @ts-expect-error The element keeps its nested schema.
+findings.where((t) => gt(t.failure.evidence, 0));
+// @ts-expect-error A continuous top-k needs an explicit ordering.
+findings.limit(10);
 
 const input = Schema.Struct({
   text: Schema.String,
@@ -33,7 +60,7 @@ const Length = Fn.make("Length", {
 
 Length.toLayer({
   batch: { key: ["model"], maxSize: 32, maxWait: "100 millis" },
-  run: (values) => Effect.succeed(values.map((value) => value.text.length)),
+  run: (values) => Effect.succeed(values.map((value) => Result.succeed(value.text.length))),
 });
 
 export const pending: typeof AnalyzeTrace.outcome.Type = Option.none();
@@ -72,21 +99,21 @@ Fn.make("BatchLength", {
   input: Schema.String,
   output: Schema.Finite,
   batch: { maxSize: 10, maxWait: "50 millis" },
-  run: (texts) => Effect.succeed(texts.map((text) => text.length)),
+  run: (texts) => Effect.succeed(texts.map((text) => Result.succeed(text.length))),
 });
 
 EmbedTrace.toLayer({ run: (text) => Effect.succeed([text.trim().length]) });
 
-// @ts-expect-error A batch implementation receives a non-empty array, not one text.
 EmbedTrace.toLayer({
   batch: { maxSize: 10, maxWait: "1 second" },
-  run: (text: string) => Effect.succeed([text.length]),
+  // @ts-expect-error A batch implementation receives a non-empty array, not one text.
+  run: (text: string) => Effect.succeed([Result.succeed([text.length])]),
 });
 
 EmbedTrace.toLayer({
   batch: { maxSize: 10, maxWait: "1 second" },
   // @ts-expect-error Batching still requires one vector per input, not a scalar.
-  run: (texts) => Effect.succeed(texts.map((text) => text.length)),
+  run: (texts) => Effect.succeed(texts.map((text) => Result.succeed(text.length))),
 });
 
 const schema = Investigations.schema;
@@ -94,10 +121,10 @@ export const inferred: Schema.Schema<{ traceId: string; category: string; severi
   schema;
 export const embedding: Schema.Schema<readonly number[]> = Embeddings.schema.fields.vector;
 
-// @ts-expect-error A batch of texts needs a vector per text.
 EmbedTrace.toLayer({
   batch: { maxSize: 32, maxWait: "1 second" },
-  run: () => Effect.succeed([1, 2]),
+  // @ts-expect-error Each output needs an explicit Result, even for infallible functions.
+  run: () => Effect.succeed([[1, 2]]),
 });
 
 // @ts-expect-error A scalar handler must return the full analysis.
@@ -125,6 +152,91 @@ FailedTraces.select((t) => ({ id: Query.distinct(t.id) }));
 const joined = Query.from(Traces).leftJoin(Embeddings, (t, e) => eq(t.id, e.traceId));
 // @ts-expect-error A left join may have no matching trace.
 joined.select(({ right }) => ({ text: AnalyzeTrace.call(right.traceId) }));
+const matched = joined.where(({ right }) => isNotNull(right.traceId));
+matched.select(({ right }) => ({ text: AnalyzeTrace.call(right.traceId) }));
+// @ts-expect-error Only the tested column is non-null.
+matched.select(({ right }) => right)[Query.Plan] satisfies typeof Embeddings.schema;
+
+const aliased = joined.select(({ right }) => ({ id: right.traceId, copy: right.traceId }));
+const byCopy = Query.from(aliased).where((r) => isNotNull(r.copy));
+byCopy.select((r) => ({ value: AnalyzeTrace.call(r.copy) }));
+// @ts-expect-error Narrowing an alias does not prove anything about another path.
+byCopy.select((r) => ({ value: AnalyzeTrace.call(r.id) }));
+
+joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: right.traceId }))[
+  Query.Plan
+] satisfies Schema.Schema<{ id: null }>;
+
+FailedTraces.select((t) => t)[Query.Plan] satisfies Schema.Schema<{ status: "failed" }>;
+
+const calls = Query.from(AnalyzeTrace.logicalCalls);
+// @ts-expect-error A pending call has no value.
+calls.where((c) => isFailure(c.outcome.value));
+// @ts-expect-error Test the Option before testing its Result.
+calls.where((c) => isFailure(c.outcome));
+const terminal = calls.where((c) => isSome(c.outcome));
+// @ts-expect-error A terminal call can succeed.
+terminal.select((c) => ({ error: c.outcome.value.failure }));
+const failures = terminal.where((c) => isFailure(c.outcome.value));
+
+failures.select((c) => ({ error: c.outcome.value.failure }))[Query.Plan] satisfies Schema.Schema<{
+  error: typeof AnalyzeTrace.error.Type;
+}>;
+
+failures.select((c) => ({ outcome: c.outcome }))[Query.Plan] satisfies Schema.Schema<{
+  outcome: Option.Some<
+    Result.Failure<typeof AnalyzeTrace.output.Type, typeof AnalyzeTrace.error.Type>
+  >;
+}>;
+
+// @ts-expect-error The failed result has no success payload.
+failures.select((c) => ({ output: c.outcome.value.success }));
+
+terminal
+  .pipe((q) => q.where((c) => isSuccess(c.outcome.value)))
+  .select((c) => ({ category: c.outcome.value.success.category }))[
+  Query.Plan
+] satisfies Schema.Schema<{ category: string }>;
+
+const events = Query.from({
+  kind: "table",
+  id: "events",
+  schema: Schema.Struct({
+    event: Schema.TaggedUnion({
+      Sent: { to: Schema.NullOr(Schema.String), cc: Schema.NullOr(Schema.String) },
+      Received: { from: Schema.String },
+    }),
+    seq: Schema.Finite,
+  }),
+});
+
+// @ts-expect-error Only declared tags can be compared.
+events.where((e) => eq(e.event._tag, "Unknown"));
+
+const sent = events
+  .where((e) => and(gt(e.seq, 0), eq(e.event._tag, "Sent")))
+  .where((e) => isNotNull(e.event.to));
+
+sent.select((e) => ({ event: e.event }))[Query.Plan] satisfies Schema.Schema<{
+  event: { _tag: "Sent"; to: string; cc: string | null };
+}>;
+
+// @ts-expect-error Same type, different path.
+sent.select((e) => ({ analysis: AnalyzeTrace.call(e.event.cc) }));
+// @ts-expect-error A sent event has no sender field.
+sent.select((e) => ({ from: e.event.from }));
+
+events
+  .where((e) => or(gt(e.seq, 0), eq(e.event._tag, "Sent")))
+  // @ts-expect-error A disjunction does not prove that the event was sent.
+  .select((e) => ({ to: e.event.to }));
+
+const computed = events.where((e) => eq(Query.add(e.seq, 1), 2));
+// @ts-expect-error A computed expression is not a direct column path.
+computed.select((e) => ({ seq: e.seq }))[Query.Plan] satisfies Schema.Schema<{ seq: 2 }>;
+// @ts-expect-error A JavaScript predicate is not a query expression.
+events.where(() => true);
+
 // @ts-expect-error An aggregate cannot overwrite a partition key.
 FailedTraces.groupBy((t) => ({ status: t.status })).aggregate(() => ({ status: Query.count() }));
 // @ts-expect-error Raw fields must be grouped or reduced.

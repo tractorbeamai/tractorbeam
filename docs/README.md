@@ -10,6 +10,22 @@ const totals = Query.from(Failures)
 
 The SDK checks that every function and outbox has an implementation and tracks the Effect services those implementations need.
 
+## Which failures keep showing up in agent traces?
+
+Run `node examples/TraceDemo.ts` from the workspace root after `pnpm install`. The [offline demo](../examples/TraceDemo.ts) feeds the [trace mining pipeline](../examples/TraceMining.ts) 20 completed coding sessions, one every 100 ms. It uses synthetic Effect AI providers and needs no API key.
+
+Four short traces skip inference. Three detectors inspect the other 16 transcripts. Eight trigger extraction. Trace 18 returns malformed model output three times. The coverage query shows seven successes and one failure, and the failure query returns its input and error. The seven successful traces yield 14 serious findings that share one label, so the search index needs just one embedding call.
+
+The console stands in for both destinations. Replace the demo's `LanguageModel` and `EmbeddingModel` layers to use real providers. The [optimization notes](../OPTIMIZATION.md) explain where the work goes at 10 traces per second and what an engine could estimate before deployment.
+
+## Did the agent actually move the tour?
+
+Run `node examples/TourDemo.ts` from the workspace root after `pnpm install`. The [audit](../examples/TourAudit.ts) asks a model what the agent promised, then checks live booking records. The [offline demo](../examples/TourDemo.ts) supplies one synthetic conversation and a fixed Effect AI response. No API key is needed.
+
+The agent says it moved a tour from 3 pm to 4 pm. The new booking alone leaves the claim unresolved. When both bookings appear active, the review queue gains the exact reply and its trace location. A cancellation removes the item. A stale booking event cannot reopen it. Only the conversation goes to the model, so the four booking updates cost no further inference.
+
+The scenario comes from a [course trace and reviewer note](https://github.com/ai-evals-course/recipe-chatbot/blob/e08dec083c32e4e300dd87d9439661cf815039c4/lesson-4/nurtureboss_traces_labeled.json#L983-L1280). The course trace cannot establish the state of the original appointment. The demo adds a fictional booking feed to answer that question. It tracks current duplicates, not historical fault or all ways a reschedule can fail.
+
 ## How the parts fit
 
 - A **[Pipeline](reference/pipeline.md)** is a named Effect service. You `yield*` it to append facts and read results.
@@ -35,7 +51,8 @@ The packages are private to this repository and unpublished. The table lists wha
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
 | Workers over Effect RPC, outbound (`Worker.run`) or push (`WorkerHttp.toWebHandler`) | Works over loopback HTTP, without authentication |
 | Shared admission queue with resource policies (`Assignments.makeMemory`) | Experimental. State lives in process memory |
-| `Fn` `timeout` and `retry`, `batch.maxWait` | Declared only. Current engines ignore them and treat every typed failure as terminal |
+| `Fn` `timeout` and `retry` | Both local engines enforce them for in-process workers. The experimental assignment queue does not. |
+| `batch.maxWait` | Declared only. Engines flush finite waves immediately. |
 | Webhook inboxes | Read a stream you supply. Receiving HTTP requests and verifying signatures are not available |
 
 ## Where to start

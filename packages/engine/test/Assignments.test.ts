@@ -61,17 +61,25 @@ it.effect("a real worker processes a closed wave through the engine control RPCs
 
 const report = (token: string, sizes: number[]) =>
   Effect.gen(function* () {
-    const reply = Exit.succeed(Result.succeed(sizes.map((n) => [n])));
+    const reply = Exit.succeed(sizes.map((n) => Result.succeed([n])));
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.rpc))(reply);
 
     return { token, exit };
   });
 
 it.effect(
-  "renewal extends authority, expiry fences the holder and redelivery preserves identity",
+  "renewal extends authority and expiry retries only the logical call with fresh authority",
   () =>
     Effect.gen(function* () {
-      const queue = yield* Assignments.makeMemory(worker.rpcs).pipe(Effect.provide(InferenceLive));
+      const retrying = EmbeddingsLive.definition.toLayer({
+        retry: { maxAttempts: 2 },
+        resources: [Inference.require({ tokens: "estimatedTokens" })],
+        run: ({ text }) => Effect.succeed([text.length]),
+      });
+
+      const queue = yield* Assignments.makeMemory(Worker.make(retrying).rpcs).pipe(
+        Effect.provide(Inference.layer(tokenBucket({ capacity: 1, refillMs: 80_000 }))),
+      );
 
       const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(
         Effect.provide(queue.layer),
@@ -84,10 +92,13 @@ it.effect(
       const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
       yield* TestClock.adjust(29_999);
       expect(waiting.pollUnsafe()).toBeUndefined();
+
+      const malformedFirst = yield* Effect.flip(
+        engine.Complete({ token: first.token, exit: null }),
+      );
+
+      expect(malformedFirst).toEqual(InvalidCompletion.make());
       yield* TestClock.adjust(1);
-      const second = yield* Fiber.join(waiting);
-      expect(second.token).not.toBe(first.token);
-      expect(second.payload).toEqual(first.payload);
       const stale = StaleAssignment.make();
       const renewal = yield* Effect.flip(engine.Renew(first));
 
@@ -98,6 +109,24 @@ it.effect(
 
       expect(renewal).toEqual(stale);
       expect(late).toEqual(stale);
+
+      // Expiry releases the slot but does not refund the token.
+      yield* TestClock.adjust(39_999);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(1);
+      const second = yield* Fiber.join(waiting);
+      expect(second.token).not.toBe(first.token);
+      const decode = Schema.decodeUnknownEffect(retrying.rpc.payloadSchema);
+      const original = yield* decode(first.payload);
+      const replacement = yield* decode(second.payload);
+      expect(original.attempts[0].attempt).toBe(1);
+      expect(replacement.physicalCallId).not.toBe(original.physicalCallId);
+
+      expect(second.payload).toMatchObject({
+        inputs: original.inputs,
+        attempts: [{ logicalCallId: original.attempts[0].logicalCallId, attempt: 2 }],
+      });
+
       const malformed = yield* Effect.flip(engine.Complete({ token: second.token, exit: null }));
 
       const shifted = yield* report(second.token, [3, 4]).pipe(
@@ -120,6 +149,72 @@ it.effect(
       expect(conflict).toEqual(stale);
       expect(results).toEqual([Result.succeed([3])]);
     }),
+);
+
+it.effect("a timeout starts at admission and ends a renewed claim without another worker", () =>
+  Effect.gen(function* () {
+    const timed = EmbeddingsLive.definition.toLayer({
+      timeout: "2 seconds",
+      run: ({ text }) => Effect.succeed([text.length]),
+    });
+
+    const queue = yield* Assignments.makeMemory(Worker.make(timed).rpcs);
+    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const wave = yield* queue.run("EmbedTrace", [row("one")]).pipe(Effect.flip, Effect.forkChild);
+    yield* TestClock.adjust(3000);
+    const grant = yield* engine.Acquire();
+    yield* TestClock.adjust(1999);
+    yield* engine.Renew(grant);
+    expect(wave.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust(1);
+    const failure = yield* Fiber.join(wave);
+    expect(failure._tag).toBe("TimeoutError");
+    const late = yield* report(grant.token, [3]).pipe(Effect.flatMap(engine.Complete), Effect.flip);
+    expect(late).toEqual(StaleAssignment.make());
+  }),
+);
+
+it.effect("only failed items retry after backoff and exhaustion retains their typed result", () =>
+  Effect.gen(function* () {
+    const fn = Fn.make("Lookup", {
+      input: Schema.String,
+      output: Schema.String,
+      error: Schema.String,
+      retry: { maxAttempts: 2, initialDelay: 500 },
+      batch: { maxSize: 3, maxWait: 0 },
+      run: (items) => Effect.succeed(items.map(Result.succeed)),
+    });
+
+    const queue = yield* Assignments.makeMemory(Worker.make(fn).rpcs);
+    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const wave = yield* queue.run("Lookup", ["a", "b", "c"]).pipe(Effect.forkChild);
+    const first = yield* engine.Acquire();
+    const encode = Schema.encodeEffect(exitCodec(fn.rpc));
+    const initial = [Result.succeed("ok"), Result.fail("busy"), Result.succeed("done")];
+    yield* engine.Complete({ token: first.token, exit: yield* encode(Exit.succeed(initial)) });
+    const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
+    yield* TestClock.adjust(499);
+    expect(waiting.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust(1);
+    const second = yield* Fiber.join(waiting);
+    const original = yield* Schema.decodeUnknownEffect(fn.rpc.payloadSchema)(first.payload);
+
+    expect(second.payload).toMatchObject({
+      inputs: ["b"],
+      attempts: [{ logicalCallId: original.attempts[1]!.logicalCallId, attempt: 2 }],
+    });
+
+    const exit = yield* encode(Exit.succeed([Result.fail("still busy")]));
+    yield* engine.Complete({ token: second.token, exit });
+
+    const results = yield* Fiber.join(wave);
+
+    expect(results).toEqual([
+      Result.succeed("ok"),
+      Result.fail("still busy"),
+      Result.succeed("done"),
+    ]);
+  }),
 );
 
 it.effect("two slots cannot overdraw a shared budget or refund tokens on completion", () =>
@@ -163,7 +258,7 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
     yield* TestClock.adjust(1);
     const second = yield* Fiber.join(waiting);
     expect(second.tag).toBe("Other");
-    const reply = Exit.succeed(Result.succeed(["x"]));
+    const reply = Exit.succeed([Result.succeed("x")]);
     const exit = yield* Schema.encodeEffect(exitCodec(other.rpc))(reply);
     yield* engine.Complete({ token: second.token, exit });
     const otherResults = yield* Fiber.join(otherWave);
@@ -255,7 +350,7 @@ it.effect(
       expect(waiting.pollUnsafe()).toBeUndefined();
       const renewal = yield* Effect.result(engine.Renew(first));
       expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
-      const reply = Exit.succeed(Result.succeed([3]));
+      const reply = Exit.succeed([Result.succeed(3)]);
       const exit = yield* Schema.encodeEffect(exitCodec(single.rpc))(reply);
       yield* engine.Complete({ token: first.token, exit });
       const next = yield* Fiber.join(waiting);
@@ -433,8 +528,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     const third = yield* engine.Acquire();
     expect(third.payload).toMatchObject({ inputs: [inputs[1]] });
 
-    const exit = yield* Result.succeed(["locked"]).pipe(
-      Exit.succeed,
+    const exit = yield* Exit.succeed([Result.succeed("locked")]).pipe(
       Schema.encodeEffect(exitCodec(task.rpc)),
     );
 

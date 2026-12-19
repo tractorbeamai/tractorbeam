@@ -18,6 +18,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -37,8 +38,7 @@ import * as Snapshots from "./internal/snapshots.ts";
 export { Control };
 
 type Input<R> = Rpc.Payload<R> extends { inputs: readonly (infer I)[] } ? I : never;
-type Output<R> =
-  Rpc.Success<R> extends Result.Result<readonly (infer O)[], infer E> ? Result.Result<O, E> : never;
+type Output<R> = Rpc.Success<R> extends readonly (infer O)[] ? O : never;
 type Resources<R> = R extends { readonly resourceIds?: string }
   ? Extract<R["resourceIds"], string>
   : never;
@@ -52,25 +52,28 @@ type Wave = {
   rpc: Procedure;
   logicalCallIds: readonly string[];
   attempt: number;
+  timeoutMs: number;
   trace: { traceId: string; spanId: string; sampled: boolean } | undefined;
   withdrawn: boolean;
   remaining: number;
-  results: Output<Procedure>[];
-  done: Deferred.Deferred<void, Rpc.Error<Procedure> | Schema.SchemaError>;
+  results: LocalDispatch.Report[];
+  failure?: Cause.Cause<Rpc.Error<Procedure> | Schema.SchemaError>;
 };
 type Item = { index: number; input: unknown; demands: Map<Budget, unknown> };
-type Job = {
-  entry: Scheduler.Computation;
+type Job = { entry: Scheduler.Computation; owner: Wave; item: Item };
+type Claim = {
+  grant: number;
   owner: Wave;
   items: Arr.NonEmptyReadonlyArray<Item>;
-  payload?: Schema.Json;
+  physicalCallId: string;
+  startedAt: number;
+  expires: number;
 };
-type Claim = { job: Job; expires: number };
 
 // One immutable read of usage for an entire selection, even if select suspends.
 function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: Iterable<Job>) {
-  const grants = new Set(Array.from(active, ({ job }) => job.entry.wave));
-  const queued = Array.from(pending).flatMap((job) => job.items);
+  const grants = new Set(Array.from(active, ({ grant }) => grant));
+  const queued = Array.from(pending, ({ item }) => item);
   const readers = new Map<Budget, Resource.State<unknown>["read"]>();
 
   for (const budget of budgets) {
@@ -109,7 +112,7 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
     });
   }
 
-  return (items: Job["items"], now: number) => {
+  return (items: Claim["items"], now: number) => {
     let eligible = true;
     let oversized = false;
     let preference = 0;
@@ -192,25 +195,56 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     Deferred.doneUnsafe(previous, Effect.void);
   };
 
+  const finish = (claim: Claim, completedAt: number, results?: Rpc.Success<Procedure>) => {
+    const { owner, items, physicalCallId, startedAt } = claim;
+
+    for (const [i, item] of items.entries()) {
+      owner.results[item.index] = { physicalCallId, startedAt, completedAt, result: results?.[i] };
+    }
+
+    owner.remaining -= items.length;
+  };
+
+  const reject = (owner: Wave, cause: NonNullable<Wave["failure"]>) => {
+    owner.failure ??= cause;
+    owner.withdrawn = true;
+
+    for (const [id, job] of pending) {
+      if (job.owner === owner) {
+        pending.delete(id);
+      }
+    }
+  };
+
+  const expire = (now: number) => {
+    let deadline = Infinity;
+
+    for (const [token, claim] of active) {
+      if (claim.expires <= now) {
+        active.delete(token);
+        finish(claim, claim.expires);
+        wake();
+      } else {
+        deadline = Math.min(deadline, claim.expires);
+      }
+    }
+
+    return deadline;
+  };
+
+  const wait = Effect.fnUntraced(function* (revision: Deferred.Deferred<void>, deadline: number) {
+    const delay = deadline - (yield* Clock.currentTimeMillis);
+
+    if (delay > 0) {
+      const signal = Deferred.await(revision);
+      yield* Number.isFinite(delay) ? Effect.timeoutOption(signal, delay) : signal;
+    }
+  });
+
   const acquire = Effect.fnUntraced(function* () {
     while (true) {
       const now = yield* Clock.currentTimeMillis;
-      let deadline = Infinity;
-
-      for (const [token, claim] of active) {
-        if (claim.expires <= now) {
-          active.delete(token);
-
-          if (!claim.job.owner.withdrawn) {
-            pending.set(claim.job.entry.id, claim.job);
-          }
-
-          wake();
-        } else {
-          deadline = Math.min(deadline, claim.expires);
-        }
-      }
-
+      let deadline = expire(now);
       const revision = changed;
 
       if (pending.size) {
@@ -220,7 +254,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
         const batch = (call: Scheduler.PhysicalCall) => {
           Scheduler.validate(entries, call);
-          return Arr.flatMap(call.calls, (id) => jobs.get(id)!.items);
+          return Arr.map(call.calls, (id) => jobs.get(id)!.item);
         };
 
         const selected = yield* scheduler.select({
@@ -243,34 +277,24 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
         if (selected) {
           const items = batch(selected);
-          const first = jobs.get(selected.calls[0])!;
-          const { owner } = first;
-          let payload = first.payload;
+          const { owner } = jobs.get(selected.calls[0])!;
+          const physicalCallId = SecureRandom.uuidV4Unsafe();
 
-          if (payload === undefined) {
-            const encoded = yield* Effect.result(
-              Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))({
-                physicalCallId: SecureRandom.uuidV4Unsafe(),
-                logicalCallIds: Arr.map(items, (item) => owner.logicalCallIds[item.index]!),
+          const encoded = yield* Effect.result(
+            Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))({
+              physicalCallId,
+              attempts: Arr.map(items, (item) => ({
+                logicalCallId: owner.logicalCallIds[item.index]!,
                 attempt: owner.attempt,
-                inputs: Arr.map(items, (item) => item.input),
-              }),
-            );
+              })),
+              inputs: Arr.map(items, (item) => item.input),
+            }),
+          );
 
-            if (Result.isFailure(encoded)) {
-              Deferred.doneUnsafe(owner.done, Effect.fail(encoded.failure));
-
-              for (const [id, job] of pending) {
-                if (job.owner === owner) {
-                  pending.delete(id);
-                }
-              }
-
-              wake();
-              continue;
-            }
-
-            payload = encoded.success;
+          if (Result.isFailure(encoded)) {
+            reject(owner, Cause.fail(encoded.failure));
+            wake();
+            continue;
           }
 
           // The revision fences every queue mutation across async selection and
@@ -290,18 +314,31 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
               pending.delete(id);
             }
 
-            // Redelivery is one indivisible unit. Never regroup an issued payload.
-            const entry = { id: first.entry.id, wave: next++, maxSize: 1 };
-            active.set(token, { job: { entry, items, owner, payload }, expires: at + lifetime });
+            const grant = next++;
+
+            active.set(token, {
+              grant,
+              items,
+              owner,
+              physicalCallId,
+              startedAt: at,
+              expires: at + Math.min(lifetime, owner.timeoutMs),
+            });
 
             for (const [budget, demands] of facts.charges) {
               for (const demand of demands) {
-                budget.history.push({ grant: entry.wave, at, demand });
+                budget.history.push({ grant, at, demand });
               }
             }
 
             wake();
-            return { token, renewAfterMs, tag: owner.rpc._tag, payload, ...owner.trace };
+            return {
+              token,
+              renewAfterMs,
+              tag: owner.rpc._tag,
+              payload: encoded.success,
+              ...owner.trace,
+            };
           }
 
           // A time window may have closed during selection. Let another
@@ -315,12 +352,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       }
 
       // Outside-TI: timers only supply new observations. A deadline never grants a slot.
-      const wait = Deferred.await(revision);
-      const delay = deadline - (yield* Clock.currentTimeMillis);
-
-      if (delay > 0) {
-        yield* Number.isFinite(delay) ? Effect.timeoutOption(wait, delay) : wait;
-      }
+      yield* wait(revision, deadline);
     }
   });
 
@@ -330,11 +362,11 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       const now = yield* Clock.currentTimeMillis;
       const claim = active.get(token);
 
-      if (!claim || claim.job.owner.withdrawn || claim.expires <= now) {
+      if (!claim || claim.owner.withdrawn || claim.expires <= now) {
         return yield* StaleAssignment.make();
       }
 
-      claim.expires = now + lifetime;
+      claim.expires = Math.min(now + lifetime, claim.startedAt + claim.owner.timeoutMs);
     }),
     Complete: Effect.fnUntraced(function* ({ token, exit }) {
       const claim = active.get(token);
@@ -347,7 +379,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         return yield* StaleAssignment.make();
       }
 
-      const { items, owner } = claim.job;
+      const { items, owner } = claim;
 
       const reply = yield* Schema.decodeEffect(exitCodec(owner.rpc))(exit).pipe(
         Effect.mapError((cause) => InvalidCompletion.make({ cause })),
@@ -357,7 +389,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
           return yield* InvalidCompletion.make();
         }
-      } else if (Result.isSuccess(reply.value) && reply.value.success.length !== items.length) {
+      } else if (reply.value.length !== items.length) {
         return yield* InvalidCompletion.make();
       }
 
@@ -376,17 +408,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       receipts.set(token, exit);
 
       if (Exit.isFailure(reply)) {
-        Deferred.doneUnsafe(owner.done, Effect.failCause(reply.cause));
+        reject(owner, reply.cause);
       } else {
-        for (const [i, item] of items.entries()) {
-          owner.results[item.index] = Result.map(reply.value, (values) => values[i]);
-        }
-
-        owner.remaining -= items.length;
-
-        if (!owner.remaining) {
-          Deferred.doneUnsafe(owner.done, Effect.void);
-        }
+        finish(claim, now, reply.value);
       }
 
       wake();
@@ -399,7 +423,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     logicalCallIds: readonly string[],
     attempt: number,
   ) {
-    const { batch, resources } = Context.get(rpc.annotations, Requirements);
+    const { batch, resources, timeout } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
 
     if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
@@ -416,11 +440,11 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       rpc,
       logicalCallIds,
       attempt,
+      timeoutMs: Duration.toMillis(timeout ?? Duration.infinity),
       trace,
       withdrawn: false,
       remaining: inputs.length,
       results: [],
-      done: Deferred.makeUnsafe(),
     };
 
     const jobs: Job[] = [];
@@ -445,13 +469,13 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         batchKey: batch?.key && project(input, batch.key),
       };
 
-      const items = [{ index, input, demands }] as const;
+      const item = { index, input, demands };
 
-      if (check(items, now).oversized) {
+      if (check([item], now).oversized) {
         return yield* Unschedulable.make({ tag: rpc._tag, index });
       }
 
-      jobs.push({ entry, items, owner });
+      jobs.push({ entry, item, owner });
     }
 
     return yield* Effect.gen(function* () {
@@ -461,11 +485,21 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
       wake();
 
-      if (jobs.length) {
-        yield* Deferred.await(owner.done);
-      }
+      // A lost worker may be the last one. Expiry cannot depend on another Acquire.
+      while (true) {
+        const currentTime = yield* Clock.currentTimeMillis;
+        const deadline = expire(currentTime);
 
-      return owner.results;
+        if (owner.failure) {
+          return yield* Effect.failCause(owner.failure);
+        }
+
+        if (!owner.remaining) {
+          return owner.results;
+        }
+
+        yield* wait(changed, deadline);
+      }
     }).pipe(
       Effect.ensuring(
         Effect.sync(() => {
@@ -487,14 +521,23 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     tag: Tag,
     inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
   ) =>
-    Effect.suspend(() =>
-      submit(
-        group.requests.get(tag)!,
-        inputs,
-        inputs.map(() => SecureRandom.uuidV4Unsafe()),
-        1,
-      ),
-    ).pipe(Effect.map((results) => results as Output<Rpc.ExtractTag<R, Tag>>[]));
+    Effect.gen(function* () {
+      const calls = yield* LocalDispatch.retry(group.requests.get(tag)!, inputs, submit);
+
+      const results: Output<Rpc.ExtractTag<R, Tag>>[] = [];
+
+      for (const { attempts } of calls) {
+        const { result } = attempts.at(-1)!;
+
+        if (result === undefined) {
+          return yield* new Cause.TimeoutError(`${tag} execution indeterminate`);
+        }
+
+        results.push(result as Output<Rpc.ExtractTag<R, Tag>>);
+      }
+
+      return results;
+    });
 
   const dispatch = LocalDispatch.from(group, (rpc, inputs, ids, attempt) =>
     submit(rpc, inputs, ids, attempt).pipe(EngineError.refail),

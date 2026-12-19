@@ -1,0 +1,71 @@
+# Planning expensive continuous queries
+
+At 10 completed traces per second, one extra inference per trace means 864,000 more model inputs per day. A user deciding whether to deploy [TraceMining](examples/TraceMining.ts) needs to know which stages drive that cost and how the bill changes if they add another consumer.
+
+The local engines evaluate snapshots, share function work by key and publish changes. They do not estimate costs, optimize inference or maintain an incremental top-k index. The opportunities below describe a target for physical planners. See [ENGINE.md](ENGINE.md) for the execution contract.
+
+## Where the work goes
+
+| Property | Opportunity | Example or constraint |
+| --- | --- | --- |
+| Independent detectors | Parallel execution | Run the three detectors together when latency matters. |
+| Identical model inputs | Reuse attention keys and values (KV) | Prefill the transcript once for compatible requests, then branch on the question. Each detector still has its own answer. |
+| Expensive predicates | Cost-based predicate ordering | Compare parallel work with short-circuiting. Only skip work if that preserves failure and missing-row semantics. |
+| Cheap relational filters | Predicate pushdown | Reject short traces before inference and low-severity findings before diagnosis. |
+| Repeated function inputs | Memoization and shared in-flight calls | Embed a label once per function key, even across models and tools. |
+| Variable-length LLM output | Relational fan-out | Estimate the distribution of findings per trace before sizing downstream batches. |
+| Different inference workloads | Heterogeneous workers | Compare API calls on serverless workers with compatible batches on serverless GPUs. |
+| Multiple consumers | Shared computation | Dashboard and search share diagnosis. Only search needs embeddings. |
+| Continuous ingestion | Incremental maintenance | Lower a DataFusion logical plan to a DBSP circuit that updates affected groups. Keep clocks, scheduling and external calls outside the circuit. |
+| Changing rankings | Incremental top-k and retractions | Keep candidates below the cutoff so a displaced winner has a replacement. Use the full group key to break ties. |
+| Failed inference | Durable retries | Estimate extra attempts separately from new demand. The local retry budget only survives one dispatch. |
+
+## Estimate demand before pricing it
+
+This example covers **both outboxes**. These are hypothetical rates, independent of the offline fixtures. Assume unique inputs except for embeddings, no failures and all three detectors evaluated. The 15% is the measured or assumed fraction passing their combined predicate. Detector outcomes can overlap.
+
+| Stage                          | Inputs/day | Model inputs/day |
+| ------------------------------ | ---------: | ---------------: |
+| Ingest                         |    864,000 |                0 |
+| Cheap filter, 40% pass         |    864,000 |                0 |
+| Three detectors                |    345,600 |        1,036,800 |
+| Semantic filter, 15% pass      |    345,600 |                0 |
+| Understand task                |     51,840 |           51,840 |
+| Extract failures               |     51,840 |           51,840 |
+| Unnest, 2.5 findings per trace |     51,840 |                0 |
+| Severity filter, 60% pass      |    129,600 |                0 |
+| Diagnose                       |     77,760 |           77,760 |
+| Canonicalize                   |     77,760 |           77,760 |
+| Embed, 99% memo hits           |     77,760 |             ≈778 |
+
+That gives about 1,296,778 model inputs per day. Batching can reduce physical requests without changing the number of answers. KV reuse can reduce prefill work without changing either count. A top-20 dashboard still considers every qualifying group.
+
+## What an explain plan should answer
+
+1. **Logical plan:** Which relations and function calls does this query demand? Show shared subplans once. Distinguish the cost of a standalone query from its marginal cost alongside deployed outboxes.
+2. **Physical plan:** Which implementation, placement, batch size and reuse strategy would the engine choose? For each stage show rows/sec, pass rate or fan-out, distinct keys, memo misses, physical requests, input and output tokens, estimated dollars/day and GPU demand. Label assumptions and unknowns. Separate initial backfill from steady state.
+3. **Execution statistics:** Compare estimates with observed counts, retries, queue delay, latency, tokens, GPU time and spend over a stated interval. Use the differences to calibrate the next estimate.
+
+Possible syntax, **not implemented**:
+
+```ts
+const estimate =
+  yield *
+  pipeline.explain(TopFailures, {
+    inputs: { Traces: { rowsPerSecond: 10 } },
+  });
+```
+
+This query alone excludes search embeddings. Explaining it should never dispatch inference. An explicit sampling run could measure unknown selectivities under a user-approved budget. Warn when an aggregate feeds a growing collection into an expensive function: each new member can invalidate the entire memo key.
+
+For API pricing, multiply uncached input, cached input and generated tokens by their respective rates. For GPUs, model prefill and decode throughput at the proposed batch sizes, capacity headroom, cold starts and billed idle time. Report ranges when prices or workload statistics are uncertain. Keep these details out of the portable query.
+
+## TODO: Make AI functions logically inspectable
+
+An opaque [Fn](packages/sdk/src/Fn.ts) exposes its input and output contract and memo key. It cannot tell the planner that three handlers render the same transcript before asking different questions.
+
+- TODO: Carry an optional declarative description through [Pipeline.Plan](packages/sdk/src/Pipeline.ts). Represent input bindings, prompt segments, output constraints and any model or decoding choices that affect the answer. Keep arbitrary TypeScript valid and opaque. Never infer semantics by inspecting closures.
+- TODO: Match that description to implementation capabilities on the worker Layer. Check model revision, tokenizer, rendered token prefix, provider cache isolation and tenant boundaries before sharing KV. Keep credentials and raw transcripts out of explain output.
+- TODO: Compare the baseline and optimized plans against the same recorded answers, including terminal failures, duplicates and retractions. Sharing prefixes must never merge distinct function identities. Changing prompts or substituting a cheaper model requires a separate quality decision.
+
+References: [DocETL extraction and unnest](https://github.com/ucbepic/docetl-examples/blob/39fa00805c7d121af283a918e44a51473cf04731/iclr-reviews/review_analysis.yaml), [Quail detectors](https://github.com/fsdatalab/quail-examples/blob/ea95bfa3ee2359f5510c3ec658fe9e0da58aad28/autofa-failure-tagging/queries/discover_detectors.sql), [physical planning](https://fsdatalab.github.io/quail/docs/contributing/query-planning) and [estimated versus actual work](https://fsdatalab.github.io/quail/docs/user-guide/results).

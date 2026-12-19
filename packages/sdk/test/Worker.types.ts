@@ -44,12 +44,11 @@ Effect.gen(function* () {
 
   const attempt = {
     physicalCallId: SecureRandom.uuidV4Unsafe(),
-    logicalCallIds: [SecureRandom.uuidV4Unsafe()],
-    attempt: 1,
+    attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
   } as const;
 
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
-  output satisfies Result.Result<readonly (readonly number[])[], never>;
+  output satisfies readonly Result.Result<readonly number[], never>[];
   // @ts-expect-error A worker only exposes its declared subset.
   client.AnalyzeTrace({ ...attempt, inputs: ["text"] });
   // @ts-expect-error Inputs retain the function's domain schema.

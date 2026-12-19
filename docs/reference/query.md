@@ -35,7 +35,22 @@ const large = Query.from(Orders)
 
 ### where
 
-Keeps rows whose predicate is true.
+Keeps rows whose predicate is true. Return a boolean query expression, not a JavaScript boolean.
+
+Testing a column directly narrows its type and the output schema. `isNotNull` removes `null`, `isNull` keeps only `null`, and `eq` with a literal keeps that value. For a `Schema.TaggedUnion`, testing `eq(e.event._tag, "Sent")` exposes the fields of the `Sent` case. Only the tested path narrows: after `isNotNull(r.right.name)` on a left join, `r.right.region` is still nullable.
+
+For an Effect `Option` of a `Result`, test each layer before reading its payload:
+
+```ts
+const failures = Query.from(AnalyzeTrace.logicalCalls)
+  .where((c) => isSome(c.outcome))
+  .where((c) => isFailure(c.outcome.value))
+  .select((c) => ({ error: c.outcome.value.failure }));
+```
+
+`isSuccess` exposes `.success` instead. Selecting the entire `outcome` keeps the native Effect value. See [Analytics](../../examples/Analytics.ts) for `AnalyzeTrace`.
+
+Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. Use `extend` to name a computed value before testing it.
 
 ### extend
 
@@ -46,6 +61,32 @@ const taxed = Query.from(Orders)
   .extend((o) => ({ total: mul(o.amount, 1.2) }))
   .select((o) => ({ id: o.id, total: o.total }));
 ```
+
+### unnest
+
+Name one new column for the elements of a `Schema.Array`. Each element produces a row with the original columns and the element. Duplicates count, empty arrays produce no rows, and chaining two independent arrays produces a cross product. The element keeps its schema, including nested fields.
+
+```ts
+const serious = Query.from(Suspicious)
+  .unnest((t) => ({ failure: t.findings.failures }))
+  .where((t) => gt(t.failure.severity, 0.5))
+  .select((t) => ({ traceId: t.traceId, quote: t.failure.evidence }));
+```
+
+See [TraceMining](../../examples/TraceMining.ts) for `Suspicious`.
+
+### orderBy and limit
+
+Use `orderBy` with `limit` to choose which rows belong to a relation. The output has no presentation order. When a new order enters the top 20, a materialized outbox removes the displaced order and inserts the newcomer.
+
+```ts
+const largest = Query.from(Orders)
+  .orderBy((o) => [desc(o.amount), asc(o.id)])
+  .limit(20)
+  .select((o) => o);
+```
+
+Use non-null string, number or bigint keys. The full key must be unique across the input, even below the cutoff. Include a stable tie-breaker so replay produces the same winners. The limit must be a non-negative safe integer.
 
 ### select
 
@@ -146,7 +187,12 @@ Import these from `@tractorbeam/sdk`. This is the complete set.
 | `eq(a, b)`                          | `a` equals `b`. Both are strings, numbers or booleans.    |
 | `gt(a, b)`, `lt(a, b)`, `lte(a, b)` | Numeric comparison.                                       |
 | `and(a, ...rest)`                   | All arguments are true.                                   |
+| `or(a, ...rest)`                    | At least one argument is true.                            |
 | `isNotNull(a)`                      | `a` is not `null`.                                        |
+| `isNull(a)`                         | `a` is `null`.                                            |
+| `isSome(a)`                         | The `Option` contains a value.                            |
+| `isSuccess(a)`                      | The `Result` is a success.                                |
+| `isFailure(a)`                      | The `Result` is a failure.                                |
 | `add`, `sub`, `mul`, `div`          | Arithmetic on numbers.                                    |
 | `greatest(a, b)`                    | The larger number.                                        |
 | `ceil(a)`                           | Rounds up.                                                |

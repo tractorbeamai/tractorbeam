@@ -1,13 +1,23 @@
+import type * as Option from "effect/Option";
 import * as Pipeable from "effect/Pipeable";
+import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
+import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
 export type Fields = Record<string, Schema.Schema<unknown>>;
 
-type Columns<N extends string, F extends Fields> = {
-  readonly [K in keyof F]: Expression<F[K]["Type"], N, F[K]> &
-    (F[K] extends Schema.Struct<infer Inner extends Fields> ? Columns<N, Inner> : unknown);
+type Children<S> = S extends { readonly fields: infer F extends Fields }
+  ? F
+  : S extends { readonly tag: "_tag"; readonly cases: infer Cases }
+    ? { readonly _tag: Schema.Schema<keyof Cases & string> }
+    : never;
+
+type Columns<N extends string, F extends Fields, P extends string[] = []> = {
+  readonly [K in keyof F & string]: Expression<F[K]["Type"], N, F[K]> & {
+    readonly [Expr]: { readonly node: { readonly path: [...P, K] } };
+  } & ([Children<F[K]>] extends [never] ? unknown : Columns<N, Children<F[K]>, [...P, K]>);
 };
 
 export type Node =
@@ -20,7 +30,12 @@ export type Node =
         | "lt"
         | "lte"
         | "and"
+        | "or"
         | "isNotNull"
+        | "isNull"
+        | "isSome"
+        | "isSuccess"
+        | "isFailure"
         | "add"
         | "sub"
         | "mul"
@@ -32,6 +47,7 @@ export type Node =
       readonly args: readonly Node[];
     }
   | { readonly window: Reduction; readonly orderBy: Node; readonly partitionBy?: Node }
+  | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
 
 // Registered symbols, so two loaded copies of the SDK recognize each other's
@@ -120,14 +136,30 @@ function operand(value: Scalar | Expression<unknown, string>): Node {
   return typeof value === "object" ? value[Expr].node : { literal: value };
 }
 
-export function eq<A extends Scalar, R extends string>(
-  left: Expression<A, R>,
-  right: NoInfer<A> | Expression<NoInfer<A>, NoInfer<R>>,
-) {
+// Only direct column references carry a tuple path. The corresponding runtime
+// facts come from the same path and operator in the predicate node.
+declare const Facts: unique symbol;
+type Proof<A> = { readonly [Facts]: A };
+const payloadKeys = { isSome: "value", isSuccess: "success", isFailure: "failure" } as const;
+type Test = "isNotNull" | "isNull" | keyof typeof payloadKeys;
+type Check = Test | { readonly eq: Scalar };
+type Proves<E, T> = E extends {
+  readonly [Expr]: { readonly node: { readonly path: infer P extends string[] } };
+}
+  ? Proof<[[P, T]]>
+  : unknown;
+
+export function eq<
+  E extends Expression<Scalar | null, string>,
+  const V extends
+    | (E[typeof Expr]["schema"]["Type"] & Scalar)
+    | Expression<E[typeof Expr]["schema"]["Type"], E[typeof Expr]["relation"]>,
+>(left: E, right: V) {
   return expression(left[Expr].relation, Schema.Boolean, {
     op: "eq",
     args: [left[Expr].node, operand(right)],
-  });
+  }) as Expression<boolean, E[typeof Expr]["relation"], typeof Schema.Boolean> &
+    (V extends Scalar ? Proves<E, { eq: V }> : unknown);
 }
 
 function binary<S extends Schema.Schema<unknown>>(
@@ -181,21 +213,54 @@ export function when<R extends string>(
   };
 }
 
-export function isNotNull<R extends string>(value: Expression<unknown, R>) {
-  return expression(value[Expr].relation, Schema.Boolean, {
-    op: "isNotNull",
-    args: [value[Expr].node],
-  });
+function predicate<A>() {
+  return <T extends Test>(op: T) =>
+    <E extends Expression<A, string>>(value: E) =>
+      expression(value[Expr].relation, Schema.Boolean, {
+        op,
+        args: [value[Expr].node],
+      }) as Expression<boolean, E[typeof Expr]["relation"], typeof Schema.Boolean> & Proves<E, T>;
 }
 
-export function and<R extends string>(
-  first: Expression<boolean, R>,
-  ...rest: Expression<boolean, NoInfer<R>>[]
-) {
-  return expression(first[Expr].relation, Schema.Boolean, {
-    op: "and",
-    args: [first, ...rest].map(operand),
-  });
+export const isNotNull = predicate<unknown>()("isNotNull");
+export const isNull = predicate<unknown>()("isNull");
+export const isSome = predicate<Option.Option<unknown>>()("isSome");
+export const isSuccess = predicate<Result.Result<unknown, unknown>>()("isSuccess");
+export const isFailure = predicate<Result.Result<unknown, unknown>>()("isFailure");
+
+type AllFacts<Args> = Args extends [infer A, ...infer Rest]
+  ? [...(A extends Proof<infer F extends unknown[]> ? F : []), ...AllFacts<Rest>]
+  : [];
+
+function logical<Op extends "and" | "or">(op: Op) {
+  return <
+    First extends Expression<boolean, string>,
+    Rest extends Expression<boolean, First[typeof Expr]["relation"]>[],
+  >(
+    first: First,
+    ...rest: Rest
+  ) =>
+    expression(first[Expr].relation, Schema.Boolean, {
+      op,
+      args: [first, ...rest].map(operand),
+    }) as Expression<boolean, First[typeof Expr]["relation"], typeof Schema.Boolean> &
+      (Op extends "and" ? Proof<AllFacts<[First, ...Rest]>> : unknown);
+}
+
+export const and = logical("and");
+export const or = logical("or");
+
+type Order<R extends string> = {
+  readonly value: Expression<string | number | bigint, R>;
+  readonly direction: "asc" | "desc";
+};
+
+export function asc<R extends string>(value: Order<R>["value"]): Order<R> {
+  return { value, direction: "asc" };
+}
+
+export function desc<R extends string>(value: Order<R>["value"]): Order<R> {
+  return { value, direction: "desc" };
 }
 
 type Selection<R extends string> = Record<string, Expression<unknown, R>>;
@@ -218,11 +283,180 @@ function columns<R extends string, F extends Fields>(
 
       if ("fields" in schema) {
         Object.assign(ref, columns(relation, schema.fields as Fields, path));
+      } else if ("cases" in schema && "tag" in schema && schema.tag === "_tag") {
+        Object.assign(
+          ref,
+          columns(relation, { _tag: Schema.Literals(Object.keys(schema.cases as Fields)) }, path),
+        );
       }
 
       return [key, ref];
     }),
   ) as Columns<R, F>;
+}
+
+// A narrowed native value is still an Option or Result, not a struct. Keep the
+// payload schema alongside it so a later where can refine the same branch.
+const Payload = Symbol.for("@tractorbeam/sdk/Query/Payload");
+type Branch<K extends string, S extends Schema.Top> = Schema.Schema<
+  K extends "value"
+    ? Option.Some<S["Type"]>
+    : K extends "success"
+      ? Result.Success<S["Type"], never>
+      : Result.Failure<never, S["Type"]>
+> & { readonly [Payload]: K; readonly fields: { readonly [Key in K]: S } };
+
+type WithoutNull<S extends Schema.Top> = S extends {
+  members: readonly [infer A extends Schema.Top, typeof Schema.Null];
+}
+  ? WithoutNull<A>
+  : null extends S["Type"]
+    ? Schema.Schema<Exclude<S["Type"], null>>
+    : S;
+
+type Narrow<S extends Schema.Top, T> = T extends { eq: infer V extends Scalar }
+  ? Schema.Literal<V>
+  : T extends "isNull"
+    ? typeof Schema.Null
+    : T extends "isNotNull"
+      ? WithoutNull<S>
+      : T extends keyof typeof payloadKeys
+        ? S extends Record<(typeof payloadKeys)[T], infer A extends Schema.Top>
+          ? Branch<(typeof payloadKeys)[T], A>
+          : S
+        : S;
+
+type AtPath<S extends Schema.Top, P, T> = P extends [infer K, ...infer Rest]
+  ? S extends { readonly [Payload]: infer Key extends string; fields: infer F extends Fields }
+    ? Branch<Key, AtPath<F[Key], Rest, T>>
+    : S extends { fields: infer F extends Fields }
+      ? Schema.Struct<Update<F, K, Rest, T>>
+      : S extends { cases: infer Cases extends Fields }
+        ? T extends { eq: infer V extends keyof Cases }
+          ? Cases[V]
+          : S
+        : S
+  : Narrow<S, T>;
+type Update<F extends Fields, K, P, T> = {
+  [Key in keyof F]: Key extends K ? AtPath<F[Key], P, T> : F[Key];
+};
+type Apply<F extends Fields, A> = A extends [[[infer K, ...infer P], infer T], ...infer Rest]
+  ? Apply<Update<F, K, P, T>, Rest>
+  : F;
+type Filtered<R extends string, C extends Selection<R>, B> =
+  B extends Proof<infer A>
+    ? Columns<R, Apply<Selected<C>, A>> &
+        (C extends Expression<unknown, R, Schema.Struct<infer F extends Fields>>
+          ? Expression<Schema.Struct.Type<Apply<F, A>>, R, Schema.Struct<Apply<F, A>>>
+          : unknown)
+    : C;
+
+function payload(schema: Schema.Top, key: string, field: Schema.Top) {
+  const matches = Schema.is(field);
+
+  const checked = schema.check(
+    Schema.makeFilter(
+      (value) =>
+        Object.hasOwn(value as object, key) && matches((value as Record<string, unknown>)[key]),
+    ),
+  );
+
+  return Object.assign(checked, { [Payload]: key, fields: { [key]: field } });
+}
+
+// Selecting a union member keeps the union's checks as well as the member's own.
+function memberOf(union: Schema.Top, member: Schema.Top) {
+  return union.ast.checks ? member.check(...union.ast.checks) : member;
+}
+
+function atPath(schema: Schema.Top, path: readonly string[], test: Check): Schema.Top {
+  const [key, ...rest] = path;
+
+  if (key !== undefined) {
+    if (key === "_tag" && "cases" in schema && typeof test === "object") {
+      const member = (schema.cases as Fields)[String(test.eq)];
+      return member ? memberOf(schema, member) : schema;
+    }
+
+    if (!("fields" in schema)) {
+      return schema;
+    }
+
+    const fields = schema.fields as Fields;
+
+    if (!Object.hasOwn(fields, key)) {
+      return schema;
+    }
+
+    const field = atPath(fields[key]!, rest, test);
+
+    if (Payload in schema) {
+      return payload(schema, key, field);
+    }
+
+    // No fields change shape: a narrower row still satisfies the original checks' input type.
+    return (schema as Schema.Struct<Fields>).mapFields((fields) => ({ ...fields, [key]: field }), {
+      unsafePreserveChecks: true,
+    });
+  }
+
+  if (typeof test === "object" || test === "isNull") {
+    const literal: Schema.Schema<Scalar | null> =
+      test === "isNull" ? Schema.Null : Schema.Literal(test.eq);
+
+    const accepts = Schema.is(schema);
+    return literal.check(Schema.makeFilter(accepts));
+  }
+
+  switch (test) {
+    case "isNotNull": {
+      if ("members" in schema) {
+        const members = schema.members as readonly Schema.Top[];
+
+        if (members.length === 2 && members[1]?.ast._tag === "Null") {
+          return memberOf(schema, atPath(members[0]!, [], test));
+        }
+      }
+
+      return Schema.is(schema)(null) ? schema.pipe(Schema.refine(Predicate.isNotNull)) : schema;
+    }
+    default: {
+      const key = payloadKeys[test];
+      const field = (schema as Schema.Top & Partial<Fields>)[key];
+      return field ? payload(schema, key, field) : schema;
+    }
+  }
+}
+
+function filtered(schema: Schema.Struct<Fields>, where: Node): Schema.Struct<Fields> {
+  if (!("op" in where)) {
+    return schema;
+  }
+
+  if (where.op === "and") {
+    return where.args.reduce(filtered, schema);
+  }
+
+  const [left, right] = where.args;
+
+  if (!left || !("path" in left) || !left.path.length) {
+    return schema;
+  }
+
+  switch (where.op) {
+    case "eq":
+      return right && "literal" in right && right.literal !== null
+        ? (atPath(schema, left.path, { eq: right.literal }) as Schema.Struct<Fields>)
+        : schema;
+    case "isSome":
+    case "isSuccess":
+    case "isFailure":
+    case "isNull":
+    case "isNotNull":
+      return atPath(schema, left.path, where.op) as Schema.Struct<Fields>;
+    default:
+      return schema;
+  }
 }
 
 type Projection = Readonly<Record<string, Node>>;
@@ -233,6 +467,11 @@ type Step =
   | { readonly join: Join; readonly right: RelationPlan; readonly on: Node }
   | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, Reduction>> }
   | { readonly extend: Projection }
+  | { readonly unnest: Node; readonly as: string }
+  | {
+      readonly orderBy: readonly { readonly node: Node; readonly direction: "asc" | "desc" }[];
+      readonly limit: number;
+    }
   | { readonly latestBy: Node; readonly orderBy: Node };
 
 function project(fields: Selection<string>): Projection {
@@ -282,9 +521,57 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     this.#steps = steps;
   }
 
-  where(test: (row: C) => Expression<boolean, R>) {
+  where<B extends Expression<boolean, R>>(test: (row: C) => B) {
     const where = test(this.#row)[Expr].node;
-    return new Rows(this.#from, this.#row, [...this.#steps, { where }]);
+    const schema = filtered(Schema.Struct(schemasOf(this.#row)), where);
+    const row = columns(this.#from, schema.fields);
+
+    if (Expr in this.#row) {
+      const original = (this.#row as Expression<unknown, R>)[Expr].schema as Schema.Struct<Fields>;
+      Object.assign(row, expression(this.#from, filtered(original, where), { path: [] }));
+    }
+
+    return new Rows(this.#from, row as Filtered<R, C, B>, [...this.#steps, { where }]);
+  }
+
+  unnest<
+    const P extends Record<string, Expression<readonly unknown[], R, Schema.$Array<Schema.Top>>>,
+  >(build: (row: C) => P & Partial<Record<keyof C, never>>) {
+    const fields: P = build(this.#row);
+    const entries = Object.entries(fields);
+
+    if (entries.length !== 1) {
+      throw new Error("unnest needs one array. Chain unnest calls for a cross product.");
+    }
+
+    const [as, value] = entries[0]!;
+
+    const element = { [as]: value[Expr].schema.value } as {
+      [K in keyof P]: P[K][typeof Expr]["schema"]["value"];
+    };
+
+    return new Rows(this.#from, { ...this.#row, ...columns(this.#from, element) }, [
+      ...this.#steps,
+      { unnest: value[Expr].node, as },
+    ]);
+  }
+
+  // Relations have no presentation order. Ordering chooses membership in a bounded relation.
+  orderBy(build: (row: C) => readonly [Order<R>, ...Order<R>[]]) {
+    const orderBy = build(this.#row).map(({ value, direction }) => ({
+      node: value[Expr].node,
+      direction,
+    }));
+
+    return {
+      limit: (limit: number) => {
+        if (!Number.isSafeInteger(limit) || limit < 0) {
+          throw new RangeError("limit needs a non-negative safe integer");
+        }
+
+        return new Rows(this.#from, this.#row, [...this.#steps, { orderBy, limit }]);
+      },
+    };
   }
 
   private combine<K extends Join, F extends Fields>(

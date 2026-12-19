@@ -1,9 +1,8 @@
 import { expect, it } from "@effect/vitest";
-import { Execution, Fn, Resource, Scheduler } from "@tractorbeam/sdk";
+import { Fn, Resource, Scheduler } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 it("Fn defaults to retaining outcomes and accepts an explicit opt-out", () => {
@@ -12,106 +11,18 @@ it("Fn defaults to retaining outcomes and accepts an explicit opt-out", () => {
   expect(Fn.make("ActiveOnly", { ...schemas, memo: false }).memo).toBe(false);
 });
 
-it.effect("FIFO batches only adjacent compatible inputs and flushes a partial batch", () =>
+it.effect("the scheduler rejects invalid selections before dispatch", () =>
   Effect.gen(function* () {
-    const batches: (readonly string[])[] = [];
-
-    const handler = {
-      batch: {
-        maxSize: 2,
-        maxWait: "100 millis" as const,
-        key: ["prefix"] as const,
-      },
-      run: (rows: readonly { prefix: string; text: string }[]) =>
-        Effect.sync(() => {
-          const texts = rows.map((row) => row.text);
-          batches.push(texts);
-          return texts;
-        }),
-    };
-
-    const inputs = ["a1", "a2", "a3", "b1", "a4"];
-
-    const results = yield* Scheduler.execute(
-      handler,
-      inputs.map((text) => ({ text, prefix: text.charAt(0) })),
-    );
-
-    expect(results).toEqual(inputs);
-    expect(batches).toEqual([["a1", "a2"], ["a3"], ["b1"], ["a4"]]);
-  }),
-);
-
-it.effect("each scheduled batch shares one execution context across its inputs", () => {
-  const handler: Fn.Handler<string, string, never, Execution> = {
-    batch: { maxSize: 2, maxWait: "100 millis" },
-    run: (inputs: readonly string[]) =>
-      Effect.map(Execution, ({ physicalCallId, logicalCallIds, attempt }) => {
-        expect(attempt).toBe(1);
-        expect(new Set(logicalCallIds).size).toBe(inputs.length);
-        return inputs.map(() => physicalCallId);
-      }),
-  };
-
-  return Effect.gen(function* () {
-    const [a, b, c] = yield* Scheduler.execute(handler, ["a", "b", "c"]);
-    expect(a).toBe(b);
-    expect(c).not.toBe(a);
-  });
-});
-
-it.effect("a scheduler layer can reorder execution without reordering results", () =>
-  Effect.gen(function* () {
-    const started: number[] = [];
-
-    const handler = {
-      run: (n: number) =>
-        Effect.sync(() => {
-          started.push(n);
-          return n * 2;
-        }),
-    };
-
-    const Reverse = Layer.succeed(Scheduler.Scheduler, {
-      select: ({ pending }) => Effect.succeed({ calls: [Array.from(pending).at(-1)!.id] as const }),
-    });
-
-    const run = Scheduler.execute(handler, [3, 7, 5]);
-    const results = yield* Effect.provide(run, Reverse);
-    expect(results).toEqual([6, 14, 10]);
-    expect(started).toEqual([5, 7, 3]);
-    yield* run;
-    expect(started.slice(3)).toEqual([3, 7, 5]);
-  }),
-);
-
-it.effect("invalid scheduler selections never start a handler", () =>
-  Effect.gen(function* () {
-    let starts = 0;
-
-    const handler = {
-      batch: { maxSize: 2, maxWait: "100 millis" as const, key: ["parity"] as const },
-      run: (values: readonly { parity: number }[]) => {
-        starts++;
-        return Effect.succeed(values);
-      },
-    };
-
     for (const calls of [[0, 0], [0, 1], [0, 2, 3], [4], []] as const) {
-      const run = Scheduler.execute(
-        handler,
+      const run = Scheduler.schedule(
+        { select: () => Effect.succeed({ calls } as Scheduler.PhysicalCall) },
         [2, 1, 4, 6].map((n) => ({ parity: n % 2 })),
-      ).pipe(
-        Effect.provideService(Scheduler.Scheduler, {
-          select: () => Effect.succeed({ calls } as Scheduler.PhysicalCall),
-        }),
+        { maxSize: 2, key: ["parity"] },
       );
 
       const exit = yield* Effect.exit(run);
       expect(Exit.isFailure(exit)).toBe(true);
     }
-
-    expect(starts).toBe(0);
   }),
 );
 
@@ -164,53 +75,6 @@ it.effect.prop(
       );
 
       expect(batches.map(({ calls }) => calls)).toEqual(expected);
-    }),
-);
-
-it.effect.prop(
-  "any valid grouping runs each input once and returns its result at its own position",
-  { ...queue, choices: Arbitrary.array(between(0, 1000), { minLength: 1, maxLength: 16 }) },
-  ({ keys, maxSize, choices }) =>
-    Effect.gen(function* () {
-      let turn = 0;
-      const choose = (n: number) => choices[turn++ % choices.length]! % n;
-      const started: number[] = [];
-
-      // Picks any first entry, then compatible peers in either queue direction.
-      const scattered: Scheduler.Policy = {
-        select: ({ pending }) =>
-          Effect.sync(() => {
-            const first = pending[choose(pending.length)]!;
-            const size = 1 + choose(first.maxSize);
-            const peers = choose(2) ? pending.toReversed() : pending;
-            const calls: [number, ...number[]] = [first.id];
-
-            for (const { id } of peers) {
-              if (calls.length < size && id !== first.id && keys[id] === keys[first.id]) {
-                calls.push(id);
-              }
-            }
-
-            return { calls };
-          }),
-      };
-
-      const inputs = keys.map((k, position) => ({ k, position }));
-
-      const results = yield* Scheduler.execute(
-        {
-          batch: { maxSize, maxWait: "100 millis" as const, key: ["k"] as const },
-          run: (rows: readonly (typeof inputs)[number][]) =>
-            Effect.sync(() => {
-              started.push(...rows.map((row) => row.position));
-              return rows.map((row) => `${row.position}:${row.k}`);
-            }),
-        },
-        inputs,
-      ).pipe(Effect.provideService(Scheduler.Scheduler, scattered));
-
-      expect(results).toEqual(inputs.map((row) => `${row.position}:${row.k}`));
-      expect(started.toSorted((a, b) => a - b)).toEqual(inputs.map((row) => row.position));
     }),
 );
 

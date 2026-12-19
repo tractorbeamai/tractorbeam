@@ -25,7 +25,7 @@ export function procedure<const N extends string, I extends Schema.Top, O, E>(
       ...fields,
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
-    success: Schema.Result(fn.output.pipe(Schema.toType, Schema.Array), Schema.toType(fn.error)),
+    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
     error: Rejected,
   });
 }
@@ -69,7 +69,7 @@ export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
   return Object.assign(group.toLayerHandler(rpc._tag, execute), { definition, rpc });
 }
 
-export const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
+const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
   handler: Handler<I, O, E, R>,
   {
     inputs,
@@ -82,8 +82,8 @@ export const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
     !Number.isSafeInteger(limit) ||
     inputs.length < 1 ||
     inputs.length > limit ||
-    execution.logicalCallIds.length !== inputs.length ||
-    new Set(execution.logicalCallIds).size !== inputs.length
+    execution.attempts.length !== inputs.length ||
+    new Set(execution.attempts.map(({ logicalCallId }) => logicalCallId)).size !== inputs.length
   ) {
     return yield* Rejected.make({ reason: "InvalidBatch" });
   }
@@ -99,16 +99,20 @@ export const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
   }
 
   // The engine chooses the batch. A worker must never split, reorder or
-  // wait for additional inputs. TODO: distinguish partial provider failures.
+  // wait for additional inputs.
   const run = handler.batch
     ? handler.run(inputs)
-    : Effect.map(handler.run(inputs[0]), (value) => [value]);
+    : Effect.map(handler.run(inputs[0]), (value) => [Result.succeed(value)]);
 
   const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
 
-  if (Result.isSuccess(outcome) && outcome.success.length !== inputs.length) {
+  if (Result.isFailure(outcome)) {
+    return inputs.map(() => Result.fail(outcome.failure));
+  }
+
+  if (outcome.success.length !== inputs.length) {
     return yield* Rejected.make({ reason: "WrongResultCount" });
   }
 
-  return outcome;
+  return outcome.success;
 });

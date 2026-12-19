@@ -1,4 +1,4 @@
-import { Requirements } from "@tractorbeam/sdk/Fn";
+import { relationIds, Requirements } from "@tractorbeam/sdk/Fn";
 import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import type { Change, Fields, Query } from "@tractorbeam/sdk/Query";
@@ -6,11 +6,14 @@ import * as Worker from "@tractorbeam/sdk/Worker";
 import { project } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -29,6 +32,26 @@ type Delivery = {
 };
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
+
+// A history reader runs after every query that demands its function. Walking
+// the plan excludes symbol-keyed schemas and never treats memoKey as demand.
+function calls(plan: unknown, found = new Set<string>()) {
+  if (Array.isArray(plan)) {
+    for (const child of plan) {
+      calls(child, found);
+    }
+  } else if (Predicate.isObject(plan)) {
+    if (typeof plan.call === "string") {
+      found.add(plan.call);
+    }
+
+    for (const child of Object.values(plan)) {
+      calls(child, found);
+    }
+  }
+
+  return found;
+}
 
 export function withStorage<E, R>(storage: Layer.Layer<Database, E, R>) {
   function local<P extends Worker.Implemented, Id>(
@@ -87,30 +110,46 @@ export function layerWithDispatch<R>(
         const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
         const published = (query: Query<Fields>) => name("query", planId(query));
         // Plan once per registration, including views with no downstream consumer.
-        const pendingViews = new Set(pipeline.views);
+        const plans = [...pipeline.views, ...pipeline.outboxes];
+        const remaining = new Map(plans.map((item) => [item, calls(item.query)]));
+        const tables = new Map<string, string>();
+
+        for (const fn of pipeline.functions) {
+          for (const id of Object.values(relationIds(fn.id))) {
+            tables.set(id, fn.id);
+          }
+        }
+
         const known = new Set(pipeline.inboxes.map((i) => i.id));
         const queries: Array<{ id: string; query: Query<Fields> }> = [];
 
-        while (pendingViews.size) {
-          const view = [...pendingViews].find((v) => inputs(v.query).isSubsetOf(known));
-
-          if (!view) {
-            return yield* Effect.die("Missing input or cyclic view dependency");
+        for (const item of [...pipeline.inboxes, ...pipeline.views]) {
+          if (tables.has(item.id)) {
+            return yield* error(`Reserved execution relation: ${item.id}`);
           }
-
-          queries.push(view);
-          known.add(view.id);
-          pendingViews.delete(view);
         }
 
-        for (const outbox of pipeline.outboxes) {
-          for (const source of inputs(outbox.query)) {
-            if (!known.has(source)) {
-              return yield* Effect.die(`Missing input: ${source}`);
-            }
+        while (remaining.size) {
+          const demanded = new Set([...remaining.values()].flatMap((set) => [...set]));
+
+          const ready = [...remaining.keys()].find((item) =>
+            [...inputs(item.query)].every((id) => {
+              const target = tables.get(id);
+              return target === undefined ? known.has(id) : !demanded.has(target);
+            }),
+          );
+
+          if (!ready) {
+            return yield* error("Missing input or cyclic view/execution dependency");
           }
 
-          queries.push(outbox);
+          queries.push(ready);
+
+          if (pipeline.views.includes(ready)) {
+            known.add(ready.id);
+          }
+
+          remaining.delete(ready);
         }
 
         const installed = new Set(
@@ -156,7 +195,11 @@ export function layerWithDispatch<R>(
               attempt,
             );
 
-            const result = results[0]!;
+            const result = results[0]!.result;
+
+            if (!result) {
+              return yield* error("Indeterminate outbox delivery");
+            }
 
             if (Result.isFailure(result)) {
               return yield* error(result.failure);
@@ -168,22 +211,117 @@ export function layerWithDispatch<R>(
 
         // A continuous pass owns the full set of live keys. A one-shot pass
         // can add memoized outcomes but cannot retire another consumer's key.
-        const evaluation = Effect.gen(function* () {
-          const outcomes = new Map<string, LocalDispatch.RecordedCall>();
-          const recorded = yield* db.snapshot(name("outcomes"));
+        const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
 
-          for (const row of recorded.rows) {
-            const outcome = row as LocalDispatch.RecordedCall;
-            outcomes.set(outcome.key, outcome);
+        function memoKey(fn: string, arg: unknown) {
+          const target = functions.get(fn);
+
+          if (!target) {
+            throw new Error(`Unknown function: ${fn}`);
+          }
+
+          return encode([fn, target.key ? project(arg, target.key) : arg]);
+        }
+
+        const evaluation = Effect.fnUntraced(function* (continuous: boolean) {
+          const outcomes = new Map<string, LocalDispatch.RecordedCall>();
+
+          const records = yield* db.snapshot(name("history"));
+          const history = records.rows as readonly LocalDispatch.RecordedCall[];
+          const retained = yield* db.snapshot(name("outcomes"));
+          const active = new Set(retained.rows);
+
+          for (const row of history) {
+            if (active.has(row.logicalCallId)) {
+              outcomes.set(row.key, row);
+            }
           }
 
           const live = new Set<string>();
           const added: LocalDispatch.RecordedCall[] = [];
 
+          const eligible = (call: LocalDispatch.RecordedCall) =>
+            outcomes.get(call.key)?.logicalCallId === call.logicalCallId &&
+            (call.retain || (continuous ? live.has(call.key) : active.has(call.logicalCallId)));
+
+          const inspect = Effect.fnUntraced(function* (
+            fn: string,
+            sources: Map<string, readonly unknown[]>,
+          ) {
+            const ids = relationIds(fn);
+            const logical = [];
+            const physical = new Map<string, unknown>();
+            const attempts = [];
+            const rpc = yield* worker.lookup(fn);
+
+            const decode = Schema.decodeUnknownEffect(
+              Schema.toCodecJson(rpc.successSchema.value.failure),
+            );
+
+            for (const call of [...history, ...added]) {
+              if (call.target !== fn) {
+                continue;
+              }
+
+              let outcome = Option.none<Result.Result<unknown, unknown>>();
+
+              for (const [i, report] of call.attempts.entries()) {
+                const { physicalCallId, result } = report;
+
+                if (result && Result.isFailure(result)) {
+                  const failure = yield* decode(result.failure);
+                  outcome = Option.some(Result.fail(failure));
+                } else {
+                  outcome = Option.fromUndefinedOr(result);
+                }
+
+                attempts.push({
+                  logicalCallId: call.logicalCallId,
+                  physicalCallId,
+                  attempt: i + 1,
+                  result: outcome,
+                });
+
+                physical.set(physicalCallId, {
+                  physicalCallId,
+                  status: result ? "completed" : "indeterminate",
+                  authorizedAt: DateTime.makeUnsafe(report.startedAt),
+                  completedAt: result
+                    ? Option.some(DateTime.makeUnsafe(report.completedAt))
+                    : Option.none(),
+                });
+              }
+
+              logical.push({
+                logicalCallId: call.logicalCallId,
+                input: call.input,
+                memoKey: call.key,
+                isEligibleMemoTarget: eligible(call),
+                outcome,
+                status: Option.match(outcome, {
+                  onNone: () => "indeterminate",
+                  onSome: (result) => (Result.isSuccess(result) ? "succeeded" : "failed"),
+                }),
+              });
+            }
+
+            sources.set(ids.logicalCalls, logical);
+            sources.set(ids.physicalCalls, [...physical.values()]);
+            sources.set(ids.attempts, attempts);
+          });
+
           const resolve = Effect.fnUntraced(function* (
             query: Query<Fields>,
-            sources: ReadonlyMap<string, readonly unknown[]>,
+            sources: Map<string, readonly unknown[]>,
           ) {
+            for (const id of inputs(query)) {
+              const fn = tables.get(id);
+
+              if (fn !== undefined && !sources.has(id)) {
+                yield* inspect(fn, sources);
+              }
+            }
+
             while (true) {
               const misses = new Map<string, { target: string; arg: unknown; retain: boolean }>();
 
@@ -193,13 +331,8 @@ export function layerWithDispatch<R>(
                     query,
                     sources,
                     (fn, arg) => {
-                      const target = pipeline.functions.find((f) => f.id === fn);
-
-                      if (!target) {
-                        throw new Error(`Unknown function: ${fn}`);
-                      }
-
-                      const key = encode([fn, target.key ? project(arg, target.key) : arg]);
+                      const key = memoKey(fn, arg);
+                      const target = functions.get(fn)!;
 
                       if (durable.has(fn)) {
                         live.add(key);
@@ -215,9 +348,11 @@ export function layerWithDispatch<R>(
                         });
                       }
 
-                      return outcome?.success ? outcome.value : pending;
+                      const result = outcome?.attempts.at(-1)?.result;
+                      return result && Result.isSuccess(result) ? result.success : pending;
                     },
                     () => misses.size > 0,
+                    memoKey,
                   ),
                 catch: error,
               });
@@ -229,9 +364,7 @@ export function layerWithDispatch<R>(
               for (const record of yield* worker.execute(misses)) {
                 outcomes.set(record.key, record);
 
-                if (record.retain) {
-                  added.push(record);
-                }
+                added.push(record);
               }
             }
           });
@@ -239,7 +372,18 @@ export function layerWithDispatch<R>(
           return {
             resolve,
             added,
-            retained: () => [...outcomes.values()].filter((o) => o.retain || live.has(o.key)),
+            save: Effect.gen(function* () {
+              const tx = yield* Transaction;
+
+              if (added.length) {
+                yield* tx.replace(name("history"), [...history, ...added]);
+              }
+
+              yield* tx.replace(
+                name("outcomes"),
+                [...outcomes.values()].filter(eligible).map((o) => o.logicalCallId),
+              );
+            }),
           };
         });
 
@@ -248,6 +392,10 @@ export function layerWithDispatch<R>(
             const sources = new Map<string, readonly unknown[]>();
 
             for (const source of inputs(query)) {
+              if (tables.has(source)) {
+                continue;
+              }
+
               if (!known.has(source)) {
                 return yield* error(`Unknown input: ${source}`);
               }
@@ -261,18 +409,11 @@ export function layerWithDispatch<R>(
               sources.set(source, input.rows);
             }
 
-            const pass = yield* evaluation;
+            const pass = yield* evaluation(false);
             const rows = yield* pass.resolve(query, sources);
 
             if (pass.added.length) {
-              yield* db.commit(
-                Effect.flatMap(Transaction, (tx) =>
-                  Effect.forEach(pass.added, (record) => tx.insert(name("outcomes"), record), {
-                    discard: true,
-                    concurrency: 1,
-                  }),
-                ),
-              );
+              yield* db.commit(pass.save);
             }
 
             return rows;
@@ -312,7 +453,7 @@ export function layerWithDispatch<R>(
 
             sources.set(inbox, next);
 
-            const pass = yield* evaluation;
+            const pass = yield* evaluation(true);
             const outputs = new Map<string, readonly unknown[]>();
 
             for (const item of queries) {
@@ -330,7 +471,7 @@ export function layerWithDispatch<R>(
                 yield* tx.insert(receipt, commit);
                 yield* tx.replace(name("input", inbox), next);
 
-                yield* tx.replace(name("outcomes"), pass.retained());
+                yield* pass.save;
 
                 for (const target of pipeline.outboxes) {
                   const relation = published(target.query);

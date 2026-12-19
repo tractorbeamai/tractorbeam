@@ -47,10 +47,29 @@ Pass these to `Fn.make` alongside `run`, or to `toLayer` as an object.
 | --- | --- | --- |
 | `run` | required | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
 | `execution` | `"durable"` | `"recomputable"` promises the same outcome for every call with the same key. |
-| `batch` | none | `{ maxSize, maxWait, key? }`. `run` then receives a non-empty array and returns one output per input, in order. |
+| `batch` | none | `{ maxSize, maxWait, key? }`. `run` receives a non-empty array and returns one `Result` per input, in order. |
 | `resources` | none | [Resources](engines.md#resources-and-scheduling-are-experimental) a call must acquire before it runs. |
-| `timeout` | none | The current engines ignore it. |
-| `retry` | none | `{ maxAttempts, initialDelay?, maxDelay?, multiplier? }`. The current engines ignore it. |
+| `timeout` | none | Time limit per local attempt, excluding backoff. |
+| `retry` | none | `maxAttempts` includes the first call. The delay starts at `initialDelay` (default zero), grows by `multiplier` (default 2) and stops growing at `maxDelay` (default uncapped). |
+
+The engine retries only inputs with a declared failure or an unknown result. Without a retry policy it tries once. Each authorization consumes an attempt, even if the worker disappears. A timeout cannot guarantee that an external provider stopped. Defects and protocol errors bypass retries.
+
+## Inspect missing results
+
+`.call` projects successes. Query the function's execution history to see why rows are missing. These reads create no demand for the function.
+
+```ts
+const failed = Query.from(Classify.logicalCalls)
+  .where((c) => isSome(c.outcome))
+  .where((c) => isFailure(c.outcome.value))
+  .select((c) => ({ message: c.input, error: c.outcome.value.failure }));
+```
+
+- `logicalCalls` records the representative input, memo key, status and `Option<Result<Success, Error>>` for each logical call. `succeeded` and `failed` have a result. `indeterminate` means the budget ran out without a known final result. Like `queued`, `running` and `retrying`, it has `None`. The snapshot engines publish only terminal states.
+- `physicalCalls` records each authorized invocation, including its authorization time and optional completion time. One invocation can serve many logical calls.
+- `attempts` links the two UUIDs. Each row has a one-based attempt number within its logical call and that input's optional result.
+
+To count affected input rows, join on `Classify.memoKey(message)` and filter calls by `isEligibleMemoTarget`. Eligibility means the engine would use that record for matching demand. It does not prove a cache hit. Retired calls remain in history. See [trace coverage](../../examples/TraceMining.ts).
 
 ## Call it from a query
 
@@ -96,14 +115,14 @@ Declare `execution: "recomputable"` only when every call with the same key gives
 
 ## Batch calls
 
-With `batch`, `run` receives several inputs and returns one output per input, in the same order:
+Return a `Result` for each input in order. Failing the outer Effect with a declared error fails every input. Returning the wrong number of results rejects the RPC.
 
 ```ts
 const EmbedBatch = Fn.make("EmbedBatch", {
   input: Schema.String,
   output: Schema.Array(Schema.Finite),
   batch: { maxSize: 128, maxWait: "100 millis" },
-  run: (texts) => Effect.succeed(texts.map((text) => [text.length])),
+  run: (texts) => Effect.succeed(texts.map((text) => Result.succeed([text.length]))),
 });
 ```
 
@@ -111,12 +130,12 @@ const EmbedBatch = Fn.make("EmbedBatch", {
 
 ## The execution context
 
-Inside `run`, the `Execution` service describes the current physical call: `physicalCallId`, `logicalCallIds` (one per input, in input order) and `attempt`.
+Inside `run`, `Execution` provides `physicalCallId` and an ordered `attempts` array. Each item contains `logicalCallId` and `attempt` for the corresponding input.
 
 ```ts
 const Traced = Fn.make("Traced", {
   input: Schema.String,
   output: Schema.String,
-  run: (text) => Effect.map(Execution, ({ attempt }) => `${text}#${attempt}`),
+  run: (text) => Effect.map(Execution, ({ attempts }) => `${text}#${attempts[0].attempt}`),
 });
 ```

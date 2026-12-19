@@ -2,6 +2,7 @@ import type * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import type * as Effect from "effect/Effect";
+import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as Procedure from "./internal/procedure.ts";
@@ -53,8 +54,7 @@ type Batched<I, O, E, R, Id extends string = string> = Execution &
       // Exact compatibility. TODO: Test soft prefix affinity among eligible batches without starving cold keys.
       readonly key?: Key<I>;
     };
-    // TODO: Specify per-item failures and retry regrouping.
-    readonly run: Run<Arr.NonEmptyReadonlyArray<I>, readonly O[], E, R>;
+    readonly run: Run<Arr.NonEmptyReadonlyArray<I>, readonly Result.Result<O, E>[], E, R>;
   };
 export type Handler<I, O, E, R = never> = Single<I, O, E, R> | Batched<I, O, E, R>;
 
@@ -69,17 +69,87 @@ type Options<I extends Schema.Top, O extends Schema.Top, E> = {
   memo?: boolean;
 };
 
+export function relationIds<N extends string>(name: N) {
+  return {
+    logicalCalls: `@tractorbeam/sdk/Fn/${name}/logicalCalls`,
+    physicalCalls: `@tractorbeam/sdk/Fn/${name}/physicalCalls`,
+    attempts: `@tractorbeam/sdk/Fn/${name}/attempts`,
+  } as const;
+}
+
+function relations<N extends string, I extends Schema.Top, O extends Schema.Top, E>(
+  name: N,
+  input: I,
+  output: O,
+  error: Schema.Schema<E>,
+) {
+  const ids = relationIds(name);
+  const outcome = Schema.Option(Schema.Result(output, error));
+  const key = Schema.String.pipe(Schema.brand("MemoKey"));
+  const logicalCallId = Schema.String.check(Schema.isUUID(4));
+  const physicalCallId = Schema.String.check(Schema.isUUID(4));
+  return {
+    outcome,
+    memoKey: <R extends string>(arg: Expression<I["Type"], R>) =>
+      expression(arg[Expr].relation, key, { memoKey: name, argument: arg[Expr].node }),
+    logicalCalls: {
+      kind: "table",
+      id: ids.logicalCalls,
+      schema: Schema.Struct({
+        logicalCallId,
+        input,
+        memoKey: key,
+        isEligibleMemoTarget: Schema.Boolean,
+        status: Schema.Literals([
+          "queued",
+          "running",
+          "retrying",
+          "succeeded",
+          "failed",
+          "indeterminate",
+        ]),
+        outcome,
+      }),
+    },
+    physicalCalls: {
+      kind: "table",
+      id: ids.physicalCalls,
+      schema: Schema.Struct({
+        physicalCallId,
+        status: Schema.Literals(["running", "completed", "indeterminate"]),
+        authorizedAt: Schema.DateTimeUtc,
+        completedAt: Schema.Option(Schema.DateTimeUtc),
+      }),
+    },
+    attempts: {
+      kind: "table",
+      id: ids.attempts,
+      schema: Schema.Struct({
+        logicalCallId,
+        physicalCallId,
+        attempt: Schema.Int,
+        result: outcome,
+      }),
+    },
+  } as const;
+}
+
 // The logical declaration and its physical procedure, without a handler.
-export interface Fn<N extends string, I extends Schema.Top, O extends Schema.Top, E> {
+// TODO: Make AI calls logically inspectable (prompt structure, shared input prefix,
+// output contract). Keep provider, GPU placement and pricing on the implementation.
+// See OPTIMIZATION.md for which rewrites must preserve the same AI answers.
+export interface Fn<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E,
+> extends ReturnType<typeof relations<N, I, O, E>> {
   readonly rpc: PhysicalRpc<N, I, O["Type"], E>;
   readonly toLayer: ToLayer<N, I, O, E>;
   readonly id: N;
   readonly input: I;
   readonly output: O;
   readonly error: Schema.Schema<E>;
-  // A demanded key has None while queued, running or waiting to retry. Only a terminal
-  // typed outcome becomes Some. Retraction removes demand; a defect is not a typed failure.
-  readonly outcome: Schema.Option<Schema.Result<O, Schema.Schema<E>>>;
   readonly fields: Key<I["Type"]> | undefined;
   readonly memo: boolean;
   readonly call: <R extends string>(arg: Expression<I["Type"], R>) => Expression<O["Type"], R, O>;
@@ -118,9 +188,6 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
 ): Fn<N, S, O, E> {
   type I = S["Type"];
   const { input, output, key, memo = true, error = Schema.Never } = options;
-  // TODO: Define sync/async projections over the outcome relation, including terminal
-  // failure propagation and handle lifetime when the last consumer retracts.
-  const outcome = Schema.Option(Schema.Result(output, error));
 
   const call = <R extends string>(arg: Expression<I, R>) =>
     expression(arg[Expr].relation, output, { call: name, argument: arg[Expr].node });
@@ -130,7 +197,7 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     input,
     output,
     error,
-    outcome,
+    ...relations(name, input, output, error),
     fields: key,
     memo,
     call,
@@ -146,6 +213,17 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
     const { execution = "durable", batch, timeout, retry, resources } = handler;
+
+    if (retry && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
+      throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
+    }
+
+    if (
+      retry?.multiplier !== undefined &&
+      (!Number.isFinite(retry.multiplier) || retry.multiplier <= 0)
+    ) {
+      throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
+    }
 
     const rpc = definition.rpc.annotate(Requirements, {
       execution,

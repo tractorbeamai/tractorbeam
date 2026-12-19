@@ -1,3 +1,5 @@
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -18,6 +20,20 @@ function pack(value: unknown): unknown {
 
   if (value === undefined) {
     return ["u"];
+  }
+
+  if (Option.isOption(value)) {
+    return Option.isSome(value) ? ["some", pack(value.value)] : ["none"];
+  }
+
+  if (Result.isResult(value)) {
+    return Result.isSuccess(value)
+      ? ["success", pack(value.success)]
+      : ["failure", pack(value.failure)];
+  }
+
+  if (DateTime.isDateTime(value) && DateTime.isUtc(value)) {
+    return ["utc", DateTime.toEpochMillis(value)];
   }
 
   if (
@@ -54,6 +70,16 @@ function unpack(value: unknown): unknown {
   const [tag, data] = value;
 
   switch (tag) {
+    case "some":
+      return Option.some(unpack(data));
+    case "none":
+      return Option.none();
+    case "success":
+      return Result.succeed(unpack(data));
+    case "failure":
+      return Result.fail(unpack(data));
+    case "utc":
+      return DateTime.makeUnsafe(data);
     case "i":
       return BigInt(data);
     case "b":

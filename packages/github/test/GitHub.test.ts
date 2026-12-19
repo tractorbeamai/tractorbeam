@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { Worker } from "@tractorbeam/sdk";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Stream from "effect/Stream";
 
@@ -25,8 +26,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
     const assignment = <A>(input: A) =>
       ({
         physicalCallId: SecureRandom.uuidV4Unsafe(),
-        logicalCallIds: [SecureRandom.uuidV4Unsafe()],
-        attempt: 1,
+        attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
         inputs: [input],
       }) as const;
 
@@ -37,8 +37,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       deliveries.filter((d) => d.event === "issues"),
       (d) =>
         client["Work/DecodeIssue"](assignment(d)).pipe(
-          Effect.flatMap(Effect.fromResult),
-          Effect.map(([row]) => row!),
+          Effect.flatMap(([row]) => Effect.fromResult(row!)),
         ),
       { concurrency: 1 },
     );
@@ -51,12 +50,10 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       ["delete", true],
     ]);
 
-    const issues = yield* client["Work/FetchIssue"](assignment(rows[1]!.refresh)).pipe(
-      Effect.flatMap(Effect.fromResult),
-    );
+    const issues = yield* client["Work/FetchIssue"](assignment(rows[1]!.refresh));
 
     expect(reads).toEqual(["I_7"]);
-    expect(issues).toEqual([{ title: "Edited", state: "open" }]);
+    expect(issues).toEqual([Result.succeed({ title: "Edited", state: "open" })]);
   }).pipe(
     Effect.provide(Handlers),
     Effect.provideService(Work, {

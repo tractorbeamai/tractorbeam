@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -13,8 +14,7 @@ import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/Analytics.
 const assignment = <A>(input: A) =>
   ({
     physicalCallId: SecureRandom.uuidV4Unsafe(),
-    logicalCallIds: [SecureRandom.uuidV4Unsafe()],
-    attempt: 1,
+    attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
     inputs: [input],
   }) as const;
 
@@ -29,17 +29,13 @@ it.effect("a malformed webhook fails its own call without stopping subsequent de
       Effect.gen(function* () {
         seen.push(delivery.id);
 
-        const call = client
-          .DecodeTrace(assignment(delivery))
-          .pipe(Effect.flatMap(Effect.fromResult));
+        const results = yield* client.DecodeTrace(assignment(delivery));
 
-        if (delivery.id === "bad") {
-          const failure = yield* Effect.flip(call);
-          expect(failure).toEqual({ _tag: "InvalidTrace", deliveryId: "bad" });
-        } else {
-          const result = yield* call;
-          expect(result).toEqual([trace]);
-        }
+        expect(results).toEqual([
+          delivery.id === "bad"
+            ? Result.fail({ _tag: "InvalidTrace", deliveryId: "bad" })
+            : Result.succeed(trace),
+        ]);
       }),
     );
 
@@ -103,11 +99,10 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
       const client = yield* RpcTest.makeClient(worker.rpcs);
 
       for (const i of [0, 1] as const) {
-        const [changes] = yield* client.Read(assignment(i)).pipe(Effect.flatMap(Effect.fromResult));
-
-        yield* client
-          .Mirror(assignment({ changes: changes!, deliveryId: String(i) }))
-          .pipe(Effect.flatMap(Effect.fromResult));
+        const [result] = yield* client.Read(assignment(i));
+        const changes = yield* Effect.fromResult(result!);
+        const sent = yield* client.Mirror(assignment({ changes, deliveryId: String(i) }));
+        expect(sent).toEqual([Result.succeed(undefined)]);
       }
     }).pipe(
       Effect.provide(worker.layer),

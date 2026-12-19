@@ -16,13 +16,15 @@ import * as TestClock from "effect/testing/TestClock";
 import { concurrency, Inference, tokenBucket } from "../../../examples/Scheduling.ts";
 
 const Item = Schema.Struct({ id: Schema.Int, tokens: Schema.Finite, group: Schema.String });
+const maxAttempts = 2;
 
 const Job = Fn.make("Job", {
   input: Item,
   output: Schema.Int,
   resources: [Inference],
+  retry: { maxAttempts },
   batch: { maxSize: 3, maxWait: "1 second", key: ["group"] },
-  run: (items) => Effect.succeed(items.map((item) => item.id * 10)),
+  run: (items) => Effect.succeed(items.map((item) => Result.succeed(item.id * 10))),
 });
 
 const between = (minimum: number, maximum: number) =>
@@ -32,7 +34,7 @@ const lifetime = 30_000;
 
 type Payload = {
   physicalCallId: string;
-  logicalCallIds: string[];
+  attempts: { logicalCallId: string; attempt: number }[];
   inputs: (typeof Item.Type)[];
 };
 
@@ -111,6 +113,7 @@ it.effect.prop(
       const grants: Grant[] = [];
       const slots: Slot[] = Array.from({ length: workers }, () => ({ state: "idle" }));
       const settled = new Set<string>();
+      const latest = new Map<number, Payload["attempts"][number]>();
       let nextId = 0;
 
       const settle = Effect.gen(function* () {
@@ -120,7 +123,7 @@ it.effect.prop(
       });
 
       const reply = (values: readonly number[]) =>
-        Schema.encodeEffect(exitCodec(Job.rpc))(Result.succeed(values).pipe(Exit.succeed)).pipe(
+        Schema.encodeEffect(exitCodec(Job.rpc))(Exit.succeed(values.map(Result.succeed))).pipe(
           Effect.orDie,
         );
 
@@ -134,7 +137,8 @@ it.effect.prop(
       // Check every new grant against capacity, batching and identity rules.
       const admit = (grant: Grant) => {
         const { payload, at } = grant;
-        const { inputs, logicalCallIds } = payload;
+        const { inputs, attempts } = payload;
+        const logicalCallIds = attempts.map((item) => item.logicalCallId);
         const holders = live(at);
 
         if (holders.length >= limit) {
@@ -152,19 +156,33 @@ it.effect.prop(
           fail(`Grant ${grant.token} is not one compatible batch from one wave`);
         }
 
-        const busy = new Set(holders.flatMap((g) => g.payload.logicalCallIds));
+        const busy = new Set(
+          holders.flatMap((g) => g.payload.attempts.map((a) => a.logicalCallId)),
+        );
 
         if (logicalCallIds.some((id) => busy.has(id) || settled.has(id))) {
           fail(`Grant ${grant.token} reassigns a logical call that is live or settled`);
         }
 
-        // An issued call is redelivered whole, with its physical ID, never regrouped.
-        const earlier = grants.find((g) =>
-          g.payload.logicalCallIds.some((id) => logicalCallIds.includes(id)),
-        );
+        if (grants.some((g) => g.payload.physicalCallId === payload.physicalCallId)) {
+          fail(`Reused physical call ${payload.physicalCallId}`);
+        }
 
-        if (earlier && !Equal.equals(earlier.payload, payload)) {
-          fail(`Redelivery of ${earlier.payload.physicalCallId} changed its payload`);
+        for (const [i, input] of inputs.entries()) {
+          const previous = latest.get(input.id);
+          const current = attempts[i]!;
+
+          if (
+            current.attempt !== (previous?.attempt ?? 0) + 1 ||
+            current.attempt > maxAttempts ||
+            (previous && previous.logicalCallId !== current.logicalCallId)
+          ) {
+            fail(
+              `Invalid attempt ${current.attempt} for input ${input.id}, call ${current.logicalCallId}`,
+            );
+          }
+
+          latest.set(input.id, current);
         }
 
         grants.push(grant);
@@ -193,16 +211,24 @@ it.effect.prop(
       const conserving = (at: number) => {
         const held = new Set(live(at).flatMap((g) => g.payload.inputs.map((i) => i.id)));
 
-        const done = new Set(
-          grants
-            .filter((g) => g.settled !== undefined)
-            .flatMap((g) => g.payload.inputs.map((i) => i.id)),
-        );
-
         const waiting = waves
           .filter((w) => !w.fiber.pollUnsafe())
-          .flatMap((w) => w.inputs)
-          .filter((i) => !held.has(i.id) && !done.has(i.id));
+          .flatMap(({ inputs }) => {
+            // Retry eligibility is evaluated after every item in the first wave finishes.
+            const fresh = inputs.filter((i) => !latest.has(i.id));
+
+            if (
+              fresh.length ||
+              inputs.some((i) => held.has(i.id) && latest.get(i.id)?.attempt === 1)
+            ) {
+              return fresh;
+            }
+
+            return inputs.filter((i) => {
+              const item = latest.get(i.id)!;
+              return item.attempt < maxAttempts && !settled.has(item.logicalCallId);
+            });
+          });
 
         if (
           waiting.length &&
@@ -216,6 +242,7 @@ it.effect.prop(
 
       const poll = Effect.gen(function* () {
         yield* settle;
+        const acquired: Grant[] = [];
 
         for (const [w, slot] of slots.entries()) {
           if (slot.state === "acquiring") {
@@ -225,12 +252,17 @@ it.effect.prop(
               if (Exit.isFailure(exit)) {
                 fail(`Acquire failed for worker ${w}`);
               } else {
-                admit(exit.value);
+                acquired.push(exit.value);
                 log.push(`  worker ${w} acquired [${exit.value.payload.inputs.map((i) => i.id)}]`);
                 slots[w] = { state: "holding", grant: exit.value };
               }
             }
           }
+        }
+
+        // A jump can authorize both an original attempt and its retry on different slots.
+        for (const grant of acquired.sort((a, b) => a.at - b.at)) {
+          admit(grant);
         }
 
         const at = yield* now;
@@ -285,8 +317,8 @@ it.effect.prop(
           if (tag === "ok" && grant.settled === undefined) {
             grant.settled = exit;
 
-            for (const id of grant.payload.logicalCallIds) {
-              settled.add(id);
+            for (const item of grant.payload.attempts) {
+              settled.add(item.logicalCallId);
             }
           }
         });
@@ -417,13 +449,22 @@ it.effect.prop(
             wave.inputs.map((input) => Result.succeed(input.id * 10)),
           );
         } else if (!wave.withdrawn) {
-          // Only an input above the bucket or a rejected batch may fail a wave.
           const error = exit.cause.reasons.map((r) => ("error" in r ? r.error : r)).at(0) as {
             _tag?: string;
           };
 
-          if (!["Unschedulable", "Rejected"].includes(error?._tag ?? "")) {
+          if (!["Unschedulable", "Rejected", "TimeoutError"].includes(error?._tag ?? "")) {
             fail(`Wave [${wave.inputs.map((i) => i.id)}] failed with ${String(error?._tag)}`);
+          }
+
+          if (
+            error._tag === "TimeoutError" &&
+            !wave.inputs.some(({ id }) => {
+              const item = latest.get(id);
+              return item?.attempt === maxAttempts && !settled.has(item.logicalCallId);
+            })
+          ) {
+            fail("Wave timed out without exhausting any item's attempt budget");
           }
 
           if (

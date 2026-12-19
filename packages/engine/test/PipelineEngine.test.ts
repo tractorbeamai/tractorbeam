@@ -129,30 +129,27 @@ it.effect("a worker runs attempts with fresh execution context without an engine
 
     const first = yield* client.AnalyzeTrace({
       inputs: ["input"],
-      logicalCallIds: [logicalCallId],
       physicalCallId: firstId,
-      attempt: 1,
+      attempts: [{ logicalCallId, attempt: 1 }],
     });
 
     const second = yield* client.AnalyzeTrace({
       inputs: ["input"],
-      logicalCallIds: [logicalCallId],
       physicalCallId: secondId,
-      attempt: 2,
+      attempts: [{ logicalCallId, attempt: 2 }],
     });
 
-    expect(first).toEqual(Result.fail({ _tag: "RateLimited" }));
+    expect(first).toEqual([Result.fail({ _tag: "RateLimited" })]);
 
-    expect(second).toEqual(
-      Result.succeed([{ category: `${logicalCallId}/${secondId}/2/input`, severity: 1 }]),
-    );
+    expect(second).toEqual([
+      Result.succeed({ category: `${logicalCallId}/${secondId}/2/input`, severity: 1 }),
+    ]);
 
     const malformed = yield* Effect.flip(
       Schema.decodeUnknownEffect(AnalyzeTrace.rpc.payloadSchema)({
         inputs: [42],
-        logicalCallIds: [logicalCallId],
         physicalCallId: firstId,
-        attempt: 1,
+        attempts: [{ logicalCallId, attempt: 1 }],
       }),
     );
 
@@ -164,8 +161,9 @@ it.effect("a worker runs attempts with fresh execution context without an engine
           Effect.gen(function* () {
             const model = yield* Model;
             const execution = yield* Execution;
+            const item = execution.attempts[0];
             return yield* model.classify(
-              `${execution.logicalCallIds[0]}/${execution.physicalCallId}/${execution.attempt}/${text}`,
+              `${item.logicalCallId}/${execution.physicalCallId}/${item.attempt}/${text}`,
             );
           }),
         ),
@@ -199,8 +197,7 @@ it.effect("outbox dispatch preserves removals and the delivery identity", () =>
       yield* client.Investigations({
         inputs: [batch],
         physicalCallId: SecureRandom.uuidV4Unsafe(),
-        logicalCallIds: [SecureRandom.uuidV4Unsafe()],
-        attempt: 2,
+        attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 2 }],
       });
     }).pipe(Effect.provide(worker.layer));
 

@@ -1,5 +1,6 @@
 import { Fn, Resource, Query, count, distinct, sum, max } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 // Every deployment slot shares this budget. A batch pays for one slot and
@@ -14,7 +15,7 @@ const EmbedTrace = Fn.make("EmbedTrace", {
 export const EmbeddingsLive = EmbedTrace.toLayer({
   resources: [Inference.require({ tokens: "estimatedTokens" })],
   batch: { maxSize: 32, maxWait: "100 millis" },
-  run: (rows) => Effect.succeed(rows.map(({ text }) => [text.length])),
+  run: (rows) => Effect.succeed(rows.map(({ text }) => Result.succeed([text.length]))),
 });
 
 const occupancy = Query.from(Inference.active).aggregate((a) => ({

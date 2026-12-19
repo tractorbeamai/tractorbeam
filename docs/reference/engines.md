@@ -30,8 +30,8 @@ Given a pipeline, they return the pipeline's own layer and require the services 
 - `subscribe` polls storage for new versions.
 - The engines store every version of each relation. They don't compact.
 - They don't check or migrate stored state when the pipeline's declarations change. Start with fresh storage after a change.
-- They ignore `Fn` `timeout` and `retry` and `batch.maxWait`. Every typed failure is a final outcome.
-- A function that never finishes blocks `append`.
+- They enforce [function timeouts and retries](fn.md#implementation-options) in process. Backoff delays other work on the pipeline. An unbounded function can block `append`.
+- They flush finite batches immediately, regardless of `batch.maxWait`.
 - A function with `resources` fails dispatch, because only the assignment queue admits resources.
 
 ## Resources and scheduling are experimental

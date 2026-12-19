@@ -33,8 +33,7 @@ import * as WorkerProtocol from "../src/WorkerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
-  logicalCallIds: Arr.makeBy(size, () => SecureRandom.uuidV4Unsafe()),
-  attempt: 1,
+  attempts: Arr.makeBy(size, () => ({ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 })),
 });
 
 it("a worker exposes only its chosen procedures and rejects duplicate names", () => {
@@ -73,7 +72,7 @@ it.effect(
             }),
           );
 
-          return inputs.map((s) => s.length);
+          return inputs.map((s) => Result.succeed(s.length));
         }),
     });
 
@@ -95,7 +94,7 @@ it.effect(
       const rejection = yield* Effect.flip(single.Size(request));
       const result = yield* batch.Size(request);
       expect(rejection).toMatchObject({ reason: "InvalidBatch" });
-      expect(result).toEqual(Result.succeed([1, 4]));
+      expect(result).toEqual([Result.succeed(1), Result.succeed(4)]);
       expect(released).toEqual([request.physicalCallId]);
     });
   },
@@ -193,13 +192,13 @@ it.effect(
       expect(reports).toEqual([
         {
           token: "t0",
-          exit: Exit.succeed(
-            Result.succeed([{ id: "a", status: "failed", durationMs: 5, messages: "x" }]),
-          ),
+          exit: Exit.succeed([
+            Result.succeed({ id: "a", status: "failed", durationMs: 5, messages: "x" }),
+          ]),
         },
         {
           token: "t1",
-          exit: Exit.succeed(Result.fail({ _tag: "RateLimited" })),
+          exit: Exit.succeed([Result.fail({ _tag: "RateLimited" })]),
         },
         {
           token: "t2",
@@ -311,7 +310,54 @@ it.effect("a Web handler hosts an implemented pipeline without a control client"
     );
 
     const result = yield* client.EmbedTrace({ ...assignmentIds(2), inputs: ["a", "four"] });
-    expect(result).toEqual(Result.succeed([[1], [4]]));
+    expect(result).toEqual([Result.succeed([1]), Result.succeed([4])]);
+  }),
+);
+
+it.effect("HTTP preserves ordered attempts and reports item and batch failures per input", () =>
+  Effect.gen(function* () {
+    const batch = assignmentIds(2);
+    batch.attempts[0].attempt = 3;
+    const executions: Execution["Service"][] = [];
+
+    const lookup = Fn.make("Lookup", {
+      input: Schema.String,
+      output: Schema.Int,
+      error: Schema.String,
+      batch: { maxSize: 2, maxWait: "100 millis" },
+      run: (inputs) =>
+        Effect.gen(function* () {
+          const execution = yield* Execution;
+          executions.push(execution);
+
+          if (inputs[0] === "offline") {
+            return yield* Effect.fail("unavailable");
+          }
+
+          return inputs.map((input) =>
+            input ? Result.succeed(input.length) : Result.fail("missing"),
+          );
+        }),
+    });
+
+    const worker = Worker.make(lookup);
+    const serve = yield* WorkerHttp.toWebHandler(worker);
+
+    const client = yield* RpcClient.make(worker.rpcs).pipe(
+      Effect.provide(
+        RpcClient.layerProtocolHttp({ url: "https://worker.example/rpc" }).pipe(
+          Layer.provide(RpcSerialization.layerJson),
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
+    );
+
+    const mixed = yield* client.Lookup({ ...batch, inputs: ["", "abc"] });
+    expect(mixed).toEqual([Result.fail("missing"), Result.succeed(3)]);
+    expect(executions).toEqual([batch]);
+    const offline = yield* client.Lookup({ ...assignmentIds(2), inputs: ["offline", "abc"] });
+    expect(offline).toEqual([Result.fail("unavailable"), Result.fail("unavailable")]);
   }),
 );
 
@@ -327,7 +373,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
         const span = yield* Effect.currentSpan.pipe(Effect.orDie);
         traces.push(span.traceId);
         batches.push(texts);
-        return texts.map((text) => [text.length]);
+        return texts.map((text) => Result.succeed([text.length]));
       }),
   });
 
@@ -367,7 +413,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
 
     const batch = assignmentIds(2);
     const pushed = yield* client.EmbedTrace({ ...batch, inputs: ["one", "longer"] });
-    expect(pushed).toEqual(Result.succeed([[3], [6]]));
+    expect(pushed).toEqual([Result.succeed([3]), Result.succeed([6])]);
 
     const protocol = WorkerProtocol.Control;
 
@@ -387,7 +433,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
               sampled: true,
               renewAfterMs: 1000,
               tag: "EmbedTrace",
-              payload: { ...assignmentIds(2), attempt: 2, inputs: ["hello", "x"] as const },
+              payload: { ...assignmentIds(2), inputs: ["hello", "x"] as const },
             }),
           Renew: () => Effect.die("unexpected renewal"),
           Complete: (report) =>
@@ -398,7 +444,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
                 report.exit,
               ).pipe(Effect.orDie);
 
-              expect(exit).toEqual(Exit.succeed(Result.succeed([[5], [1]])));
+              expect(exit).toEqual(Exit.succeed([Result.succeed([5]), Result.succeed([1])]));
             }),
         }),
       ),
@@ -416,11 +462,11 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
 
     expect(rejected).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
 
-    const id = SecureRandom.uuidV4Unsafe();
+    const attempt = assignmentIds().attempts[0];
 
-    for (const logicalCallIds of [[id], [id, id]] as const) {
+    for (const attempts of [[attempt], [attempt, { ...attempt, attempt: 2 }]] as const) {
       const invalid = yield* Effect.flip(
-        client.EmbedTrace({ ...assignmentIds(), logicalCallIds, inputs: ["a", "b"] }),
+        client.EmbedTrace({ ...assignmentIds(), attempts, inputs: ["a", "b"] }),
       );
 
       expect(invalid).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
@@ -432,7 +478,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
     ]);
 
     const failed = yield* client.AnalyzeTrace({ ...assignmentIds(), inputs: ["trace"] });
-    expect(failed).toEqual(Result.fail({ _tag: "RateLimited" }));
+    expect(failed).toEqual([Result.fail({ _tag: "RateLimited" })]);
     const trace = { id: "t1", status: "failed", durationMs: 42, messages: "hi" };
 
     const decoded = yield* client.DecodeTrace({
@@ -450,7 +496,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       ],
     });
 
-    expect(decoded).toEqual(Result.succeed([trace]));
+    expect(decoded).toEqual([Result.succeed(trace)]);
 
     const sent = yield* client.Investigations({
       ...assignmentIds(),
@@ -462,7 +508,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       ],
     });
 
-    expect(sent).toEqual(Result.succeed([undefined]));
+    expect(sent).toEqual([Result.succeed(undefined)]);
   }).pipe(
     Effect.provideService(Model, {
       classify: () => Effect.fail({ _tag: "RateLimited" as const }),
@@ -509,7 +555,7 @@ it.effect("a partial response cannot silently shift the logical result mapping",
     Effect.provide(
       EmbedTrace.toLayer({
         batch: { maxSize: 2, maxWait: "100 millis" },
-        run: () => Effect.succeed([[2]]),
+        run: () => Effect.succeed([Result.succeed([2])]),
       }),
     ),
   ),

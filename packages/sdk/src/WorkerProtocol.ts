@@ -44,7 +44,7 @@ export type PhysicalRpc<
 > = Rpc.Rpc<
   N,
   Schema.Struct<typeof fields & { readonly inputs: Schema.NonEmptyArray<Schema.toType<I>> }>,
-  Schema.Result<Schema.$Array<Schema.toType<Schema.Schema<O>>>, Schema.toType<Schema.Schema<E>>>,
+  Schema.$Array<Schema.Result<Schema.toType<Schema.Schema<O>>, Schema.toType<Schema.Schema<E>>>>,
   typeof Rejected
 >;
 

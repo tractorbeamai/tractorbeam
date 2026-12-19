@@ -1,4 +1,4 @@
-import { Fn, Scheduler } from "@tractorbeam/sdk";
+import { Fn } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -18,11 +18,3 @@ Count.toLayer({ resources: [Inference.require({ tokens: "text" })], run });
 Count.toLayer({ resources: [Inference.require({ tokens: "missing" })], run });
 // @ts-expect-error No implicit tokens field on a string.
 EmbedTrace.toLayer({ resources: [Inference], run: () => Effect.succeed([1]) });
-
-const embed: Fn.Handler<string, readonly number[], never> = {
-  run: (text: string) => Effect.succeed([text.length]),
-};
-
-Scheduler.execute(embed, ["text"]) satisfies Effect.Effect<Array<readonly number[]>>;
-// @ts-expect-error A logical call must match the function input.
-Scheduler.execute(embed, [42]);

@@ -8,17 +8,31 @@ import {
   Outbox,
   Pipeline,
   Query,
+  Scheduler,
   View,
   Worker,
   and,
+  asc,
+  count,
+  desc,
+  distinct,
   eq,
   gt,
+  isFailure,
+  isSome,
+  or,
 } from "@tractorbeam/sdk";
+import * as Arbitrary from "effect/Arbitrary";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { Database, table, Transaction } from "../src/internal/Database.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
@@ -56,6 +70,282 @@ const current = Query.from(Events)
   .where((r) => eq(r.deleted, false));
 
 for (const backend of ["memory", "sqlite"]) {
+  it.effect(
+    `${backend}: repeated findings count once per trace and a new leader displaces the old one`,
+    () => {
+      const findings = Inbox.make("Findings", {
+        schema: Schema.Struct({
+          id: Schema.String,
+          items: Schema.Array(Schema.Struct({ name: Schema.String, score: Schema.Int })),
+        }),
+      });
+
+      const totals = Query.from(findings)
+        .unnest((r) => ({ item: r.items }))
+        .where((r) => or(gt(r.item.score, 5), eq(r.item.name, "b")))
+        .groupBy((r) => ({ name: r.item.name }))
+        .aggregate((r) => ({ occurrences: count(), traces: count(distinct(r.id)) }));
+
+      const ranked = Query.from(totals).orderBy((r) => [desc(r.traces), asc(r.name)]);
+      const leader = ranked.limit(1).select((r) => r);
+      const changes: Query.Change<{ name: string; occurrences: number; traces: number }>[] = [];
+
+      const board = Outbox.make("Board", {
+        query: leader.materialize(),
+        to: (batch) =>
+          Effect.sync(() => {
+            changes.push(...batch.changes);
+          }),
+      });
+
+      const pipeline = Pipeline.make("Leaderboard", {
+        inboxes: [findings],
+        functions: [],
+        outboxes: [board],
+      });
+
+      const live =
+        backend === "memory"
+          ? layerMemory(pipeline)
+          : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        const high = { name: "a", score: 6 };
+        const low = { name: "b", score: 0 };
+
+        yield* service.append(findings, "first", [
+          { id: "1", items: [low, high, high, { name: "0", score: 5 }] },
+          { id: "2", items: [] },
+        ]);
+
+        const previous = { name: "a", occurrences: 2, traces: 1 };
+        const first = yield* service.collect(leader);
+        expect(first).toEqual([previous]);
+
+        const ambiguous = Query.from(totals)
+          .orderBy((r) => [desc(r.traces)])
+          .limit(1)
+          .select((r) => r);
+
+        const failure = yield* Effect.flip(service.collect(ambiguous));
+        expect(failure.cause).toEqual(new Error("orderBy needs a unique order"));
+
+        yield* service.append(findings, "next", [{ id: "3", items: [low] }]);
+        const next = { name: "b", occurrences: 2, traces: 2 };
+        const second = yield* service.collect(leader);
+        expect(second).toEqual([next]);
+
+        expect(changes.slice(1)).toEqual(
+          expect.arrayContaining([
+            { _tag: "Remove", row: previous },
+            { _tag: "Insert", row: next },
+          ]),
+        );
+
+        const empty = yield* service.collect(ranked.limit(0).select((r) => r));
+        expect(empty).toEqual([]);
+        expect(() => ranked.limit(-1)).toThrow(RangeError);
+      }).pipe(Effect.provide(live));
+    },
+  );
+
+  it.effect(
+    `${backend}: only failed calls retry, with capped delays and stable logical IDs`,
+    () => {
+      const seen: { text: string; at: number; execution: Execution["Service"] }[] = [];
+
+      const score = Fn.make("Score", {
+        input: Schema.String,
+        output: Schema.Int,
+        error: Schema.Literal("busy"),
+        retry: { maxAttempts: 4, initialDelay: 10, multiplier: 3, maxDelay: 25 },
+        run: (text) =>
+          Effect.gen(function* () {
+            const execution = yield* Execution;
+            const at = yield* Clock.currentTimeMillis;
+            seen.push({ text, at, execution });
+
+            if (text === "blocked" || (text === "slow" && execution.attempts[0].attempt < 4)) {
+              return yield* Effect.fail("busy" as const);
+            }
+
+            return text.length;
+          }),
+      });
+
+      const query = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
+
+      const pipeline = Pipeline.make("Retry", {
+        inboxes: [Requests],
+        functions: [score],
+        outboxes: [],
+      });
+
+      const live =
+        backend === "memory"
+          ? layerMemory(pipeline)
+          : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+
+        yield* service.append(Requests, "1", [
+          a,
+          { ...b, text: "slow" },
+          { id: "c", text: "blocked" },
+        ]);
+
+        const reading = yield* service.collect(query).pipe(Effect.forkChild);
+        yield* TestClock.adjust(120);
+        const rows = yield* Fiber.join(reading);
+        expect(rows).toEqual([{ size: 5 }, { size: 4 }]);
+        const slow = seen.filter((s) => s.text === "slow");
+        expect(slow.map((s) => s.at - slow[0]!.at)).toEqual([0, 10, 35, 60]);
+        expect(slow.map((s) => s.execution.attempts[0].attempt)).toEqual([1, 2, 3, 4]);
+        expect(new Set(slow.map((s) => s.execution.attempts[0].logicalCallId)).size).toBe(1);
+        expect(new Set(slow.map((s) => s.execution.physicalCallId)).size).toBe(4);
+        yield* service.collect(query);
+        expect(seen.filter((s) => s.text === "blocked")).toHaveLength(4);
+        expect(seen.filter((s) => s.text === "hello")).toHaveLength(1);
+      }).pipe(Effect.provide(live));
+    },
+  );
+
+  it.effect(
+    `${backend}: exhausted timeouts leave an indeterminate call without a typed failure`,
+    () => {
+      const attempts: number[] = [];
+
+      const score = Fn.make("Score", {
+        input: Schema.String,
+        output: Schema.Int,
+        timeout: 50,
+        retry: { maxAttempts: 2 },
+        run: () =>
+          Effect.gen(function* () {
+            const execution = yield* Execution;
+            attempts.push(execution.attempts[0].attempt);
+            return attempts.length > 2 ? 42 : yield* Effect.never;
+          }),
+      });
+
+      const query = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
+
+      const pipeline = Pipeline.make("Timeout", {
+        inboxes: [Requests],
+        functions: [score],
+        outboxes: [],
+      });
+
+      const live =
+        backend === "memory"
+          ? layerMemory(pipeline)
+          : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        yield* service.append(Requests, "1", [a]);
+        const reading = yield* service.collect(query).pipe(Effect.forkChild);
+        yield* TestClock.adjust(99);
+        expect(attempts).toEqual([1, 2]);
+        expect(reading.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust(1);
+        const first = yield* Fiber.join(reading);
+        const next = yield* service.collect(query);
+        expect(first).toEqual([]);
+        expect(next).toEqual([]);
+        const calls = yield* service.collect(Query.from(score.logicalCalls).select((c) => c));
+        expect(calls).toMatchObject([{ status: "indeterminate", outcome: Option.none() }]);
+        expect(attempts).toEqual([1, 2]);
+      }).pipe(Effect.provide(live));
+    },
+  );
+
+  it.effect(`${backend}: a mixed batch retries only failed calls and exposes every attempt`, () => {
+    const batches: string[][] = [];
+
+    const score = Fn.make("Score", {
+      input: Schema.String,
+      output: Schema.Int,
+      error: Schema.String,
+      retry: { maxAttempts: 2 },
+      batch: { maxSize: 3, maxWait: 0 },
+      run: (inputs) =>
+        Effect.sync(() => {
+          batches.push([...inputs]);
+          return inputs.map((text) =>
+            text === "bad" || (text === "slow" && batches.length === 1)
+              ? Result.fail("busy")
+              : Result.succeed(text.length),
+          );
+        }),
+    });
+
+    const failed = View.make("Failed", {
+      query: Query.from(score.logicalCalls)
+        .where((c) => isSome(c.outcome))
+        .where((c) => isFailure(c.outcome.value))
+        .select((c) => ({ key: c.memoKey, error: c.outcome.value.failure })),
+    });
+
+    const sizes = View.make("Sizes", {
+      query: Query.from(Requests).select((r) => ({ size: score.call(r.text) })),
+    });
+
+    const pipeline = Pipeline.make("Mixed", {
+      inboxes: [Requests],
+      functions: [score],
+      views: [failed, sizes],
+      outboxes: [],
+    });
+
+    const live =
+      backend === "memory"
+        ? layerMemory(pipeline)
+        : SqlPipelineEngine.layer(pipeline).pipe(Layer.provide(Sql));
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+
+      yield* service.append(Requests, "1", [
+        a,
+        { ...b, text: "slow" },
+        { id: "c", text: "bad" },
+        { id: "d", text: "bad" },
+      ]);
+
+      const snapshot = yield* service.snapshot(sizes.query);
+      expect(snapshot.rows).toEqual([{ size: 5 }, { size: 4 }]);
+
+      const missing = Query.from(Requests)
+        .join(failed, (r, c) => eq(score.memoKey(r.text), c.key))
+        .select(({ left, right }) => ({ id: left.id, error: right.error }));
+
+      const failures = yield* service.collect(missing);
+
+      expect(failures).toEqual([
+        { id: "c", error: "busy" },
+        { id: "d", error: "busy" },
+      ]);
+
+      const physical = yield* service.collect(Query.from(score.physicalCalls).select((c) => c));
+      const attempts = yield* service.collect(Query.from(score.attempts).select((c) => c));
+      expect(physical).toHaveLength(2);
+
+      expect(new Set(attempts.map((c) => c.physicalCallId))).toEqual(
+        new Set(physical.map((c) => c.physicalCallId)),
+      );
+
+      expect(attempts.map((c) => c.attempt).sort()).toEqual([1, 1, 1, 2, 2]);
+
+      expect(batches).toEqual([
+        ["hello", "slow", "bad"],
+        ["slow", "bad"],
+      ]);
+    }).pipe(Effect.provide(live));
+  });
+
   it.effect(`${backend}: downstream functions never consume partial aggregates`, () => {
     const seen: number[] = [];
 
@@ -411,6 +701,81 @@ for (const backend of ["memory", "sqlite"]) {
   });
 }
 
+it.effect.prop(
+  "arbitrary scheduler groupings preserve each RPC result and execution identity",
+  {
+    keys: Arbitrary.array(Arbitrary.schema(Schema.Literals(["a", "b", "c"])), { maxLength: 24 }),
+    maxSize: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
+    choices: Arbitrary.array(
+      Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1000 }))),
+      { minLength: 1, maxLength: 16 },
+    ),
+  },
+  ({ keys, maxSize, choices }) => {
+    let turn = 0;
+    const choose = (n: number) => choices[turn++ % choices.length]! % n;
+    const planned: string[][] = [];
+    const started: string[][] = [];
+    const physical = new Set<string>();
+    const logical = new Set<string>();
+
+    const Scattered = Layer.succeed(Scheduler.Scheduler, {
+      select: ({ pending }) =>
+        Effect.sync(() => {
+          const first = pending[choose(pending.length)]!;
+          const size = 1 + choose(first.maxSize);
+          const peers = choose(2) ? pending.toReversed() : pending;
+          const calls: [number, ...number[]] = [first.id];
+
+          for (const { id } of peers) {
+            if (calls.length < size && id !== first.id && keys[id] === keys[first.id]) {
+              calls.push(id);
+            }
+          }
+
+          planned.push(calls.map(String));
+          return { calls };
+        }),
+    });
+
+    const Label = Fn.make("Label", {
+      input: Requests.schema,
+      output: Schema.String,
+      batch: { maxSize, maxWait: 0, key: ["text"] },
+      run: (inputs) =>
+        Effect.map(Execution, ({ physicalCallId, attempts }) => {
+          started.push(inputs.map((i) => i.id));
+          physical.add(physicalCallId);
+
+          for (const item of attempts) {
+            expect(item.attempt).toBe(1);
+            logical.add(item.logicalCallId);
+          }
+
+          return inputs.map((i) => Result.succeed(`${i.id}:${i.text}`));
+        }),
+    });
+
+    const pipeline = Pipeline.make("Grouped", {
+      inboxes: [Requests],
+      functions: [Label],
+      outboxes: [],
+    });
+
+    const inputs = keys.map((text, id) => ({ text, id: String(id) }));
+    const query = Query.from(Requests).select((r) => ({ label: Label.call(r) }));
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.append(Requests, "inputs", inputs);
+      const rows = yield* service.collect(query);
+      expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
+      expect(started).toEqual(planned);
+      expect(physical.size).toBe(planned.length);
+      expect(logical.size).toBe(inputs.length);
+    }).pipe(Effect.provide(layerMemory(pipeline).pipe(Layer.provide(Scattered))));
+  },
+);
+
 it.effect(
   "the engine batches distinct calls by implementation key and joins results by position",
   () => {
@@ -423,7 +788,7 @@ it.effect(
       run: (inputs) =>
         Effect.sync(() => {
           batches.push(inputs.map((i) => i.id));
-          return inputs.map((i) => i.id.toUpperCase());
+          return inputs.map((i) => Result.succeed(i.id.toUpperCase()));
         }),
     });
 
@@ -615,6 +980,42 @@ it.effect(
   },
 );
 
+it.effect("a malformed batch reply fails the append without retrying the handler", () => {
+  let calls = 0;
+
+  const score = Fn.make("Score", {
+    input: Schema.String,
+    output: Schema.Int,
+    retry: { maxAttempts: 3 },
+    batch: { maxSize: 2, maxWait: 0 },
+    run: () =>
+      Effect.sync(() => {
+        calls++;
+        return [Result.succeed(1)];
+      }),
+  });
+
+  const query = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
+
+  const pipeline = Pipeline.make("RejectedBatch", {
+    inboxes: [Requests],
+    functions: [score],
+    views: [View.make("Scores", { query })],
+    outboxes: [],
+  });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+
+    const failure = yield* service
+      .append(Requests, "1", [a, { ...b, text: "other" }])
+      .pipe(Effect.flip);
+
+    expect(failure).toMatchObject({ _tag: "EngineError", cause: { reason: "WrongResultCount" } });
+    expect(calls).toBe(1);
+  }).pipe(Effect.provide(layerMemory(pipeline)));
+});
+
 it.effect(
   "a rejected predicate skips expensive calls and a tagged failure survives later appends",
   () => {
@@ -760,6 +1161,9 @@ for (const memo of [true, false]) {
       yield* engine.append(Events, "4", [row(3, "hello")]);
       const again = yield* engine.snapshot(query);
       expect(again.rows).toEqual([{ id: "a", score: memo ? 1 : 2 }]);
+      const history = yield* engine.collect(Query.from(Score.logicalCalls).select((c) => c));
+      expect(history.filter((c) => c.isEligibleMemoTarget)).toHaveLength(1);
+      expect(history).toHaveLength(memo ? 1 : 2);
       const wrong = yield* engine.subscribe(query, "bad").pipe(Stream.runDrain, Effect.flip);
       expect(wrong._tag).toBe("InvalidFrontier");
     }).pipe(Effect.provide(Live));
@@ -806,8 +1210,12 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
     expect(duplicate).toBe(accepted);
     expect(ids).toHaveLength(2);
     expect(ids[0]).toBe(ids[1]);
-    expect(executions.map((e) => e.attempt)).toEqual([1, 2]);
-    expect(executions[0]!.logicalCallIds).toEqual(executions[1]!.logicalCallIds);
+    expect(executions.map((e) => e.attempts[0].attempt)).toEqual([1, 2]);
+
+    expect(executions[0]!.attempts[0].logicalCallId).toEqual(
+      executions[1]!.attempts[0].logicalCallId,
+    );
+
     expect(executions[0]!.physicalCallId).not.toBe(executions[1]!.physicalCallId);
   }).pipe(Effect.provide(Sql));
 });

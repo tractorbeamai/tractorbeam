@@ -1,13 +1,10 @@
 /** @stability unstable */
-import * as Arr from "effect/Array";
+import type * as Arr from "effect/Array";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 
-import type { Handler } from "./Fn.ts";
-import { executeBatch } from "./internal/procedure.ts";
 import { project } from "./WorkerProtocol.ts";
 
 // Local ids are positions within a single finite queue. The application graph owns demand.
@@ -23,9 +20,7 @@ export type Computation = {
 };
 
 // Each selection describes one physical dispatch. A retry can regroup computations.
-// TODO: Charge an attempt per computation
-// and start its timeout only on worker start. Batch formation, quota waits, reservations
-// and placement all remain Queued. A failed placement consumes no function retry.
+// Only authorization consumes an attempt and starts its timeout. Selecting a batch is free.
 export type PhysicalCall = { readonly calls: Arr.NonEmptyReadonlyArray<number> };
 
 // A policy needs the collection to compare tenants, pack batches and reuse warm prefixes.
@@ -160,33 +155,4 @@ export const schedule = Effect.fnUntraced(function* (
   }
 
   return batches;
-});
-
-export const execute = Effect.fnUntraced(function* <I, O, E, R>(
-  handler: Handler<I, O, E, R>,
-  inputs: readonly NoInfer<I>[],
-) {
-  const scheduler = yield* Scheduler;
-
-  if (handler.resources?.length) {
-    return yield* Effect.die("Resource admission requires an assignment queue");
-  }
-
-  const batches = yield* schedule(scheduler, inputs, handler.batch);
-  const results: O[] = [];
-
-  for (const { calls: ids } of batches) {
-    const outputs = yield* executeBatch(handler, {
-      physicalCallId: SecureRandom.uuidV4Unsafe(),
-      logicalCallIds: Arr.map(ids, () => SecureRandom.uuidV4Unsafe()),
-      attempt: 1,
-      inputs: Arr.map(ids, (id) => inputs[id]!),
-    }).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));
-
-    for (const [index, id] of ids.entries()) {
-      results[id] = outputs[index]!;
-    }
-  }
-
-  return results;
 });

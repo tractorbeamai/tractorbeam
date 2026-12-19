@@ -1,5 +1,7 @@
 import { Change, type Reduction, type Node, type RelationPlan } from "@tractorbeam/sdk/Query";
+import * as Option from "effect/Option";
 import * as Rec from "effect/Record";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { encode } from "./value.ts";
@@ -65,6 +67,7 @@ export function evaluate(
   sources: ReadonlyMap<string, readonly unknown[]>,
   lookup: (name: string, value: unknown) => unknown,
   hasMisses: () => boolean = () => false,
+  memoKey?: (name: string, value: unknown) => string,
 ): unknown[] {
   const input = sources.get(query.from);
 
@@ -83,6 +86,15 @@ export function evaluate(
 
     if ("literal" in node) {
       return node.literal;
+    }
+
+    if ("memoKey" in node) {
+      if (!memoKey) {
+        throw new Error("Memo keys require a pipeline");
+      }
+
+      const arg = read(node.argument, row, original);
+      return arg === pending ? pending : memoKey(node.memoKey, arg);
     }
 
     if ("call" in node) {
@@ -153,16 +165,18 @@ export function evaluate(
       return read(node.args[first === true ? 1 : 2]!, row, original);
     }
 
-    if (node.op === "and") {
+    if (node.op === "and" || node.op === "or") {
+      const identity = node.op === "and";
+
       for (const arg of node.args) {
         const value = read(arg, row, original);
 
-        if (value !== true) {
+        if (value !== identity) {
           return value;
         }
       }
 
-      return true;
+      return identity;
     }
 
     const args = node.args.map((a) => read(a, row, original));
@@ -196,6 +210,14 @@ export function evaluate(
         return Math.ceil(a);
       case "isNotNull":
         return a != null;
+      case "isNull":
+        return a === null;
+      case "isSome":
+        return Option.isOption(args[0]) && Option.isSome(args[0]);
+      case "isSuccess":
+        return Result.isResult(args[0]) && Result.isSuccess(args[0]);
+      case "isFailure":
+        return Result.isResult(args[0]) && Result.isFailure(args[0]);
     }
   }
 
@@ -212,10 +234,66 @@ export function evaluate(
 
     if ("where" in step) {
       rows = rows.filter(({ row, original }) => read(step.where, row, original) === true);
+    } else if ("unnest" in step) {
+      rows = rows.flatMap((item) => {
+        const values = read(step.unnest, item.row, item.original);
+
+        if (values === pending) {
+          return [];
+        }
+
+        if (!Array.isArray(values)) {
+          throw new TypeError("unnest needs an array");
+        }
+
+        return values.map((value: unknown) => ({
+          ...item,
+          row: { ...(item.row as object), [step.as]: value },
+        }));
+      });
+    } else if ("limit" in step) {
+      const positions = new Set<string>();
+      const ranked = [];
+
+      for (const item of rows) {
+        const keys = step.orderBy.map(({ node }) => read(node, item.row, item.original));
+
+        if (keys.includes(pending)) {
+          continue;
+        }
+
+        const position = encode(keys);
+
+        if (positions.has(position)) {
+          throw new Error("orderBy needs a unique order");
+        }
+
+        positions.add(position);
+        ranked.push({ item, keys: keys as (number | bigint | string)[] });
+      }
+
+      ranked.sort((a, b) => {
+        for (const [i, key] of step.orderBy.entries()) {
+          const left = a.keys[i]!;
+          const right = b.keys[i]!;
+
+          if (typeof left !== typeof right) {
+            throw new TypeError("orderBy needs comparable values for each key");
+          }
+
+          if (left !== right) {
+            return (left < right ? -1 : 1) * (key.direction === "asc" ? 1 : -1);
+          }
+        }
+
+        return 0;
+      });
+
+      rows = ranked.slice(0, step.limit).map(({ item }) => item);
     } else if ("distinct" in step) {
       rows = [...new Map(rows.map((item) => [encode(item.row), item])).values()];
     } else if ("join" in step) {
-      const right = evaluate(step.right, sources, lookup, hasMisses);
+      const right = evaluate(step.right, sources, lookup, hasMisses, memoKey);
 
       if (hasMisses()) {
         return [];
