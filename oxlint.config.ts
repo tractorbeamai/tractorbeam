@@ -5,14 +5,24 @@ export default defineConfig({
   options,
   plugins: [],
   overrides: [
+    // Effect-style exports use a wildcard with explicit null exclusions for
+    // internal paths and indexes. Landmines only checks the wildcard target.
+    { files: ["packages/**"], rules: { "landmines/package-exports": "off" } },
     // Each it.effect is a runtime entry point that provides the layers under test.
-    { files: ["**/test/*.test.ts"], rules: { "effecttsgo/strict-effect-provide": "off" } },
+    {
+      files: [
+        "**/test/*.test.ts",
+        "packages/engine-test/src/PipelineEngineTest.ts",
+        "packages/engine-test/src/internal/properties.ts",
+      ],
+      rules: { "effecttsgo/strict-effect-provide": "off" },
+    },
     // Vitest registers tests synchronously while it collects a file, so the
     // property setup reads its regression files and settings with Node's APIs
     // there instead of through an Effect runtime. It runs test bodies, whose
     // errors it can't name, and `vi.mock` takes an async factory.
     {
-      files: ["packages/testing/src/*.ts"],
+      files: ["packages/testing/src/setup.ts", "packages/testing/src/internal/regressions.ts"],
       rules: {
         "effecttsgo/any-unknown-in-error-context": "off",
         "effecttsgo/async-function": "off",

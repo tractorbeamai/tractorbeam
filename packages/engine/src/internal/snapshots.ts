@@ -6,7 +6,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Database, DatabaseError, Transaction, type Failure } from "./Database.ts";
+import { Database, DatabaseError, Transaction, type Failure } from "./database.ts";
 import { difference, evaluate, inputs } from "./evaluate.ts";
 import { decode, encode } from "./value.ts";
 

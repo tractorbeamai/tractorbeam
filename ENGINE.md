@@ -47,7 +47,7 @@ The programming model describes relations. Incremental maintenance is an executi
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its frontier. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidFrontier`.
 - **Delivery:** `stream()` requests change batches. `materialize()` additionally makes the result readable through `snapshot` and `subscribe`, as are named views. A retry must preserve the delivery ID and payload. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
-CDC belongs to the connector. For example, the [GitHub connector](packages/github/src/GitHub.ts) selects the latest event **before** filtering deletes. Filtering first would resurrect the previous issue. A different connector might order by source revision instead of arrival offset. Neither requires an inbox mutation API.
+CDC belongs to the connector. For example, [@tractorbeam/connect-github](packages/connect-github/src/GitHub.ts) selects the latest event **before** filtering deletes. Filtering first would resurrect the previous issue. A different connector might order by source revision instead of arrival offset. Neither requires an inbox mutation API.
 
 ```ts
 const current = Query.from(Events)
@@ -59,7 +59,9 @@ const current = Query.from(Events)
   .select((event) => ({ value: event.value }));
 ```
 
-The [shared test](packages/engine/test/SnapshotEngine.test.ts) appends a draft, a replacement, a late revision and a deletion. The event history contains four rows. The current relation ends empty. Both engines send the replacement as one removal and one insertion in the same delivery.
+Both engines run [PipelineEngineTest.suite](packages/engine-test/src/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/engine-test/src/internal/properties.ts). The suite checks concrete scenarios. The property tests compare generated queries with SQLite and restart persistent engines midway through a run.
+
+The shared suite appends a draft, a replacement, a late revision and a deletion. The event history contains four rows. The current relation ends empty. Both engines send the replacement as one removal and one insertion in the same delivery.
 
 ## Four boundaries keep the programming model portable
 
@@ -68,7 +70,7 @@ The [shared test](packages/engine/test/SnapshotEngine.test.ts) appends a draft, 
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/Pipeline.ts), [Query](packages/sdk/src/Query.ts), [Fn](packages/sdk/src/Fn.ts), views, inboxes and outboxes |
 | Engine contract | Register a plan. Provide `Pipeline.Service` for `append`, `collect`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/PipelineEngine.ts) and its [schema checks](packages/engine/test/PipelineEngine.test.ts) |
 | Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | The [snapshot interpreter](packages/engine/src/internal/snapshotEngine.ts) orders views, [schedules](packages/sdk/src/Scheduler.ts) each wave of misses and [dispatches](packages/engine/src/internal/localDispatch.ts) through Effect RPC. |
-| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | The local interpreter uses TypeScript and [SQL](packages/engine/src/internal/sqlDatabase.ts). The production target uses #3355 circuits, traces and SlateDB. |
+| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | The local interpreter uses TypeScript and [SQL](packages/engine-sql/src/internal/sqlDatabase.ts). The production target uses #3355 circuits, traces and SlateDB. |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. Making `plan`, `schedule` and `dispatch` mandatory public methods would force every backend to expose the same execution loop. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `append`. Both can implement `PipelineEngine` without implementing a shared database API.
 
@@ -84,7 +86,7 @@ Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }
 | `SqlPipelineEngine.layer(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores full versions and polls for changes. One writer. |
 | Tractorbeam (design target) | Incremental DBSP on SlateDB | Maintain affected rows and distribute work. Requires persistent traces, claim coordination, recovery and compaction. |
 
-Import `layerMemory` and `SqlPipelineEngine` from `@tractorbeam/engine`. Both accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(layerMemory(worker)))`. `SqlPipelineEngine.layer` additionally requires `SqlClient`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams.
+Import `layerMemory` from `@tractorbeam/engine` or `SqlPipelineEngine` from `@tractorbeam/engine-sql`. Both accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(layerMemory(worker)))`. `SqlPipelineEngine.layer` additionally requires `SqlClient`. Engines acquire dependencies when building their layers. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/Demo.ts) prints the same analysis both times. Only the first run sends the delivery.
 
@@ -132,7 +134,7 @@ The test applies to the compiled circuit. Workers, clocks, networks and delivery
 | Abstraction | Circuit inputs and obligations |
 | --- | --- |
 | [Pipeline](packages/sdk/src/Pipeline.ts), [View](packages/sdk/src/View.ts), [Query](packages/sdk/src/Query.ts) | Fix the plan and literals at deployment. A view names a query. `latestBy` needs an explicit total order within each group, including ties. Worker completion order cannot break a tie. |
-| [Inbox](packages/sdk/src/Inbox.ts), [Connection](packages/sdk/src/Connection.ts) | Ingress records bytes, scoped identity and receipt offset. Bind credentials and clients outside the circuit. The [GitHub fetch](packages/github/src/GitHub.ts#L62) records a separate observation; a webhook cannot reconstruct what the API returned later. |
+| [Inbox](packages/sdk/src/Inbox.ts), [Connection](packages/sdk/src/Connection.ts) | Ingress records bytes, scoped identity and receipt offset. Bind credentials and clients outside the circuit. The [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) records a separate observation; a webhook cannot reconstruct what the API returned later. |
 | [Fn.call](packages/sdk/src/Fn.ts), [Execution](packages/sdk/src/Execution.ts) | Compile demand and join the recorded outcome. Pending, failure and success depend on input facts. Never invoke `run`, consult a process cache or allocate a fresh ID while evaluating a query. |
 | [Scheduler](packages/sdk/src/Scheduler.ts), [Resource](packages/sdk/src/Resource.ts) | Keep effectful selection outside. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
 | [Outbox](packages/sdk/src/Outbox.ts) | `stream()` and `materialize()` select output handling. Neither turns circuit ticks into queryable rows. Commit obligations at a defined boundary. Use immutable occurrence inputs when every event matters; a net frame can omit canceled changes. |
@@ -145,15 +147,15 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
-2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries and regrouping, in input order. Retiring a call ends its identity even if its memo key returns. [GitHub's refresh input](packages/github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/Scheduler.ts#L12) cannot identify work across restarts. Keep optional result reuse separate from delivery identity.
+2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries and regrouping, in input order. Retiring a call ends its identity even if its memo key returns. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/Scheduler.ts#L12) cannot identify work across restarts. Keep optional result reuse separate from delivery identity.
 
 3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/engine/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/Resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
 
-4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/Fn.ts#L68) independently of atomic publication. If one physical batch fails, let other valid claims renew and complete. Recovery must reuse completed durable calls without exposing partial query results or outbox changes. A [GitHub fetch](packages/github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
+4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/Fn.ts#L68) independently of atomic publication. If one physical batch fails, let other valid claims renew and complete. Recovery must reuse completed durable calls without exposing partial query results or outbox changes. A [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
 
    Retain attempts, outcomes, pending deliveries and receipts through recovery and deployment cutover. A lost acknowledgment leaves an uncertain delivery to retry under the same ID. Retracting the originating row cannot erase that obligation. Define retention against supported replay points before compacting history.
 
-5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine/test/SnapshotEngine.test.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/github/src/GitHub.ts#L73) orders notifications by receipt offset, independently of worker completion order or provider revision.
+5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine-test/src/PipelineEngineTest.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/connect-github/src/GitHub.ts#L73) orders notifications by receipt offset, independently of worker completion order or provider revision.
 
 6. **Safe feedback.** Let committed claims, results and receipts affect subsequent scheduling decisions. A [reservation](packages/engine/src/Assignments.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
 
@@ -298,7 +300,7 @@ TODO: Verify assignment identity and authorization independently of RPC request 
 
 ## Tractorbeam's database owns the operator graph and storage
 
-Only the [Tractorbeam adapter](packages/engine/src/internal/tractorbeam/ZSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. The snapshot interpreter instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
+Only the [Tractorbeam adapter](packages/engine/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. The snapshot interpreter instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
 
 Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3355)'s `crates/database` as the execution substrate. The SDK boundary can change without replacing the Rust graph, circuit, Z-sets or SlateDB store. These are integration targets, not guarantees the branch already implements.
 
@@ -340,7 +342,7 @@ WHERE o.status = 'success';
 
 `execution: "recomputable"` promises that every representative of a key produces the same value or typed failure under the fixed implementation. Repeating it must be safe. Decoding immutable bytes qualifies. Fetching current GitHub state, reading a clock or sending a notification does not. This promise comes from the author; TypeScript cannot verify it.
 
-The engine may discard execution progress and reconstruct results from retained inputs. The snapshot interpreter shares recomputable results within one evaluation and omits them from stored call records. It still stores published relations and outbox obligations. The [recovery test](packages/engine/test/SnapshotEngine.test.ts) reopens a named pipeline and appends a deletion event. The query removes one of two copies, repeats normalization and reuses the durable analysis.
+The engine may discard execution progress and reconstruct results from retained inputs. The snapshot interpreter shares recomputable results within one evaluation and omits them from stored call records. It still stores published relations and outbox obligations. The [recovery test](packages/engine-sql/test/SqlPipelineEngine.test.ts) reopens a named pipeline and appends a deletion event. The query removes one of two copies, repeats normalization and reuses the durable analysis.
 
 ### Memo controls reuse after demand ends
 
@@ -375,7 +377,9 @@ The runtime selects a batch. In a short transaction it rechecks authorization, l
 
 ## Three operations at the database boundary
 
-The private [Database port](packages/engine/src/internal/Database.ts) exposes `commit`, `snapshot` and `subscribe`. The engine maps public queries to relation identifiers. The local adapter replaces complete relations. A #3355 engine should lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
+The snapshot interpreter maps queries to relation identifiers. Its [storage adapter](packages/engine/src/SnapshotStorage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+
+A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
 
 ### Conditional commits can use the existing transaction model
 

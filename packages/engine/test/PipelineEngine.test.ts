@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { AnalyzeTrace, Deliveries, Investigations, Model } from "../../../examples/Analytics.ts";
-import * as Database from "../src/internal/Database.ts";
+import * as Database from "../src/internal/database.ts";
 import * as Snapshots from "../src/internal/snapshots.ts";
 
 const row = { traceId: "42", category: "timeout", severity: 8 };

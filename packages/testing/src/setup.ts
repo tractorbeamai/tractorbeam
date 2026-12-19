@@ -9,6 +9,6 @@ import { vi } from "vitest";
 Arbitrary.configureGlobal({ check: { runs: 20 } });
 
 vi.mock("@effect/vitest", async (importOriginal) => {
-  const { withRegressions } = await import("./regressions.ts");
+  const { withRegressions } = await import("./internal/regressions.ts");
   return withRegressions(await importOriginal());
 });

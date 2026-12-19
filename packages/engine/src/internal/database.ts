@@ -9,7 +9,7 @@ import type * as Stream from "effect/Stream";
 // Storage for the snapshot interpreter. Other PipelineEngines can lower the
 // graph directly to their native operators without implementing this service.
 export class DatabaseError extends Schema.TaggedError<DatabaseError>(
-  "@tractorbeam/engine/internal/Database/DatabaseError",
+  "@tractorbeam/engine/internal/database/DatabaseError",
 )("DatabaseError", { cause: Schema.Defect() }) {
   static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, DatabaseError, R> {
     return Effect.mapError(effect, (cause) => DatabaseError.make({ cause }));
@@ -18,7 +18,7 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>(
 
 // Another commit invalidated this transaction's reads.
 export class SerializationFailure extends Schema.TaggedError<SerializationFailure>(
-  "@tractorbeam/engine/internal/Database/SerializationFailure",
+  "@tractorbeam/engine/internal/database/SerializationFailure",
 )("SerializationFailure", {}) {}
 
 export type Failure = DatabaseError | SerializationFailure;
@@ -39,7 +39,7 @@ export class Transaction extends Context.Service<
     ) => Effect.Effect<Option.Option<Schema.Struct.Type<F>>, Failure | Schema.SchemaError>;
     readonly insert: (table: string, row: unknown) => Effect.Effect<void, Failure>;
   }
->()("@tractorbeam/engine/internal/Database/Transaction") {}
+>()("@tractorbeam/engine/internal/database/Transaction") {}
 
 export function table<const N extends string, F extends Fields>(id: N, schema: Schema.Struct<F>) {
   return {
@@ -66,7 +66,7 @@ export class Database extends Context.Service<
       after: string,
     ) => Stream.Stream<Frame<unknown>, Failure | InvalidFrontier>;
   }
->()("@tractorbeam/engine/internal/Database") {}
+>()("@tractorbeam/engine/internal/database") {}
 
 export function transaction<A, E>(body: Effect.Effect<A, E, Transaction>) {
   return Effect.flatMap(Database, (db) => db.commit(body));

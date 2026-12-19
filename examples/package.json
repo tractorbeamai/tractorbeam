@@ -10,8 +10,9 @@
   },
   "dependencies": {
     "@effect/sql-sqlite-node": "catalog:",
+    "@tractorbeam/connect-github": "workspace:*",
     "@tractorbeam/engine": "workspace:*",
-    "@tractorbeam/github": "workspace:*",
+    "@tractorbeam/engine-sql": "workspace:*",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
   },

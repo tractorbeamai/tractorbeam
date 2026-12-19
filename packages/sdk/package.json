@@ -6,16 +6,12 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
+    "./package.json": "./package.json",
     ".": "./src/index.ts",
-    "./Pipeline": "./src/Pipeline.ts",
-    "./Query": "./src/Query.ts",
-    "./Worker": "./src/Worker.ts",
-    "./WorkerHttp": "./src/WorkerHttp.ts",
-    "./Fn": "./src/Fn.ts",
-    "./PipelineEngine": "./src/PipelineEngine.ts",
-    "./Resource": "./src/Resource.ts",
-    "./Scheduler": "./src/Scheduler.ts",
-    "./WorkerProtocol": "./src/WorkerProtocol.ts"
+    "./*": "./src/*.ts",
+    "./internal/*": null,
+    "./index": null,
+    "./*/index": null
   },
   "scripts": {
     "check": "tsc --noEmit",

@@ -17,7 +17,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import { Database, Transaction } from "./Database.ts";
+import { Database, Transaction } from "./database.ts";
 import { difference, evaluate, inputs, pending } from "./evaluate.ts";
 import * as LocalDispatch from "./localDispatch.ts";
 import * as Snapshots from "./snapshots.ts";

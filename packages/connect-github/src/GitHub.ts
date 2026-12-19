@@ -18,7 +18,7 @@ export class Client extends Context.Service<
     deliveries: Stream.Stream<Inbox.Delivery>;
     getIssue: (nodeId: string) => Effect.Effect<typeof Issue.Type, typeof ReadError.Type>;
   }
->()("@tractorbeam/github/GitHub/Client") {}
+>()("@tractorbeam/connect-github/GitHub/Client") {}
 
 export function make<N extends string>(name: N) {
   return Connection.make(name, Client);

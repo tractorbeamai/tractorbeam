@@ -1,5 +1,6 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { layerMemory, SqlPipelineEngine } from "@tractorbeam/engine";
+import { layerMemory } from "@tractorbeam/engine";
+import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";

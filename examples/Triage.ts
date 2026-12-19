@@ -1,4 +1,4 @@
-import * as GitHub from "@tractorbeam/github";
+import * as GitHub from "@tractorbeam/connect-github";
 import { eq, Pipeline, Query, Outbox } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

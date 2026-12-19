@@ -1,0 +1,202 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { expect, it } from "@effect/vitest";
+import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+import { PipelineEngineTest } from "@tractorbeam/engine-test";
+import { Database, table, Transaction, withStorage } from "@tractorbeam/engine/SnapshotStorage";
+import { Execution, Fn, Inbox, Outbox, Pipeline, Query, View, Worker, eq } from "@tractorbeam/sdk";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+
+const Sql = SqliteClient.layer({ filename: ":memory:" });
+
+PipelineEngineTest.suite("sqlite", withStorage(SqlDatabase.layer.pipe(Layer.provide(Sql))));
+
+const Requests = Inbox.make("Requests", {
+  schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
+});
+
+const a = { id: "a", text: "hello" };
+const b = { id: "b", text: "hello" };
+
+const Events = Inbox.make("Events", {
+  schema: Schema.Struct({
+    id: Schema.String,
+    at: Schema.Finite,
+    value: Schema.String,
+    deleted: Schema.Boolean,
+  }),
+});
+
+const row = (at: number, value: string, id = "a") => ({
+  id,
+  at,
+  value,
+  deleted: value === "deleted",
+});
+
+const current = Query.from(Events)
+  .latestBy(
+    (r) => r.id,
+    (r) => r.at,
+  )
+  .where((r) => eq(r.deleted, false));
+
+it.effect(
+  "recovery recomputes normalization and removes one duplicate without repeating analysis",
+  () => {
+    let decodes = 0;
+    let analyses = 0;
+
+    const Normalize = Fn.make("Normalize", {
+      input: Events.schema,
+      key: ["value"],
+      output: Schema.String,
+    });
+
+    const normalize = Normalize.toLayer({
+      execution: "recomputable",
+      run: (input) =>
+        Effect.sync(() => {
+          decodes++;
+          return input.value.toUpperCase();
+        }),
+    });
+
+    const Analyze = Fn.make("Analyze", {
+      input: Schema.String,
+      output: Schema.String,
+      run: (text) => Effect.sync(() => `${text}/${++analyses}`),
+    });
+
+    const normalized = View.make("Normalized", {
+      query: current.select((r) => ({ text: Normalize.call(r) })),
+    });
+
+    const query = Query.from(normalized).select((r) => ({ analysis: Analyze.call(r.text) }));
+
+    const pipeline = Pipeline.make("Recovery", {
+      inboxes: [Events],
+      functions: [Normalize, Analyze],
+      views: [View.make("Results", { query }), normalized],
+      outboxes: [],
+    });
+
+    const Engine = pipeline.layer.pipe(
+      Layer.provide(SqlPipelineEngine.layer(Worker.make(normalize, Analyze))),
+    );
+
+    return Effect.gen(function* () {
+      const start = yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+
+        yield* service.append(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
+
+        return yield* service.snapshot(query);
+      }).pipe(Effect.provide(Engine));
+
+      expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
+      expect(decodes).toBe(1);
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const restored = yield* service.snapshot(query);
+        expect(restored).toEqual(start);
+        yield* service.append(Events, "two", [row(2, "deleted")]);
+
+        const changes = yield* service
+          .subscribe(query, start.frontier)
+          .pipe(Stream.take(1), Stream.runCollect);
+
+        expect(changes[0]?.changes).toEqual([{ _tag: "Remove", row: { analysis: "HELLO/1" } }]);
+      }).pipe(Effect.provide(Engine));
+
+      expect(decodes).toBe(2);
+      expect(analyses).toBe(1);
+    }).pipe(Effect.provide(Sql));
+  },
+);
+
+it.effect("a failed outbox delivery survives engine replacement with the original identity", () => {
+  const ids: string[] = [];
+  const executions: Execution["Service"][] = [];
+
+  const Send = Outbox.make("Send", {
+    query: Query.from(Requests)
+      .select((r) => ({ id: r.id }))
+      .stream(),
+    to: (batch) =>
+      Effect.gen(function* () {
+        ids.push(batch.deliveryId);
+        const execution = yield* Execution;
+        executions.push(execution);
+
+        if (ids.length === 1) {
+          return yield* Effect.fail("lost acknowledgement");
+        }
+      }),
+  });
+
+  const pipeline = Pipeline.make("Notify", {
+    inboxes: [Requests],
+    functions: [],
+    outboxes: [Send],
+  });
+
+  const run = Effect.gen(function* () {
+    const engine = yield* pipeline;
+    const unreadable = yield* Effect.flip(engine.snapshot(Send.query));
+    expect(unreadable._tag).toBe("EngineError");
+    return yield* engine.append(Requests, "one", [a]);
+  }).pipe(Effect.provide(SqlPipelineEngine.layer(pipeline)));
+
+  return Effect.gen(function* () {
+    yield* Effect.flip(run);
+    const accepted = yield* run;
+    const duplicate = yield* run;
+    expect(duplicate).toBe(accepted);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBe(ids[1]);
+    expect(executions.map((e) => e.attempts[0].attempt)).toEqual([1, 2]);
+
+    expect(executions[0]!.attempts[0].logicalCallId).toEqual(
+      executions[1]!.attempts[0].logicalCallId,
+    );
+
+    expect(executions[0]!.physicalCallId).not.toBe(executions[1]!.physicalCallId);
+  }).pipe(Effect.provide(Sql));
+});
+
+it.effect("transaction queries see staged inserts and rollback discards every write", () =>
+  Effect.gen(function* () {
+    const db = yield* Database;
+    const rows = table("jobs", Requests.schema);
+
+    const aborted = yield* db
+      .commit(
+        Effect.gen(function* () {
+          yield* rows.insert(a);
+          yield* rows.insert(b);
+
+          const tx = yield* Transaction;
+
+          const found = yield* tx.collect(
+            Query.from(rows)
+              .where((r) => eq(r.id, "b"))
+              .select((r) => ({ id: r.id })),
+          );
+
+          expect(found).toEqual([{ id: "b" }]);
+          return yield* Effect.fail("abort");
+        }),
+      )
+      .pipe(Effect.flip);
+
+    expect(aborted).toBe("abort");
+    const state = yield* db.snapshot("jobs");
+    expect(state.rows).toEqual([]);
+  }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Sql)))),
+);

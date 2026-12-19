@@ -1,46 +1,97 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { layerMemory, SqlPipelineEngine } from "@tractorbeam/engine";
 import { Outbox, Pipeline } from "@tractorbeam/sdk";
+import type * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import type { Change } from "@tractorbeam/sdk/Query";
+import type * as Worker from "@tractorbeam/sdk/Worker";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { encode } from "../src/internal/value.ts";
 import { choices, data, doubling, generate, L, normalize, R, sqlite } from "./generatedQueries.ts";
+import { apply, encode } from "./rows.ts";
 
-// Apply changes one occurrence at a time. A removal must match a row by value.
-function apply(rows: readonly unknown[], changes: readonly Change<unknown>[]) {
-  const result = [...rows];
-
-  for (const change of changes) {
-    if (change._tag === "Insert") {
-      result.push(change.row);
-    } else {
-      const index = result.findIndex((row) => encode(row) === encode(change.row));
-
-      if (index < 0) {
-        throw new Error(`Removed a row that was not present: ${encode(change.row)}`);
-      }
-
-      result.splice(index, 1);
-    }
-  }
-
-  return result;
-}
-
-const multiset = (rows: readonly unknown[]) => rows.map((row) => encode(row)).toSorted();
+/**
+ * Builds a backend's engine for any pipeline, as `layerMemory` does. `R` is
+ * the durable storage the engine needs, which outlives an engine restart.
+ */
+export type Engine<R = never, E = PipelineEngine.EngineError> = <P extends Worker.Implemented, Id>(
+  pipeline: P & {
+    layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
+  },
+) => Layer.Layer<Id, E, R | Layer.Services<Worker.Dependencies<P>>>;
 
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 
-// Engines owe a pipeline the same rows regardless of batching, retries,
-// delivery failures and restarts, and an exact change history between snapshots.
-for (const backend of ["memory", "sqlite"] as const) {
+const multiset = (rows: readonly unknown[]) => rows.map((row) => encode(row)).toSorted();
+
+/**
+ * Checks generated queries against SQLite. With `storage`, each run builds
+ * the storage once and restarts the engine on it midway.
+ */
+export function properties<E, R, SE>(
+  name: string,
+  ...args: [engine: Engine<never, E>] | [engine: Engine<R, E>, storage: Layer.Layer<R, SE>]
+) {
+  if (args.length === 1) {
+    return suite(name, args[0], Layer.empty, false);
+  }
+
+  return suite(name, args[0], args[1], true);
+}
+
+function suite<E, R, SE>(
+  name: string,
+  engine: Engine<R, E>,
+  storage: Layer.Layer<R, SE>,
+  reopen: boolean,
+) {
+  const durable = Effect.provide(storage);
+
+  // SQLite is a second, independent implementation of the same relations. A
+  // disagreement is a finding about one of them, decided against ENGINE.md.
   it.effect.prop(
-    `${backend}: batches, retries, failed deliveries and restarts preserve every observation`,
+    `${name}: generated queries return the same rows, with duplicates, as SQLite`,
+    { query: choices, left: data.left, right: data.right },
+    ({ query, left, right }) =>
+      Effect.gen(function* () {
+        const generated = generate(query);
+        const context = `${generated.text}\n\n${generated.sql}`;
+        const { calls, Double } = doubling();
+
+        const pipeline = Pipeline.make("Generated", {
+          inboxes: [L, R],
+          functions: [Double],
+          outboxes: [],
+        });
+
+        const exit = yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          yield* service.append(L, "left", left);
+          yield* service.append(R, "right", right);
+          return yield* service.collect(generated.query);
+        }).pipe(Effect.provide(engine(pipeline)), durable, Effect.exit);
+
+        if (Exit.isFailure(exit)) {
+          expect.fail(`${context}\n\nThe engine failed: ${Cause.pretty(exit.cause)}`);
+        }
+
+        const expected = normalize(sqlite(generated.sql, left, right), generated.columns);
+        expect(normalize(exit.value, generated.columns), context).toEqual(expected);
+
+        expect(new Set(calls).size, `${context}\n\nDouble ran twice for one input`).toBe(
+          calls.length,
+        );
+      }),
+  );
+
+  // Engines owe a pipeline the same rows regardless of batching, retries,
+  // delivery failures and restarts, and an exact change history between snapshots.
+  it.effect.prop(
+    `${name}: batches, retries, failed deliveries and restarts preserve every observation`,
     {
       query: choices,
       left: data.left,
@@ -101,7 +152,6 @@ for (const backend of ["memory", "sqlite"] as const) {
 
         const receipts = new Map<string, string>();
         const snapshots: { frontier: string; rows: readonly unknown[] }[] = [];
-        const lifetime = backend === "sqlite" ? Math.min(restart, appends.length) : appends.length;
 
         const run = (from: number, to: number) =>
           Effect.gen(function* () {
@@ -129,16 +179,6 @@ for (const backend of ["memory", "sqlite"] as const) {
 
         const frames = (from: number) => Effect.flatMap(run(from, appends.length), framesFrom);
 
-        // The SQLite client outlives both engine lifetimes, like a file on disk.
-        const observed =
-          backend === "memory"
-            ? yield* frames(0).pipe(Effect.provide(layerMemory(pipeline)))
-            : yield* Effect.gen(function* () {
-                const Engine = SqlPipelineEngine.layer(pipeline);
-                yield* run(0, lifetime).pipe(Effect.provide(Engine));
-                return yield* frames(lifetime).pipe(Effect.provide(Engine));
-              }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" })));
-
         function framesFrom(service: Pipeline.Service) {
           const last = snapshots.at(-1)!;
 
@@ -154,6 +194,19 @@ for (const backend of ["memory", "sqlite"] as const) {
             { concurrency: 1 },
           );
         }
+
+        // Storage outlives both engine lifetimes, like a file on disk.
+        const Engine = engine(pipeline);
+        const lifetime = Math.min(restart, appends.length);
+
+        const observed = yield* (
+          reopen
+            ? Effect.gen(function* () {
+                yield* run(0, lifetime).pipe(Effect.provide(Engine));
+                return yield* frames(lifetime).pipe(Effect.provide(Engine));
+              })
+            : frames(0).pipe(Effect.provide(Engine))
+        ).pipe(durable);
 
         const last = snapshots.at(-1)!;
         const expected = normalize(sqlite(generated.sql, left, right), generated.columns);

@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 
-import { ZSet } from "../src/internal/tractorbeam/ZSet.ts";
+import { ZSet } from "../src/internal/tractorbeam/zSet.ts";
 
 it("consolidates equal rows by value and drops zero weights", () => {
   const changes: ZSet<{ id: bigint; data: Uint8Array }> = [

@@ -1,0 +1,30 @@
+{
+  "name": "@tractorbeam/engine-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Shared conformance tests for Tractorbeam pipeline engines.",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./package.json": "./package.json",
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts",
+    "./internal/*": null,
+    "./index": null,
+    "./*/index": null
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "oxlint --type-aware --quiet ."
+  },
+  "dependencies": {
+    "@effect/vitest": "catalog:",
+    "@tractorbeam/sdk": "workspace:*",
+    "effect": "catalog:",
+    "vitest": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

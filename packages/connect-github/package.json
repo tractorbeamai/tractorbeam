@@ -1,12 +1,17 @@
 {
-  "name": "@tractorbeam/github",
+  "name": "@tractorbeam/connect-github",
   "version": "0.0.0",
   "private": true,
   "description": "GitHub's issue webhooks and API as a Tractorbeam connection.",
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/GitHub.ts"
+    "./package.json": "./package.json",
+    ".": "./src/GitHub.ts",
+    "./*": "./src/*.ts",
+    "./internal/*": null,
+    "./index": null,
+    "./*/index": null
   },
   "scripts": {
     "check": "tsc --noEmit",

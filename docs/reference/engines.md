@@ -5,7 +5,7 @@ An **engine** registers a pipeline and runs it. It stores inbox rows, decides wh
 | Engine | Import | State | Use it for |
 | --- | --- | --- | --- |
 | `layerMemory` | `@tractorbeam/engine` | Process memory. Closing the layer loses everything, including receipts. | Tests and examples. |
-| `SqlPipelineEngine.layer` | `@tractorbeam/engine` | An Effect `SqlClient`, such as a SQLite file. | Reopening a pipeline after a restart, with one writer. |
+| `SqlPipelineEngine.layer` | `@tractorbeam/engine-sql` | An Effect `SqlClient`, such as a SQLite file. | Reopening a pipeline after a restart, with one writer. |
 | `Assignments.makeMemory(...).engine` | `@tractorbeam/engine/Assignments` | Process memory, with a shared work queue. | Running handlers in [other processes](worker.md#run-it-in-another-process) and trying resource policies. |
 
 ## Choose a local engine
@@ -13,6 +13,10 @@ An **engine** registers a pipeline and runs it. It stores inbox rows, decides wh
 Both local engines take an implemented pipeline, or a worker:
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { layerMemory } from "@tractorbeam/engine";
+import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+
 const Memory = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 
 const Sqlite = SqlPipelineEngine.layer(Analytics).pipe(

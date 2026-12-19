@@ -160,7 +160,7 @@ Swap the in-memory engine for `SqlPipelineEngine`, backed by an Effect SQL clien
 ```diff
 -import { layerMemory } from "@tractorbeam/engine";
 +import { SqliteClient } from "@effect/sql-sqlite-node";
-+import { SqlPipelineEngine } from "@tractorbeam/engine";
++import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
 ```
 
 ```diff
