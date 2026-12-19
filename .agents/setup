@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Installs the pinned Node.js and pnpm and the workspace's dependencies. Each
+# step is skipped when already done, so a rerun is fast.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Ownership, not writability: tar can't restore the mode of an existing
+# directory it doesn't own, such as a world-writable, root-owned /usr/local.
+maybesudo=()
+if [[ ! -O /usr/local/bin ]]; then
+  maybesudo=(sudo -n)
+fi
+
+# Node's version comes from package.json's engines.node and pnpm's from its
+# packageManager.
+node_version="$(jq -r .engines.node package.json)"
+if [[ "$(node --version 2>/dev/null)" != "v$node_version" ]]; then
+  echo "Installing Node $node_version"
+  # Another version's npm left in place breaks the one extracted over it.
+  "${maybesudo[@]}" rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack
+  curl -fsSL --compressed "https://nodejs.org/dist/v${node_version}/node-v${node_version}-linux-x64.tar.xz" |
+    "${maybesudo[@]}" tar -xJf - -C /usr/local --strip-components=1 --no-same-owner
+fi
+
+pnpm_version="$(jq -r '.packageManager | split("@") | last' package.json)"
+# pnpm 12 bootstraps itself inside a workspace, so ask for its version outside one.
+if [[ "$(cd /tmp && pnpm --version 2>/dev/null)" != "$pnpm_version" ]]; then
+  echo "Installing pnpm $pnpm_version"
+  "${maybesudo[@]}" npm install --global --prefix /usr/local "pnpm@$pnpm_version"
+fi
+
+echo "Installing dependencies"
+time pnpm install --frozen-lockfile
