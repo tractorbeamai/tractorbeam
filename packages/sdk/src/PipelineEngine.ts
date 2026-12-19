@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import type * as Pipeline from "./Pipeline.ts";
-import { Change, Plan } from "./Query.ts";
+import { Change } from "./Query.ts";
 
 export class EngineError extends Schema.TaggedError<EngineError>(
   "@tractorbeam/sdk/PipelineEngine/EngineError",
@@ -31,13 +31,13 @@ export type Frame<A> = { readonly frontier: string; readonly changes: readonly C
 export class PipelineEngine extends Context.Service<
   PipelineEngine,
   {
-    readonly register: (plan: Pipeline.Plan) => Effect.Effect<Pipeline.Service, EngineError>;
+    readonly register: (plan: Pipeline.LogicalPlan) => Effect.Effect<Pipeline.Service, EngineError>;
   }
 >()("@tractorbeam/sdk/PipelineEngine") {}
 
 /** @stability unstable */
 export interface Encoded {
-  readonly register: (plan: Pipeline.Plan) => Effect.Effect<Pipeline.Encoded, EngineError>;
+  readonly register: (plan: Pipeline.LogicalPlan) => Effect.Effect<Pipeline.Encoded, EngineError>;
 }
 
 /**
@@ -62,7 +62,7 @@ export const makeEncoded = (backend: Encoded): PipelineEngine["Service"] =>
         collect: (query) =>
           Effect.flatMap(
             impl.collect(query),
-            query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
+            query.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
           ),
         snapshot: (query) =>
           Effect.flatMap(
@@ -70,7 +70,7 @@ export const makeEncoded = (backend: Encoded): PipelineEngine["Service"] =>
             Schema.decodeUnknownEffect(
               Schema.Struct({
                 frontier: Schema.String,
-                rows: query[Plan].pipe(Schema.toType, Schema.Array),
+                rows: query.schema.pipe(Schema.toType, Schema.Array),
               }),
             ),
           ),
@@ -78,7 +78,7 @@ export const makeEncoded = (backend: Encoded): PipelineEngine["Service"] =>
           const decode = Schema.decodeUnknownEffect(
             Schema.Struct({
               frontier: Schema.String,
-              changes: query[Plan].pipe(Change, Schema.Array),
+              changes: query.schema.pipe(Change, Schema.Array),
             }),
           );
 

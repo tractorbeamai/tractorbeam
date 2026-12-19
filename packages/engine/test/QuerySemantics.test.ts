@@ -155,7 +155,7 @@ it.prop(
 
       if (expected.length) {
         const allowed = pairs.filter(({ a, b }) => expected.some((r) => r.a === a && r.b === b));
-        expect(pairs.filter(Schema.is(query[Query.Plan]))).toEqual(allowed);
+        expect(pairs.filter(Schema.is(query.schema))).toEqual(allowed);
       }
     }
   },
@@ -178,7 +178,7 @@ it.prop(
       .where((r) => isNotNull(r.range.start))
       .select((r) => r);
 
-    const accepts = Schema.is(query[Query.Plan]);
+    const accepts = Schema.is(query.schema);
     expect(accepts({ range: { start: limit - 1, end: limit } })).toBe(true);
     expect(accepts({ range: { start: limit, end: limit } })).toBe(false);
     expect(accepts({ range: { start: -1, end: limit } })).toBe(false);
@@ -188,7 +188,7 @@ it.prop(
       .where((r) => eq(r.range.start, -1))
       .select((r) => ({ start: r.range.start }));
 
-    expect(Schema.is(impossible[Query.Plan])({ start: -1 })).toBe(false);
+    expect(Schema.is(impossible.schema)({ start: -1 })).toBe(false);
   },
 );
 
@@ -249,7 +249,7 @@ it.prop(
     });
 
     const sources = new Map([[Events.id, rows]]);
-    const accepts = Schema.is(selected[Query.Plan]);
+    const accepts = Schema.is(selected.schema);
 
     expect(rows.filter((r) => accepts({ ...r, text: "" }))).toEqual(
       expected.map(({ event }) => ({ event })),

@@ -1,4 +1,4 @@
-import { Requirements, type Plan as FunctionPlan } from "@tractorbeam/sdk/Fn";
+import * as Fn from "@tractorbeam/sdk/Fn";
 import type * as Pipeline from "@tractorbeam/sdk/Pipeline";
 import * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
 import type { Change, Fields, Query } from "@tractorbeam/sdk/Query";
@@ -33,8 +33,8 @@ type Delivery = {
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
 
-// A history reader runs after every query that demands its function. Walking
-// the plan excludes symbol-keyed schemas and never treats memoKey as demand.
+// A history reader runs after every query that demands its function.
+// Only call expressions create demand. Memo keys and row schemas don't.
 function calls(plan: unknown, found = new Set<string>()) {
   if (Array.isArray(plan)) {
     for (const child of plan) {
@@ -94,13 +94,13 @@ export function layerWithDispatch<R>(
       const lock = yield* Semaphore.make(1);
       const worker = yield* make;
 
-      const register = Effect.fnUntraced(function* (pipeline: Pipeline.Plan) {
+      const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
         const durable = new Set<string>();
 
         for (const target of [...pipeline.functions, ...pipeline.outboxes]) {
           const rpc = yield* worker.lookup(target.id);
 
-          if (Context.get(rpc.annotations, Requirements).execution === "durable") {
+          if (Context.get(rpc.annotations, Fn.Requirements).execution === "durable") {
             durable.add(target.id);
           }
         }
@@ -111,8 +111,12 @@ export function layerWithDispatch<R>(
         const published = (query: Query<Fields>) => name("query", planId(query));
         // Plan once per registration, including views with no downstream consumer.
         const plans = [...pipeline.views, ...pipeline.outboxes];
-        const remaining = new Map(plans.map((item) => [item, calls(item.query)]));
-        const tables = new Map<string, FunctionPlan>();
+
+        const remaining = new Map(
+          plans.map((item) => [item, calls([item.query.steps, item.query.select])]),
+        );
+
+        const tables = new Map<string, Fn.Logical>();
 
         for (const fn of pipeline.functions) {
           for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts]) {
@@ -122,12 +126,6 @@ export function layerWithDispatch<R>(
 
         const known = new Set(pipeline.inboxes.map((i) => i.id));
         const queries: Array<{ id: string; query: Query<Fields> }> = [];
-
-        for (const item of [...pipeline.inboxes, ...pipeline.views]) {
-          if (tables.has(item.id)) {
-            return yield* error(`Reserved execution relation: ${item.id}`);
-          }
-        }
 
         while (remaining.size) {
           const demanded = new Set([...remaining.values()].flatMap((set) => [...set]));
@@ -245,21 +243,21 @@ export function layerWithDispatch<R>(
             (call.retain || (continuous ? live.has(call.key) : active.has(call.logicalCallId)));
 
           const inspect = Effect.fnUntraced(function* (
-            declaration: FunctionPlan,
+            fn: Fn.Logical,
             sources: Map<string, readonly unknown[]>,
           ) {
-            const fn = declaration.id;
             const logical = [];
             const physical = new Map<string, unknown>();
             const attempts = [];
-            const rpc = yield* worker.lookup(fn);
 
-            const decode = Schema.decodeUnknownEffect(
-              Schema.toCodecJson(rpc.successSchema.value.failure),
+            const decode = fn.error.pipe(
+              Schema.toType,
+              Schema.toCodecJson,
+              Schema.decodeUnknownEffect,
             );
 
             for (const call of [...history, ...added]) {
-              if (call.target !== fn) {
+              if (call.target !== fn.id) {
                 continue;
               }
 
@@ -305,9 +303,9 @@ export function layerWithDispatch<R>(
               });
             }
 
-            sources.set(declaration.logicalCalls.id, logical);
-            sources.set(declaration.physicalCalls.id, [...physical.values()]);
-            sources.set(declaration.attempts.id, attempts);
+            sources.set(fn.logicalCalls.id, logical);
+            sources.set(fn.physicalCalls.id, [...physical.values()]);
+            sources.set(fn.attempts.id, attempts);
           });
 
           const resolve = Effect.fnUntraced(function* (

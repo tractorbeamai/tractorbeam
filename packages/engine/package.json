@@ -7,7 +7,6 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./Columnar": "./src/Columnar.ts",
     "./Assignments": "./src/Assignments.ts"
   },
   "scripts": {

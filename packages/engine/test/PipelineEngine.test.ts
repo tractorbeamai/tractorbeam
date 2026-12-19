@@ -98,7 +98,7 @@ it.effect(
 
       const incompatible = {
         ...query,
-        [Query.Plan]: Schema.Struct({ body: Schema.String, offset: Schema.BigInt }),
+        schema: Schema.Struct({ body: Schema.String, offset: Schema.BigInt }),
       };
 
       const malformed = yield* Effect.flip(service.collect(incompatible));

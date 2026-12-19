@@ -142,7 +142,7 @@ export const totalSchema: Schema.Schema<{
   requests: number;
   duration: number | null;
   longest: number | null;
-}> = totals[Query.Plan];
+}> = totals.schema;
 // @ts-expect-error Subqueries expose only their output columns.
 Query.from(totals).select((t) => ({ id: t.id }));
 // @ts-expect-error An empty sum needs an explicit fallback before arithmetic.
@@ -155,7 +155,7 @@ joined.select(({ right }) => ({ text: AnalyzeTrace.call(right.traceId) }));
 const matched = joined.where(({ right }) => isNotNull(right.traceId));
 matched.select(({ right }) => ({ text: AnalyzeTrace.call(right.traceId) }));
 // @ts-expect-error Only the tested column is non-null.
-matched.select(({ right }) => right)[Query.Plan] satisfies typeof Embeddings.schema;
+matched.select(({ right }) => right).schema satisfies typeof Embeddings.schema;
 
 const aliased = joined.select(({ right }) => ({ id: right.traceId, copy: right.traceId }));
 const byCopy = Query.from(aliased).where((r) => isNotNull(r.copy));
@@ -163,11 +163,10 @@ byCopy.select((r) => ({ value: AnalyzeTrace.call(r.copy) }));
 // @ts-expect-error Narrowing an alias does not prove anything about another path.
 byCopy.select((r) => ({ value: AnalyzeTrace.call(r.id) }));
 
-joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: right.traceId }))[
-  Query.Plan
-] satisfies Schema.Schema<{ id: null }>;
+joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: right.traceId }))
+  .schema satisfies Schema.Schema<{ id: null }>;
 
-FailedTraces.select((t) => t)[Query.Plan] satisfies Schema.Schema<{ status: "failed" }>;
+FailedTraces.select((t) => t).schema satisfies Schema.Schema<{ status: "failed" }>;
 
 const calls = Query.from(AnalyzeTrace.logicalCalls);
 // @ts-expect-error A pending call has no value.
@@ -186,9 +185,8 @@ const rejected = Query.from(Parse.logicalCalls)
   .where((c) => isSome(c.outcome))
   .where((c) => isFailure(c.outcome.value));
 
-rejected.select((c) => ({ detail: c.outcome.value.failure.detail }))[
-  Query.Plan
-] satisfies Schema.Schema<{
+rejected.select((c) => ({ detail: c.outcome.value.failure.detail }))
+  .schema satisfies Schema.Schema<{
   detail: string;
 }>;
 
@@ -197,15 +195,15 @@ rejected.select((c) => ({ status: c.outcome.value.failure.status }));
 
 rejected
   .where((c) => eq(c.outcome.value.failure.detail, "missing"))
-  .select((c) => ({ error: c.outcome.value.failure }))[Query.Plan] satisfies Schema.Schema<{
+  .select((c) => ({ error: c.outcome.value.failure })).schema satisfies Schema.Schema<{
   error: BadTrace & { detail: "missing" };
 }>;
 
-failures.select((c) => ({ error: c.outcome.value.failure }))[Query.Plan] satisfies Schema.Schema<{
+failures.select((c) => ({ error: c.outcome.value.failure })).schema satisfies Schema.Schema<{
   error: typeof AnalyzeTrace.error.Type;
 }>;
 
-failures.select((c) => ({ outcome: c.outcome }))[Query.Plan] satisfies Schema.Schema<{
+failures.select((c) => ({ outcome: c.outcome })).schema satisfies Schema.Schema<{
   outcome: Option.Some<
     Result.Failure<typeof AnalyzeTrace.output.Type, typeof AnalyzeTrace.error.Type>
   >;
@@ -216,9 +214,9 @@ failures.select((c) => ({ output: c.outcome.value.success }));
 
 terminal
   .pipe((q) => q.where((c) => isSuccess(c.outcome.value)))
-  .select((c) => ({ category: c.outcome.value.success.category }))[
-  Query.Plan
-] satisfies Schema.Schema<{ category: string }>;
+  .select((c) => ({ category: c.outcome.value.success.category })).schema satisfies Schema.Schema<{
+  category: string;
+}>;
 
 const events = Query.from({
   kind: "table",
@@ -239,7 +237,7 @@ const sent = events
   .where((e) => and(gt(e.seq, 0), eq(e.event._tag, "Sent")))
   .where((e) => isNotNull(e.event.to));
 
-sent.select((e) => ({ event: e.event }))[Query.Plan] satisfies Schema.Schema<{
+sent.select((e) => ({ event: e.event })).schema satisfies Schema.Schema<{
   event: { _tag: "Sent"; to: string; cc: string | null };
 }>;
 
@@ -255,7 +253,7 @@ events
 
 const computed = events.where((e) => eq(Query.add(e.seq, 1), 2));
 // @ts-expect-error A computed expression is not a direct column path.
-computed.select((e) => ({ seq: e.seq }))[Query.Plan] satisfies Schema.Schema<{ seq: 2 }>;
+computed.select((e) => ({ seq: e.seq })).schema satisfies Schema.Schema<{ seq: 2 }>;
 // @ts-expect-error A JavaScript predicate is not a query expression.
 events.where(() => true);
 

@@ -51,8 +51,8 @@ export type Node =
   | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
 
-// Registered symbols, so two loaded copies of the SDK recognize each other's
-// expressions and queries. A string key would turn every row, which is both
+// A registered symbol lets two copies of the SDK recognize each other's
+// expressions. A string key would turn every row, which is both
 // an expression and a record of columns, into a column named after the ID.
 export const Expr: unique symbol = Symbol.for("@tractorbeam/sdk/Query/Expression");
 export type Expression<A, R extends string, S extends Schema.Schema<A> = Schema.Schema<A>> = {
@@ -488,8 +488,6 @@ function project(fields: Selection<string>): Projection {
   return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value[Expr].node]));
 }
 
-export const Plan: unique symbol = Symbol.for("@tractorbeam/sdk/Query");
-
 type Selected<P extends Selection<string>> = {
   readonly [K in keyof P]: P[K][typeof Expr]["schema"];
 };
@@ -500,7 +498,7 @@ export type RelationPlan = {
   readonly select: Projection;
 };
 
-export type Query<F extends Fields> = RelationPlan & { readonly [Plan]: Schema.Struct<F> };
+export type Query<F extends Fields> = RelationPlan & { readonly schema: Schema.Struct<F> };
 type Input<R extends string, F extends Fields> =
   | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F> }
   | Query<F>;
@@ -589,10 +587,10 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     input: Input<string, F>,
     test?: On<R, C, F>,
   ) {
-    const fields = Plan in input ? input[Plan].fields : input.schema.fields;
+    const fields = input.schema.fields;
 
     const right: RelationPlan =
-      Plan in input
+      "from" in input
         ? { from: input.from, steps: input.steps, select: input.select }
         : { from: input.id, steps: [], select: project(columns(input.id, fields)) };
 
@@ -695,7 +693,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const schemas = schemasOf(fields);
 
     const query: Query<Selected<P>> = {
-      [Plan]: Schema.Struct(schemas),
+      schema: Schema.Struct(schemas),
       from: this.#from,
       steps: this.#steps,
       select: project(fields),
@@ -716,14 +714,14 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 export function from<R extends string = "subquery", F extends Fields = Fields>(
   relation: Input<R, F>,
 ) {
-  const id = (Plan in relation ? relation.from : relation.id) as R;
-  const schema = Plan in relation ? relation[Plan] : relation.schema;
+  const id = ("from" in relation ? relation.from : relation.id) as R;
+  const { schema } = relation;
   // An empty path denotes the original input row, independent of later extensions.
   const row = expression(id, schema, { path: [] });
   return new Rows(
     id,
     Object.assign(row, columns(id, schema.fields)),
-    Plan in relation ? [...relation.steps, { select: relation.select }] : [],
+    "from" in relation ? [...relation.steps, { select: relation.select }] : [],
   );
 }
 

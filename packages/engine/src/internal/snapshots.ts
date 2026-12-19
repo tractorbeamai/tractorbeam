@@ -1,5 +1,4 @@
 import { InvalidFrontier } from "@tractorbeam/sdk/PipelineEngine";
-import { Plan } from "@tractorbeam/sdk/Query";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -69,7 +68,7 @@ export function make(
             catch: failure,
           }).pipe(
             Effect.flatMap(
-              query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
+              query.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
             ),
           ),
       );

@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as Procedure from "./internal/procedure.ts";
-import { Change, type Fields, type Mode, type Output, Plan, type Query } from "./Query.ts";
+import { Change, type Fields, type Mode, type Output, type Query } from "./Query.ts";
 import type { PhysicalRpc } from "./WorkerProtocol.ts";
 
 // TODO: Commit the changes and their identity with the consumer checkpoint.
@@ -55,11 +55,11 @@ function declare<N extends string, P extends Fields, F extends Fields>(
   name: N,
   options: Options<P, F>,
 ): Outbox<N, P, F> {
-  const schema = options.schema ?? options.query[Plan];
+  const schema = options.schema ?? options.query.schema;
 
   const input: Schema.Codec<Delivery<P>> = Schema.Struct({
     deliveryId: Schema.String,
-    changes: options.query[Plan].pipe(Change, Schema.Array),
+    changes: options.query.schema.pipe(Change, Schema.Array),
   });
 
   const definition: Outbox<N, P, F> = {

@@ -1,8 +1,62 @@
 import { expect, it } from "@effect/vitest";
-import { Inbox, Pipeline, PipelineEngine, Query } from "@tractorbeam/sdk";
+import { Fn, Inbox, Outbox, Pipeline, PipelineEngine, Query, View } from "@tractorbeam/sdk";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
+it.prop(
+  "a name identifies one relation and one procedure independently",
+  { id: Arbitrary.schema(Schema.String) },
+  ({ id }) => {
+    const schema = Schema.Struct({ value: Schema.Int });
+    const inbox = Inbox.make(id, { schema });
+    const query = Query.from(inbox).select((r) => r);
+    const view = View.make(id, { query });
+    const outbox = Outbox.make(id, { query: query.materialize() });
+    const fn = Fn.make(id, { input: schema, output: Schema.Int });
+    const layer = fn.toLayer(({ value }) => Effect.succeed(value));
+    const members = { inboxes: [inbox], functions: [layer], outboxes: [] };
+
+    expect(() => Pipeline.make("Valid", members)).not.toThrow();
+
+    expect(() =>
+      Pipeline.make("Valid", { ...members, functions: [], outboxes: [outbox] }),
+    ).not.toThrow();
+
+    expect(() => Pipeline.make("Conflict", { ...members, functions: [fn, layer] })).toThrow(
+      "Duplicate procedure",
+    );
+
+    expect(() => Pipeline.make("Conflict", { ...members, outboxes: [outbox] })).toThrow(
+      "Duplicate procedure",
+    );
+
+    expect(() =>
+      Pipeline.make("Conflict", { ...members, functions: [], outboxes: [outbox, outbox] }),
+    ).toThrow("Duplicate procedure");
+
+    expect(() => Pipeline.make("Conflict", { ...members, inboxes: [inbox, inbox] })).toThrow(
+      "Duplicate relation",
+    );
+
+    expect(() => Pipeline.make("Conflict", { ...members, views: [view] })).toThrow(
+      "Duplicate relation",
+    );
+
+    expect(() =>
+      Pipeline.make("Conflict", { ...members, inboxes: [], views: [view, view] }),
+    ).toThrow("Duplicate relation");
+
+    for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts]) {
+      const shadow = Inbox.make(table.id, { schema });
+
+      expect(() => Pipeline.make("Conflict", { ...members, inboxes: [shadow] })).toThrow(
+        "Duplicate relation",
+      );
+    }
+  },
+);
 
 it.effect("an encoded engine exchanges domain rows without replaying source codecs", () => {
   const Counts = Inbox.make("Counts", {

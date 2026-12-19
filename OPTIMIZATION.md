@@ -64,7 +64,7 @@ For API pricing, multiply uncached input, cached input and generated tokens by t
 
 An opaque [Fn](packages/sdk/src/Fn.ts) exposes its input and output contract and memo key. It cannot tell the planner that three handlers render the same transcript before asking different questions.
 
-- TODO: Carry an optional declarative description through [Pipeline.Plan](packages/sdk/src/Pipeline.ts). Represent input bindings, prompt segments, output constraints and any model or decoding choices that affect the answer. Keep arbitrary TypeScript valid and opaque. Never infer semantics by inspecting closures.
+- TODO: Carry an optional declarative description through [Pipeline.LogicalPlan](packages/sdk/src/Pipeline.ts). Represent input bindings, prompt segments, output constraints and any model or decoding choices that affect the answer. Keep arbitrary TypeScript valid and opaque. Never infer semantics by inspecting closures.
 - TODO: Match that description to implementation capabilities on the worker Layer. Check model revision, tokenizer, rendered token prefix, provider cache isolation and tenant boundaries before sharing KV. Keep credentials and raw transcripts out of explain output.
 - TODO: Compare the baseline and optimized plans against the same recorded answers, including terminal failures, duplicates and retractions. Sharing prefixes must never merge distinct function identities. Changing prompts or substituting a cheaper model requires a separate quality decision.
 

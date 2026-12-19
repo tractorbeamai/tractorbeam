@@ -69,13 +69,7 @@ type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema.Top> =
   memo?: boolean;
 };
 
-export function relationIds<N extends string>(name: N) {
-  return {
-    logicalCalls: `@tractorbeam/sdk/Fn/${name}/logicalCalls`,
-    physicalCalls: `@tractorbeam/sdk/Fn/${name}/physicalCalls`,
-    attempts: `@tractorbeam/sdk/Fn/${name}/attempts`,
-  } as const;
-}
+const MemoKey = Schema.String.pipe(Schema.brand("MemoKey"));
 
 function relations<
   N extends string,
@@ -83,22 +77,18 @@ function relations<
   O extends Schema.Top,
   E extends Schema.Top,
 >(name: N, input: I, output: O, error: E) {
-  const ids = relationIds(name);
   const outcome = Schema.Option(Schema.Result(output, error));
-  const key = Schema.String.pipe(Schema.brand("MemoKey"));
   const logicalCallId = Schema.String.check(Schema.isUUID(4));
   const physicalCallId = Schema.String.check(Schema.isUUID(4));
   return {
     outcome,
-    memoKey: <R extends string>(arg: Expression<I["Type"], R>) =>
-      expression(arg[Expr].relation, key, { memoKey: name, argument: arg[Expr].node }),
     logicalCalls: {
       kind: "table",
-      id: ids.logicalCalls,
+      id: `@tractorbeam/sdk/Fn/${name}/logicalCalls`,
       schema: Schema.Struct({
         logicalCallId,
         input,
-        memoKey: key,
+        memoKey: MemoKey,
         isEligibleMemoTarget: Schema.Boolean,
         status: Schema.Literals([
           "queued",
@@ -113,7 +103,7 @@ function relations<
     },
     physicalCalls: {
       kind: "table",
-      id: ids.physicalCalls,
+      id: `@tractorbeam/sdk/Fn/${name}/physicalCalls`,
       schema: Schema.Struct({
         physicalCallId,
         status: Schema.Literals(["running", "completed", "indeterminate"]),
@@ -123,7 +113,7 @@ function relations<
     },
     attempts: {
       kind: "table",
-      id: ids.attempts,
+      id: `@tractorbeam/sdk/Fn/${name}/attempts`,
       schema: Schema.Struct({
         logicalCallId,
         physicalCallId,
@@ -134,7 +124,26 @@ function relations<
   } as const;
 }
 
-// The logical declaration and its physical procedure, without a handler.
+interface Contract<
+  N extends string = string,
+  I extends Schema.Top = Schema.Top,
+  O extends Schema.Top = Schema.Top,
+  E extends Schema.Top = Schema.Top,
+> {
+  readonly id: N;
+  readonly input: I;
+  readonly output: O;
+  readonly error: E;
+  readonly key: readonly string[] | undefined;
+  readonly memo: boolean;
+}
+
+export interface Logical extends Contract {
+  readonly logicalCalls: { id: string; schema: Schema.Top };
+  readonly physicalCalls: { id: string; schema: Schema.Top };
+  readonly attempts: { id: string; schema: Schema.Top };
+}
+
 // TODO: Make AI calls logically inspectable (prompt structure, shared input prefix,
 // output contract). Keep provider, GPU placement and pricing on the implementation.
 // See OPTIMIZATION.md for which rewrites must preserve the same AI answers.
@@ -143,15 +152,14 @@ export interface Fn<
   I extends Schema.Top,
   O extends Schema.Top,
   E extends Schema.Top,
-> extends ReturnType<typeof relations<N, I, O, E>> {
+>
+  extends Contract<N, I, O, E>, ReturnType<typeof relations<N, I, O, E>> {
   readonly rpc: PhysicalRpc<N, I, O["Type"], E["Type"]>;
   readonly toLayer: ToLayer<N, I, O, E>;
-  readonly id: N;
-  readonly input: I;
-  readonly output: O;
-  readonly error: E;
-  readonly fields: Key<I["Type"]> | undefined;
-  readonly memo: boolean;
+  readonly key: Key<I["Type"]> | undefined;
+  readonly memoKey: <R extends string>(
+    arg: Expression<I["Type"], R>,
+  ) => Expression<typeof MemoKey.Type, R, typeof MemoKey>;
   readonly call: <R extends string>(arg: Expression<I["Type"], R>) => Expression<O["Type"], R, O>;
 }
 
@@ -181,17 +189,7 @@ export interface ToLayer<
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
-export type Plan = {
-  readonly id: string;
-  readonly output: Schema.Top;
-  readonly logicalCalls: { id: string; schema: Schema.Top };
-  readonly physicalCalls: { id: string; schema: Schema.Top };
-  readonly attempts: { id: string; schema: Schema.Top };
-  readonly key: readonly string[] | undefined;
-  readonly memo: boolean;
-};
-
-export type Any = Procedure.Member<Omit<Plan, "key"> & { readonly fields: Plan["key"] }>;
+export type Any = Procedure.Member<Logical>;
 
 function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
   name: N,
@@ -209,8 +207,10 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
     output,
     error,
     ...relations(name, input, output, error),
-    fields: key,
+    key,
     memo,
+    memoKey: (arg) =>
+      expression(arg[Expr].relation, MemoKey, { memoKey: name, argument: arg[Expr].node }),
     call,
     rpc: Procedure.procedure(name, { input, output, error }),
     toLayer,

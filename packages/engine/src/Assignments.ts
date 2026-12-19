@@ -1,7 +1,7 @@
 /** @stability unstable */
 import { Requirements } from "@tractorbeam/sdk/Fn";
 import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
-import { Plan, type Fields, type Query } from "@tractorbeam/sdk/Query";
+import type { Fields, Query } from "@tractorbeam/sdk/Query";
 import type * as Resource from "@tractorbeam/sdk/Resource";
 import * as Scheduler from "@tractorbeam/sdk/Scheduler";
 import {
@@ -105,7 +105,7 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
         throw new Error("Resource queries cannot invoke functions");
       });
 
-      const decode = query[Plan].pipe(Schema.toType, Schema.Array, Schema.decodeUnknownSync);
+      const decode = query.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownSync);
       const rows = decode(result);
       cache.set(query, rows);
       return rows;
