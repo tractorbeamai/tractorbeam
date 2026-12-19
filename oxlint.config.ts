@@ -22,6 +22,9 @@ export default defineConfig({
         "effecttsgo/schema-sync": "off",
       },
     },
+    // End-to-end tests boot real processes, so they take longer than a unit
+    // test's default timeout.
+    { files: ["packages/e2e/**"], rules: { "landmines/no-flake-masking": "off" } },
     // Negative type fixtures deliberately construct invalid effects without executing them.
     {
       files: ["**/test/*.types.ts"],
