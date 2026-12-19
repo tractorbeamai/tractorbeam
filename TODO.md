@@ -11,7 +11,17 @@
 - [x] [P0] Track retries per logical call so regrouping failed inputs preserves their budgets and skips successful siblings.
 - [x] [P0] Expose logical calls, attempts and physical calls as queryable history so users can trace missing results and retries.
 - [x] [P0] Show analysis coverage in the flagship example so failed inference cannot masquerade as improved agent reliability.
-- [ ] [P0] Publish in-flight execution facts before snapshot completion so users can inspect queued, running and retrying calls while a pipeline stalls.
+
+## Drive execution from materialized demand (B1)
+
+- [ ] [P0] Settle the names and guarantees of `ingest`, `snapshot`, `subscribe`, `evaluate` and the derived `collect` so callers know which operations wait for work.
+- [ ] [P0] Document pending computation as a valid snapshot state so readers can distinguish incremental publication from finite evaluation.
+- [ ] [P0] Lower `Fn.call` into demand relations and successful outcome lookups so queries share memo keys, preserve duplicate rows and drive chained calls.
+- [ ] [P0] Define the internal execution relations and schemas so users can inspect queued, running and retrying calls during inference.
+- [ ] [P0] Identify the writes that must commit together before deciding whether a separate `ExecutionStorage` service earns its place.
+- [ ] [P0] Materialize demand in memory and SQLite. Recompute relations from scratch on each transition to keep reference semantics clear, even when that costs more.
+- [ ] [P0] Acknowledge deduplicated inbox writes without waiting for inference or delivery so long calls cannot block ingestion.
+- [ ] [P0] Test both engines against the same generated workloads to catch differences in completion order, partial failures, retries and recovery.
 
 ## Explain work and cost
 
@@ -27,7 +37,7 @@
 
 ## Recover work and keep pipelines moving
 
-- [ ] [P1] Persist completed calls independently of publication so a restart can reuse expensive work without exposing partial results.
+- [ ] [P1] Recover unfinished demand and reuse completed calls after a restart so unrelated work never has to finish first.
 - [ ] [P1] Let independent calls progress during retries so one slow provider cannot stall the pipeline.
 - [ ] [P1] Retry pending outbox deliveries without another append so the last update reaches its destination.
 - [ ] [P1] Exercise resource admission end to end and reject unsupported requirements so users can rely on declared limits.
