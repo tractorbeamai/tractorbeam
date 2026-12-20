@@ -31,7 +31,7 @@ export class UnknownProcedure extends Schema.TaggedError<UnknownProcedure>(
   "@tractorbeam/sdk/WorkerProtocol/UnknownProcedure",
 )("UnknownProcedure", { tag: Schema.String }) {}
 
-export const Call = Schema.Struct({ target: Schema.String, input: Schema.Json });
+export const Call = Schema.Struct({ functionId: Schema.String, input: Schema.Json });
 export const Results = Schema.Array(
   Schema.Struct({
     ...Call.fields,
@@ -85,7 +85,7 @@ export function project(input: unknown, fields: readonly string[]) {
   return fields.map((field) => Reflect.get(input as object, field));
 }
 
-const token = Schema.NonEmptyString;
+const Token = Schema.NonEmptyString;
 
 // Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
 // creates its own request ID and headers. An assignment always needs a reply.
@@ -93,7 +93,7 @@ const token = Schema.NonEmptyString;
 export const Control = RpcGroup.make(
   Rpc.make("Acquire", {
     success: Schema.Struct({
-      token,
+      token: Token,
       renewAfterMs: Schema.Int.check(Schema.isGreaterThan(0)),
       tag: Schema.String,
       payload: Schema.Json,
@@ -102,10 +102,10 @@ export const Control = RpcGroup.make(
       sampled: Schema.optional(Schema.Boolean),
     }),
   }),
-  Rpc.make("Renew", { payload: { token }, error: StaleAssignment }),
+  Rpc.make("Renew", { payload: { token: Token }, error: StaleAssignment }),
   // Resolve the token first. Only the original procedure can decode this exit.
   Rpc.make("Complete", {
-    payload: { token, exit: Schema.Json },
+    payload: { token: Token, exit: Schema.Json },
     error: Schema.Union([StaleAssignment, InvalidCompletion]),
   }),
 );

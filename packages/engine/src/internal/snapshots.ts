@@ -11,9 +11,12 @@ import { difference, evaluate, inputs } from "./evaluate.ts";
 import { decode, encode } from "./value.ts";
 
 const failure = (cause: unknown) => DatabaseError.make({ cause });
-const frontier = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
-const parseFrontier = Schema.decodeUnknownEffect(frontier);
-const encodeFrontier = Schema.encodeEffect(frontier);
+const Frontier = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
+const decodeFrontier = Schema.decodeUnknownEffect(Frontier);
+
+const encodeFrontier = (relation: string, revision: number) =>
+  Schema.encodeEffect(Frontier)([relation, revision]).pipe(DatabaseError.refail);
+
 export type Version = { revision: number; payload: string };
 
 // Reference backend: immutable snapshots trade space for simple recovery. No
@@ -93,19 +96,19 @@ export function make(
     return result;
   });
 
-  const token = (name: string, revision: number) =>
-    encodeFrontier([name, revision]).pipe(DatabaseError.refail);
-
   return Database.of({
     commit,
     snapshot: (name) =>
       Effect.flatMap(load(name), (data) =>
-        Effect.map(token(name, data.revision), (frontier) => ({ rows: data.rows, frontier })),
+        Effect.map(encodeFrontier(name, data.revision), (frontier) => ({
+          rows: data.rows,
+          frontier,
+        })),
       ),
     subscribe: (name, after) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          const [relation, revision] = yield* parseFrontier(after).pipe(
+          const [relation, revision] = yield* decodeFrontier(after).pipe(
             Effect.mapError((cause) => InvalidFrontier.make({ cause })),
           );
 
@@ -130,7 +133,7 @@ export function make(
 
               return [
                 {
-                  frontier: yield* token(name, current.revision),
+                  frontier: yield* encodeFrontier(name, current.revision),
                   changes: difference(current.rows, previous.rows),
                 },
                 current,

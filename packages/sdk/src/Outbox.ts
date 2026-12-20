@@ -14,7 +14,9 @@ export type Delivery<F extends Fields> = {
   readonly changes: readonly Change<Schema.Struct.Type<F>>[];
 };
 type Write<F extends Fields, E, R> = (batch: Delivery<F>) => Effect.Effect<void, E, R>;
-export class OutboxError extends Schema.TaggedError<OutboxError>()("OutboxError", {
+export class OutboxError extends Schema.TaggedError<OutboxError>(
+  "@tractorbeam/sdk/Outbox/OutboxError",
+)("OutboxError", {
   outbox: Schema.String,
   deliveryId: Schema.String,
   cause: Schema.Unknown,

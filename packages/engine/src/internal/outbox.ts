@@ -22,15 +22,15 @@ export type Delivery = {
 // The committed table owns delivery. One sequential stream per destination
 // keeps retries in order without holding up inference or other destinations.
 export const make = Effect.fnUntraced(function* (
-  target: string,
+  outbox: string,
   table: string,
   db: Database["Service"],
   worker: ReturnType<typeof Dispatch.from>,
   withWriterLock: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, EngineError>,
-  failed: (since: number | undefined, cause: Cause.Cause<EngineError>) => void,
+  notifyFailure: (since: number | undefined, cause: Cause.Cause<EngineError>) => void,
   finish: (since: number | undefined) => void,
 ) {
-  const rpc = yield* worker.lookup(target);
+  const rpc = yield* worker.lookup(outbox);
   const queue = yield* Queue.unbounded<Delivery>();
 
   const deliver = Effect.fnUntraced(function* (delivery: Delivery) {
@@ -78,7 +78,7 @@ export const make = Effect.fnUntraced(function* (
     });
 
     yield* send.pipe(
-      Effect.tapCause((cause) => Effect.sync(() => failed(since, cause))),
+      Effect.tapCause((cause) => Effect.sync(() => notifyFailure(since, cause))),
       Effect.result,
       Effect.repeat({ until: Result.isSuccess, schedule: Schedule.spaced("1 second") }),
     );

@@ -20,7 +20,7 @@ import * as Stream from "effect/Stream";
 
 import { Database, Transaction } from "./database.ts";
 import * as Dispatch from "./dispatch.ts";
-import { difference, evaluate, inputs, pending, targets as callTargets } from "./evaluate.ts";
+import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
 import type { RecordedCall } from "./execution.ts";
 import * as Outbox from "./outbox.ts";
@@ -87,11 +87,11 @@ export function layerWithDispatch<R>(
       const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
         const durable = new Set<string>();
 
-        for (const target of [...pipeline.functions, ...pipeline.outboxes]) {
-          const rpc = yield* worker.lookup(target.id);
+        for (const procedure of [...pipeline.functions, ...pipeline.outboxes]) {
+          const rpc = yield* worker.lookup(procedure.id);
 
           if (Context.get(rpc.annotations, Fn.Requirements).execution === "durable") {
-            durable.add(target.id);
+            durable.add(procedure.id);
           }
         }
 
@@ -102,14 +102,17 @@ export function layerWithDispatch<R>(
         // Plan once per registration, including views with no downstream consumer.
         const plans = [...pipeline.views, ...pipeline.outboxes];
 
-        const dependencies = new Map(plans.map((item) => [item.query, callTargets(item.query)]));
+        const dependencies = new Map(
+          plans.map((item) => [item.query, calledFunctions(item.query)]),
+        );
+
         const remaining = new Set(plans);
 
-        const tables = new Map<string, Fn.Logical>();
+        const callTables = new Map<string, Fn.Logical>();
 
         for (const fn of pipeline.functions) {
           for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts, fn.dependencies]) {
-            tables.set(table.id, fn);
+            callTables.set(table.id, fn);
           }
         }
 
@@ -121,8 +124,8 @@ export function layerWithDispatch<R>(
 
           const ready = [...remaining.keys()].find((item) =>
             [...inputs(item.query)].every((id) => {
-              const target = tables.get(id);
-              return target === undefined ? known.has(id) : !demanded.has(target.id);
+              const fn = callTables.get(id);
+              return fn === undefined ? known.has(id) : !demanded.has(fn.id);
             }),
           );
 
@@ -224,9 +227,9 @@ export function layerWithDispatch<R>(
           return Queue.offer(queues.get(delivery.target)!, delivery);
         };
 
-        for (const target of pipeline.outboxes) {
+        for (const outbox of pipeline.outboxes) {
           const { queue, run } = yield* Outbox.make(
-            target.id,
+            outbox.id,
             deliveries,
             db,
             worker,
@@ -235,7 +238,7 @@ export function layerWithDispatch<R>(
             finish,
           );
 
-          queues.set(`Outbox/${target.id}`, queue);
+          queues.set(`Outbox/${outbox.id}`, queue);
           yield* Effect.forkIn(run, scope);
         }
 
@@ -243,21 +246,18 @@ export function layerWithDispatch<R>(
         // can add memoized outcomes but cannot retire another consumer's key.
         const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
 
-        function memoKey(fn: string, arg: unknown) {
-          const target = functions.get(fn);
+        function memoKey(functionId: string, arg: unknown) {
+          const fn = functions.get(functionId);
 
-          if (!target) {
-            throw new Error(`Unknown function: ${fn}`);
+          if (!fn) {
+            throw new Error(`Unknown function: ${functionId}`);
           }
 
-          if (target.key === undefined && (!Predicate.isTagged(target, "Fn") || target.config)) {
-            return encode([fn, target._tag, target.config, arg]);
+          if (fn.key === undefined && (!Predicate.isTagged(fn, "Fn") || fn.config)) {
+            return encode([functionId, fn._tag, fn.config, arg]);
           }
 
-          return encode([
-            fn,
-            target.key && target.key !== "input" ? project(arg, target.key) : arg,
-          ]);
+          return encode([functionId, fn.key && fn.key !== "input" ? project(arg, fn.key) : arg]);
         }
 
         let temporary: RecordedCall[] = [];
@@ -323,8 +323,8 @@ export function layerWithDispatch<R>(
 
           const queued: RecordedCall[] = [];
 
-          const demand = (target: string, input: unknown) => {
-            const key = memoKey(target, input);
+          const demand = (functionId: string, input: unknown) => {
+            const key = memoKey(functionId, input);
             let call = outcomes.get(key);
 
             if (!live.has(key)) {
@@ -332,14 +332,14 @@ export function layerWithDispatch<R>(
 
               if (!call) {
                 call = {
-                  target,
+                  functionId,
                   input,
                   key,
                   since,
                   logicalCallId: SecureRandom.uuidV4Unsafe(),
                   attempts: [],
                   status: "queued",
-                  retain: functions.get(target)!.memo && durable.has(target),
+                  retain: functions.get(functionId)!.memo && durable.has(functionId),
                 };
 
                 outcomes.set(key, call);
@@ -418,7 +418,7 @@ export function layerWithDispatch<R>(
             sources: Map<string, readonly unknown[]>,
           ) {
             for (const id of inputs(query)) {
-              const fn = tables.get(id);
+              const fn = callTables.get(id);
 
               if (fn !== undefined && !sources.has(id)) {
                 yield* Execution.inspect(
@@ -430,8 +430,8 @@ export function layerWithDispatch<R>(
               }
             }
 
-            const lookup = (target: string, input: unknown) => {
-              const call = demand(target, input);
+            const lookup = (functionId: string, input: unknown) => {
+              const call = demand(functionId, input);
               const result = Execution.result(call);
               return result && Result.isSuccess(result) ? result.success : pending;
             };
@@ -449,20 +449,22 @@ export function layerWithDispatch<R>(
             history,
             abandoned,
             temporary: () =>
-              [...outcomes.values()].filter((call) => !durable.has(call.target) && eligible(call)),
+              [...outcomes.values()].filter(
+                (call) => !durable.has(call.functionId) && eligible(call),
+              ),
             save: Effect.gen(function* () {
               const tx = yield* Transaction;
 
               yield* tx.replace(
                 name("history"),
-                [...history.values()].filter((call) => durable.has(call.target)),
+                [...history.values()].filter((call) => durable.has(call.functionId)),
               );
 
               yield* tx.replace(
                 name("demand"),
                 [...history.values()].filter(
                   (call) =>
-                    !durable.has(call.target) &&
+                    !durable.has(call.functionId) &&
                     (call.status !== "settled" || pinned.has(call.logicalCallId)),
                 ),
               );
@@ -494,7 +496,7 @@ export function layerWithDispatch<R>(
             }
 
             for (const source of needed) {
-              if (tables.has(source)) {
+              if (callTables.has(source)) {
                 continue;
               }
 
@@ -508,15 +510,15 @@ export function layerWithDispatch<R>(
               }
             }
 
-            const targets = [...ancestors.map((item) => item.query), query];
+            const steps = [...ancestors.map((item) => item.query), query];
 
             // Keep private answers across steps (including memo:false). Each
             // step joins already running calls before claiming any new ones.
             const answers: RecordedCall[] = [];
 
-            const evaluateStep = Effect.fnUntraced(function* (target: Query<Fields>) {
+            const evaluateStep = Effect.fnUntraced(function* (step: Query<Fields>) {
               const pass = yield* evaluation(false, undefined, answers);
-              const rows = yield* pass.resolve(target, sources);
+              const rows = yield* pass.resolve(step, sources);
               const fresh = pass.queued.filter((call) => !calls.has(call.logicalCallId));
 
               if (fresh.length) {
@@ -531,17 +533,17 @@ export function layerWithDispatch<R>(
 
             const run = Effect.gen(function* () {
               for (let index = 0; ;) {
-                const step = yield* withWriterLock(evaluateStep(targets[index]!));
+                const evaluated = yield* withWriterLock(evaluateStep(steps[index]!));
 
-                if (step.waiting.length) {
-                  for (const done of step.waiting) {
+                if (evaluated.waiting.length) {
+                  for (const done of evaluated.waiting) {
                     const answer = yield* Deferred.await(done);
                     answers.push(answer);
                   }
                 } else if (index === ancestors.length) {
-                  return step.rows;
+                  return evaluated.rows;
                 } else {
-                  sources.set(ancestors[index++]!.id, step.rows);
+                  sources.set(ancestors[index++]!.id, evaluated.rows);
                 }
               }
             });
@@ -602,8 +604,8 @@ export function layerWithDispatch<R>(
 
                 yield* pass.save;
 
-                for (const target of pipeline.outboxes) {
-                  const relation = published(target.query);
+                for (const outbox of pipeline.outboxes) {
+                  const relation = published(outbox.query);
                   const before = yield* tx.rows(relation);
 
                   const changes = yield* Effect.try({
@@ -613,8 +615,8 @@ export function layerWithDispatch<R>(
 
                   if (changes.length) {
                     const delivery = {
-                      target: `Outbox/${target.id}`,
-                      deliveryId: encode([commit, target.id]),
+                      target: `Outbox/${outbox.id}`,
+                      deliveryId: encode([commit, outbox.id]),
                       logicalCallId: SecureRandom.uuidV4Unsafe(),
                       attempt: 0,
                       since,
@@ -700,11 +702,11 @@ export function layerWithDispatch<R>(
           });
 
           for (const [, group] of Map.groupBy(fresh, (c) =>
-            encode([c.target, c.since, c.attempts.at(-1)?.attempt, c.status]),
+            encode([c.functionId, c.since, c.attempts.at(-1)?.attempt, c.status]),
           )) {
-            const rpc = yield* worker.lookup(group[0]!.target);
+            const rpc = yield* worker.lookup(group[0]!.functionId);
 
-            const record = Execution.record(functions.get(group[0]!.target)!);
+            const record = Execution.record(functions.get(group[0]!.functionId)!);
 
             const report = (
               updates: readonly RecordedCall[],
@@ -804,7 +806,7 @@ export function layerWithDispatch<R>(
                 continue;
               }
 
-              const rpc = yield* worker.lookup(call.target);
+              const rpc = yield* worker.lookup(call.functionId);
               const budget = Context.get(rpc.annotations, Fn.Requirements).retry?.maxAttempts ?? 1;
               resume.push(Execution.transition(call, Execution.Event.Resumed({ budget })));
             }
@@ -870,7 +872,7 @@ export function layerWithDispatch<R>(
         } satisfies Pipeline.Encoded;
       });
 
-      return PipelineEngine.makeEncoded({ register });
+      return PipelineEngine.makeUnsafe({ register });
     }),
   );
 }

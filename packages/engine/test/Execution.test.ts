@@ -41,7 +41,7 @@ it.effect.prop(
       const logicalCallId = "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
       let call: Execution.RecordedCall = {
-        target: Job.id,
+        functionId: Job.id,
         input: 0,
         key: "0",
         since: undefined,
@@ -100,7 +100,7 @@ it.effect.prop(
                   completedAt: step,
                   reply: Match.value(outcome).pipe(
                     Match.when("suspend", () =>
-                      Suspended.make({ calls: [{ target: "Child", input: step }] }),
+                      Suspended.make({ calls: [{ functionId: "Child", input: step }] }),
                     ),
                     Match.when("success", () => Result.succeed(attempt)),
                     Match.when("failure", () => Result.fail("boom")),

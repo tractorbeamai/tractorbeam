@@ -26,10 +26,13 @@ export class Webhooks extends Context.Service<Webhooks, { deliveries: Stream.Str
   "@tractorbeam/sdk/Inbox/Webhooks",
 ) {}
 
-export class InboxError extends Schema.TaggedError<InboxError>()("InboxError", {
-  inbox: Schema.String,
-  cause: Schema.Unknown,
-}) {}
+export class InboxError extends Schema.TaggedError<InboxError>("@tractorbeam/sdk/Inbox/InboxError")(
+  "InboxError",
+  {
+    inbox: Schema.String,
+    cause: Schema.Unknown,
+  },
+) {}
 
 // Ingress owns synchronous verification. TODO: cover shared tokens, basic auth,
 // raw-body HMAC and timestamped signatures before considering custom handlers.

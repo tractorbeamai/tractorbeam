@@ -21,7 +21,7 @@ export const GenerateObject = Schema.TaggedStruct("Ai.GenerateObject", {
 export const Embed = Schema.TaggedStruct("Ai.Embed", {});
 
 type Ref = {
-  readonly [Query.Expr]: {
+  readonly [Query.ExpressionTypeId]: {
     readonly relation: string;
     readonly schema: Schema.Schema<unknown>;
     readonly node: { readonly path: readonly string[] };
@@ -60,11 +60,11 @@ export function generateObject<
     },
 ) {
   const { input, output, prompt: build, ...policy } = options;
-  const row = { [Query.Expr]: { relation: name, schema: input, node: { path: [] } } };
+  const row = { [Query.ExpressionTypeId]: { relation: name, schema: input, node: { path: [] } } };
   const fields = ("fields" in input ? input.fields : {}) as FieldsOf<I>;
   const { strings, refs } = build(Object.assign(row, Query.columns(name, fields)));
 
-  const paths = refs.map(({ [Query.Expr]: { relation, node } }) => {
+  const paths = refs.map(({ [Query.ExpressionTypeId]: { relation, node } }) => {
     if (relation !== name) {
       throw new TypeError(`Prompt references must belong to ${name}`);
     }
@@ -73,7 +73,7 @@ export function generateObject<
   });
 
   const encoders = refs.map((ref) =>
-    ref[Query.Expr].schema.pipe(
+    ref[Query.ExpressionTypeId].schema.pipe(
       Schema.toType,
       Schema.toCodecJson,
       Schema.fromJsonString,

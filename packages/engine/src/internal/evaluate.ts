@@ -10,7 +10,7 @@ export const pending = Symbol("pending");
 
 // Registration needs possible dependencies even for branches with no rows.
 // Only the evaluator knows which calls a particular input actually demands.
-export function targets({ steps, select }: RelationPlan) {
+export function calledFunctions({ steps, select }: RelationPlan) {
   const names = new Set<string>();
 
   function visit(value: unknown) {

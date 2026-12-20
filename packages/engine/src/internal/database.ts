@@ -17,11 +17,11 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>(
 }
 
 // Another commit invalidated this transaction's reads.
-export class SerializationFailure extends Schema.TaggedError<SerializationFailure>(
-  "@tractorbeam/engine/internal/database/SerializationFailure",
-)("SerializationFailure", {}) {}
+export class SerializationError extends Schema.TaggedError<SerializationError>(
+  "@tractorbeam/engine/internal/database/SerializationError",
+)("SerializationError", {}) {}
 
-export type Failure = DatabaseError | SerializationFailure;
+export type Failure = DatabaseError | SerializationError;
 
 // Read current rows, including this transaction's own writes. Admission
 // requires authoritative reads. Never dispatch a Fn while resolving a query.

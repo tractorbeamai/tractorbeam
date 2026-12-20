@@ -47,7 +47,7 @@ export interface Encoded {
  *
  * @stability unstable
  */
-export const makeEncoded = (backend: Encoded): PipelineEngine["Service"] =>
+export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
   PipelineEngine.of({
     register: Effect.fnUntraced(function* (plan) {
       const impl = yield* backend.register(plan);

@@ -15,7 +15,7 @@ export const bind = Effect.fnUntraced(function* (
   parent: RecordedCall,
   functions: ReadonlyMap<string, Fn.Logical>,
   history: ReadonlyMap<string, RecordedCall>,
-  demand: (target: string, input: unknown) => RecordedCall,
+  demand: (functionId: string, input: unknown) => RecordedCall,
 ) {
   const report = parent.attempts.at(-1);
 
@@ -29,10 +29,10 @@ export const bind = Effect.fnUntraced(function* (
   const edges = [...(parent.dependencies ?? [])];
 
   for (const request of report.reply.calls) {
-    const fn = functions.get(request.target);
+    const fn = functions.get(request.functionId);
 
     if (!fn) {
-      return yield* EngineError.make({ cause: `Unknown child function: ${request.target}` });
+      return yield* EngineError.make({ cause: `Unknown child function: ${request.functionId}` });
     }
 
     const input = yield* fn.input.pipe(
@@ -41,12 +41,12 @@ export const bind = Effect.fnUntraced(function* (
       Schema.decodeEffect,
     )(request.input);
 
-    const child = demand(request.target, input);
+    const child = demand(request.functionId, input);
     const reachable = new Set([child.logicalCallId]);
 
     for (const id of reachable) {
       if (id === parent.logicalCallId) {
-        return yield* EngineError.make({ cause: `Cyclic call to ${parent.target}` });
+        return yield* EngineError.make({ cause: `Cyclic call to ${parent.functionId}` });
       }
 
       const call = history.get(id)!;
@@ -90,24 +90,24 @@ export const prepare = Effect.fnUntraced(function* (
 
   const results = new Map<string, (typeof Results.Type)[number]>();
 
-  for (const { target, input, childLogicalCallId } of parent.dependencies) {
+  for (const { functionId, input, childLogicalCallId } of parent.dependencies) {
     const child = result(history.get(childLogicalCallId)!);
 
     if (!child) {
       continue;
     }
 
-    const key = encode([target, input]);
+    const key = encode([functionId, input]);
 
     if (results.has(key)) {
       continue;
     }
 
     // Execution history already stores failures as JSON.
-    const output = functions.get(target)!.output.pipe(Schema.toType, Schema.toCodecJson);
+    const output = functions.get(functionId)!.output.pipe(Schema.toType, Schema.toCodecJson);
     const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, Schema.Json))(child);
 
-    results.set(key, { target, input, result: value });
+    results.set(key, { functionId, input, result: value });
   }
 
   return { ...call, results: [...results.values()] };

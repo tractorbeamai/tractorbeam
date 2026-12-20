@@ -67,7 +67,7 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
   const query = Query.from(Counts).select((row) => row);
   const writes: unknown[] = [];
 
-  const engine = PipelineEngine.makeEncoded({
+  const engine = PipelineEngine.makeUnsafe({
     register: (plan) =>
       Effect.succeed({
         send: (inbox, id, rows) =>

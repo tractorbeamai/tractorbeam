@@ -15,14 +15,14 @@ export type Worker<R extends Rpc.Any, E, Services> = {
   readonly layer: Layer.Layer<Rpc.ToHandler<R>, E, Services>;
 };
 
-export type Target<R extends Rpc.Any = Rpc.Any> =
+export type Implementation<R extends Rpc.Any = Rpc.Any> =
   | AnyImplementation<unknown, R>
   | { readonly Live: AnyImplementation<unknown, R> };
 type Live<T> = T extends { readonly Live: infer L } ? L : T;
 
 export type Implemented<R extends Rpc.Any = Rpc.Any> = {
-  readonly functions: readonly Target<R>[];
-  readonly outboxes: readonly Target<R>[];
+  readonly functions: readonly Implementation<R>[];
+  readonly outboxes: readonly Implementation<R>[];
 };
 
 export type Source<R extends Rpc.Any = Rpc.Any> =
@@ -45,15 +45,18 @@ export type Dependencies<S extends Source> =
       ? L
       : never;
 
-export function make<const T extends readonly Target[]>(
-  ...targets: T
+export function make<const T extends readonly Implementation[]>(
+  ...implementations: T
 ): Worker<Live<T[number]>["rpc"], never, Layer.Services<Live<T[number]>>>;
 
-export function make(...targets: readonly Target[]): { rpcs: RpcGroup.Any; layer: Layer.Any } {
-  const layers = targets.map((target) => ("Live" in target ? target.Live : target));
+export function make(...implementations: readonly Implementation[]): {
+  rpcs: RpcGroup.Any;
+  layer: Layer.Any;
+} {
+  const layers = implementations.map((i) => ("Live" in i ? i.Live : i));
   const rpcs = RpcGroup.make(...layers.map(Struct.get("rpc")));
 
-  if (rpcs.requests.size !== targets.length) {
+  if (rpcs.requests.size !== implementations.length) {
     throw new Error("Worker procedure names must be unique");
   }
 

@@ -174,7 +174,7 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 `PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
 
-Engines can implement the typed service directly or use [PipelineEngine.makeEncoded](packages/sdk/src/PipelineEngine.ts) like the [snapshot engine](packages/engine/src/internal/snapshotEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and frontier, which schema checks alone cannot establish.
+Engines can implement the typed service directly or use [PipelineEngine.makeUnsafe](packages/sdk/src/PipelineEngine.ts) like the [snapshot engine](packages/engine/src/internal/snapshotEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and frontier, which schema checks alone cannot establish.
 
 A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.toLayer(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
 
@@ -451,7 +451,7 @@ Start with the existing local Effect binding. `packages/database/src/database.ts
 
 `Connection::commit` (`src/commit.rs:31–53`) accepts a Rust transaction body. `Transaction::query` (`src/output_type.rs:1163–1177`) records reads and `Transaction::write` (`src/table.rs:790–796`) stages Z-sets. `src/transaction.rs:375–395` validates ranges, including insertions into a previously empty range. A blind append skips validation. `tests/workflows/constraints.rs:352–374` exercises two writers observing the same missing key. The adapter still needs to bind the operator and table references, reject eventual state in guards and enforce the principal's write permissions.
 
-`Ineligible` means no positive witness. `SerializationFailure` means another commit invalidated the reads: reconsider at a fresh snapshot. Dispatch only after the transaction succeeds. Resolve an uncertain response by checking the stable identity before attempting more work. Never retry external effects inside a transaction.
+`Ineligible` means no positive witness. `SerializationError` means another commit invalidated the reads: reconsider at a fresh snapshot. Dispatch only after the transaction succeeds. Resolve an uncertain response by checking the stable identity before attempting more work. Never retry external effects inside a transaction.
 
 ### Snapshot and subscribe maintain state
 

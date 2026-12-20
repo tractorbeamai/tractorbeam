@@ -47,7 +47,7 @@ function evaluate<A, E, R>(
 }
 
 export function invoke<I, O, E>(
-  target: string,
+  functionId: string,
   input: Schema.Schema<I>,
   output: Schema.Schema<O>,
   error: Schema.Schema<E>,
@@ -66,7 +66,7 @@ export function invoke<I, O, E>(
     const arg = yield* encode(value).pipe(Effect.orDie);
 
     const matches = (request: typeof Call.Type) =>
-      request.target === target && Equal.equals(request.input, arg);
+      request.functionId === functionId && Equal.equals(request.input, arg);
 
     const result = results.find(matches)?.result;
 
@@ -75,7 +75,7 @@ export function invoke<I, O, E>(
     }
 
     if (!calls.some(matches)) {
-      calls.push({ target, input: arg });
+      calls.push({ functionId, input: arg });
     }
 
     return yield* Workflow.suspend(instance);

@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import type * as Dispatch from "./dispatch.ts";
 
 export type RecordedCall = {
-  target: string;
+  functionId: string;
   input: unknown;
   key: string;
   since: number | undefined;
@@ -110,18 +110,18 @@ export const inspect = Effect.fnUntraced(function* (
   const decode = fn.error.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeUnknownEffect);
 
   for (const call of history) {
-    if (call.target !== fn.id) {
+    if (call.functionId !== fn.id) {
       continue;
     }
 
     let outcome = Option.none<Result.Result<unknown, unknown>>();
 
-    for (const { physicalCallId, childLogicalCallId, target } of call.dependencies ?? []) {
+    for (const { physicalCallId, childLogicalCallId, functionId } of call.dependencies ?? []) {
       dependencies.push({
         parentLogicalCallId: call.logicalCallId,
         physicalCallId,
         childLogicalCallId,
-        functionId: target,
+        functionId,
       });
     }
 

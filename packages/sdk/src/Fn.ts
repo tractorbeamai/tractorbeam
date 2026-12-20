@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 
 import { type Evaluation, invoke } from "./internal/evaluation.ts";
 import * as Procedure from "./internal/procedure.ts";
-import { Expr, expression, type Expression } from "./Query.ts";
+import { ExpressionTypeId, expression, type Expression } from "./Query.ts";
 import type { Requirement } from "./Resource.ts";
 import type { PhysicalRpc } from "./WorkerProtocol.ts";
 
@@ -209,7 +209,7 @@ export interface ToLayer<
 
 export type Any = Procedure.Member<Logical>;
 
-function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
+function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
   name: N,
   options: Options<S, O, Schema.Schema<E>>,
 ): Fn<N, S, O, Schema.Schema<E>> {
@@ -217,7 +217,10 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
   const { input, output, key, memo = true, error = Schema.Never } = options;
 
   const call = <R extends string>(arg: Expression<I, R>) =>
-    expression(arg[Expr].relation, output, { call: name, argument: arg[Expr].node });
+    expression(arg[ExpressionTypeId].relation, output, {
+      call: name,
+      argument: arg[ExpressionTypeId].node,
+    });
 
   const definition: Fn<N, S, O, Schema.Schema<E>> = Object.assign(
     invoke<I, O["Type"], E>(name, input, output, error),
@@ -232,7 +235,10 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
       key,
       memo,
       memoKey: <R extends string>(arg: Expression<I, R>) =>
-        expression(arg[Expr].relation, MemoKey, { memoKey: name, argument: arg[Expr].node }),
+        expression(arg[ExpressionTypeId].relation, MemoKey, {
+          memoKey: name,
+          argument: arg[ExpressionTypeId].node,
+        }),
       call,
       rpc: Procedure.procedure(name, { input, output, error }),
       toLayer,
@@ -273,7 +279,7 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
   return definition;
 }
 
-function makeFn<
+export function make<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
@@ -284,7 +290,7 @@ function makeFn<
   name: N,
   options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
 ): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R> & Scheduled<Id> };
-function makeFn<
+export function make<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
@@ -297,7 +303,7 @@ function makeFn<
 ): Fn<N, I, O, E> & {
   readonly Live: Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<Id>;
 };
-function makeFn<
+export function make<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
@@ -310,12 +316,12 @@ function makeFn<
   },
 ): Fn<N, I, O, E>;
 
-function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, R, E>(
+export function make<N extends string, I extends Schema.Top, O extends Schema.Top, R, E>(
   name: N,
   options: Options<I, O, Schema.Schema<E>> &
     (Handler<I["Type"], O["Type"], E, R> | { run?: never }),
 ) {
-  const fn = declareFn(name, options);
+  const fn = declare(name, options);
 
   if (!options.run) {
     return fn;
@@ -323,5 +329,3 @@ function makeFn<N extends string, I extends Schema.Top, O extends Schema.Top, R,
 
   return Object.assign(fn, { Live: fn.toLayer(options) });
 }
-
-export { makeFn as make };
