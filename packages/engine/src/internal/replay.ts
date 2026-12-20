@@ -9,8 +9,9 @@ import type * as Dispatch from "./dispatch.ts";
 import { type RecordedCall, result } from "./execution.ts";
 import { encode } from "./value.ts";
 
-// Bind a request once. A later computation with the same memo key must
-// never substitute a different result into an existing parent.
+// Returns every dependency of a newly suspended parent, or undefined when its
+// latest invocation is already bound. Bind a request once: a later computation
+// with the same memo key must never substitute a different result.
 export const bind = Effect.fnUntraced(function* (
   parent: RecordedCall,
   functions: ReadonlyMap<string, Fn.Logical>,
@@ -23,7 +24,7 @@ export const bind = Effect.fnUntraced(function* (
     !Predicate.isTagged(report?.reply, "Suspended") ||
     parent.dependencies?.at(-1)?.physicalCallId === report.physicalCallId
   ) {
-    return;
+    return undefined;
   }
 
   const edges = [...(parent.dependencies ?? [])];
@@ -65,7 +66,7 @@ export const bind = Effect.fnUntraced(function* (
     });
   }
 
-  parent.dependencies = edges;
+  return edges;
 });
 
 // Earlier results are replayed but must not wake the parent again.

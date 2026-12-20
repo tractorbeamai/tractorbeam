@@ -95,6 +95,9 @@ function relations<
         input,
         memoKey: MemoKey,
         isEligibleMemoTarget: Schema.Boolean,
+        // TODO: Merge status and outcome into one tagged column once Query can
+        // filter and narrow tagged unions. Today outcome is Some exactly when
+        // status is succeeded or failed.
         status: Schema.Literals([
           "queued",
           "running",

@@ -91,6 +91,8 @@ export type Event = Data.TaggedEnum<{
     readonly report: Dispatch.Report;
     readonly retry: boolean;
   };
+  // The engine records the children a suspended attempt asked for.
+  Bound: { readonly dependencies: readonly Dependency[] };
   Abandoned: {};
   Resumed: { readonly budget: number };
 }>;
@@ -118,6 +120,7 @@ export function transition(call: RecordedCall, event: Event): RecordedCall {
         report,
       ]);
     },
+    Bound: ({ dependencies }) => (call.status === "suspended" ? { ...call, dependencies } : call),
     Abandoned: () => to("settled"),
     Resumed: ({ budget }) =>
       call.status === "suspended"

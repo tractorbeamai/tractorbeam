@@ -370,6 +370,18 @@ export function layerWithDispatch<R>(
 
           const queued: RecordedCall[] = [];
 
+          // Calls are immutable. Store a transition's result wherever this pass
+          // reads calls; queued entries are looked up again by id.
+          const replace = (call: RecordedCall) => {
+            history.set(call.logicalCallId, call);
+
+            if (outcomes.get(call.key)?.logicalCallId === call.logicalCallId) {
+              outcomes.set(call.key, call);
+            }
+
+            return call;
+          };
+
           const demand = (functionId: string, input: unknown) => {
             const key = memoKey(functionId, input);
             let call = outcomes.get(key);
@@ -397,9 +409,7 @@ export function layerWithDispatch<R>(
                 // A private invocation joins a receipt only when an installed
                 // query actually demands its value.
                 if (continuous && call.since === undefined && since !== undefined) {
-                  call = { ...call, since };
-                  outcomes.set(key, call);
-                  history.set(call.logicalCallId, call);
+                  call = replace({ ...call, since });
                 }
 
                 queued.push(call);
@@ -413,9 +423,15 @@ export function layerWithDispatch<R>(
           const abandoned: RecordedCall[] = [];
 
           if (continuous) {
-            for (const call of updates) {
+            for (const { logicalCallId } of updates) {
+              const call = history.get(logicalCallId)!;
+
               if (call.status === "suspended") {
-                yield* Replay.bind(call, functions, history, demand);
+                const dependencies = yield* Replay.bind(call, functions, history, demand);
+
+                if (dependencies) {
+                  replace(Execution.transition(call, Execution.Event.Bound({ dependencies })));
+                }
               }
             }
 
@@ -441,19 +457,16 @@ export function layerWithDispatch<R>(
             do {
               changed = false;
 
-              for (const call of queued) {
-                if (!call.dependencies || call.status === "settled") {
-                  continue;
-                }
+              for (const { logicalCallId } of queued) {
+                const call = history.get(logicalCallId)!;
 
-                const indeterminate = call.dependencies.some(({ childLogicalCallId }) => {
+                const indeterminate = call.dependencies?.some(({ childLogicalCallId }) => {
                   const child = history.get(childLogicalCallId)!;
                   return child.status === "settled" && !Execution.result(child);
                 });
 
-                if (indeterminate) {
-                  call.status = "settled";
-                  abandoned.push(call);
+                if (call.status !== "settled" && indeterminate) {
+                  abandoned.push(replace(Execution.transition(call, Execution.Event.Abandoned())));
                   changed = true;
                 }
               }
@@ -705,11 +718,18 @@ export function layerWithDispatch<R>(
               finish(call.since);
             }
 
-            for (const call of updates) {
-              const owner = calls.get(call.logicalCallId);
+            // The committed version can carry more than the update, such as a
+            // suspended parent's dependencies. Later transitions start from it.
+            for (const { logicalCallId } of updates) {
+              const owner = calls.get(logicalCallId);
+              const call = pass.history.get(logicalCallId)!;
 
-              if (owner && call.status === "suspended") {
-                owner.dispatched = false;
+              if (owner && call.status !== "settled") {
+                owner.call = call;
+
+                if (call.status === "suspended") {
+                  owner.dispatched = false;
+                }
               }
             }
 
@@ -728,7 +748,9 @@ export function layerWithDispatch<R>(
           batch: readonly RecordedCall[],
           history: ReadonlyMap<string, RecordedCall>,
         ) {
-          const fresh = batch.filter((call) => {
+          const latest = batch.map((call) => history.get(call.logicalCallId) ?? call);
+
+          const fresh = latest.filter((call) => {
             if (call.status === "settled") {
               return false;
             }
@@ -786,8 +808,6 @@ export function layerWithDispatch<R>(
                     );
 
                     finish(call.since);
-                  } else {
-                    owner.call = call;
                   }
                 }
               });

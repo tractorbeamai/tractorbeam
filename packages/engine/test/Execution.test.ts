@@ -21,12 +21,14 @@ const Job = Fn.make("Job", {
 
 // What the dispatcher and the engine's restart path can do to one call.
 // The driver applies each move only where that path would, except that it
-// keeps sending every event to a settled call.
+// keeps sending every event to a settled call and binds children in any state.
+// Only a suspended call may record them.
 const Move = Schema.Union([
   Schema.TaggedStruct("Start", {}),
   Schema.TaggedStruct("Reply", {
     outcome: Schema.Literals(["success", "failure", "lost", "suspend"]),
   }),
+  Schema.TaggedStruct("Bind", {}),
   Schema.TaggedStruct("Abandon", {}),
   Schema.TaggedStruct("Restart", {}),
 ]);
@@ -118,6 +120,21 @@ it.effect.prop(
               }),
             );
           },
+          Bind: () =>
+            Execution.transition(
+              before,
+              Execution.Event.Bound({
+                dependencies: [
+                  ...(before.dependencies ?? []),
+                  {
+                    functionId: "Child",
+                    input: step,
+                    childLogicalCallId: `c${step}`,
+                    physicalCallId: before.attempts.at(-1)?.physicalCallId ?? "none",
+                  },
+                ],
+              }),
+            ),
           Abandon: () => Execution.transition(before, Execution.Event.Abandoned()),
           Restart: () => Execution.transition(before, Execution.Event.Resumed({ budget })),
         });
@@ -126,6 +143,13 @@ it.effect.prop(
 
         if (settled) {
           expect(call).toBe(before);
+        }
+
+        if (move._tag === "Bind" && before.status === "suspended") {
+          expect(call.status).toBe("suspended");
+          expect(call.dependencies?.length).toBe((before.dependencies?.length ?? 0) + 1);
+        } else {
+          expect(call.dependencies).toBe(before.dependencies);
         }
 
         const written = [call];
