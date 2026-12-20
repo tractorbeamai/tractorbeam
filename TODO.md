@@ -23,11 +23,8 @@
 ## Keep examples and documentation usable
 
 - [ ] [P1] Move incidental SDK and engine fixtures into their owning test packages so teaching examples can change independently. Keep intentional example coverage in E2E.
-- [ ] [P1] Document direct child calls, `Fn.all`, `dependencies` and suspension in the [Fn reference](docs/reference/fn.md) so users know when replay can repeat side effects and when retries consume attempts.
-- [ ] [P1] Align the [SDK capability table](docs/README.md#what-works-today) with the [worker limits](docs/reference/worker.md#current-limits) so users can rely on timeout and retry behavior across deployments.
-- [ ] [P1] Add a reference for [Ai](packages/sdk/src/Ai.ts) so users can declare inspectable prompts and understand how prompt changes affect memoization.
 - [ ] [P2] Publish installable packages and a tested starter so a new user can get a useful result in five minutes.
-- [ ] [P2] Document Effect Vitest and authenticated remote workers so teams can move from local tests to deployment.
+- [ ] [P2] Document authenticated remote workers once the [worker endpoints](docs/reference/worker.md#current-limits) support authentication.
 
 ## Plan deployment costs and connect existing stores
 

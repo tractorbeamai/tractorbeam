@@ -10,7 +10,13 @@ const Failures = Inbox.make("Failures", {
 });
 ```
 
-`schema` is an Effect `Schema.Struct`. The engine validates each appended row against it. The local engines store plain data: strings, finite numbers, booleans, `null`, arrays, plain objects, `bigint` and `Uint8Array`. Any other value, such as `NaN` or a `Date`, fails the append with `EngineError`.
+`schema` is an Effect `Schema.Struct`. Pass the typed values to `send`. For example, if a field uses `Schema.NumberFromString`, send a number. Decode text from a source before sending it.
+
+Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engines also recognize Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
+
+## Choose a batch ID
+
+Use an ID you can reproduce after a lost reply. Within a pipeline and inbox, the first accepted batch wins. Sending different rows with that ID won't correct it. Append a new batch and derive the [current state](../changes.md) from the history.
 
 ## Read from a source
 
@@ -70,4 +76,18 @@ const DeliveriesLive = Deliveries.Live.pipe(Layer.provide(TelemetryLive));
 
 Decode the bytes with a [Fn](fn.md) in a query. Set `deterministic: true` when decoding the same delivery always gives the same answer and is safe to repeat. [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts) decodes traces this way.
 
-The SDK does not yet receive HTTP requests, verify signatures or persist deliveries before acknowledging them. You supply the stream.
+You supply the stream. Your HTTP receiver must verify signatures and store the delivery durably before acknowledging it. If several endpoints share the inbox, include the endpoint in your batch ID so two providers can safely use the same delivery ID.
+
+## Follow GitHub issues
+
+The [triage example](../../examples/github-triage/Triage.ts) uses `@tractorbeam/connect-github` to keep an open issue backlog. `GitHub.make("Work")` names the connection. Supply a `deliveries` stream and a `getIssue(nodeId)` Effect for that account.
+
+```ts
+const Work = GitHub.make("Work");
+const github = GitHub.issues(Work);
+const Triage = Pipeline.make("Triage", { ...github.members, outboxes: [] });
+```
+
+Forward deliveries to `Triage.inboxes[0]` as in the stream example above. Read `github.Issues` for each issue's `id`, `title` and `state`. The connector chooses the highest receipt offset per issue before filtering deletions. Otherwise a deletion would leave the previous open issue visible.
+
+The read uses the endpoint, delivery ID and issue ID as input. A new edit can fetch a fresh title even when the issue ID stays the same. You see GitHub's state at fetch time. Missed notifications and out-of-order arrivals can leave this view out of date.

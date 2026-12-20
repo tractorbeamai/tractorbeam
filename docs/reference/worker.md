@@ -1,6 +1,6 @@
 # Worker
 
-A **worker** hosts function and outbox implementations and runs them when an engine asks. Only workers run your code; the engine sends inputs and records results. Each implementation becomes an [Effect RPC](https://effect.website) procedure with its own schemas, so a worker can run in the engine's process or in another one.
+A **worker** runs function and outbox implementations when an engine asks. Each implementation becomes an [Effect RPC](https://effect.website) procedure with its own schemas. The examples use `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the pipeline from [Getting started](../getting-started.md).
 
 ## Make a worker
 
@@ -17,7 +17,7 @@ const worker = Worker.make(Classify, Metrics);
 | `rpcs`  | The `RpcGroup` of its procedures.                                      |
 | `layer` | The handler layer. It requires every service the implementations need. |
 
-A worker can host only part of a pipeline, such as `Worker.make(EmbedLive)` on a GPU machine.
+A worker can host a subset of procedures, for example `Worker.make(EmbedLive)` behind a dedicated HTTP endpoint. A local engine needs every registered procedure. An outbound queue does not route by worker capability: each slot must be able to handle any procedure on its queue.
 
 ## Run it in the engine's process
 
@@ -39,7 +39,7 @@ const slot = (url: string) =>
   Worker.run(Analytics).pipe(Effect.provide(Layer.merge(ModelLive, WorkerHttp.layer({ url }))));
 ```
 
-Run several slots to process several assignments at once.
+Run several slots to process several assignments at once. A parent that requests a nested call gives up its slot, so even one slot can run the child and then replay the parent. See [Functions](../functions.md).
 
 The engine side needs a queue that hands out assignments. `Assignments.makeMemory(worker.rpcs)` from `@tractorbeam/engine/Assignments` returns:
 
@@ -47,15 +47,22 @@ The engine side needs a queue that hands out assignments. `Assignments.makeMemor
 | --- | --- |
 | `engine` | A `PipelineEngine` layer that sends every function call and delivery to the queue. Provide it to `Analytics.layer`. |
 | `layer` | The handlers for `Assignments.Control`, the RPC group slots call. Serve it with `RpcServer`. |
-| `run(tag, inputs)` | Submits inputs to one procedure directly and waits for the results. |
+| `run(tag, inputs)` | Submits inputs directly and returns a `Result` per input in order. It bypasses pipeline storage and sharing. Nested calls need a pipeline. If the final attempt gets no reply, the submission fails with `TimeoutError`. |
 
 [packages/e2e/src/Host.ts](../../packages/e2e/src/Host.ts) serves the queue over HTTP, and [Slot.ts](../../packages/e2e/src/Slot.ts) connects a slot to it. From the workspace root, `pnpm --filter @tractorbeam/e2e customer` runs the slot in a separate Node process, and `pnpm --filter @tractorbeam/e2e managed` runs it in the host's process over HTTP.
 
 ## Serve it over HTTP
 
-A push worker exposes its procedures as an HTTP endpoint that a forwarding slot calls. `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler for runtimes that take one. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
+A push worker exposes its procedures as an HTTP endpoint. It doesn't poll the queue or manage execution retries. A forwarding slot can use `WorkerProtocol.take(engine, worker.rpcs, client)` with a flat Effect RPC client for the endpoint. Each `take` acquires, renews and reports one assignment; the forwarder owns the loop.
+
+`WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 
 ```ts
+import { createServer } from "node:http";
+
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as HttpServer from "effect/http/HttpServer";
+
 const push = Effect.gen(function* () {
   const app = yield* WorkerHttp.toHttpEffect(Analytics);
   const server = yield* HttpServer.HttpServer;
@@ -67,10 +74,14 @@ const push = Effect.gen(function* () {
 );
 ```
 
-The endpoint does not authenticate callers. Put it behind your own authentication.
-
 ## Current limits
 
-- Assignments, grants and receipts live in the host's memory. A host restart loses queued and running work.
-- Nothing authenticates slots or signs requests. The examples use loopback HTTP.
-- A slot renews every 10 seconds. A grant expires after 30 seconds without renewal or at the execution timeout, whichever comes first. If the budget permits, the engine retries with a fresh physical call ID and token. Repeating a completion report costs no attempt.
+Neither the queue nor the endpoint authenticates callers. Protect both. The host keeps assignments, usage and receipts in memory. Restarting it loses this state, including queued and running work.
+
+### When a slot loses contact
+
+The host grants a slot 30 seconds to report. The slot renews every 10 seconds while the procedure runs and stops renewing before reporting. A renewal extends the grant by 30 seconds from renewal time, never past the function timeout measured from admission. For example, with a 45-second timeout, even a renewal at second 40 cannot extend the grant beyond second 45. Without a timeout a healthy slot can keep renewing indefinitely.
+
+- **Transport:** repeating an accepted `Complete` with the same token and identical result is safe and costs no attempt. `Worker.run` does not automatically resend an uncertain report. It ignores `StaleAssignment` and polls again, but other RPC failures can end the loop. Supervise the slot if it needs to reconnect. A failed renewal interrupts the slot's invocation; it cannot undo external writes.
+- **Execution:** expiry cannot stop remote code. The host rejects late results and counts the attempt even if the handler finished. A [function retry](engines.md#function-attempts) gets a fresh token and physical call ID. Without a free slot the retry can wait indefinitely.
+- **Delivery:** a missing outbox acknowledgement uses the [delivery budget](outbox.md#when-deliveries-happen). The next attempt keeps the same `deliveryId`.

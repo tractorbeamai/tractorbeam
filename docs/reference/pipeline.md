@@ -22,7 +22,7 @@ const Analytics = Pipeline.make("Analytics", {
 | `views`     | Optional. Every [View](view.md), including views nothing else reads. |
 | `outboxes`  | Every [Outbox](outbox.md), declared or implemented.                  |
 
-List every declaration, even one no outbox reads. The local engines treat missing inputs, cyclic views and missing worker procedures as defects when building the pipeline layer.
+List every declaration, including functions used only in one-off queries or nested calls. `Pipeline.make` throws if two procedures (functions and outboxes) share a name or two relations (inboxes, views and function history tables) share a name. At registration, missing inputs and cyclic view or execution dependencies fail with `EngineError`. A missing worker procedure is a defect, even for an unused declaration.
 
 The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
 
@@ -34,11 +34,14 @@ The name identifies the pipeline's state within an engine. Two pipelines with di
 const Live = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 ```
 
-When the implementations live in a separate [Worker](worker.md), provide the engine to the pipeline's layer instead:
+When you assemble a [Worker](worker.md) separately, provide the engine to the pipeline's layer instead:
 
 ```ts
 const worker = Worker.make(Classify, Metrics);
-const FromWorker = Analytics.layer.pipe(Layer.provide(layerMemory(worker)));
+const FromWorker = Analytics.layer.pipe(
+  Layer.provide(layerMemory(worker)),
+  Layer.provide(ModelLive),
+);
 ```
 
 [Engines](engines.md) lists the engines.
@@ -62,16 +65,18 @@ const program = Effect.gen(function* () {
 analytics.send(inbox, batchId, rows): Effect<Receipt, EngineError>
 ```
 
-`send` returns when the engine commits the input. Retrying a batch ID within the same pipeline and inbox adds nothing and returns the original `receipt.id`. Distinct batches can contain identical rows.
+`send` returns when the engine commits the input. Within one pipeline and inbox, the first valid submission of a batch ID wins. Reusing it with different valid rows returns the original `receipt.id` and ignores the new rows. Use a new ID to append another occurrence of the same row. Invalid input fails with `EngineError` without consuming a new ID.
 
-Invalid input fails with `EngineError` and leaves the batch ID unused. A worker or [destination](outbox.md#when-deliveries-happen) can fail after acceptance. `yield* receipt.await` waits for outstanding work through this batch, including downstream calls and deliveries. If you send A and then B, A can finish while B is still running. B waits for both. Continuous producers can keep the pipeline layer open and send without awaiting each receipt.
+`yield* receipt.await` waits for outstanding work through this batch, including downstream calls and deliveries. If you send A and then B, A can finish while B is running. B waits for both. Keep the layer open to send continuously without awaiting each receipt.
+
+A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls. A [delivery failure](outbox.md#when-deliveries-happen) can fail the wait without rolling back the input. Resend the same batch ID to get a fresh wait.
 
 ### query
 
 `query` runs a plan against the inbox rows present when it starts. It waits for rows by default. Pass `{ wait: false }` to start the same work and get a handle immediately.
 
 ```ts
-const program = Effect.gen(function* () {
+const evaluateTotals = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const evaluation = yield* analytics.query(totals, { wait: false });
   return yield* evaluation.await;
@@ -97,7 +102,7 @@ const timeouts = Effect.gen(function* () {
 analytics.snapshot(view): Effect<{ frontier: string; rows }, EngineError | SchemaError>
 ```
 
-Reads a registered [view](view.md) by name without calling any function. A snapshot can include pending work. An unknown view name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.query(totals)` to evaluate a query directly.
+Reads a registered [view](view.md) by name without calling any function or waiting for pending work. For example, a snapshot just after `send` can omit messages still awaiting classification. An unknown view name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.query(totals)` to evaluate a query directly.
 
 Rows have no defined order. The `frontier` is an opaque position you can pass to `subscribe`.
 
@@ -109,18 +114,26 @@ analytics.subscribe(view, after): Stream<{ frontier: string; changes }, EngineEr
 
 Streams net changes to a registered view after a `frontier`. Each frame holds `Insert` and `Remove` changes, one per row occurrence, and the frontier it reaches. Applying a frame to the rows at its preceding frontier gives the rows at its own frontier. A frame can combine several commits, but never splits a replacement.
 
+The engines check for a new version immediately, then poll every 25 milliseconds while waiting. A frame can have an empty `changes` array, for example while classification is running. To wait for the first visible change on a fresh pipeline, filter those frames out:
+
 ```ts
+import * as Stream from "effect/Stream";
+
 const firstChange = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const start = yield* analytics.snapshot(Totals);
   yield* analytics.send(Failures, "page-3", [{ traceId: "d", message: "Disk full" }]);
-  return yield* analytics.subscribe(Totals, start.frontier).pipe(Stream.take(1), Stream.runCollect);
+  return yield* analytics.subscribe(Totals, start.frontier).pipe(
+    Stream.filter((frame) => frame.changes.length > 0),
+    Stream.take(1),
+    Stream.runCollect,
+  );
 });
 ```
 
-The stream does not end on its own. Resume from the same view's frontier. If the engine cannot resume, it fails with `InvalidFrontier`.
+The stream does not end on its own. Save each frontier with the state it represents, even for empty frames. Resume from that frontier on the same view and storage. If the frontier is malformed, belongs to a different relation or names an unavailable version, the stream fails with `InvalidFrontier`. Replace your state with a fresh snapshot and subscribe from there.
 
-Net changes can cancel out: a row inserted and removed between two frames does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows.
+Net changes can cancel out: a row inserted and removed between two frames does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows. See [Changing results](../changes.md).
 
 ## Errors
 
