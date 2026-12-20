@@ -100,6 +100,11 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
 
       for (const i of [0, 1] as const) {
         const [result] = yield* client.Read(assignment(i));
+
+        if (result?._tag === "Suspended") {
+          return yield* Effect.die("Read must complete in one pass");
+        }
+
         const changes = yield* Effect.fromResult(result!);
         const sent = yield* client.Mirror(assignment({ changes, deliveryId: String(i) }));
         expect(sent).toEqual([Result.succeed(undefined)]);

@@ -17,6 +17,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -38,7 +39,8 @@ import * as Snapshots from "./internal/snapshots.ts";
 export { Control };
 
 type Input<R> = Rpc.Payload<R> extends { inputs: readonly (infer I)[] } ? I : never;
-type Output<R> = Rpc.Success<R> extends readonly (infer O)[] ? O : never;
+type Output<R> =
+  Rpc.Success<R> extends readonly (infer O)[] ? Extract<O, Result.Result<unknown, unknown>> : never;
 type Resources<R> = R extends { readonly resourceIds?: string }
   ? Extract<R["resourceIds"], string>
   : never;
@@ -50,17 +52,25 @@ type Budget = {
 };
 type Wave = {
   rpc: Procedure;
-  logicalCallIds: readonly string[];
   attempt: number;
   timeoutMs: number;
   trace: { traceId: string; spanId: string; sampled: boolean } | undefined;
-  withdrawn: boolean;
+  phase: Phase;
   remaining: number;
   starts: { ids: readonly string[]; report: Dispatch.Started }[];
   results: Dispatch.Report[];
-  failure?: Cause.Cause<Rpc.Error<Procedure> | Schema.SchemaError>;
 };
-type Item = { index: number; input: unknown; demands: Map<Budget, unknown> };
+// A wave leaves Open when a worker rejects it or its submitter stops waiting.
+// After that, no claim on it renews and none of its jobs is delivered again.
+type Phase = Data.TaggedEnum<{
+  Open: {};
+  Rejected: { readonly cause: Rejection };
+  Withdrawn: {};
+}>;
+const Phase = Data.taggedEnum<Phase>();
+const isOpen = Phase.$is("Open");
+type Rejection = Cause.Cause<Rpc.Error<Procedure> | Schema.SchemaError>;
+type Item = Dispatch.Call & { index: number; demands: Map<Budget, unknown> };
 type Job = { entry: Scheduler.Computation; owner: Wave; item: Item };
 type Claim = {
   grant: number;
@@ -200,15 +210,25 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     const { owner, items, physicalCallId, startedAt } = claim;
 
     for (const [i, item] of items.entries()) {
-      owner.results[item.index] = { physicalCallId, startedAt, completedAt, result: results?.[i] };
+      owner.results[item.index] = {
+        physicalCallId,
+        attempt: owner.attempt,
+        startedAt,
+        completedAt,
+        reply: results?.[i],
+      };
     }
 
     owner.remaining -= items.length;
   };
 
-  const reject = (owner: Wave, cause: NonNullable<Wave["failure"]>) => {
-    owner.failure ??= cause;
-    owner.withdrawn = true;
+  // The first rejection wins. Its jobs leave the queue with it.
+  const reject = (owner: Wave, cause: Rejection) => {
+    if (!isOpen(owner.phase)) {
+      return;
+    }
+
+    owner.phase = Phase.Rejected({ cause });
 
     for (const [id, job] of pending) {
       if (job.owner === owner) {
@@ -282,14 +302,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
           const physicalCallId = SecureRandom.uuidV4Unsafe();
 
           const encoded = yield* Effect.result(
-            Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))({
-              physicalCallId,
-              attempts: Arr.map(items, (item) => ({
-                logicalCallId: owner.logicalCallIds[item.index]!,
-                attempt: owner.attempt,
-              })),
-              inputs: Arr.map(items, (item) => item.input),
-            }),
+            Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))(
+              Dispatch.payload(physicalCallId, items, owner.attempt),
+            ),
           );
 
           if (Result.isFailure(encoded)) {
@@ -318,8 +333,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
             const grant = next++;
 
             owner.starts.push({
-              ids: items.map((item) => owner.logicalCallIds[item.index]!),
-              report: { physicalCallId, startedAt: at },
+              ids: items.map((item) => item.logicalCallId),
+              report: { physicalCallId, startedAt: at, attempt: owner.attempt },
             });
 
             active.set(token, {
@@ -368,7 +383,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       const now = yield* Clock.currentTimeMillis;
       const claim = active.get(token);
 
-      if (!claim || claim.owner.withdrawn || claim.expires <= now) {
+      if (!claim || !isOpen(claim.owner.phase) || claim.expires <= now) {
         return yield* StaleAssignment.make();
       }
 
@@ -425,8 +440,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
   const submit = Effect.fn("Assignments.submit", { captureStackTrace: false })(function* (
     rpc: Procedure,
-    inputs: readonly unknown[],
-    logicalCallIds: readonly string[],
+    calls: readonly Dispatch.Call[],
     attempt: number,
     started?: Dispatch.OnStart,
   ) {
@@ -445,12 +459,11 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
     const owner: Wave = {
       rpc,
-      logicalCallIds,
       attempt,
       timeoutMs: Duration.toMillis(timeout ?? Duration.infinity),
       trace,
-      withdrawn: false,
-      remaining: inputs.length,
+      phase: Phase.Open(),
+      remaining: calls.length,
       starts: [],
       results: [],
     };
@@ -460,7 +473,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     const wave = next;
     const check = snapshot(budgets.values(), active.values(), pending.values());
 
-    for (const [index, input] of inputs.entries()) {
+    for (const [index, call] of calls.entries()) {
+      const { input } = call;
       const demands = new Map<Budget, unknown>();
 
       for (const { resource, fields } of resources ?? []) {
@@ -477,7 +491,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         batchKey: batch?.key && project(input, batch.key),
       };
 
-      const item = { index, input, demands };
+      const item = { ...call, index, demands };
 
       if (check([item], now).oversized) {
         return yield* Unschedulable.make({ tag: rpc._tag, index });
@@ -508,8 +522,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         const currentTime = yield* Clock.currentTimeMillis;
         const deadline = expire(currentTime);
 
-        if (owner.failure) {
-          return yield* Effect.failCause(owner.failure);
+        if (Phase.$is("Rejected")(owner.phase)) {
+          return yield* Effect.failCause(owner.phase.cause);
         }
 
         if (!owner.remaining) {
@@ -523,7 +537,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         Effect.sync(() => {
           // Withdrawal cannot prove the remote handler stopped. Hold its slot
           // until completion or expiry, but never renew or redeliver that job.
-          owner.withdrawn = true;
+          owner.phase = Phase.Withdrawn();
 
           for (const job of jobs) {
             pending.delete(job.entry.id);
@@ -540,16 +554,21 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
   ) =>
     Effect.gen(function* () {
-      const reports = yield* Dispatch.retry(group.requests.get(tag)!, inputs, submit);
+      const calls = inputs.map((input) => ({ input, logicalCallId: SecureRandom.uuidV4Unsafe() }));
+      const reports = yield* Dispatch.retry(group.requests.get(tag)!, calls, submit);
 
       const results: Output<Rpc.ExtractTag<R, Tag>>[] = [];
 
-      for (const { result } of reports) {
-        if (result === undefined) {
+      for (const { reply } of reports) {
+        if (reply?._tag === "Suspended") {
+          return yield* EngineError.make({ cause: "Nested calls require a pipeline" });
+        }
+
+        if (reply === undefined) {
           return yield* new Cause.TimeoutError(`${tag} execution indeterminate`);
         }
 
-        results.push(result as Output<Rpc.ExtractTag<R, Tag>>);
+        results.push(reply as Output<Rpc.ExtractTag<R, Tag>>);
       }
 
       return results;
@@ -557,8 +576,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
   const dispatch = Dispatch.from(
     group,
-    (rpc, inputs, ids, attempt, started) =>
-      submit(rpc, inputs, ids, attempt, started).pipe(EngineError.refail),
+    (rpc, calls, attempt, started) => submit(rpc, calls, attempt, started).pipe(EngineError.refail),
     // Admit the whole wave together. Only Acquire knows the available capacity.
     (_, inputs) => Effect.succeed([{ calls: inputs.map((_, i) => i) }]),
   );

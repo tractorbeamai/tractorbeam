@@ -8,7 +8,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 
@@ -70,6 +72,7 @@ it.effect(
     const Analyze = Fn.make("Analyze", {
       input: Schema.String,
       output: Schema.String,
+      retry: { maxAttempts: 2 },
       run: (text) => Effect.sync(() => `${text}/${++analyses}`),
     });
 
@@ -105,6 +108,17 @@ it.effect(
       expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
       expect(decodes).toBe(1);
 
+      // Older snapshots numbered attempts by position and omitted the settled status.
+      const sql = yield* SqlClient.SqlClient;
+
+      const changed = yield* sql`UPDATE tb_versions
+        SET row_data = replace(replace(replace(row_data,
+          '["status","settled"]', '["status",["u"]]'),
+          '["attempt",1],', ''), '["reply",', '["result",')
+        WHERE instr(row_data, '["status","settled"]') > 0 RETURNING revision`;
+
+      expect(changed.length).toBeGreaterThan(0);
+
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
         const restored = yield* service.snapshot(Results);
@@ -124,6 +138,98 @@ it.effect(
     }).pipe(Effect.provide(Sql));
   },
 );
+
+for (const interrupted of ["parent", "child"]) {
+  it.effect(
+    `reopening a nested call reuses its first result and backs off only the interrupted ${interrupted}`,
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        let reads = 0;
+        const attempts: number[] = [];
+
+        const first = Fn.make("First", {
+          input: Schema.Struct({ text: Schema.String }),
+          output: Schema.String,
+          memo: false,
+          run: ({ text }) => Effect.sync(() => `${text}/${++reads}`),
+        });
+
+        const retry = { maxAttempts: 2, initialDelay: 1000 };
+
+        const pause = Effect.fn("Pause")(function* (text: string) {
+          const execution = yield* Execution;
+          attempts.push(execution.attempts[0].attempt);
+
+          if (attempts.length === 1) {
+            yield* Deferred.succeed(started, undefined);
+            return yield* Effect.never;
+          }
+
+          return text;
+        });
+
+        const last = Fn.make("Last", {
+          input: Schema.String,
+          output: Schema.String,
+          retry,
+          run: pause,
+        });
+
+        const parent = Fn.make("Parent", {
+          input: Schema.String,
+          output: Schema.String,
+          retry,
+          run: Effect.fn("Parent")(function* (text: string) {
+            const value = yield* first({ text });
+            return yield* interrupted === "parent" ? pause(value) : last(value);
+          }),
+        });
+
+        const results = View.make("Results", {
+          query: Query.from(Requests).select((r) => ({ text: parent.call(r.text) })),
+        });
+
+        const pipeline = Pipeline.make("Nested", {
+          inboxes: [Requests],
+          views: [results],
+          outboxes: [],
+          functions: [first, last, parent],
+        });
+
+        const Engine = SqlPipelineEngine.layer(pipeline);
+
+        const calls = Query.from(parent.logicalCalls).select((r) => ({
+          id: r.logicalCallId,
+          status: r.status,
+        }));
+
+        const id = yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          yield* service.send(Requests, "one", [a]);
+          yield* Deferred.await(started);
+          const rows = yield* service.query(calls);
+          expect(rows[0]!.status).toBe(interrupted === "parent" ? "running" : "suspended");
+          return rows[0]!.id;
+        }).pipe(Effect.provide(Engine));
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const receipt = yield* service.send(Requests, "one", []);
+          yield* TestClock.adjust(999);
+          expect(attempts).toEqual([1]);
+          yield* TestClock.adjust(1);
+          yield* receipt.await;
+          const snapshot = yield* service.snapshot(results);
+          const rows = yield* service.query(calls);
+          expect(snapshot.rows).toEqual([{ text: "hello/1" }]);
+          expect(rows).toEqual([{ id, status: "succeeded" }]);
+          expect(reads).toBe(1);
+          expect(attempts).toEqual([1, 2]);
+        }).pipe(Effect.provide(Engine));
+      }).pipe(Effect.provide(Sql)),
+  );
+}
 
 for (const maxAttempts of [1, 2]) {
   it.effect(

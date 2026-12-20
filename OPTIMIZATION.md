@@ -65,11 +65,19 @@ This query alone excludes search embeddings. Explaining it should never dispatch
 
 For API pricing, multiply uncached input, cached input and generated tokens by their respective rates. For GPUs, model prefill and decode throughput at the proposed batch sizes, capacity headroom, cold starts and billed idle time. Report ranges when prices or workload statistics are uncertain. Keep these details out of the portable query.
 
-## TODO: Make AI functions logically inspectable
+## Separate answer reuse, batching and prefix reuse
 
-An opaque [Fn](packages/sdk/src/Fn.ts) exposes its input and output contract and memo key. It cannot tell the planner that three handlers render the same transcript before asking different questions.
+An AI function is a curated [Fn](packages/sdk/src/Fn.ts). Its `_tag` identifies the kind of function, `config` holds static data, and `input` describes the argument to each call. [Ai.generateObject](packages/sdk/src/Ai.ts) captures literal text and ordered input paths in `config`. An empty path means the whole input. Engines can run unfamiliar functions through the ordinary worker. A tag alone cannot establish that a replacement implementation preserves behavior.
 
-- TODO: Carry an optional declarative description through [Pipeline.LogicalPlan](packages/sdk/src/Pipeline.ts). Represent input bindings, prompt segments, output constraints and any model or decoding choices that affect the answer. Keep arbitrary TypeScript valid and opaque. Never infer semantics by inspecting closures.
+The planner can predict prefix sharing from `pipeline.logicalPlan`: the three detectors use the same transcript expression and leading text, then ask different questions. At execution time, even different transcripts may begin with identical system instructions, tool definitions and repository context. Compare actual token prefixes within compatible cache scopes. A static match neither guarantees reuse nor limits which requests can share a prefix.
+
+| Reuse | What is shared | Condition |
+| --- | --- | --- |
+| Logical memoization | A pending call or retained answer | Same function and memo key. The default includes the whole input and the curated function's tag and configuration. `key: "input"` or a field list explicitly omits the tag and configuration, so a prompt edit can reuse an older answer. |
+| Physical batching | A worker invocation | The implementation can process the inputs together under its batch and resource limits. Each input keeps its own outcome and retry budget. |
+| Prefix reuse | Attention state for leading tokens | The rendered token prefix and execution context are compatible. Each detector still produces a separate answer. |
+
+- TODO: Represent model and decoding choices that affect the answer. A change to a provider Layer alone does not change a memo key.
 - TODO: Match that description to implementation capabilities on the worker Layer. Check model revision, tokenizer, rendered token prefix, provider cache isolation and tenant boundaries before sharing KV. Keep credentials and raw transcripts out of explain output.
 - TODO: Compare the baseline and optimized plans against the same recorded answers, including terminal failures, duplicates and retractions. Sharing prefixes must never merge distinct function identities. Changing prompts or substituting a cheaper model requires a separate quality decision.
 

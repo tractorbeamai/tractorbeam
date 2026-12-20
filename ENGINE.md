@@ -98,7 +98,7 @@ Use one writer per pipeline. The snapshot engine assumes compatible plans and do
 
 Physical batches run outside the writer lock and SQL transactions. In-process and remote workers use the same procedures and [retry policy](packages/engine/src/internal/dispatch.ts). An in-process worker takes a scheduled batch directly through Effect RPC. The assignment queue chooses batches at acquisition because only then does it know the available capacity. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted call with no reply stays `indeterminate` with no typed outcome.
 
-The [snapshot evaluator](packages/engine/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.attempts` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
+The [snapshot evaluator](packages/engine/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls`, `Fn.attempts` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
 Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), demand, retained outcome references, history, view rows and outbox changes. Splitting execution storage would require coordinating those writes across stores. Keep that decision open until another engine needs it.
 
@@ -114,7 +114,7 @@ Memory and SQLite recompute installed queries on each input and local execution 
 - Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a view to promise continuous maintenance and passive reads by name. Like function memoization, this is a logical commitment: a view determines which results stay observable, while a memo key determines which calls can share an answer. The engine chooses physical arrangements independently of both. An outbox may share a view's storage but never publishes a readable name.
 - The SDK describes relations. Tractorbeam Database will analyze them as DataFusion logical plans and lower supported operators to incremental circuits. Z-sets, indexes and SlateDB belong to that implementation. Other engines can evaluate snapshots. Reject unsupported plans rather than silently changing semantics.
 - Workers run arbitrary customer computations as Fns. Effect services and Layers supply implementations, Schema describes values, and RPC transports work. Resource checks happen before dispatch. The engine owns accounting and conditionally commits admission outside the circuit.
-- A memo key defines interchangeability within a function. A logical UUID identifies one call across retries. A physical UUID identifies one authorized invocation. An attempt links one logical call to one physical call and carries its ordinal within the logical call. A batch of three inputs followed by a retry of one input produces three logical calls, two physical calls and four attempts.
+- A memo key defines interchangeability within a function. A logical UUID identifies one call across retries. A physical UUID identifies one authorized invocation. Each logical attempt can span multiple physical invocations if the handler suspends. A batch of three inputs followed by a retry of one input produces three logical calls, two physical calls and four attempts.
 - Record committed execution facts in append-only relations. Derive current state with ordinary queries. Keep hypothetical batches and scores ephemeral. Feed clock observations in as data and delay committed execution feedback by a logical step.
 
 ### Execution history outlives derived state
@@ -283,7 +283,7 @@ Only the engine can admit work. If another acquisition, completion or withdrawal
 
 For outside-TI, supply time as data. When a policy depends on time, emit `{ recheckAt }` with the next absolute timestamp. The engine waits for a queue change, lease expiry or the earliest future deadline it observed while evaluating candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
 
-Each grant occupies a slot and charges usage and one attempt per input. A worker renews every 10 seconds. The grant expires after 30 seconds without renewal or at the execution deadline, whichever comes first. Expiry leaves the result unknown. Even a graceful shutdown can follow an external side effect, so the engine never refunds an authorization. A retry requires remaining budget, fresh admission, a new physical ID and a new token. Repeating an identical completion report is free. An invalid count or codec returns `InvalidCompletion` without settling the claim. Withdrawal stops renewals. An active slot stays reserved until completion or expiry.
+Each grant occupies a slot and charges usage. Resuming after a reported suspension continues the same attempt. A worker renews every 10 seconds. The grant expires after 30 seconds without renewal or at the execution deadline, whichever comes first. Expiry leaves the result unknown. Even a graceful shutdown can follow an external side effect, so the engine never refunds an authorization. A retry requires remaining budget, fresh admission, a new physical ID and a new token. Repeating an identical completion report is free. An invalid count or codec returns `InvalidCompletion` without settling the claim. Withdrawal stops renewals. An active slot stays reserved until completion or expiry.
 
 This experiment keeps all usage and receipts in process memory. It provides neither crash recovery nor exactly-once external effects. A custom eligibility policy can leave work queued indefinitely. Live batch windows and worker placement remain open questions.
 
@@ -320,7 +320,11 @@ Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3
 
 ## Fn maps values to values and preserves multiplicity
 
-Within an authorized pipeline, [Fn](packages/sdk/src/Fn.ts) prefixes the selected values with the function ID. Omit `key` for `[functionId, input]`. `key: ["model", "text"]` uses those top-level fields in order. `key: []` makes every input interchangeable. Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a call or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code. Compute derived fields upstream. TODO: let callers explicitly reuse a common child function through durable nested calls.
+Within an authorized pipeline, [Fn](packages/sdk/src/Fn.ts) prefixes the memo key with the function ID. The default key includes the whole input and, for curated functions, the function tag and static configuration. For example, a detector's template text and input paths participate in the key before a worker renders a transcript. An explicit `key` replaces this default: `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` makes every input interchangeable. These explicit choices allow reuse across prompt edits.
+
+Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a call or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code.
+
+Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engine sees both functions and waits for a successful render before requesting analysis. A worker can run arbitrary TypeScript in `Render`, and `Analyze` can key on the resulting string. A helper called inside a handler shares that handler's retry and recovery boundary.
 
 Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
 
@@ -361,6 +365,40 @@ At weight 3 → 2, retract one output copy and keep the outcome. At zero, the jo
 
 - TODO: Warn at deployment when an implementation changes without a corresponding key change.
 - `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. Output length alone cannot establish independence.
+
+### Query exposes the plan; TypeScript owns control flow
+
+Use `Query` for work the engine should optimize before execution. A query can expose a filter, a join and a function call even when the engine cannot predict how many rows will reach the call. A function body stays opaque to the planner.
+
+Use ordinary TypeScript for control flow inside a function. For `if (invoice.confidence < 0.8)`, the worker decides whether to request a review once it has the invoice. The engine can share, batch and schedule the calls it sees at runtime. It cannot plan both branches or reliably price the whole computation in advance. We accept that tradeoff to keep one declarative language: don't add symbolic control flow to handlers or try to compile arbitrary TypeScript into `Query`.
+
+### Call functions directly from replayable handlers
+
+Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. The handler needs no client or separate child list. Ordinary helpers run on the worker without creating logical calls. Batch handlers can serve as leaves; the engine can regroup their inputs between invocations.
+
+```ts
+const Extract = Fn.make("Extract", {
+  input: Schema.String,
+  output: Schema.String,
+  run: Effect.fn("Extract")(function* (document: string) {
+    const pages = yield* Render(document);
+    const lines = yield* Fn.all(pages.map(OCR));
+    return lines.join("\n");
+  }),
+});
+```
+
+`Fn.all` lets each branch discover missing calls independently and returns results in input order. Ordinary concurrent `Effect.all` can interrupt siblings on the first suspension. The worker uses Effect's `Workflow.suspend` and `Workflow.intoResult` and releases its slot when it reports missing inputs. Tractorbeam owns the dependency graph. It doesn't implement `WorkflowEngine` or inherit parent interruption, durable clocks or deferreds.
+
+Each physical invocation returns an Effect `Result` or suspends with a list of child calls. `Query.from(Extract.dependencies)` shows which invocation requested each child. The engine pins the logical call ID selected by the child's memo policy. Two requests with different inputs can share that ID. On replay the worker receives the result paired with each input the parent requested.
+
+The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
+
+`Query.from(Extract.attempts)` shows the attempt number the engine authorized for each physical invocation. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
+
+The engine may restart the handler from the beginning as child results arrive. **Authors must keep the code between calls deterministic.** Given the same input and recorded child outcomes, the handler must request the same work and produce the same result. The SDK does not enforce this contract.
+
+For example, passing `Date.now()` to a child on each replay can create a fresh memo key every time. The parent may never finish and each replay may incur another inference charge. Pass the timestamp as input instead. Avoid randomness, mutable process state and direct I/O in replayable code: they can change branches, repeat side effects and make results and costs unpredictable.
 
 ## An outbox records history before scheduling
 

@@ -37,7 +37,11 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       deliveries.filter((d) => d.event === "issues"),
       (d) =>
         client["Work/DecodeIssue"](assignment(d)).pipe(
-          Effect.flatMap(([row]) => Effect.fromResult(row!)),
+          Effect.flatMap(([row]) =>
+            row?._tag === "Suspended"
+              ? Effect.die("DecodeIssue must complete in one pass")
+              : Effect.fromResult(row!),
+          ),
         ),
       { concurrency: 1 },
     );

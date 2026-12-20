@@ -25,6 +25,7 @@ import * as Execution from "./execution.ts";
 import type { RecordedCall } from "./execution.ts";
 import * as Outbox from "./outbox.ts";
 import type { Delivery } from "./outbox.ts";
+import * as Replay from "./replay.ts";
 import * as Snapshots from "./snapshots.ts";
 import { encode } from "./value.ts";
 
@@ -107,7 +108,7 @@ export function layerWithDispatch<R>(
         const tables = new Map<string, Fn.Logical>();
 
         for (const fn of pipeline.functions) {
-          for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts]) {
+          for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts, fn.dependencies]) {
             tables.set(table.id, fn);
           }
         }
@@ -159,7 +160,11 @@ export function layerWithDispatch<R>(
 
         const calls = new Map<
           string,
-          { call: RecordedCall; done: Deferred.Deferred<RecordedCall, PipelineEngine.EngineError> }
+          {
+            call: RecordedCall;
+            dispatched: boolean;
+            done: Deferred.Deferred<RecordedCall, PipelineEngine.EngineError>;
+          }
         >();
 
         const outstanding = new Map<
@@ -245,10 +250,41 @@ export function layerWithDispatch<R>(
             throw new Error(`Unknown function: ${fn}`);
           }
 
-          return encode([fn, target.key ? project(arg, target.key) : arg]);
+          if (target.key === undefined && (!Predicate.isTagged(target, "Fn") || target.config)) {
+            return encode([fn, target._tag, target.config, arg]);
+          }
+
+          return encode([
+            fn,
+            target.key && target.key !== "input" ? project(arg, target.key) : arg,
+          ]);
         }
 
         let temporary: RecordedCall[] = [];
+
+        const readCalls = Effect.fnUntraced(function* (kind: "history" | "demand") {
+          const { rows } = yield* db.snapshot(name(kind));
+          // Before suspension each physical invocation consumed exactly one attempt.
+          return (rows as readonly RecordedCall[]).map((call): RecordedCall => {
+            if (call.attempts[0]?.attempt !== undefined) {
+              return call;
+            }
+
+            const attempts = call.attempts.map((report, index) => {
+              const { physicalCallId, startedAt, completedAt } = report;
+              const start = { physicalCallId, startedAt, attempt: index + 1 };
+
+              if (completedAt === undefined) {
+                return start;
+              }
+
+              const { result } = report as { result?: Result.Result<unknown, unknown> };
+              return { ...start, completedAt, reply: result };
+            });
+
+            return { ...call, attempts, status: call.status ?? "settled" };
+          });
+        });
 
         const evaluation = Effect.fnUntraced(function* (
           continuous: boolean,
@@ -256,12 +292,8 @@ export function layerWithDispatch<R>(
           updates: readonly RecordedCall[] = [],
         ) {
           const outcomes = new Map<string, RecordedCall>();
-
-          const records = yield* db.snapshot(name("history"));
-
-          const history = new Map(
-            (records.rows as readonly RecordedCall[]).map((call) => [call.logicalCallId, call]),
-          );
+          const records = yield* readCalls("history");
+          const history = new Map(records.map((call) => [call.logicalCallId, call]));
 
           for (const call of [...temporary, ...updates]) {
             history.set(call.logicalCallId, call);
@@ -286,10 +318,100 @@ export function layerWithDispatch<R>(
           const eligible = (call: RecordedCall) =>
             outcomes.get(call.key)?.logicalCallId === call.logicalCallId &&
             (call.retain ||
-              call.status !== undefined ||
+              call.status !== "settled" ||
               (continuous ? live.has(call.key) : active.has(call.logicalCallId)));
 
           const queued: RecordedCall[] = [];
+
+          const demand = (target: string, input: unknown) => {
+            const key = memoKey(target, input);
+            let call = outcomes.get(key);
+
+            if (!live.has(key)) {
+              live.add(key);
+
+              if (!call) {
+                call = {
+                  target,
+                  input,
+                  key,
+                  since,
+                  logicalCallId: SecureRandom.uuidV4Unsafe(),
+                  attempts: [],
+                  status: "queued",
+                  retain: functions.get(target)!.memo && durable.has(target),
+                };
+
+                outcomes.set(key, call);
+                history.set(call.logicalCallId, call);
+              }
+
+              if (call.status !== "settled") {
+                // A private invocation joins a receipt only when an installed
+                // query actually demands its value.
+                if (continuous && call.since === undefined && since !== undefined) {
+                  call = { ...call, since };
+                  outcomes.set(key, call);
+                  history.set(call.logicalCallId, call);
+                }
+
+                queued.push(call);
+              }
+            }
+
+            return call!;
+          };
+
+          const pinned = new Set<string>();
+          const abandoned: RecordedCall[] = [];
+
+          if (continuous) {
+            for (const call of updates) {
+              if (call.status === "suspended") {
+                yield* Replay.bind(call, functions, history, demand);
+              }
+            }
+
+            for (const call of history.values()) {
+              if (call.status === "settled" || !call.dependencies) {
+                continue;
+              }
+
+              for (const edge of call.dependencies) {
+                const child = history.get(edge.childLogicalCallId)!;
+                pinned.add(child.logicalCallId);
+                live.add(child.key);
+              }
+
+              if (call.status === "suspended" || call.status === "queued") {
+                queued.push(call);
+              }
+            }
+
+            // An indeterminate child has no typed answer to give its parent.
+            let changed: boolean;
+
+            do {
+              changed = false;
+
+              for (const call of queued) {
+                if (!call.dependencies || call.status === "settled") {
+                  continue;
+                }
+
+                const indeterminate = call.dependencies.some(({ childLogicalCallId }) => {
+                  const child = history.get(childLogicalCallId)!;
+                  return child.status === "settled" && !Execution.result(child);
+                });
+
+                if (indeterminate) {
+                  call.status = "settled";
+                  abandoned.push(call);
+                  changed = true;
+                }
+              }
+            } while (changed);
+          }
 
           const resolve = Effect.fnUntraced(function* (
             query: Query<Fields>,
@@ -309,42 +431,8 @@ export function layerWithDispatch<R>(
             }
 
             const lookup = (target: string, input: unknown) => {
-              const key = memoKey(target, input);
-              let call = outcomes.get(key);
-
-              if (!live.has(key)) {
-                live.add(key);
-
-                if (!call) {
-                  call = {
-                    target,
-                    input,
-                    key,
-                    since,
-                    logicalCallId: SecureRandom.uuidV4Unsafe(),
-                    attempts: [],
-                    status: "queued",
-                    retain: functions.get(target)!.memo && durable.has(target),
-                  };
-
-                  outcomes.set(key, call);
-                  history.set(call.logicalCallId, call);
-                }
-
-                if (call.status !== undefined) {
-                  // A private invocation joins a receipt only when an installed
-                  // query actually demands its value.
-                  if (continuous && call.since === undefined && since !== undefined) {
-                    call = { ...call, since };
-                    outcomes.set(key, call);
-                    history.set(call.logicalCallId, call);
-                  }
-
-                  queued.push(call);
-                }
-              }
-
-              const result = call?.attempts.at(-1)?.result;
+              const call = demand(target, input);
+              const result = Execution.result(call);
               return result && Result.isSuccess(result) ? result.success : pending;
             };
 
@@ -358,6 +446,8 @@ export function layerWithDispatch<R>(
           return {
             resolve,
             queued,
+            history,
+            abandoned,
             temporary: () =>
               [...outcomes.values()].filter((call) => !durable.has(call.target) && eligible(call)),
             save: Effect.gen(function* () {
@@ -370,7 +460,11 @@ export function layerWithDispatch<R>(
 
               yield* tx.replace(
                 name("demand"),
-                queued.filter((call) => !durable.has(call.target)),
+                [...history.values()].filter(
+                  (call) =>
+                    !durable.has(call.target) &&
+                    (call.status !== "settled" || pinned.has(call.logicalCallId)),
+                ),
               );
 
               yield* tx.replace(
@@ -544,33 +638,69 @@ export function layerWithDispatch<R>(
               yield* enqueue(delivery);
             }
 
-            yield* start([...pass.queued, ...updates.filter((call) => call.status === "queued")]);
+            for (const call of pass.abandoned) {
+              const owner = calls.get(call.logicalCallId);
+
+              if (!owner) {
+                continue;
+              }
+
+              calls.delete(call.logicalCallId);
+              Deferred.doneUnsafe(owner.done, Effect.succeed(call));
+              finish(call.since);
+            }
+
+            for (const call of updates) {
+              const owner = calls.get(call.logicalCallId);
+
+              if (owner && call.status === "suspended") {
+                owner.dispatched = false;
+              }
+            }
+
+            yield* start(
+              [...pass.queued, ...updates.filter((call) => call.status === "queued")],
+              pass.history,
+            );
+
             return commit;
           }).pipe(PipelineEngine.EngineError.refail);
         }
 
         // Register children before completing their parents. The writer is
         // the only place a call can acquire an owner, including on restart.
-        const start = Effect.fnUntraced(function* (batch: readonly RecordedCall[]) {
+        const start = Effect.fnUntraced(function* (
+          batch: readonly RecordedCall[],
+          history: ReadonlyMap<string, RecordedCall>,
+        ) {
           const fresh = batch.filter((call) => {
-            const owner = calls.get(call.logicalCallId);
+            if (call.status === "settled") {
+              return false;
+            }
+
+            let owner = calls.get(call.logicalCallId);
 
             if (owner) {
               if (owner.call.since === undefined && call.since !== undefined) {
                 track(call.since);
                 owner.call = call;
               }
+            } else {
+              track(call.since);
+              owner = { call, done: Deferred.makeUnsafe(), dispatched: false };
+              calls.set(call.logicalCallId, owner);
+            }
 
+            if (owner.dispatched || (call.status === "suspended" && !Replay.ready(call, history))) {
               return false;
             }
 
-            track(call.since);
-            calls.set(call.logicalCallId, { call, done: Deferred.makeUnsafe() });
+            owner.dispatched = true;
             return true;
           });
 
           for (const [, group] of Map.groupBy(fresh, (c) =>
-            encode([c.target, c.since, c.attempts.length]),
+            encode([c.target, c.since, c.attempts.at(-1)?.attempt, c.status]),
           )) {
             const rpc = yield* worker.lookup(group[0]!.target);
 
@@ -584,11 +714,13 @@ export function layerWithDispatch<R>(
 
               const settle = Effect.sync(() => {
                 for (const call of updates) {
-                  const owner = calls.get(call.logicalCallId)!;
+                  const owner = calls.get(call.logicalCallId);
 
-                  if (call.status) {
-                    owner.call = call;
-                  } else {
+                  if (!owner) {
+                    continue;
+                  }
+
+                  if (call.status === "settled") {
                     if (failure) {
                       notifyFailure(call.since, failure);
                     }
@@ -601,6 +733,8 @@ export function layerWithDispatch<R>(
                     );
 
                     finish(call.since);
+                  } else {
+                    owner.call = call;
                   }
                 }
               });
@@ -623,7 +757,13 @@ export function layerWithDispatch<R>(
                 }),
               );
 
-            yield* worker.execute(rpc, group, group[0]!.attempts.length, progress).pipe(
+            yield* Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
+              concurrency: 1,
+            }).pipe(
+              PipelineEngine.EngineError.refail,
+              Effect.flatMap((batch) =>
+                worker.execute(rpc, batch, group[0]!.attempts.at(-1), progress),
+              ),
               Effect.onErrorIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),
                 (cause) =>
@@ -631,7 +771,9 @@ export function layerWithDispatch<R>(
                     Effect.gen(function* () {
                       const abandoned = group.flatMap(({ logicalCallId }) => {
                         const owner = calls.get(logicalCallId);
-                        return owner ? [{ ...owner.call, status: undefined }] : [];
+                        return owner
+                          ? [Execution.transition(owner.call, Execution.Event.Abandoned())]
+                          : [];
                       });
 
                       if (abandoned.length) {
@@ -653,23 +795,18 @@ export function layerWithDispatch<R>(
               yield* enqueue(delivery);
             }
 
-            const history = yield* db.snapshot(name("history"));
-            const demand = yield* db.snapshot(name("demand"));
-            const unfinished = [...history.rows, ...demand.rows] as RecordedCall[];
-            const resume: RecordedCall[] = [];
+            const history = yield* readCalls("history");
+            const demand = yield* readCalls("demand");
+            const resume: RecordedCall[] = demand.filter((call) => call.status === "settled");
 
-            for (const call of unfinished) {
-              if (!call.status) {
+            for (const call of [...history, ...demand]) {
+              if (call.status === "settled") {
                 continue;
               }
 
               const rpc = yield* worker.lookup(call.target);
               const budget = Context.get(rpc.annotations, Fn.Requirements).retry?.maxAttempts ?? 1;
-
-              resume.push({
-                ...call,
-                status: call.attempts.length < budget ? "queued" : undefined,
-              });
+              resume.push(Execution.transition(call, Execution.Event.Resumed({ budget })));
             }
 
             if (resume.length) {

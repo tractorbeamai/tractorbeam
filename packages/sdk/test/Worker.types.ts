@@ -48,7 +48,12 @@ Effect.gen(function* () {
   } as const;
 
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
-  output satisfies readonly Result.Result<readonly number[], never>[];
+
+  output satisfies readonly (
+    | Result.Result<readonly number[], never>
+    | typeof WorkerProtocol.Suspended.Type
+  )[];
+
   // @ts-expect-error A worker only exposes its declared subset.
   client.AnalyzeTrace({ ...attempt, inputs: ["text"] });
   // @ts-expect-error Inputs retain the function's domain schema.

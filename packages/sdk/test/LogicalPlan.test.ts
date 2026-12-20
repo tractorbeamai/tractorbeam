@@ -25,6 +25,7 @@ it("exposes the same logical contract with or without an implementation", () => 
     expect(pipeline.logicalPlan.functions).toStrictEqual([
       {
         id: Parse.id,
+        _tag: "Fn",
         input: Parse.input,
         output: Parse.output,
         error: BadTrace,
@@ -32,6 +33,7 @@ it("exposes the same logical contract with or without an implementation", () => 
         memo: Parse.memo,
         logicalCalls: Parse.logicalCalls,
         physicalCalls: Parse.physicalCalls,
+        dependencies: Parse.dependencies,
         attempts: Parse.attempts,
       },
     ]);

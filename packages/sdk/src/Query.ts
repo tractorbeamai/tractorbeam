@@ -15,7 +15,7 @@ type Children<S> = S extends { readonly fields: infer F extends Fields }
     ? { readonly _tag: Schema.Schema<keyof Cases & string> }
     : never;
 
-type Columns<N extends string, F extends Fields, P extends string[] = []> = {
+export type Columns<N extends string, F extends Fields, P extends string[] = []> = {
   readonly [K in keyof F & string]: Expression<F[K]["Type"], N, F[K]> & {
     readonly [Expr]: { readonly node: { readonly path: [...P, K] } };
   } & ([Children<F[K]>] extends [never] ? unknown : Columns<N, Children<F[K]>, [...P, K]>);
@@ -272,7 +272,7 @@ function schemasOf<P extends Selection<string>>(fields: P) {
   ) as Selected<P>;
 }
 
-function columns<R extends string, F extends Fields>(
+export function columns<R extends string, F extends Fields>(
   relation: R,
   fields: F,
   prefix: string[] = [],

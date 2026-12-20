@@ -5,10 +5,13 @@ import type * as Effect from "effect/Effect";
 import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { type Evaluation, invoke } from "./internal/evaluation.ts";
 import * as Procedure from "./internal/procedure.ts";
 import { Expr, expression, type Expression } from "./Query.ts";
 import type { Requirement } from "./Resource.ts";
 import type { PhysicalRpc } from "./WorkerProtocol.ts";
+
+export { all } from "./internal/evaluation.ts";
 
 type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never;
 
@@ -27,7 +30,7 @@ export const Requirements = Context.Reference<
   }
 >("@tractorbeam/sdk/Fn/Requirements", { defaultValue: () => ({ execution: "durable" }) });
 
-type Execution = {
+export type Execution = {
   readonly execution?: "durable" | "recomputable";
   readonly timeout?: Duration.Input;
   // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
@@ -58,13 +61,15 @@ type Batched<I, O, E, R, Id extends string = string> = Execution &
   };
 export type Handler<I, O, E, R = never> = Single<I, O, E, R> | Batched<I, O, E, R>;
 
-type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema.Top> = {
+export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema.Top> = {
   input: I;
   output: O;
   error?: E;
+  _tag?: string;
+  config?: Schema.JsonObject;
   // Equal keys within this function must designate interchangeable inputs.
-  // Omit for the whole input. An empty projection gives one key for all rows.
-  key?: Key<NoInfer<I["Type"]>>;
+  // Explicit keys omit static configuration. An empty projection gives one key for all rows.
+  key?: "input" | Key<NoInfer<I["Type"]>>;
   // Active demand always shares work. False retires the outcome at zero demand.
   memo?: boolean;
 };
@@ -93,6 +98,7 @@ function relations<
         status: Schema.Literals([
           "queued",
           "running",
+          "suspended",
           "retrying",
           "succeeded",
           "failed",
@@ -109,6 +115,16 @@ function relations<
         status: Schema.Literals(["running", "completed", "indeterminate"]),
         authorizedAt: Schema.DateTimeUtc,
         completedAt: Schema.Option(Schema.DateTimeUtc),
+      }),
+    },
+    dependencies: {
+      kind: "table",
+      id: `@tractorbeam/sdk/Fn/${name}/dependencies`,
+      schema: Schema.Struct({
+        parentLogicalCallId: logicalCallId,
+        physicalCallId,
+        childLogicalCallId: logicalCallId,
+        functionId: Schema.String,
       }),
     },
     attempts: {
@@ -134,19 +150,19 @@ interface Contract<
   readonly input: I;
   readonly output: O;
   readonly error: E;
-  readonly key: readonly string[] | undefined;
+  readonly _tag: string;
+  readonly config?: Schema.JsonObject;
+  readonly key: "input" | readonly string[] | undefined;
   readonly memo: boolean;
 }
 
 export interface Logical extends Contract {
   readonly logicalCalls: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
+  readonly dependencies: { id: string; schema: Schema.Top };
   readonly attempts: { id: string; schema: Schema.Top };
 }
 
-// TODO: Make AI calls logically inspectable (prompt structure, shared input prefix,
-// output contract). Keep provider, GPU placement and pricing on the implementation.
-// See OPTIMIZATION.md for which rewrites must preserve the same AI answers.
 export interface Fn<
   N extends string,
   I extends Schema.Top,
@@ -154,9 +170,11 @@ export interface Fn<
   E extends Schema.Top,
 >
   extends Contract<N, I, O, E>, ReturnType<typeof relations<N, I, O, E>> {
+  /** Calling a child can replay the enclosing handler. Keep direct I/O in leaf functions. */
+  (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation>;
   readonly rpc: PhysicalRpc<N, I, O["Type"], E["Type"]>;
   readonly toLayer: ToLayer<N, I, O, E>;
-  readonly key: Key<I["Type"]> | undefined;
+  readonly key: "input" | Key<I["Type"]> | undefined;
   readonly memoKey: <R extends string>(
     arg: Expression<I["Type"], R>,
   ) => Expression<typeof MemoKey.Type, R, typeof MemoKey>;
@@ -179,13 +197,13 @@ export interface ToLayer<
 > {
   <R>(
     implementation: Run<I["Type"], O["Type"], E["Type"], R>,
-  ): Implementation<N, I, O, E, R> & Scheduled<never>;
+  ): Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<never>;
   <R, Id extends string = never>(
     implementation: Batched<I["Type"], O["Type"], E["Type"], R, Id>,
   ): Implementation<N, I, O, E, R> & Scheduled<Id>;
   <R, Id extends string = never>(
     implementation: Single<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, R> & Scheduled<Id>;
+  ): Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<Id>;
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
@@ -201,20 +219,25 @@ function declareFn<N extends string, S extends Schema.Top, O extends Schema.Top,
   const call = <R extends string>(arg: Expression<I, R>) =>
     expression(arg[Expr].relation, output, { call: name, argument: arg[Expr].node });
 
-  const definition: Fn<N, S, O, Schema.Schema<E>> = {
-    id: name,
-    input,
-    output,
-    error,
-    ...relations(name, input, output, error),
-    key,
-    memo,
-    memoKey: (arg) =>
-      expression(arg[Expr].relation, MemoKey, { memoKey: name, argument: arg[Expr].node }),
-    call,
-    rpc: Procedure.procedure(name, { input, output, error }),
-    toLayer,
-  };
+  const definition: Fn<N, S, O, Schema.Schema<E>> = Object.assign(
+    invoke<I, O["Type"], E>(name, input, output, error),
+    {
+      id: name,
+      input,
+      output,
+      error,
+      _tag: options._tag ?? "Fn",
+      ...(options.config && { config: options.config }),
+      ...relations(name, input, output, error),
+      key,
+      memo,
+      memoKey: <R extends string>(arg: Expression<I, R>) =>
+        expression(arg[Expr].relation, MemoKey, { memoKey: name, argument: arg[Expr].node }),
+      call,
+      rpc: Procedure.procedure(name, { input, output, error }),
+      toLayer,
+    },
+  );
 
   function toLayer<R>(implementation: Run<I, O["Type"], E, R> | Handler<I, O["Type"], E, R>) {
     const handler = typeof implementation === "function" ? { run: implementation } : implementation;
@@ -271,7 +294,9 @@ function makeFn<
 >(
   name: N,
   options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
-): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R> & Scheduled<Id> };
+): Fn<N, I, O, E> & {
+  readonly Live: Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<Id>;
+};
 function makeFn<
   N extends string,
   I extends Schema.Top,

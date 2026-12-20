@@ -33,12 +33,20 @@
 - [x] [P0] Offer one query operation with a wait option so callers can choose rows or a handle without changing execution semantics.
 - [x] [P0] Bound receipt waiting to work through the accepted input so a producer can finish without waiting for unrelated future inputs.
 
-## Explain work and cost
+## Make inference inspectable and run it live
+
+- [x] [P1] Describe the shared transcript and each detector's question in the logical plan so planners can identify possible prefix reuse without running handlers.
+- [ ] [P1] Run the flagship with live inference, persistent state and a real destination so users can adapt it to their own traces.
+
+## Explain work and measure cost
 
 - [ ] [P1] Explain logical dependencies and shared calls without executing them so users can preview an expensive query.
 - [ ] [P1] Report actual attempts, memo hits, latency and token usage so users can identify expensive stages.
-- [ ] [P1] Make AI functions logically inspectable so planners can recognize shared prompt prefixes and compatible implementations.
-- [ ] [P1] Estimate [physical plan costs](OPTIMIZATION.md) so users can compare steady-state spend, GPU demand and backfill costs before deployment.
+
+## Investigate function composition
+
+- [x] [P1] Support [direct calls inside `Effect.fn`](ENGINE.md#call-functions-directly-from-replayable-handlers) so users can branch on results without binding clients or duplicating declarations.
+- [ ] [P1] Test Effect runtimes, layers and request resolvers across warm and cold workers so replay can recover from recorded outcomes without retaining fibers or mixing evaluations.
 
 ## Make pipeline changes safe
 
@@ -55,11 +63,14 @@
 ## Connect real data and onboard users
 
 - [ ] [P1] Move incidental SDK and engine fixtures into their owning test packages so teaching examples can change independently. Keep intentional example coverage in E2E.
-- [ ] [P1] Run the flagship with live inference, persistent state and a real destination so users can adapt it to their own traces.
 - [ ] [P1] Support direct TypeScript ingestion, webhooks and OTLP so applications can submit completed traces with minimal setup.
-- [ ] [P1] Connect Postgres and Parquet object storage so users can read and publish data where it already lives.
 - [ ] [P2] Publish installable packages and a tested starter so a new user can get a useful result in five minutes.
 - [ ] [P2] Document Effect Vitest and authenticated remote workers so teams can move from local tests to deployment.
+
+## Plan deployment costs and connect existing stores
+
+- [ ] [P2] Estimate [physical plan costs](OPTIMIZATION.md) so users can compare steady-state spend, GPU demand and backfill costs before deployment.
+- [ ] [P2] Connect Postgres and Parquet object storage so users can read and publish data where it already lives.
 
 ## Deprioritized
 

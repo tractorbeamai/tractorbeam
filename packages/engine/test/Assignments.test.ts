@@ -105,6 +105,54 @@ it.effect.prop(
     }),
 );
 
+it.effect("one outbound slot releases a suspended parent and runs its child", () =>
+  Effect.gen(function* () {
+    const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+
+    const child = Fn.make("Child", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: (n) => Effect.succeed(n + 1),
+    });
+
+    const parent = Fn.make("Parent", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: Effect.fn("Parent")(function* (n: number) {
+        const first = yield* child(n);
+        return yield* child(first);
+      }),
+    });
+
+    const pipeline = Pipeline.make("Nested", {
+      inboxes: [source],
+      functions: [parent, child],
+      outboxes: [],
+    });
+
+    const hosted = Worker.make(parent, child);
+    const queue = yield* Assignments.makeMemory(hosted.rpcs);
+    const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    yield* Worker.run(hosted).pipe(Effect.provideService(Worker.Client, client), Effect.forkChild);
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.send(source, "one", [{ id: 3 }]);
+
+      const rows = yield* service.query(
+        Query.from(source).select((r) => ({ id: parent.call(r.id) })),
+      );
+
+      const attempts = yield* service.query(
+        Query.from(parent.attempts).select((r) => ({ attempt: r.attempt })),
+      );
+
+      expect(rows).toEqual([{ id: 5 }]);
+      expect(attempts).toEqual(Array(3).fill({ attempt: 1 }));
+    }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(queue.engine))));
+  }),
+);
+
 it.effect("a real worker processes a closed wave through the engine control RPCs", () =>
   Effect.gen(function* () {
     const queue = yield* makeQueue.pipe(Effect.provide(InferenceLive));

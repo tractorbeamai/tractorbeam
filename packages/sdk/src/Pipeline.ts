@@ -117,10 +117,13 @@ export function make<const N extends string, const M extends Members>(name: N, m
         "input",
         "output",
         "error",
+        "_tag",
+        "config",
         "key",
         "memo",
         "logicalCalls",
         "physicalCalls",
+        "dependencies",
         "attempts",
       ]),
     ),
@@ -136,7 +139,12 @@ export function make<const N extends string, const M extends Members>(name: N, m
   unique("relation", [
     ...logicalPlan.inboxes,
     ...logicalPlan.views,
-    ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.attempts]),
+    ...logicalPlan.functions.flatMap((fn) => [
+      fn.logicalCalls,
+      fn.physicalCalls,
+      fn.attempts,
+      fn.dependencies,
+    ]),
   ]);
 
   const service = named<Service>()("Pipeline", name);

@@ -1,3 +1,4 @@
+export * as Ai from "./Ai.ts";
 export * as Connection from "./Connection.ts";
 export * as PipelineEngine from "./PipelineEngine.ts";
 export { Execution } from "./Execution.ts";

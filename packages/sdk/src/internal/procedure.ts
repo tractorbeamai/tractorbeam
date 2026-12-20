@@ -10,7 +10,8 @@ import type * as Scope from "effect/Scope";
 
 import { Execution, fields } from "../Execution.ts";
 import type { Handler } from "../Fn.ts";
-import { type PhysicalRpc, project, Rejected } from "../WorkerProtocol.ts";
+import { type PhysicalRpc, project, Rejected, Results, Suspended } from "../WorkerProtocol.ts";
+import * as Evaluation from "./evaluation.ts";
 
 export function procedure<const N extends string, I extends Schema.Top, O, E>(
   name: N,
@@ -23,9 +24,12 @@ export function procedure<const N extends string, I extends Schema.Top, O, E>(
   return Rpc.make(name, {
     payload: {
       ...fields,
+      results: Schema.optional(Results),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
-    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+    success: Schema.Array(
+      Schema.Union([Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error)), Suspended]),
+    ),
     error: Rejected,
   });
 }
@@ -73,8 +77,12 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
   handler: Handler<I, O, E, R>,
   {
     inputs,
+    results,
     ...execution
-  }: Execution["Service"] & { readonly inputs: Arr.NonEmptyReadonlyArray<I> },
+  }: Execution["Service"] & {
+    readonly results?: typeof Results.Type | undefined;
+    readonly inputs: Arr.NonEmptyReadonlyArray<I>;
+  },
 ) {
   const limit = handler.batch?.maxSize ?? 1;
 
@@ -100,9 +108,13 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
 
   // The engine chooses the batch. A worker must never split, reorder or
   // wait for additional inputs.
-  const run = handler.batch
-    ? handler.run(inputs)
-    : Effect.map(handler.run(inputs[0]), (value) => [Result.succeed(value)]);
+  const run: Effect.Effect<readonly (Result.Result<O, E> | typeof Suspended.Type)[], E, R> =
+    handler.batch
+      ? handler.run(inputs)
+      : Effect.map(
+          Evaluation.run(handler.run(inputs[0]), execution.physicalCallId, results),
+          (value) => [value],
+        );
 
   const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
 

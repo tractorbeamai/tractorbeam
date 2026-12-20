@@ -6,6 +6,10 @@
 - Use PascalCase for named modules (`PipelineEngine.ts`, `SqlPipelineEngine.ts`) and their test subjects (`QuerySemantics.test.ts`, `Local.types.ts`). Use lower camel case under `src/internal/` (`snapshotEngine.ts`, `zSet.ts`), even when a file defines a class or service.
 - Use lower camel case for test helpers and setup files (`generatedQueries.ts`, `setup.ts`). Keep `index.ts` for package exports.
 
+# Effect
+
+- Prefer public Effect APIs over custom implementations when they fit, even when Effect marks them `unstable`.
+
 # Engine implementations
 
 - Treat SQLite as the reference implementation of the programming model in [ENGINE.md](ENGINE.md). Favor clear, correct behavior that other engines can test against. Keep production throughput optimizations in the production engine, even when SQLite could run the same query faster with a specialized path.

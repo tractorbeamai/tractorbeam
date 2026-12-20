@@ -56,6 +56,114 @@ function suite<E, R, SE>(
   const durable = Effect.provide(storage);
 
   it.effect.prop(
+    `${name}: nested calls share children and replay in input order without consuming retries`,
+    {
+      pages: Arbitrary.array(Arbitrary.schema(Schema.Literals(["a", "b", "?", "!"])), {
+        maxLength: 8,
+      }),
+    },
+    ({ pages }) => {
+      const source = Inbox.make("Documents", {
+        schema: Schema.Struct({ pages: Schema.Array(Schema.String) }),
+      });
+
+      const seen: string[] = [];
+
+      const read = Fn.make("Read", {
+        input: Schema.Struct({ page: Schema.String, index: Schema.Int }),
+        key: ["page"],
+        output: Schema.String,
+        error: Schema.String,
+        run: ({ page }) => {
+          seen.push(page);
+          return page === "!" ? Effect.fail("bad") : Effect.succeed(page.toUpperCase());
+        },
+      });
+
+      const extract = Fn.make("Extract", {
+        input: source.schema.fields.pages,
+        output: Schema.String,
+        run: Effect.fn("Extract")(function* (items: readonly string[]) {
+          const lines = yield* Fn.all(
+            items.map((page, index) =>
+              read({ page, index }).pipe(Effect.catch((e) => Effect.succeed(e))),
+            ),
+          );
+
+          if (lines.includes("?")) {
+            return yield* read({ page: "review", index: items.length }).pipe(Effect.orDie);
+          }
+
+          return lines.join("|");
+        }),
+      });
+
+      const results = View.make("Results", {
+        query: Query.from(source).select((r) => ({ text: extract.call(r.pages) })),
+      });
+
+      const pipeline = Pipeline.make("Documents", {
+        inboxes: [source],
+        functions: [read, extract],
+        views: [results],
+        outboxes: [],
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        const inputs = [pages, [...pages, "a"]];
+
+        const receipt = yield* service.send(
+          source,
+          "one",
+          inputs.map((items) => ({ pages: items })),
+        );
+
+        yield* receipt.await;
+
+        const snapshot = yield* service.snapshot(results);
+
+        expect(multiset(snapshot.rows)).toEqual(
+          multiset(
+            inputs.map((items) => ({
+              text: items.includes("?")
+                ? "REVIEW"
+                : items.map((p) => (p === "!" ? "bad" : p.toUpperCase())).join("|"),
+            })),
+          ),
+        );
+
+        const unique = new Set([...pages, "a"]);
+
+        if (pages.includes("?")) {
+          unique.add("review");
+        }
+
+        expect(seen.sort()).toEqual([...unique].sort());
+
+        const attempts = yield* service.query(
+          Query.from(extract.attempts).select((r) => ({
+            attempt: r.attempt,
+            id: r.physicalCallId,
+          })),
+        );
+
+        expect(attempts.every((a) => a.attempt === 1)).toBe(true);
+
+        const edges = yield* service.query(
+          Query.from(extract.dependencies).select((r) => ({
+            child: r.childLogicalCallId,
+            id: r.physicalCallId,
+          })),
+        );
+
+        expect(new Set(edges.map((e) => e.child)).size).toBe(unique.size);
+        expect(edges.every((e) => attempts.some((a) => a.id === e.id))).toBe(true);
+      }).pipe(Effect.provide(engine(pipeline)), durable);
+    },
+  );
+
+  it.effect.prop(
     `${name}: a receipt follows downstream work but excludes a later blocked call`,
     {
       copies: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
@@ -415,8 +523,11 @@ function suite<E, R, SE>(
 
   it.effect.prop(
     `${name}: an interrupted worker consumes its attempt without stranding the receipt`,
-    { budget: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 })) },
-    ({ budget }) =>
+    {
+      budget: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 })),
+      nested: Schema.Boolean,
+    },
+    ({ budget, nested }) =>
       Effect.gen(function* () {
         const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
         let attempts = 0;
@@ -428,13 +539,21 @@ function suite<E, R, SE>(
           run: (id) => (++attempts === 1 ? Effect.interrupt : Effect.succeed(id)),
         });
 
+        const parent = Fn.make("Parent", {
+          input: Schema.Int,
+          output: Schema.Int,
+          run: (id) => fn(id),
+        });
+
         const output = View.make("Output", {
-          query: Query.from(jobs).select((r) => ({ id: fn.call(r.id) })),
+          query: Query.from(jobs).select((r) => ({
+            id: nested ? parent.call(r.id) : fn.call(r.id),
+          })),
         });
 
         const pipeline = Pipeline.make("Interrupt", {
           inboxes: [jobs],
-          functions: [fn],
+          functions: [fn, parent],
           views: [output],
           outboxes: [],
         });
@@ -449,6 +568,12 @@ function suite<E, R, SE>(
           );
 
           expect(calls).toEqual([{ status: budget === 1 ? "indeterminate" : "succeeded" }]);
+
+          const parents = yield* service.query(
+            Query.from(parent.logicalCalls).select((r) => ({ status: r.status })),
+          );
+
+          expect(parents).toEqual(nested ? calls : []);
           expect(attempts).toBe(Math.min(2, budget));
         }).pipe(Effect.provide(engine(pipeline)), durable);
       }),

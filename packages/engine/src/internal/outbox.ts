@@ -37,43 +37,44 @@ export const make = Effect.fnUntraced(function* (
     const { deliveryId, changes, logicalCallId, since } = delivery;
     let attempt = delivery.attempt;
 
-    const save = (ack: boolean) =>
+    // A pending row counts its attempts so a restart resumes the count.
+    // Acknowledgement deletes it, which ends the delivery.
+    const save = (update: (rows: readonly Delivery[]) => readonly Delivery[]) =>
       db
         .commit(
           Effect.gen(function* () {
             const tx = yield* Transaction;
             const rows = (yield* tx.rows(table)) as Delivery[];
-
-            yield* tx.replace(
-              table,
-              ack
-                ? rows.filter((row) => row.deliveryId !== deliveryId)
-                : rows.map((row) => (row.deliveryId === deliveryId ? { ...row, attempt } : row)),
-            );
+            yield* tx.replace(table, update(rows));
           }),
         )
         .pipe(withWriterLock);
 
+    const attempted = (rows: readonly Delivery[]) =>
+      rows.map((row) => (row.deliveryId === deliveryId ? { ...row, attempt } : row));
+
+    const acknowledged = (rows: readonly Delivery[]) =>
+      rows.filter((row) => row.deliveryId !== deliveryId);
+
     const send = Effect.gen(function* () {
       attempt++;
-      yield* save(false);
+      yield* save(attempted);
 
       const [report] = yield* worker.dispatch(
         rpc,
-        [{ deliveryId, changes }],
-        [logicalCallId],
+        [{ logicalCallId, input: { deliveryId, changes } }],
         attempt,
       );
 
-      if (!report?.result) {
+      if (!Result.isResult(report?.reply)) {
         return yield* EngineError.make({ cause: "Indeterminate outbox delivery" });
       }
 
-      if (Result.isFailure(report.result)) {
-        return yield* EngineError.make({ cause: report.result.failure });
+      if (Result.isFailure(report.reply)) {
+        return yield* EngineError.make({ cause: report.reply.failure });
       }
 
-      yield* save(true);
+      yield* save(acknowledged);
     });
 
     yield* send.pipe(

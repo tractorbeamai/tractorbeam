@@ -31,6 +31,17 @@ export class UnknownProcedure extends Schema.TaggedError<UnknownProcedure>(
   "@tractorbeam/sdk/WorkerProtocol/UnknownProcedure",
 )("UnknownProcedure", { tag: Schema.String }) {}
 
+export const Call = Schema.Struct({ target: Schema.String, input: Schema.Json });
+export const Results = Schema.Array(
+  Schema.Struct({
+    ...Call.fields,
+    result: Schema.Result(Schema.Json, Schema.Json),
+  }),
+);
+export const Suspended = Schema.TaggedStruct("Suspended", {
+  calls: Schema.NonEmptyArray(Call),
+});
+
 // One RPC represents one physical invocation. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
 // The engine sends domain values, so the payload and replies use type schemas:
@@ -43,8 +54,20 @@ export type PhysicalRpc<
   E = unknown,
 > = Rpc.Rpc<
   N,
-  Schema.Struct<typeof fields & { readonly inputs: Schema.NonEmptyArray<Schema.toType<I>> }>,
-  Schema.$Array<Schema.Result<Schema.toType<Schema.Schema<O>>, Schema.toType<Schema.Schema<E>>>>,
+  Schema.Struct<
+    typeof fields & {
+      readonly results: Schema.optional<typeof Results>;
+      readonly inputs: Schema.NonEmptyArray<Schema.toType<I>>;
+    }
+  >,
+  Schema.$Array<
+    Schema.Union<
+      readonly [
+        Schema.Result<Schema.toType<Schema.Schema<O>>, Schema.toType<Schema.Schema<E>>>,
+        typeof Suspended,
+      ]
+    >
+  >,
   typeof Rejected
 >;
 
