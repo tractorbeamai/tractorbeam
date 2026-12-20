@@ -1,15 +1,18 @@
 # Test the result and the cost of a pipeline
 
-Adding a trace ID to a classifier's input could double the number of calls in this example without changing a single number on the dashboard. Test both the **answer** and the **work** with `LocalPipelineEngine.layerMemory` and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest).
+Two sessions end with the same error message. Your dashboard should count two failures, but if the classifier only needs the message, you should pay to classify it once. How would you know if a change to the [function's key](concepts/functions-and-shared-work.md) doubled the work without changing the count?
+
+You can test both expectations in the same program. Read the rows the dashboard would display, then query the classifier's execution history to see how many attempts it took to produce them. We'll use the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest) so you can run the test without a database or a model account.
 
 ## Give each test a fresh pipeline
 
-After `pnpm install`, put the following snippets in `packages/e2e/test/Failures.test.ts`, in order. The workspace's E2E package already has the test dependencies.
+After `pnpm install`, put the following snippets in `packages/sdk/test/Failures.test.ts`, in order. The SDK package already has the test dependencies.
 
-```ts title="packages/e2e/test/Failures.test.ts"
+Start with the data that lets you tell the sessions apart. Even when two messages match, each session has its own `traceId`.
+
+```ts title="packages/sdk/test/Failures.test.ts"
 import { expect, it } from "@effect/vitest";
-import { LocalPipelineEngine } from "@tractorbeam/engine-local";
-import { Fn, Inbox, Pipeline, Query, View, count } from "@tractorbeam/sdk";
+import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View, count } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -20,7 +23,7 @@ const Failures = Inbox.make("Failures", {
 
 ## Stand in for the model
 
-Return a fixed answer. Keep the real function declaration so you exercise the engine's rules for sharing calls.
+We're testing when Tractorbeam asks for a classification, so we don't need a model to decide what the message means. Keep `Fn.make` and give `run` a fixed answer. That way the engine still decides which calls can share an answer, and the test doesn't depend on what a model happens to return.
 
 ```ts
 const Classify = Fn.make("Classify", {
@@ -31,6 +34,8 @@ const Classify = Fn.make("Classify", {
 ```
 
 ## Keep the count up to date
+
+Group the failures by the reason `Classify` returns. Notice which value crosses the function boundary: `Classify.call(f.message)` asks about the message alone. `count()` still sees every failure in the group, including failures that share a classification.
 
 ```ts
 const Totals = View.make("Totals", {
@@ -49,7 +54,9 @@ const Analytics = Pipeline.make("Analytics", {
 
 ## Retry one write and send one new fact
 
-Use `it.effect` to return an Effect directly. Provide `LocalPipelineEngine.layerMemory(Analytics)` inside the test so the next test starts without its receipts or results.
+We'll make three sends. The first two represent the same page of data, as if the sender lost the reply and tried again. They use the same batch ID, so we expect the same receipt ID. The third send represents a different session. It has a new batch ID and trace ID but the same message.
+
+`it.effect` lets the test return an Effect directly. Provide `LocalPipelineEngine.layerMemory(Analytics)` inside the test so each run starts without receipts or answers from another test. Wait for the receipts before reading the view so you're checking the final count.
 
 ```ts
 it.effect("two traces share one classification even after a duplicate send", () =>
@@ -81,19 +88,21 @@ it.effect("two traces share one classification even after a duplicate send", () 
 Run the file from the repository root:
 
 ```sh
-pnpm --filter @tractorbeam/e2e exec vitest run test/Failures.test.ts
+pnpm --filter @tractorbeam/sdk exec vitest run test/Failures.test.ts
 ```
 
-If the engine counted a retried page, you'd see three failures. If it dropped a new trace because its message looked familiar, you'd see one. If it ran the classifier twice, the count would still be right, but the last assertion would fail.
+The test should pass. The total of two rules out two mistakes: counting the retried page would give you three failures, and dropping the new trace because its message looked familiar would give you one. If the classifier ran twice, the count would still be right. Only the assertion on `Classify.attempts` would catch the extra work.
 
 ## Check that different inputs stay separate
 
-Change only `b`'s message to `Gateway timed out`. The stand-in still returns `timeout`, so the total stays at two. The last assertion should fail until you expect `[{ attempt: 1 }, { attempt: 1 }]`. Each distinct message starts its own first attempt.
+Could the test also pass if the engine reused the first answer for _every_ message? To check, change only `b`'s message to `Gateway timed out` and run the test again. The stand-in still returns `timeout`, so the total stays at two. This time the last assertion should fail.
+
+For this version of the test, change the expected attempts to `[{ attempt: 1 }, { attempt: 1 }]`. Each distinct message starts its own first attempt. An attempt numbered `2` would mean the engine retried the same call, which isn't what happened here.
 
 This test uses one model input per invocation and no retries. If you add batching or child calls, [distinguish invocations from attempts](reference/fn.md#inspect-missing-results). To check actual provider usage, count inputs at the provider as in [trace mining](trace-mining.md#check-the-inference-cost).
 
 ## Choose what to run for real
 
-Use [SQLite](getting-started.md#keep-state-in-sqlite) and reopen the same file to test recovery. An in-memory test can't show what survives a restart.
+The in-memory test tells you what happens when the same pipeline receives a page twice. If you also need to know whether the receipt survives a restart, run the test with [SQLite](getting-started.md#keep-state-in-sqlite) and reopen the same file between sends.
 
-For HTTP workers, run `pnpm --filter @tractorbeam/e2e test`. The [analytics tests](../packages/e2e/test/Analytics.test.ts) use `it.live` and real Node.js processes. They check the same results in three deployments and compare the delivered changes without assuming how many arrived together.
+If you deploy workers over HTTP, run the same inputs through a real worker before you ship. Check that the worker can reach its dependencies and that the destination ends up with the same rows as in your local test. Compare the changes across deliveries rather than expecting them to arrive in the same groups. Two calls that finish together on your machine may finish seconds apart over the network.

@@ -1,10 +1,18 @@
 # Pipeline
 
-A **pipeline** ties the data you receive to the results your application reads and delivers. Give it a stable name so you can reopen its state. Use `send` to append facts, `query` to ask a one-off question, and `snapshot` and `subscribe` to load a view and keep a client up to date.
+A **pipeline** brings together the data you receive, the functions you run and the results you want to read or deliver. For a failure dashboard, you'd use [`send`](#send) to append new failures, [`snapshot`](#snapshot) to load the current totals and [`subscribe`](#subscribe) to update the screen. To investigate a spike without adding another chart, run a one-off [`query`](#query).
 
-`Pipeline.make` returns an Effect service. Building its layer registers the pipeline with an engine, and `yield*` gives you the running pipeline. The examples use the failure dashboard from [Getting started](../getting-started.md).
+The engine can accept a failure before the classifier has answered. Which [progress check](../concepts/execution-and-recovery.md) you need depends on what you want to do next:
+
+| Question | What to check |
+| --- | --- |
+| Did the engine accept the input? | `send` returns a receipt after the input commits. |
+| Has processing caught up? | `receipt.await` waits through this batch, including deliveries. A delivery error can fail the wait after the input commits. |
+| Did every call succeed? | Inspect [function outcomes](fn.md#inspect-missing-results). A successful wait can include failed calls. |
 
 ## Declare a pipeline
+
+`Pipeline.make` returns an Effect service. Building its layer registers the pipeline with an engine, and `yield*` gives you the running pipeline. The examples use the [failure dashboard](../../examples/failures/Failures.ts).
 
 ```ts
 const Analytics = Pipeline.make("Analytics", {
@@ -22,13 +30,16 @@ const Analytics = Pipeline.make("Analytics", {
 | `views`     | Optional. Every [View](view.md), including views nothing else reads. |
 | `outboxes`  | Every [Outbox](outbox.md), declared or implemented.                  |
 
-List every declaration, including functions used only in one-off queries or nested calls. `Pipeline.make` throws if two procedures (functions and outboxes) share a name or two relations (inboxes, views and function history tables) share a name. At registration, missing inputs and cyclic view or execution dependencies fail with `EngineError`. A missing worker procedure is a defect, even for an unused declaration.
+List every declaration, including functions used only in one-off queries or nested calls. If the pipeline won't start, check where it failed:
 
-The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Check [storage and recovery](engines.md#storage-and-recovery) before relying on that state across restarts.
+- **At declaration**, `Pipeline.make` throws if two procedures (functions and outboxes) share a name or two relations (inboxes, views and function history tables) share a name.
+- **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. A missing worker procedure is a defect, even for an unused declaration.
+
+The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
 
 ## Provide an engine
 
-`Analytics.layer` needs a `PipelineEngine`. When every function and outbox is implemented, pass the pipeline to the engine, which provides the layer for you:
+When every function and outbox is implemented, pass the pipeline to `LocalPipelineEngine` from `@tractorbeam/sdk`. It provides the layer for you:
 
 ```ts
 const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
@@ -44,9 +55,11 @@ const FromWorker = Analytics.layer.pipe(
 );
 ```
 
-[Engines](engines.md) explains how to configure storage and workers for `LocalPipelineEngine`.
+Both examples keep state in memory. To keep your results across restarts, [use SQLite](engines.md#choose-local-storage).
 
 ## Use the running pipeline
+
+To read totals that account for processing through the batch you just sent, wait for its receipt before taking the snapshot:
 
 ```ts
 const program = Effect.gen(function* () {
@@ -65,7 +78,14 @@ const program = Effect.gen(function* () {
 analytics.send(inbox, batchId, rows): Effect<Receipt, EngineError>
 ```
 
-`send` returns when the engine commits the input. Within one pipeline and inbox, the first valid submission of a batch ID wins. Reusing it with different valid rows returns the original `receipt.id` and ignores the new rows. Use a new ID to append another occurrence of the same row. Invalid input fails with `EngineError` without consuming a new ID.
+`send` returns a receipt when the engine commits the input. Within one pipeline and inbox, the first valid submission of a batch ID wins.
+
+| What happened? | What to send next |
+| --- | --- |
+| You lost the reply. | Retry with the same ID. If the first batch committed, you get the original `receipt.id` without appending rows again. |
+| The same failure occurred again. | Use a new ID to count another occurrence, even if the rows are identical. |
+| You need to correct an accepted batch. | Append a new revision with a new ID. Reusing the old ID with different valid rows returns the original receipt ID and ignores the new rows. |
+| The engine rejected invalid input with `EngineError`. | Fix the rows and try again. Validation doesn't consume a new ID. |
 
 `yield* receipt.await` waits for outstanding work through this batch, including downstream calls and deliveries. If you send A and then B, A can finish while B is running. B waits for both. Keep the layer open to send continuously without awaiting each receipt.
 
@@ -73,7 +93,9 @@ A successful wait means processing finished, not that every function returned a 
 
 ### query
 
-`query` runs a plan against the inbox rows present when it starts. It waits for rows by default. Pass `{ wait: false }` to start the same work and get a handle immediately.
+Use `query` when you want an answer for the inbox rows present when you start. New arrivals don't extend the evaluation, even if you're continuously sending data.
+
+By default `query` waits for the result. To do other work while it runs, pass `{ wait: false }` and await the returned handle when you're ready. You can await it repeatedly within the engine's scope.
 
 ```ts
 const evaluateTotals = Effect.gen(function* () {
@@ -83,7 +105,7 @@ const evaluateTotals = Effect.gen(function* () {
 });
 ```
 
-Later inputs do not extend the evaluation. You can await the handle repeatedly within the engine's scope. A query can run expensive functions, reuse outcomes and record new ones. Its rows stay private. Installed views and outboxes over execution history see those calls. Reading an inbox or view the pipeline doesn't list fails with `EngineError`.
+For example, to investigate a spike, ask which traces timed out. The result rows stay private to this evaluation, but `Classify` can reuse recorded answers and run for messages it hasn't seen. Views and outboxes over execution history see those calls. Reading an inbox or view the pipeline doesn't list fails with `EngineError`.
 
 ```ts
 const timeouts = Effect.gen(function* () {
@@ -102,9 +124,11 @@ const timeouts = Effect.gen(function* () {
 analytics.snapshot(view): Effect<{ frontier: string; rows }, EngineError | SchemaError>
 ```
 
-Reads a registered [view](view.md) by name without calling any function or waiting for pending work. For example, a snapshot just after `send` can omit messages still awaiting classification. An unknown view name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.query(totals)` to evaluate a query directly.
+Use `snapshot` to show a dashboard immediately, even while classification is running. It reads the available rows of a registered [view](view.md) without calling any function or waiting for pending work. A snapshot just after `send` can omit messages still awaiting classification.
 
-Rows have no defined order. The `frontier` is an opaque position you can pass to `subscribe`.
+The engine looks up the view by name. An unknown name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.query(totals)` to evaluate a query directly.
+
+Rows have no defined order. The `frontier` is an opaque string marking the position of this snapshot. Pass it unchanged to `subscribe` on the same view. Don't parse it or compare frontiers to decide which result is newer.
 
 ### subscribe
 
@@ -112,7 +136,9 @@ Rows have no defined order. The `frontier` is an opaque position you can pass to
 analytics.subscribe(view, after): Stream<{ frontier: string; changes }, EngineError | SchemaError | InvalidFrontier>
 ```
 
-Streams net changes to a registered view after a `frontier`. Each frame holds `Insert` and `Remove` changes, one per row occurrence, and the frontier it reaches. Applying a frame to the rows at its preceding frontier gives the rows at its own frontier. A frame can combine several commits, but never splits a replacement.
+The totals might change between loading the dashboard and starting the subscription. Pass the snapshot's `frontier` as `after` so the stream includes the net changes to that view since the snapshot.
+
+Each **frame** contains `Insert` and `Remove` changes, one per row occurrence, and the frontier it reaches. Apply the whole frame to the previous rows to get the rows at the new frontier. A frame can combine several commits, but never splits a replacement.
 
 A frame can have an empty `changes` array, for example while classification is running. To wait for the first visible change on a fresh pipeline, filter those frames out:
 
@@ -131,7 +157,9 @@ const firstChange = Effect.gen(function* () {
 });
 ```
 
-The stream does not end on its own. Save each frontier with the state it represents, even for empty frames. Resume from that frontier on the same view and storage. If the frontier is malformed, belongs to a different relation or names an unavailable version, the stream fails with `InvalidFrontier`. Replace your state with a fresh snapshot and subscribe from there.
+The example stops after one visible change because the stream doesn't end on its own. For a live dashboard, save each frontier with the state it represents, even for empty frames. Resume from that frontier on the same view and storage.
+
+Even if SQLite preserves your results across a restart, an old frontier may no longer be available. If the stream fails with `InvalidFrontier`, replace your state with a fresh snapshot and subscribe from there.
 
 Net changes can cancel out: a row inserted and removed between two frames does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows. See [Changing results](../changes.md).
 

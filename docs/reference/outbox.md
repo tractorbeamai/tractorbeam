@@ -1,6 +1,10 @@
 # Outbox
 
-Use an **outbox** when another system needs to act on a [query](query.md)'s results. For example, add a reply to a review queue when you detect a double booking and remove it when someone cancels the original tour. Each delivery carries a batch of `Insert` and `Remove` changes and an ID that stays the same across retries.
+If you keep a copy of a [query](query.md) result in another system, how do you keep the two in sync? For example, a [search index](../search.md) needs to remove entries that no longer match as well as add new ones.
+
+An **outbox** delivers the changes to your code. Tractorbeam works out which rows to `Insert` and `Remove`, groups them into a delivery and assigns an ID that stays the same across retries. You supply the handler that applies those changes at the destination.
+
+Your destination can receive the same delivery more than once. [Record the delivery ID with the write](#handle-a-lost-acknowledgement) so a lost reply doesn't repeat the write. If the application only needs to read the current rows, use a [view](view.md) instead.
 
 ## Declare an outbox
 
@@ -9,15 +13,13 @@ Pass a query and give the destination as `to`. This example uses `totals` from [
 ```ts
 const Metrics = Outbox.make("Metrics", {
   query: totals,
-  to: ({ deliveryId, changes }) => Console.log("deliver", deliveryId, JSON.stringify(changes)),
+  to: ({ deliveryId, changes }) => Console.log("deliver", deliveryId, changes),
 });
 ```
 
 An outbox delivers changes even without readers. To read the result with `snapshot` or `subscribe`, register a [view](view.md) of the same query.
 
-`to` receives a batch and returns an Effect. Its requirements become requirements of `Metrics.Live`, as with a [Fn](fn.md). A typed failure becomes an `Outbox.OutboxError` with `outbox`, `deliveryId` and `cause`. You can declare a wider `schema` with the same columns as the query, as for a [view](view.md#declare-the-published-schema). The handler still receives the query's row type.
-
-The batch has these fields:
+Here `to` logs each batch so you can see what your destination would receive:
 
 | Field | Meaning |
 | --- | --- |
@@ -25,6 +27,10 @@ The batch has these fields:
 | `changes` | `Insert` and `Remove` changes, one per row occurrence. A replacement is a removal and an insertion in the same batch. |
 
 For example, when the timeout count rises from one to two, the destination receives `Remove` for `{ reason: "timeout", failures: 1 }` and `Insert` for `{ reason: "timeout", failures: 2 }`. Read `change._tag` for the operation and `change.row` for the value. Apply the whole batch atomically.
+
+When you replace the log with a write, return an Effect from `to`. Supply the services it needs, such as a database client, to `Metrics.Live` as you would for a [Fn](fn.md). A typed failure becomes an `Outbox.OutboxError` with `outbox`, `deliveryId` and `cause`.
+
+You can declare a wider `schema` with the same columns as the query, as for a [view](view.md#declare-the-published-schema). The handler still receives the query's row type.
 
 ## Implement it separately
 
@@ -39,9 +45,11 @@ List either in the pipeline's `outboxes`. [Worker](worker.md) shows how to host 
 
 ## When deliveries happen
 
-One input batch can produce several deliveries as function calls finish. Once the engine commits a delivery, a later removal cannot cancel it. If every event matters, deliver a query over [immutable event rows](../changes.md).
+One input batch can produce several deliveries. For example, two classifiers might finish at different times, each changing the totals. The engine records a pending delivery in the same transaction as each commit that changes the query result.
 
-[LocalPipelineEngine](engines.md) creates a pending delivery in the same transaction as each nonempty net change batch. A row inserted and removed within one commit never appears. `LocalPipelineEngine` sends one delivery at a time per outbox, in commit order. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
+Unlike a [subscription](pipeline.md#subscribe), an outbox keeps separate commits separate. If a row appears in one commit and disappears in the next, you'll receive both changes. If the row comes and goes within one commit, you'll see neither. If every event matters, deliver a query over [immutable event rows](../changes.md).
+
+Each outbox delivers in commit order, one delivery at a time. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
 
 ## Handle a lost acknowledgement
 
@@ -51,13 +59,17 @@ Suppose a database commits a review item, then the connection drops before your 
 2. If the handler reports a failure, the outbox retries with the same `deliveryId`. If the first transaction rolled back, the retry can claim the ID and apply the changes.
 3. If the first transaction committed, acknowledge the duplicate without applying the changes again.
 
-Two distinct deliveries can change the same review item. Deduplicating on the item's ID would discard the later removal. For a keyed mirror, also guard against stale writes from an expired [worker assignment](worker.md#when-a-slot-loses-contact).
+Two distinct deliveries can change the same review item. Deduplicating on the item's ID would discard the later removal. If a [disconnected worker](worker.md#when-a-worker-disconnects) finishes a write late, an older update could overwrite a newer one. When your destination tracks revisions, reject older revisions there too.
 
 ## Failed deliveries
 
-On a failed attempt, `receipt.await` can fail with `EngineError` while the delivery is still pending. `LocalPipelineEngine` retries automatically with the same ID and changes. Its fixed budget is **10 attempts including the first**, independent of `Fn.retry`. Delays start at one second and double with a five-minute cap. SQLite saves the count before each attempt. Reopening resumes pending deliveries without new input; it does not preserve a running backoff timer.
+A failed `receipt.await` doesn't necessarily mean the outbox has stopped. A single failed delivery attempt can fail the wait with `EngineError` while the engine continues trying to deliver the same changes with the same ID.
 
-Resend the original inbox batch ID to get a fresh wait. Repeating the failed wait itself returns the same error. To distinguish a stopped outbox from a single failed attempt, inspect `EngineError.cause`:
+- **To wait again**, resend the original inbox batch with the same batch ID. Repeating the failed wait itself returns the same error.
+- **To estimate how long retries can take**, allow for **10 attempts including the first**, independent of `Fn.retry`. Delays start at one second and double with a five-minute cap. The delays don't include time spent in your handler.
+- **After a restart**, SQLite resumes pending deliveries without new input. It saves the count before each attempt but doesn't preserve a running backoff timer.
+
+To distinguish a stopped outbox from a single failed attempt, inspect `EngineError.cause`:
 
 ```ts
 const stoppedOutbox = (error: { cause: unknown }) =>

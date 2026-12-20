@@ -1,12 +1,12 @@
 # View
 
-A **view** is a named [query](query.md) result that the engine keeps current. Use one when a dashboard needs the latest counts as soon as it opens. You pay for any classifications the view needs even while the dashboard is closed.
+When someone opens a dashboard, you may want to show the failures you've already classified while the latest messages are still being processed. A **view** gives a [query](query.md) result a name and asks the engine to keep it current. You can read the available rows immediately and subscribe to changes as more answers arrive.
 
-If you only want to reuse a query definition, pass the TypeScript value to `Query.from(query)`. If you need to notify another system whenever the count changes, use an [outbox](outbox.md).
+That choice affects [how much work you pay for](../concepts/views-and-demand.md). The engine runs the functions a registered view needs even when nobody reads it. For an occasional read, [run the query directly](pipeline.md#query). To deliver changes to another system, use an [outbox](outbox.md).
 
-## Infer the row type
+## Declare a view
 
-Using `Failures` and `Classify` from [Getting started](../getting-started.md), name the classification with `extend` so `where` can narrow it:
+Pass a name and a query to `View.make`. For example, keep the sessions that timed out from [Getting started](../getting-started.md):
 
 ```ts
 const classified = Query.from(Failures).extend((f) => ({ reason: Classify.call(f.message) }));
@@ -15,13 +15,11 @@ const timeouts = classified
   .select((f) => ({ traceId: f.traceId, reason: f.reason }));
 
 const Timeouts = View.make("Timeouts", { query: timeouts });
-type Timeout = typeof Timeouts.schema.Type;
-// { readonly traceId: string; readonly reason: "timeout" }
 ```
 
 ## Register a view
 
-List the view in the pipeline's `views`, even when nothing reads it:
+`View.make` describes the result. To have the engine start maintaining it when the pipeline runs, list `Timeouts` in the pipeline's `views`:
 
 ```ts
 const WithViews = Pipeline.make("WithViews", {
@@ -34,29 +32,49 @@ const WithViews = Pipeline.make("WithViews", {
 
 ## Read a view
 
-Build on a view like an inbox:
+`snapshot` returns the rows available now. If you take a snapshot just after sending a new failure, it might be missing because `Classify` hasn't answered yet. To include processing through a particular batch, wait for its [receipt](pipeline.md#send) first.
+
+```ts
+const readTimeouts = Effect.gen(function* () {
+  const pipeline = yield* WithViews;
+  return yield* pipeline.snapshot(Timeouts);
+});
+```
+
+## Follow changes
+
+Each snapshot includes a `frontier` that marks the version you read. Pass it to [subscribe](pipeline.md#subscribe) so that even a classification that finishes between the two calls can appear in your updates:
+
+```ts
+const follow = Effect.gen(function* () {
+  const pipeline = yield* WithViews;
+  const { rows, frontier } = yield* pipeline.snapshot(Timeouts);
+  return { rows, updates: pipeline.subscribe(Timeouts, frontier) };
+});
+```
+
+Start with `rows` and consume `updates` while the pipeline is running. Each frame tells you which rows to add or remove, so you don't have to fetch the whole list again. See [Follow changes to a query result](../changes.md) for how to apply each frame.
+
+## Query a view
+
+If the dashboard needs both the list of affected traces and a count, build the count from `Timeouts` so the two use the same filter:
 
 ```ts
 const timeoutCount = Query.from(Timeouts).aggregate(() => ({ timeouts: count() }));
 ```
 
-Pass the view itself to `snapshot` for all current rows:
-
-```ts
-const readTimeouts = Effect.gen(function* () {
-  const pipeline = yield* WithViews;
-  const { rows } = yield* pipeline.snapshot(Timeouts);
-  return rows;
-});
-```
-
-To follow later changes, pass the snapshot's `frontier` to [subscribe](pipeline.md#subscribe). See [Changing results](../changes.md) for an example that applies a removal.
-
-A view can read other views. The engine evaluates them in dependency order and rejects a cycle when it registers the pipeline.
+`timeoutCount` counts matching rows, even when several traces share a classification. You can run it directly or register it as another view. The engine evaluates views in dependency order and rejects a cycle when it registers the pipeline.
 
 ## Declare the published schema
 
-By default the view's rows have the query's schema. Pass `schema` to publish a wider type instead. The query's rows must be assignable to it, with the same columns:
+By default a view exposes exactly the schema the query infers. Here `extend` names the classification `reason` and the filter keeps only `"timeout"`. TypeScript knows a reader will never see another label:
+
+```ts
+type Timeout = typeof Timeouts.schema.Type;
+// { readonly traceId: string; readonly reason: "timeout" }
+```
+
+If you expect to include other reasons later, you may want readers to handle any string from the start. Pass `schema` to publish a wider type. The query's rows must be assignable to it, with the same columns:
 
 ```ts
 const Labeled = View.make("Labeled", {

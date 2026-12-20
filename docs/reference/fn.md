@@ -2,9 +2,16 @@
 
 Use a **function** for work you want to share, retry or inspect independently. For example, if several documents contain the same scanned page, you can record the text once and reuse it at every position. Keep ordinary helpers like joining the pages into a string in TypeScript.
 
-`Fn.make(name, options)` declares one input and one output or typed failure. A query uses `F.call(expression)`. A single-input handler uses `yield* F(value)`. Both can share the same answer. [Run the document example](../functions.md) or [trace a retry](../functions.md#one-document-four-invocations).
+`Fn.make(name, options)` describes what one call accepts and what it can return: a successful output or a typed failure. You can ask for the [same answer](../concepts/functions-and-shared-work.md) in two places:
+
+- In a query, use `F.call(expression)` to compute a value from a row.
+- Inside a single-input handler, use `yield* F(value)` when your next decision depends on the answer.
+
+Choose the input by asking **when would it be wrong to reuse this answer?** The same page in two documents can share text. The same page translated into two languages needs two answers. Include the target language in the [sharing key](#keys-decide-which-calls-are-shared).
 
 ## Declare and implement
+
+Here `Classify` accepts the message alone. An empty message produces a typed failure so you can distinguish a missing message from a valid message classified as `"other"`.
 
 ```ts
 import { Fn, Inbox, Query, isFailure, isSome } from "@tractorbeam/sdk";
@@ -23,7 +30,9 @@ const Classify = Fn.make("Classify", {
 });
 ```
 
-Inline `run` adds `Classify.Live`, an Effect RPC handler layer. Its requirements include services used by `run`, such as the model in [Getting started](../getting-started.md). The worker supplies the execution context and scope. To separate the contract from the implementation, omit `run` and pass a handler or implementation options to `toLayer`:
+Providing `run` here gives you `Classify.Live`, an Effect RPC handler layer. Supply any services `run` uses, such as the model in the [failure dashboard](../../examples/failures/Failures.ts). The worker supplies the execution context and scope.
+
+If only the worker needs your model client, you can share the declaration with query authors without importing the client. Omit `run` and pass a handler or implementation options to `toLayer` where the worker runs:
 
 ```ts
 const Embed = Fn.make("Embed", {
@@ -34,28 +43,30 @@ const Embed = Fn.make("Embed", {
 export const EmbedLive = Embed.toLayer((text) => Effect.succeed([text.length]));
 ```
 
-Register each function once in [Pipeline](pipeline.md), including children. An engine given the pipeline directly needs implementations. A separate [Worker](worker.md) can host implementations for a pipeline of declarations. `F.id` is the name, `F.rpc` the procedure, and `F.input`, `F.output` and `F.error` the schemas.
+Register each function once in your [pipeline](pipeline.md), including functions that only another function calls. You can supply the implementations directly on the pipeline or run them on a separate [worker](worker.md).
 
 ## Declaration options
 
-| Option   | Default        | Meaning                                                              |
-| -------- | -------------- | -------------------------------------------------------------------- |
-| `input`  | required       | Effect schema of the argument.                                       |
-| `output` | required       | Schema of a successful result.                                       |
-| `error`  | `Schema.Never` | Schema of declared failures.                                         |
-| `key`    | implicit       | `"input"` or a list of top-level field names for an object input.    |
-| `_tag`   | `"Fn"`         | Function kind, used by specialized declarations such as [Ai](ai.md). |
-| `config` | none           | Static JSON object describing the declaration.                       |
+| Option   | Default        | Meaning                                                           |
+| -------- | -------------- | ----------------------------------------------------------------- |
+| `input`  | required       | Effect schema of the argument.                                    |
+| `output` | required       | Schema of a successful result.                                    |
+| `error`  | `Schema.Never` | Schema of declared failures.                                      |
+| `key`    | implicit       | `"input"` or a list of top-level field names for an object input. |
 
 ## Keys decide which calls are shared
 
-Within the pipeline, the function ID and memo key identify one logical call across queries, views, outboxes and parents. Different functions never share results. Three matching rows can share one invocation and still produce three rows.
+Suppose three traces contain the same message. You want to keep all three trace IDs, but you only need to classify the message once. Tractorbeam calls that one question a **logical call**. A single successful invocation can produce all three result rows.
 
-- Omit `key` to include the full input and any specialized kind and configuration.
-- `key: "input"` uses the full input without static configuration.
-- `key: ["model", "text"]` uses just those fields, excluding static configuration and other fields such as `requestId`. `key: []` gives every input the same key.
+Within a pipeline, the function ID and **memo key** identify that logical call across queries, views, outboxes and parent functions. Different functions never share results. Choose what goes into the key:
 
-The engine can pick any representative input for a key. Include every distinction that matters to the answer. Removing the last matching row removes its output, not its recorded answer. Returning demand can share in-flight work or reuse a terminal outcome, including a failure. [LocalPipelineEngine](engines.md#storage-and-recovery) retains history for the layer's lifetime in memory or across restarts with a SQLite file.
+- Omit `key` to include the full input. For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer), the prompt template also matters.
+- `key: "input"` uses the full input even if you change the prompt.
+- `key: ["model", "text"]` uses just those fields, ignoring the prompt and other fields such as `requestId`. `key: []` gives every input the same key.
+
+The engine can run the handler with any input that has the key. If you leave out `requestId`, for example, the answer must be correct regardless of which request the engine picks.
+
+Removing the last matching row removes its output from the query. If another row needs the same answer later, it can still share work in progress or reuse the recorded outcome, including a failure. Memory retains history for the engine lifetime. SQLite retains it when you reopen the same stored pipeline.
 
 ## Call it from a query
 
@@ -70,9 +81,15 @@ export const reasons = Query.from(Failures).select((f) => ({
 }));
 ```
 
-`F.call(arg)` maps an input expression (including a whole row) to an output expression. Evaluation creates demand when it reaches the call. Filters and untaken branches can avoid it. Rows requiring an answer appear only on success. `F.memoKey(arg)` returns a branded string expression for the same key without demanding `F`. Join it to `F.logicalCalls.memoKey` to count affected rows, as in [trace coverage](../../examples/trace-mining/TraceMining.ts).
+`F.call(arg)` takes an input expression, which can be a whole row, and returns an output expression. The engine requests work only when evaluation reaches the call. Filters and untaken branches can avoid it. Here a trace appears in `reasons` only if `Classify` succeeds.
+
+To find out how many traces a failure affects without running the classifier, use `F.memoKey(arg)`. It returns a branded string expression for the same key without requesting `F`. Join it to `F.logicalCalls.memoKey` as in [trace coverage](../../examples/trace-mining/TraceMining.ts).
 
 ## Call children and use `Fn.all`
+
+When one answer determines what to ask next, use `yield* F(value)` inside a single-input handler. `F(value)` returns an Effect with the declared success and error types. The handler supplies its evaluation context.
+
+Here the messages are independent. `Fn.all` lets each branch request the classification it needs before the parent stops to wait:
 
 ```ts
 export const ClassifyMany = Fn.make("ClassifyMany", {
@@ -83,15 +100,15 @@ export const ClassifyMany = Fn.make("ClassifyMany", {
 });
 ```
 
-`F(value)` returns an Effect with the declared success and error types. The single-input handler supplies its evaluation context. Use `yield* F(value)` for sequential dependencies. A child failure after retries enters the Effect error channel; catch it, map it or declare it on the parent. Retrying the parent doesn't refresh a failed child.
+`Fn.all(jobs)` accepts a readonly array of Effects and returns an Effect of an array in input order. If any branch needs to wait, the parent suspends. Concurrent `Effect.all` can interrupt sibling branches at the first suspension. `Fn.all` lets them discover their own missing calls, but doesn't force a worker batch or guarantee simultaneous execution.
 
-`Fn.all(jobs)` accepts a readonly array of Effects and returns an Effect of an array in input order. Each branch can discover missing calls independently, unlike concurrent `Effect.all`, where suspension can interrupt siblings. If any branch suspends, the parent suspends. Once all complete, the first unhandled typed failure in input order fails the combined Effect. Handle failures inside each branch for partial results. `Fn.all` neither forces a worker batch nor guarantees simultaneous execution.
+**If a child fails** after retries, its failure enters the Effect error channel. Catch it, map it or declare it on the parent. Retrying the parent doesn't refresh a failed child. Once all branches complete, the first unhandled typed failure in input order fails `Fn.all`. To keep partial results, handle failures inside each branch.
 
 ### Suspension and replay
 
-1. If the worker lacks a requested child result, it reports the missing requests and releases the slot. The engine links them to logical calls, reusing matching keys. Unknown children and cyclic dependencies are engine errors.
-2. A result from the latest suspension makes the parent runnable. The worker restarts `run` from the beginning with recorded answers paired to the requested inputs. It can suspend again. An indeterminate child leaves the waiting parent indeterminate.
-3. Each replay gets a new physical ID but keeps the same logical ID and attempt number. Replay incurs no retry delay. A retry advances the attempt number and applies backoff.
+If your function needs a child result that isn't ready, it can suspend. When it runs again, `run` starts from the beginning with recorded answers available. This can happen several times within a single attempt, even if you disable retries. See [Replay and retry](../concepts/replay-and-retry.md) for an example.
+
+If the child exhausts its attempts without a known result, the parent becomes `indeterminate` too. Calling an unregistered child or creating a cycle of dependencies is an engine error.
 
 Given the same input and recorded child outcomes, request the same work and return the same result. This rule applies even with `deterministic: false`. Avoid clocks, randomness, mutable state and direct I/O in replayable control flow. Keep external calls in leaves and make writes idempotent. Neither retries nor memoization guarantee exactly-once side effects.
 
@@ -99,24 +116,25 @@ Given the same input and recorded child outcomes, request the same work and retu
 
 Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
-| Option | Default | Meaning |
-| --- | --- | --- |
-| `run` | required | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
-| `deterministic` | `false` | Permit recomputation in place of retaining an outcome. |
-| `batch` | none | `{ maxSize, maxWait, key? }` for a leaf handler. |
-| `resources` | none | [Resource requirements](engines.md#resources-and-scheduling-are-experimental) for admission. |
-| `timeout` | none | Duration limit for an invocation, excluding retry backoff. |
-| `retry` | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`. |
+| Option          | Default     | Meaning                                                    |
+| --------------- | ----------- | ---------------------------------------------------------- |
+| `run`           | required    | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
+| `deterministic` | `false`     | Permit recomputation in place of retaining an outcome.     |
+| `batch`         | none        | `{ maxSize, maxWait, key? }` for a leaf handler.           |
+| `timeout`       | none        | Duration limit for an invocation, excluding retry backoff. |
+| `retry`         | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`.  |
 
-`maxAttempts` is a positive safe integer including the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
+**Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
 
 The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. An exhausted typed failure yields `failed`; an exhausted unknown result yields `indeterminate`. Handler defects and protocol errors bypass the function retry policy.
 
 ## When to declare a function deterministic
 
-Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing or retries. `LocalPipelineEngine` retains both kinds of calls.
+Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing or retries. Memory and SQLite retain both kinds of calls.
 
 ## Batch calls
+
+If your provider accepts several texts per request, you can send them together while keeping a separate result and retry budget for each input. Use `EmbedBatch` instead of `EmbedLive`:
 
 ```ts
 export const EmbedBatch = Embed.toLayer({
@@ -125,11 +143,17 @@ export const EmbedBatch = Embed.toLayer({
 });
 ```
 
-`EmbedBatch` is an alternative to `EmbedLive`. A batch handler receives a nonempty readonly array of at most `maxSize` inputs and must return one `Result` per input in order. Use a positive safe integer for `maxSize`. `maxWait` is required, but `LocalPipelineEngine` dispatches available work without waiting for the batch to fill. `batch.key` lists top-level input fields that must match for calls to travel together. It doesn't affect memoization.
+A batch handler receives a nonempty readonly array and must return one `Result` per input in order.
+
+- `maxSize` is an upper bound, not a target. Use a positive safe integer.
+- `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input.
+- `batch.key` lists top-level input fields that must match for calls to travel together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
 
 Batch handlers can serve as children but cannot request children. Each answer must depend only on its own input: retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.
 
 ## Inspect missing results
+
+An empty message won't appear in `reasons`. To see why, read the classifier's recorded failures:
 
 ```ts
 export const failed = Query.from(Classify.logicalCalls)
@@ -138,7 +162,7 @@ export const failed = Query.from(Classify.logicalCalls)
   .select((c) => ({ message: c.input, error: c.outcome.value.failure }));
 ```
 
-Read these relations with `Query.from` without demanding the function. Install a view to observe in-flight work. Logical and physical call IDs are UUIDs.
+You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. If you expected one model request and saw several, use `attempts` to distinguish a retry from a replay, then `physicalCalls` to count worker invocations. A worker can call a provider several times or not at all, so check provider usage separately when estimating cost.
 
 | Relation | Columns and meaning |
 | --- | --- |

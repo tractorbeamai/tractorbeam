@@ -1,8 +1,8 @@
 # Find recurring failures in agent traces
 
-Your team wants to review every coding session for recurring mistakes. At ten sessions per second, running three detectors on every transcript would send 2,592,000 inputs to a model each day. Which sessions can you skip? What will retries cost? Will a second consumer double the work?
+When you're deciding which agent mistake to fix first, it helps to know how many sessions it affects. An agent might repeat a failed command ten times in one session. Another mistake might happen just once in each of ten sessions. Counting mistakes alone would make those problems look equally widespread.
 
-Start with 20 sessions. An agent runs a command twice, gets `command not found` both times and reports “All green”. Count both findings, but rank failure patterns by the number of sessions they affect.
+In this guide you'll build a ranking that counts [affected sessions separately from individual findings](concepts/queries-and-results.md). You'll also see what it costs to produce the ranking. At ten sessions per second, running three detectors on every transcript would send 2,592,000 inputs to a model each day, before you even ask what went wrong.
 
 ## Run the offline demo
 
@@ -13,28 +13,28 @@ pnpm install
 node examples/trace-mining/TraceDemo.ts
 ```
 
-The [demo](../examples/trace-mining/TraceDemo.ts) runs `LocalPipelineEngine` in memory and sends 20 synthetic transcripts, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
+The [demo](../examples/trace-mining/TraceDemo.ts) sends 20 synthetic transcripts to the in-memory engine, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
 
 | Model | Category             | Tool  | Findings | Traces |
 | ----- | -------------------- | ----- | -------: | -----: |
 | alpha | Ignored tool failure | shell |        8 |      4 |
 | beta  | Ignored tool failure | shell |        6 |      3 |
 
-Follow the queries in [TraceMining.ts](../examples/trace-mining/TraceMining.ts) to see why only seven traces appear and how much inference they cost.
+The ranking accounts for seven of the twenty sessions. Did the other thirteen go well? Follow the queries in [TraceMining.ts](../examples/trace-mining/TraceMining.ts) to see which sessions we skipped, which ones the detectors cleared and which one we couldn't analyze.
 
 ## Skip short traces before inference
 
-Each `Traces` inbox row holds a session ID, model, messages and token counts. Start `Candidates` with a filter on data the exporter already has:
+Suppose you're investigating long sessions where an agent seems to get stuck. You can narrow the search before sending any text to a model. Each `Traces` inbox row already includes the session ID, model, messages and token counts. The `Candidates` query starts with a filter on the number of tokens the agent produced:
 
 ```ts
 Query.from(Traces).where((t) => gt(t.outputTokens, 1_000));
 ```
 
-Every fifth trace has only 500 output tokens. The other 16 have 1,500. Filtering here saves four inputs per detector.
+Every fifth trace has only 500 output tokens. The other 16 have 1,500. Filtering here saves four inputs per detector, or twelve inputs in all. It also means the ranking can't tell you anything about mistakes in short sessions. If you're looking for agents that give up early, you might want to include those sessions too.
 
 ## Screen the remaining transcripts
 
-Ask three questions about each transcript. Did the agent repeat a failed action, abandon the task or contradict its tools? Each detector uses [Ai.generateObject](reference/ai.md) to return an object with a boolean `detected` field. Continue the query with:
+Before asking for detailed evidence, we want to know which transcripts are worth a closer look. Did the agent repeat a failed action, abandon the task or contradict its tools? Each detector uses [Ai.generateObject](reference/ai.md) to return an object with a boolean `detected` field. The next part of `Candidates` keeps a session if any detector says yes:
 
 ```ts
 .extend((t) => ({
@@ -45,11 +45,11 @@ Ask three questions about each transcript. Did the agent repeat a failed action,
 .where((t) => or(t.thrashing.detected, t.abandoned.detected, t.hallucination.detected))
 ```
 
-The demo sends 16 inputs to each detector. Eight transcripts contain `command not found`. Each triggers two detectors, but the filter keeps the trace only once.
+The demo sends 16 inputs to each detector. Eight transcripts contain `command not found`. Each triggers two detectors, but `or` makes a single decision about each row. We have eight transcripts to investigate, not sixteen.
 
 ## Extract evidence from each candidate
 
-`Suspicious` asks for the task category and a list of findings. Keep the trace ID and model alongside the answers so you can count sessions later.
+Knowing that an agent contradicted a tool tells you where to look. To understand what happened, you'll want the task it was attempting and quotes from the transcript. The `Suspicious` view asks for a task category and a list of findings with evidence. It keeps the trace ID and model alongside the answers so we can count sessions later.
 
 ```ts
 Query.from(Candidates).select((t) => ({
@@ -61,11 +61,13 @@ Query.from(Candidates).select((t) => ({
 }));
 ```
 
-For `Fix test 18`, the offline model deliberately returns `{}` instead of an object with a `failures` array. The retry policy allows three attempts, including the first. All three fail, so `Suspicious` contains seven rows. A successful answer with an empty array would still produce a row.
+You might expect eight rows in `Suspicious`, one for each candidate. There are seven. For `Fix test 18`, the offline model deliberately returns `{}` instead of an object with a `failures` array. The retry policy allows three attempts, including the first. All three fail.
+
+An empty `failures` array would still produce a row: the model examined the transcript and reported no findings. A missing row means we don't have a usable answer. That difference matters when you report how many sessions you checked.
 
 ## Account for the missing trace
 
-Start from `Candidates`, before the failed call could drop a row. Join each transcript to its extraction history using the function's memo key:
+Counting rows in `Suspicious` can't tell you which session is missing. Start one step earlier, with `Candidates`. A left join keeps each candidate even if there's no matching call yet. Use the function's memo key to look up the call for its messages:
 
 ```ts
 const extractions = ExtractFailures.logicalCalls;
@@ -76,11 +78,11 @@ export const ExtractionCoverage = Query.from(Candidates)
   .aggregate(() => ({ traces: count() }));
 ```
 
-`Extraction coverage` reports seven `succeeded` traces and one `failed` trace. The join counts traces even if several share one call. `FailedExtractions` reads the failed call's input and `InferenceFailed` error from the same history. Reading that history costs no extra extraction.
+Look for `Extraction coverage` in the output. Seven traces show `succeeded` and one shows `failed`. Because we started with transcripts, the totals count affected sessions even if several share one call. To see what failed, `FailedExtractions` reads the call's input and `InferenceFailed` error from the same history without asking the model to try again.
 
 ## Diagnose only serious findings
 
-The model returns three findings per successful trace. In `Failures`, turn each array element into a row and filter by severity before asking for a diagnosis:
+We have one row per successfully analyzed session, but each row contains several findings. To decide which ones merit a diagnosis, we need to look at their severities individually. In `Failures`, `unnest` turns each finding into a row. That lets us filter out minor findings before asking a model to explain them:
 
 ```ts
 .unnest((t) => ({ failure: t.findings.failures }))
@@ -89,7 +91,9 @@ The model returns three findings per successful trace. In `Failures`, turn each 
 .extend((t) => ({ label: Canonicalize.call(t.diagnosis.rootCause) }))
 ```
 
-Of 21 findings, seven describe verbose logging (severity 0.1). The other 14 describe the repeated command (0.8) or the false success claim (1). `Diagnose` receives only the finding, without the trace ID. The same two findings recur across all seven traces, so the engine needs just two diagnoses. `Canonicalize` maps both root causes to `Ignored tool failure`.
+The seven transcripts yield three findings each. Of those 21 findings, seven describe verbose logging (severity 0.1). The other 14 describe the repeated command (0.8) or the false success claim (1).
+
+Notice what we pass to `Diagnose`: the finding, including its evidence, but not the trace ID. In the demo, the same two findings recur exactly across all seven traces, so Tractorbeam needs just two diagnoses. If the quotes differed, those would be different inputs. `Canonicalize` gives both root causes the same category, `Ignored tool failure`, so we can count them together.
 
 ## Count affected sessions
 
@@ -101,11 +105,11 @@ Query.from(Failures)
   .aggregate((f) => ({ failures: count(), traces: count(distinct(f.traceId)) }));
 ```
 
-`TopFailures` sorts by affected traces first and keeps up to 20 groups. That's why `alpha` leads with four traces even though it has eight findings. The `Dashboard` outbox delivers changes to this ranking.
+Compare the two counts for `alpha` in the output. Each of four sessions has both a repeated command and a false success claim. `count()` gives you eight findings, while `count(distinct(f.traceId))` gives you four affected sessions. `TopFailures` sorts by affected sessions first, so `alpha` ranks ahead of `beta` with its three sessions. The `Dashboard` outbox delivers changes to the top 20 groups.
 
 ## Embed each label once
 
-Only the `Search` outbox needs vectors. Its query uses the category as the entire input:
+Suppose reviewers also want to search the findings by meaning. The dashboard can rank categories without a vector, so we can put the call to `Embed` in the `Search` outbox's query. We're embedding the category, not the individual quotes:
 
 ```ts
 Query.from(Failures)
@@ -113,11 +117,11 @@ Query.from(Failures)
   .select((f) => f);
 ```
 
-All 14 rows share one category, so they share one embedding across both models. The dashboard never requests a vector.
+All 14 rows share one category, so they share one embedding across both models. The search index still gets a row for each finding, including its evidence and trace ID. If you want search to distinguish individual quotes, embed the evidence instead and budget for each distinct quote.
 
 ## Check the inference cost
 
-Compare the final `Provider inputs` counters with the rows at each stage:
+How much work did those seven sessions take to find? Counting the rows in the ranking would miss the transcripts we screened and the extraction we retried. Counting every finding as a separate diagnosis would overestimate the work. Instead, compare the final `Provider inputs` counters with the rows at each stage:
 
 | Function | Inputs | Why |
 | --- | --: | --- |
@@ -132,6 +136,10 @@ That's **70 language-model inputs and one embedding input**. These counters meas
 
 ## Price the next change
 
+If you're replacing a detector, [check which answers it can reuse](models.md#decide-when-to-ask-again). A change to the model client can leave existing answers in place even when you want to recompute them.
+
 Suppose the team asks for a second dashboard and a fourth detector. The dashboard can reuse the same classifications. A new question about each eligible transcript adds 16 first attempts in this sample. At the same 80% eligibility rate and ten sessions per second, that's **691,200 additional inputs per day** before retries.
 
-To turn that estimate into a budget, measure input and output tokens on representative transcripts and apply your provider's rates. Check [which prompt edits require new answers](reference/ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer) before a backfill. For your own workers, measure throughput with [batches](reference/fn.md#batch-calls) and check [capacity limits](reference/engines.md#resources-and-scheduling-are-experimental). The [optimization notes](../OPTIMIZATION.md) separate possible savings from what `LocalPipelineEngine` does today.
+To turn that estimate into a budget, measure input and output tokens on representative transcripts and apply your provider's rates. Check [which prompt edits require new answers](reference/ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer) before a backfill.
+
+Check throughput separately. If your embedding provider accepts four inputs in one [batch](reference/fn.md#batch-calls), you may be able to make fewer requests while paying for the same number of tokens. Measure how many transcripts your workers finish per second and compare that with your arrival rate. If you process ten per second and receive ten per second, you have no spare capacity to catch up after an outage.

@@ -1,25 +1,32 @@
 # Worker
 
-A **worker** runs your functions and writes to your destinations. Put it where it can reach the model and data it needs. Start in the engine's process. If your network allows only outbound connections, run a slot that polls for work. If your platform starts code on an incoming request, expose an HTTP handler behind your own authentication boundary.
+A **worker** runs your functions and writes to your destinations. If a classifier needs a model that only your private network can reach, you can run the worker there without changing the query that calls it.
 
-Each implementation becomes an Effect RPC procedure with its own schemas. The examples use `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the pipeline from [Getting started](../getting-started.md).
+To choose [where to run a worker](../concepts/engines-and-workers.md), first check that it can reach the services your handlers need. Then check which side can open a connection:
+
+| What you need | Where to run the worker | What you manage |
+| --- | --- | --- |
+| One process with restart recovery | [In the engine's process](#run-it-in-the-engines-process) with SQLite | Keep the database and run one writer. |
+| Outbound connections only | [A separate process](#run-it-in-another-process) that polls for work | Authenticate access to the queue and restart the polling loop if it exits. |
+| A platform that starts code on request | [An HTTP handler](#serve-it-over-http) | Authenticate requests and run a forwarder to send assignments to the handler. |
+
+The experimental assignment queue keeps state in memory. Restarting its host loses queued and running work. Neither the queue nor the HTTP handler authenticates callers. Keep both behind your own access controls.
+
+Each implementation becomes an Effect RPC procedure with its own schemas. The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/Failures.ts).
 
 ## Make a worker
 
-`Worker.make` takes `toLayer` results or declarations with an inline implementation. Procedure names must be unique. Assemble the worker before providing dependencies: `Layer.provide` and `Layer.merge` return ordinary layers without the procedure metadata the worker needs.
+Give `Worker.make` the implementations the worker will run, either `toLayer` results or declarations with an inline implementation. This worker can both classify a failure and deliver the updated metrics:
 
 ```ts
 const worker = Worker.make(Classify, Metrics);
 ```
 
-`Worker.from(Analytics)` makes the same worker from a pipeline whose members are all implemented. A worker has two fields:
+If every member of the pipeline has an implementation, `Worker.from(Analytics)` makes the same worker. Procedure names must be unique.
 
-| Field   | Holds                                                                  |
-| ------- | ---------------------------------------------------------------------- |
-| `rpcs`  | The `RpcGroup` of its procedures.                                      |
-| `layer` | The handler layer. It requires every service the implementations need. |
+Assemble the worker before providing dependencies. It needs the procedure names and schemas to match incoming requests to handlers. `Layer.provide` and `Layer.merge` return ordinary layers without that information.
 
-A worker can host a subset of procedures, for example `Worker.make(EmbedLive)` behind a dedicated HTTP endpoint. A local engine needs every registered procedure. An outbound queue does not route by worker capability: each slot must be able to handle any procedure on its queue.
+**Can you split procedures across workers?** A dedicated HTTP endpoint can host just one procedure, such as `Worker.make(EmbedLive)`. A local engine needs every registered procedure. The outbound queue doesn't check which procedures each worker supports, so every worker polling that queue must be able to handle any of them.
 
 ## Run it in the engine's process
 
@@ -32,30 +39,24 @@ const InProcess = Analytics.layer.pipe(
 );
 ```
 
+Run `pnpm --filter @tractorbeam/sdk local` from the workspace root to try an in-process worker.
+
 ## Run it in another process
 
-An outbound worker connects to the engine and polls for work, so it needs no listening port. `Worker.run` runs one slot: it acquires an assignment, runs the procedure, renews the assignment while it runs and reports the result, then repeats. It requires the implementations' services and a `Worker.Client`. `WorkerHttp.layer` supplies that client over HTTP:
+An outbound worker connects to the engine and polls for work, so it needs no listening port. Give it the URL of the engine's assignment queue. `WorkerHttp.layer` supplies the `Worker.Client` that talks to the queue, and `ModelLive` supplies the service the classifier needs:
 
 ```ts
 const slot = (url: string) =>
   Worker.run(Analytics).pipe(Effect.provide(Layer.merge(ModelLive, WorkerHttp.layer({ url }))));
 ```
 
-Run several slots to process several assignments at once. A parent that requests a nested call gives up its slot, so even one slot can run the child and then replay the parent. See [Functions](../functions.md).
+Each `Worker.run` handles one assignment at a time. Run several copies if your service can handle several requests at once. A function waiting for a [child call](../concepts/replay-and-retry.md) can finish even if you run just one copy.
 
-The engine side needs a queue that hands out assignments. `Assignments.makeMemory(worker.rpcs)` from `@tractorbeam/engine-local/Assignments` returns:
-
-| Field | Use |
-| --- | --- |
-| `engine` | A `PipelineEngine` layer that sends every function call and delivery to the queue. Provide it to `Analytics.layer`. |
-| `layer` | The handlers for `Assignments.Control`, the RPC group slots call. Serve it with `RpcServer`. |
-| `run(tag, inputs)` | Submits inputs directly and returns a `Result` per input in order. It bypasses pipeline storage and sharing. Nested calls need a pipeline. If the final attempt gets no reply, the submission fails with `TimeoutError`. |
-
-[packages/e2e/src/Host.ts](../../packages/e2e/src/Host.ts) serves the queue over HTTP, and [Slot.ts](../../packages/e2e/src/Slot.ts) connects a slot to it. From the workspace root, `pnpm --filter @tractorbeam/e2e customer` runs the slot in a separate Node process, and `pnpm --filter @tractorbeam/e2e managed` runs it in the host's process over HTTP.
+To try this locally, run `pnpm --filter @tractorbeam/sdk customer` from the workspace root. The example starts a host and runs the worker in a separate Node.js process. Use `pnpm --filter @tractorbeam/sdk managed` to try the same HTTP connection with both in one process.
 
 ## Serve it over HTTP
 
-A push worker exposes its procedures as an HTTP endpoint. It doesn't poll the queue or manage execution retries. A forwarding slot can use `WorkerProtocol.take(engine, worker.rpcs, client)` with a flat Effect RPC client for the endpoint. Each `take` acquires, renews and reports one assignment; the forwarder owns the loop.
+If your platform starts a handler only when a request arrives, expose the worker as an HTTP endpoint. You'll also need a [forwarder](../concepts/engines-and-workers.md#decide-who-can-open-a-connection) that can stay online to request work and call your endpoint. Starting the HTTP server alone won't send it work.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 
@@ -78,12 +79,16 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-Neither the queue nor the endpoint authenticates callers. Protect both. The host keeps assignments, usage and receipts in memory. Restarting it loses this state, including queued and running work.
+You can restart a worker while the host keeps its history. Restarting the experimental host loses that history, including receipts and recorded answers. If you need [restart recovery](../recovery.md), run the worker locally with SQLite.
 
-### When a slot loses contact
+### When a worker disconnects
 
-The host grants a slot 30 seconds to report. The slot renews every 10 seconds while the procedure runs and stops renewing before reporting. A renewal extends the grant by 30 seconds from renewal time, never past the function timeout measured from admission. For example, with a 45-second timeout, even a renewal at second 40 cannot extend the grant beyond second 45. Without a timeout a healthy slot can keep renewing indefinitely.
+If the connection drops while a function is running, Tractorbeam may have no way to tell whether the function finished. The original request may already have reached your provider. A timeout can't cancel a charge or undo a write.
 
-- **Transport:** repeating an accepted `Complete` with the same token and identical result is safe and costs no attempt. `Worker.run` does not automatically resend an uncertain report. It ignores `StaleAssignment` and polls again, but other RPC failures can end the loop. Supervise the slot if it needs to reconnect. A failed renewal interrupts the slot's invocation; it cannot undo external writes.
-- **Execution:** expiry cannot stop remote code. The host rejects late results and counts the attempt even if the handler finished. A [function retry](engines.md#function-attempts) gets a fresh token and physical call ID. Without a free slot the retry can wait indefinitely.
-- **Delivery:** a missing outbox acknowledgement uses the [delivery budget](outbox.md#when-deliveries-happen). The next attempt keeps the same `deliveryId`.
+Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending calls can wait indefinitely, even when you set a function timeout.
+
+### What the host retries
+
+An attempt counts even if the worker never reports a result. If the [function's retry policy](engines.md#function-attempts) allows another attempt, your code may run again. For example, if a function creates a record in another system, give that system a stable identifier so it can recognize a repeated request.
+
+A missing outbox acknowledgement uses the [delivery budget](outbox.md#when-deliveries-happen). The next attempt keeps the same `deliveryId`.

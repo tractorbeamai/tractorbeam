@@ -1,0 +1,72 @@
+import { DatabaseSync } from "node:sqlite";
+
+import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/sdk";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+const Documents = Inbox.make("Documents", {
+  schema: Schema.Struct({
+    id: Schema.String,
+    revision: Schema.Int,
+    text: Schema.String,
+    deleted: Schema.Boolean,
+  }),
+});
+
+const current = Query.from(Documents)
+  .latestBy(
+    (d) => d.id,
+    (d) => d.revision,
+  )
+  .where((d) => eq(d.deleted, false))
+  .select((d) => ({ id: d.id, text: d.text }));
+
+using db = new DatabaseSync(":memory:");
+db.exec("CREATE VIRTUAL TABLE pages USING fts5(id UNINDEXED, body)");
+const remove = db.prepare("DELETE FROM pages WHERE id = ?");
+const insert = db.prepare("INSERT INTO pages VALUES (?, ?)");
+const matches = db.prepare("SELECT id FROM pages WHERE pages MATCH ? ORDER BY id");
+const search = (term: string) => matches.all(term).map((row) => row.id);
+
+const Index = Outbox.make("Index", {
+  query: current,
+  to: ({ changes }) =>
+    Effect.sync(() => {
+      // A replacement can contain both changes in either order.
+      for (const { row } of changes) {
+        remove.run(row.id);
+      }
+
+      for (const { _tag, row } of changes) {
+        if (_tag === "Insert") {
+          insert.run(row.id, row.text);
+        }
+      }
+    }),
+});
+
+const Library = Pipeline.make("Library", {
+  inboxes: [Documents],
+  functions: [],
+  outboxes: [Index],
+});
+
+const demo = Effect.gen(function* () {
+  const library = yield* Library;
+
+  for (const row of [
+    { id: "guide", revision: 1, text: "Free returns", deleted: false },
+    { id: "faq", revision: 1, text: "Free returns", deleted: false },
+    { id: "guide", revision: 3, text: "Paid returns", deleted: false },
+    { id: "guide", revision: 2, text: "Free returns by mail", deleted: false },
+    { id: "faq", revision: 2, text: "", deleted: true },
+  ]) {
+    const batch = `${row.id}:${row.revision}`;
+    const receipt = yield* library.send(Documents, batch, [row]);
+    yield* receipt.await;
+    yield* Console.log(batch, "free", search("free"), "paid", search("paid"));
+  }
+});
+
+await Effect.runPromise(demo.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Library))));

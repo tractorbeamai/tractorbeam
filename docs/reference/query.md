@@ -1,10 +1,20 @@
 # Query
 
-A **query** describes which rows you want from inboxes, views and other queries. Build it once, then [run it on demand](pipeline.md#query) or [keep the result current](view.md). Building the query never runs a model.
+A **query** describes how to compute a result from inboxes, views and other queries. You can [run it on demand](pipeline.md#query) or [keep the result current](view.md). Building the query doesn't run it.
 
-Rows form a **multiset**: duplicates count, and the result has no defined order. Two traces with identical messages still contribute two rows even when they share one classification.
+For example, if your dashboard shows a spike in timeouts, you'll want to know which sessions to investigate. With `Failures` and `Classify` from [Getting started](../getting-started.md), filter by the classifier's answer and keep the trace ID:
 
-The examples read these inboxes:
+```ts
+const timeouts = Query.from(Failures)
+  .where((f) => eq(Classify.call(f.message), "timeout"))
+  .select((f) => ({ traceId: f.traceId }));
+```
+
+Traces `a` and `c` have the same message, so they share one classification. Both IDs still appear. Even if you selected just the message, you'd get two copies of `"Request timed out"`. Query results form a **multiset**: [duplicates count](../concepts/queries-and-results.md) and the rows have no defined order.
+
+## Example data
+
+The operator examples below use orders and customers so you can try joins, totals and rankings without a model:
 
 ```ts
 import {
@@ -42,17 +52,17 @@ const Customers = Inbox.make("Customers", {
 
 ## Build a query
 
-Start every query with `Query.from`. It accepts an inbox, a [View](view.md), a finished query or a [resource](engines.md#resources-and-scheduling-are-experimental) table.
+Start with `Query.from` and the rows you want to read. You can use an inbox, a [view](view.md), a finished query or a function's [execution history](fn.md#inspect-missing-results).
 
-Each step takes a callback that receives the row's columns as expressions. A struct column also exposes its fields, as in `t.analysis.category`.
-
-`where`, `extend`, `unnest`, the joins, `latestBy` and `orderBy(...).limit(...)` return a builder you can keep extending. `select`, `aggregate` and `groupBy(...).aggregate` finish the query. Only a finished query can be read, named by a view or delivered by an outbox.
+For example, to find orders over 100, first decide which rows to keep with `where`. Then choose the columns to return with `select`:
 
 ```ts
 const large = Query.from(Orders)
   .where((o) => gt(o.amount, 100))
   .select((o) => ({ id: o.id, amount: o.amount }));
 ```
+
+The `o` in each callback represents the columns of an order, not a particular order. `gt(o.amount, 100)` builds a comparison for the engine to evaluate later. A struct column also exposes its fields as expressions, as in `t.analysis.category`.
 
 Read the inferred type of one result row from the finished query's Effect schema. Only the selected columns appear:
 
@@ -61,11 +71,16 @@ type LargeOrder = typeof large.schema.Type;
 // { readonly id: string; readonly amount: number }
 ```
 
+You can add more steps before choosing your output:
+
+- `where`, `extend`, `unnest`, the joins, `latestBy` and `orderBy(...).limit(...)` return a builder you can keep extending.
+- `select`, `aggregate` and `groupBy(...).aggregate` finish the query. Only a finished query can be read, named by a view or delivered by an outbox.
+
 ### where
 
-Keeps rows whose predicate is true. Return a boolean query expression, not a JavaScript boolean.
+Use `where` to keep rows that pass a test. Return a boolean query expression, not a JavaScript boolean.
 
-Testing a column directly narrows its type and the output schema. For example, a left join makes both `name` and `region` nullable. `isNotNull` removes `null` only from the column you test. `isNull` keeps only `null`.
+Testing a column directly can also narrow its type and the output schema. For example, a left join keeps orders without a matching customer, so both `name` and `region` can be `null`. Watch what happens to their types when you check just the name:
 
 ```ts
 const namedCustomers = Query.from(Orders)
@@ -77,7 +92,9 @@ type NamedCustomer = typeof namedCustomers.schema.Type;
 // { readonly name: string; readonly region: string | null }
 ```
 
-`eq` with a literal keeps just that value. Testing the tag of a `Schema.TaggedUnion` also exposes that case's fields:
+`isNotNull` removes `null` only from the column you test. Here `region` is still nullable. `isNull` does the opposite and keeps only `null`.
+
+`eq` with a literal keeps just that value. For a `Schema.TaggedUnion`, testing the tag also exposes that case's fields. Here only sent messages have a recipient, so filter on `"Sent"` before reading `to`:
 
 ```ts
 const Mail = Inbox.make("Mail", {
@@ -97,7 +114,7 @@ type Sent = typeof sent.schema.Type;
 // { readonly tag: "Sent"; readonly recipient: string }
 ```
 
-For an Effect `Option` of a `Result`, test each layer before reading its payload:
+In [function history](fn.md#inspect-missing-results), a call might not have an outcome yet. Even when it does, only a failed result has an error to read. Test the `Option` with `isSome`, then the `Result` with `isFailure`:
 
 ```ts
 const failures = Query.from(AnalyzeTrace.logicalCalls)
@@ -112,7 +129,7 @@ Successive filters and `and` combine what each test proves. `or`, comparisons be
 
 ### extend
 
-Adds computed columns and keeps the existing ones. A new column cannot reuse an existing name.
+Use `extend` to give a calculation a name you can refer to in later steps. Here `total` includes tax, and the original `amount` and `id` are still available. A new column cannot reuse an existing name.
 
 ```ts
 const taxed = Query.from(Orders)
@@ -122,7 +139,7 @@ const taxed = Query.from(Orders)
 
 ### unnest
 
-Name one new column for the elements of a `Schema.Array`. Each element produces a row with the original columns and the element. Duplicates count, empty arrays produce no rows, and chaining two independent arrays produces a cross product. The element keeps its schema, including nested fields.
+One trace can contain several findings. To filter each finding by severity and still know which trace it came from, use `unnest`. Give the elements of a `Schema.Array` one new column name, here `failure`:
 
 ```ts
 const serious = Query.from(Suspicious)
@@ -131,11 +148,13 @@ const serious = Query.from(Suspicious)
   .select((t) => ({ traceId: t.traceId, quote: t.failure.evidence }));
 ```
 
-See [TraceMining](../../examples/trace-mining/TraceMining.ts) for `Suspicious`.
+Each element produces a row with the original columns and the element, including its nested fields and schema. An empty array produces no rows. Two identical findings produce two rows before filtering. See [TraceMining](../../examples/trace-mining/TraceMining.ts) for `Suspicious`.
+
+Chaining `unnest` on two independent arrays pairs every element of the first with every element of the second. For example, two findings and three tags give six rows, not one tag per finding.
 
 ### orderBy and limit
 
-Use `orderBy` with `limit` to choose which rows belong to a relation. The output has no presentation order. When a new order enters the top 20, an outbox removes the displaced order and inserts the newcomer.
+Use `orderBy` with `limit` to keep the largest orders. The amount decides which orders qualify, and the ID breaks ties when two customers spend the same amount:
 
 ```ts
 const largest = Query.from(Orders)
@@ -144,11 +163,13 @@ const largest = Query.from(Orders)
   .select((o) => o);
 ```
 
+The ordering determines membership, not presentation. When a new order enters a full top 20, an outbox removes the displaced order and inserts the newcomer. Sort the rows in your application if you want to display them largest first.
+
 Use non-null string, number or bigint keys. The full key must be unique across the input, even below the cutoff. Include a stable tie-breaker so replay produces the same winners. The limit must be a non-negative safe integer.
 
 ### select
 
-Replaces the row with the columns you return. Return a struct column to select its fields. `.distinct()` on the result removes duplicate rows.
+Use `select` to replace each row with the columns you return, or return a struct column to select its fields. Selecting `region` alone would give one row per customer. Add `.distinct()` to get one row per region instead:
 
 ```ts
 const regions = Query.from(Customers)
@@ -158,7 +179,7 @@ const regions = Query.from(Customers)
 
 ### groupBy and aggregate
 
-`groupBy` names the key columns and `aggregate` names the metrics. The result has both. With no input rows, a grouped query has no rows.
+To compare customers, use `groupBy` to put each customer's orders together and `aggregate` to count and total them. Each result row contains both the grouping key and the metrics. Customers without orders don't form a group, so an empty inbox gives no rows.
 
 ```ts
 const spend = Query.from(Orders)
@@ -170,7 +191,7 @@ type Spend = typeof spend.schema.Type;
 //   readonly total: number | null; readonly largest: number | null }
 ```
 
-`aggregate` alone is a global aggregate. It always returns one row: counts are zero and the other metrics are `null` when there are no rows.
+To summarize all orders together, use `aggregate` alone. This always returns one row. With no orders, `orders` and `customers` are both zero, but `average` is `null` because there's no amount to average. The same empty-input rule applies to other counts and non-count metrics.
 
 ```ts
 const overall = Query.from(Orders).aggregate((o) => ({
@@ -182,7 +203,7 @@ const overall = Query.from(Orders).aggregate((o) => ({
 
 ### Joins
 
-`join`, `leftJoin` and `crossJoin` produce rows with `left` and `right` columns, so both sides keep their schemas. A left join makes every right column nullable. Select the columns you need afterwards.
+Use `join` when you need columns from both sides. For example, each order has a customer ID, but the customer's name lives in `Customers`. `join` produces one row for each matching pair. Select the fields you want from `left` and `right`:
 
 ```ts
 const named = Query.from(Orders)
@@ -190,7 +211,9 @@ const named = Query.from(Orders)
   .select((r) => ({ orderId: r.left.id, name: r.right.name, amount: r.left.amount }));
 ```
 
-`semiJoin` keeps left rows with at least one match, and `antiJoin` keeps left rows with none. Both keep only the left columns and never multiply a left row by its number of matches.
+If an order arrives before its customer record, `join` leaves it out. Use `leftJoin` to keep it. Both sides retain their schemas under `left` and `right`, but `leftJoin` makes every right column nullable to allow for missing matches.
+
+If you only need to know whether a match exists, use `semiJoin` for at least one match or `antiJoin` for none. Both keep only the left columns and never multiply a left row by its number of matches. For example, find customers who haven't ordered:
 
 ```ts
 const quiet = Query.from(Customers)
@@ -198,11 +221,11 @@ const quiet = Query.from(Customers)
   .select((c) => ({ id: c.id }));
 ```
 
-The right side accepts the same inputs as `Query.from`. `crossJoin` takes only that input and pairs every left row with every right row.
+The right side accepts the same inputs as `Query.from`. `crossJoin` takes only that input and pairs every left row with every right row, keeping both schemas under `left` and `right`.
 
 ### latestBy
 
-Keeps one row per group: the one with the largest order value. Use a string, number or boolean as the group key. The order must be a number or `bigint`, unique within each group; even a tie below the maximum fails evaluation.
+To keep each customer's most recent order, tell `latestBy` which rows belong together and which value determines recency. Here it keeps the row with the largest `at` for each `customerId`:
 
 ```ts
 const lastOrder = Query.from(Orders)
@@ -213,11 +236,13 @@ const lastOrder = Query.from(Orders)
   .select((o) => ({ customerId: o.customerId, at: o.at }));
 ```
 
+Use a string, number or boolean as the group key. The order must be a number or `bigint`, unique within each group. If two orders from one customer can have the same timestamp, use a unique sequence number instead. Even a tie below the maximum fails evaluation.
+
 Filter after `latestBy` when the latest event can be a deletion. Filtering first would bring back an earlier version. See [Changing results](../changes.md) for a cancellation that removes a booking from a review queue.
 
 ### Running windows
 
-Call `.over` on `count`, `sum`, `min`, `max` or `avg` to compute a running value from the first row through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. `partitionBy` starts a separate running value per key. The window orders the calculation, not the output.
+To see how much a customer had spent at the time of each order, keep the individual rows and add a running total. `partitionBy` starts a separate total for each customer. `orderBy` determines which orders count toward each total:
 
 ```ts
 const running = Query.from(Orders).select((o) => ({
@@ -226,13 +251,17 @@ const running = Query.from(Orders).select((o) => ({
 }));
 ```
 
+If one customer spends 30 and then 20, the two orders have `spent` values of 30 and 50 respectively. The window orders the calculation, not the output.
+
+Call `.over` on `count`, `sum`, `min`, `max` or `avg` to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition.
+
 ### Outputs
 
 Pass a finished query to `pipeline.query` for a finite evaluation, to a [View](view.md) for a continuously readable result, or to an [Outbox](outbox.md) for continuous delivery. You can reuse one query for all three.
 
 ### Queries over queries
 
-Pass a finished query to `Query.from` to keep building on it:
+Once you've counted orders in `spend`, you can filter on that count just like any other column. Pass the finished query to `Query.from`. You don't need to run `spend` first or store its rows:
 
 ```ts
 const bigSpenders = Query.from(spend)
@@ -265,6 +294,8 @@ The second argument of a comparison or arithmetic operator can be a literal or a
 
 ## Aggregates
 
+Decide what you want to count. If one customer places several orders, `count()` counts every order while `count(distinct(o.customerId))` counts that customer once.
+
 | Aggregate | Result |
 | --- | --- |
 | `count()` | Number of rows. |
@@ -283,4 +314,4 @@ type LargeOrderChange = Query.Change<LargeOrder>;
 // | { readonly _tag: "Remove"; readonly row: LargeOrder }
 ```
 
-A replacement is a `Remove` of the old row and an `Insert` of the new one in the same batch.
+If you have two copies of a row and receive one `Remove`, keep the other copy. A replacement is a `Remove` of the old row and an `Insert` of the new one in the same batch.

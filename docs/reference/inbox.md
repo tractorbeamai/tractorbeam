@@ -1,8 +1,12 @@
 # Inbox
 
-An **inbox** keeps the facts your application receives. Send a booking and its cancellation as two rows so you can answer both “What happened?” and “Is the tour still booked?” Rows enter through `send` on the [pipeline](pipeline.md) in batches with an ID. You can append rows but can't edit them. Derive current state with a query such as [`latestBy`](query.md#latestby).
+An **inbox** stores the facts your application receives. Declare the shape of one row, then use [`send`](pipeline.md#send) to append a batch of rows with a batch ID.
+
+The history is append-only. For example, if an issue closes, you can keep both the notification that opened it and the one that closed it. To show only its [current state](../concepts/time-and-changing-data.md), use a query such as [`latestBy`](query.md#latestby).
 
 ## Declare an inbox
+
+For a failure dashboard, keep the message you want to classify and the trace ID you'll need to find the original session:
 
 ```ts
 const Failures = Inbox.make("Failures", {
@@ -12,15 +16,19 @@ const Failures = Inbox.make("Failures", {
 
 `schema` is an Effect `Schema.Struct`. Pass the typed values to `send`. For example, if a field uses `Schema.NumberFromString`, send a number. Decode text from a source before sending it.
 
-Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. `LocalPipelineEngine` also recognizes Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
+Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engine also recognizes Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
 
 ## Choose a batch ID
 
-Use an ID you can reproduce after a lost reply. Within a pipeline and inbox, the first accepted batch wins. Sending different rows with that ID won't correct it. Append a new batch and derive the [current state](../changes.md) from the history.
+If you lose the reply to `send`, can you reconstruct the ID you used? A stable source ID lets you safely retry without counting the same failure twice. Within a pipeline and inbox, the first accepted batch wins.
+
+Use a new ID for a correction. Sending different rows with the old ID leaves the original rows unchanged. Append the revision in a new batch and derive the [current state](../changes.md) from the history.
 
 ## Read from a source
 
-An inbox is also an Effect service that streams rows from a source. Pass `from` to get a `Live` layer for that stream. Reading the stream does not append anything: run it and call `send` for each batch.
+If your data arrives as an Effect stream, pass it as `from` to get a `Live` layer for the inbox service. Reading the stream and appending rows are separate operations so you can choose how to group the rows and identify each batch.
+
+Here `yield* Seeded` gives you the stream. `Stream.runForEach` reads it and calls `send` once per row:
 
 ```ts
 const Seeded = Inbox.make("Seeded", {
@@ -37,13 +45,19 @@ const forward = Effect.gen(function* () {
 }).pipe(Effect.provide(Seeded.Live));
 ```
 
-`Inbox.make` without `from` returns the same service with a `layer(stream)` function, so a deployment can bind the stream later. A stream failure surfaces as `InboxError`, with the inbox name.
+Using `row.traceId` as the batch ID works here because there's only one event per trace. If several events can belong to a trace, use an event ID instead or you'll lose the later events.
+
+If the source depends on where you deploy, omit `from`. `Inbox.make` returns the same service with a `layer(stream)` function so you can supply the stream later. A stream failure surfaces as `InboxError`, with the inbox name.
 
 Run `node examples/analytics/Demo.ts` from the repository root to see a [local stream](../../examples/analytics/Demo.ts) feed a pipeline. Pass a SQLite filename as the first argument to keep the results.
 
 ## Receive webhooks
 
-A webhook inbox stores raw deliveries. Its rows use the `Inbox.Delivery` schema:
+Once you acknowledge a webhook, the provider may never send it again. Your application needs to receive the HTTP request, verify the signature and store the delivery durably before acknowledging it.
+
+`Inbox.webhook` reads the stream of deliveries you supply. It doesn't start an HTTP server.
+
+Each raw delivery uses the `Inbox.Delivery` schema:
 
 | Field      | Type         | Meaning                                                         |
 | ---------- | ------------ | --------------------------------------------------------------- |
@@ -78,7 +92,7 @@ const DeliveriesLive = Deliveries.Live.pipe(Layer.provide(TelemetryLive));
 
 Decode the bytes with a [Fn](fn.md) in a query. Set `deterministic: true` when decoding the same delivery always gives the same answer and is safe to repeat. [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts) decodes traces this way.
 
-You supply the stream. Your HTTP receiver must verify signatures and store the delivery durably before acknowledging it. If several endpoints share the inbox, include the endpoint in your batch ID so two providers can safely use the same delivery ID.
+If several endpoints share the inbox, include the endpoint in your batch ID so two providers can safely use the same delivery ID.
 
 ## Follow GitHub issues
 
@@ -90,6 +104,9 @@ const github = GitHub.issues(Work);
 const Triage = Pipeline.make("Triage", { ...github.members, outboxes: [] });
 ```
 
-Forward deliveries to `Triage.inboxes[0]` as in the stream example above. Read `github.Issues` for each issue's `id`, `title` and `state`. The connector chooses the highest receipt offset per issue before filtering deletions. Otherwise a deletion would leave the previous open issue visible.
+Forward deliveries to `Triage.inboxes[0]` as in the stream example above. Read `github.Issues` for each issue's `id`, `title` and `state`.
 
-The read uses the endpoint, delivery ID and issue ID as input. A new edit can fetch a fresh title even when the issue ID stays the same. You see GitHub's state at fetch time. Missed notifications and out-of-order arrivals can leave this view out of date.
+- **When someone edits an issue**, the issue ID stays the same. The connector includes the endpoint and delivery ID alongside the issue ID in the read's input so a new delivery can fetch a fresh title.
+- **When someone deletes an issue**, the connector chooses the highest receipt offset per issue before filtering deletions. Filtering first would leave the previous open issue visible.
+
+You see GitHub's state at fetch time. The offset orders arrivals, so missed notifications and out-of-order arrivals can leave this view out of date.

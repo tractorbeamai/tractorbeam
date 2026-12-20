@@ -1,268 +1,186 @@
 # Getting started
 
-Your team wants to know how many agent sessions failed because a request timed out. The traces contain free-form messages. You have a classifier that can read one message. How do you keep a dashboard current without paying to classify the same message over and over?
+Build a pipeline that counts failures by reason as agent sessions arrive. You'll see how Tractorbeam counts every failure while classifying each distinct message once.
 
-Build the counts behind that dashboard. You'll send three traces, retry a write and restart the application. Look for **three failures, two classifications and no new calls on restart**. A local stand-in for the model lets you run the whole example without an API key.
+The SDK is private to this repository. Use Node.js 26.15.1 and pnpm 12.28.0. Run `pnpm install` from the repository root. Everything runs locally without an API key.
 
-## Prerequisites
+## Classify one message
 
-- Node.js 26.15.1, which runs TypeScript files directly.
-- pnpm 12.28.0.
-- A clone of this repository. The SDK packages are not published yet, so the example lives in the workspace's `examples` package, which already depends on `@tractorbeam/sdk`, `@tractorbeam/engine-local` and `effect`.
+There are two parts to a Tractorbeam program. First, you describe the data you expect to receive and the results you want to compute. Then you run the pipeline, send it data and read the results.
 
-```sh
-git clone https://github.com/tractorbeamai/tractorbeam
-cd tractorbeam
-pnpm install
-mkdir -p examples/failures
-```
-
-Add each snippet below to the end of `examples/failures/Failures.ts`, in order. Together they make the whole file.
-
-## Import the SDK
-
-```ts title="examples/failures/Failures.ts"
-import { LocalPipelineEngine } from "@tractorbeam/engine-local";
-import { count, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
-import * as Console from "effect/Console";
-import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import * as Schema from "effect/Schema";
-```
-
-## Record one failure per trace
-
-Keep the trace ID so you can open the original session from the dashboard. The **inbox** holds every failure you send. Its schema describes the fields on one row.
+Save the following program as `examples/First.ts`. Look for the two lines that print to the console. The first tells you when the classifier runs. The second shows you what the query returns. For now there's one of each, but that will change as you send more data.
 
 ```ts
+import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/sdk";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
 const Failures = Inbox.make("Failures", {
   schema: Schema.Struct({ traceId: Schema.String, message: Schema.String }),
 });
-```
 
-## Describe the model
-
-Your classifier takes a message and returns either `timeout` or `other`. Declare that contract as an [Effect](https://effect.website) service. `Effect.Effect<typeof Reason.Type>` describes work that produces one of those two values. You'll supply the code that does the work when you run the program.
-
-```ts
-const Reason = Schema.Literals(["timeout", "other"]);
-
-class Model extends Context.Service<
-  Model,
-  { classify: (message: string) => Effect.Effect<typeof Reason.Type> }
->()("@tractorbeam/examples/failures/Failures/Model") {}
-```
-
-## Make the model callable from a query
-
-Pass the message alone to `Classify`. By default Tractorbeam shares one answer for each distinct input. Including the trace ID would make every trace a different question.
-
-```ts
 const Classify = Fn.make("Classify", {
   input: Schema.String,
-  output: Reason,
-  run: (message) => Model.use((model) => model.classify(message)),
+  output: Schema.String,
+  run: (message) =>
+    Effect.gen(function* () {
+      yield* Console.log("classify", message);
+      return message.includes("timed out") ? "timeout" : "other";
+    }),
 });
-```
 
-## Count failures by reason
+const classified = Query.from(Failures).select((f) => ({
+  traceId: f.traceId,
+  reason: Classify.call(f.message),
+}));
 
-Group traces by the classifier's answer. `count()` counts every trace in the group, even when several share an answer. Defining `totals` doesn't call the model.
-
-```ts
-const totals = Query.from(Failures)
-  .groupBy((f) => ({ reason: Classify.call(f.message) }))
-  .aggregate(() => ({ failures: count() }));
-```
-
-## Keep the totals readable
-
-Register `totals` as a **view** to keep counting while the dashboard is closed. This can start paid work even when nobody is looking. For a report you only need occasionally, run a [one-off query](reference/pipeline.md#query) instead and leave out both the view and the outbox below.
-
-```ts
-const Totals = View.make("Totals", { query: totals });
-```
-
-## Deliver the changes
-
-Use the same query for an outbox. Print each change so you can see what a destination would receive.
-
-```ts
-const Metrics = Outbox.make("Metrics", {
-  query: totals,
-  to: ({ deliveryId, changes }) => Console.log("deliver", deliveryId, JSON.stringify(changes)),
-});
-```
-
-## Name the pipeline
-
-A pipeline lists every declaration. Its name identifies both the Effect service and its stored state.
-
-```ts
 const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
-  views: [Totals],
-  outboxes: [Metrics],
+  outboxes: [],
 });
-```
 
-## Append a batch
-
-Start an Effect program. `yield* Analytics` gives you the running pipeline. `send` accepts a batch ID and its rows. Wait on the receipt for processing to finish. Keep this generator open for the next snippets.
-
-```ts
 const program = Effect.gen(function* () {
   const analytics = yield* Analytics;
-
-  const page = [
-    { traceId: "a", message: "Request timed out" },
-    { traceId: "b", message: "Permission denied" },
-  ];
-
-  const first = yield* analytics.send(Failures, "page-1", page);
-  yield* first.await;
-```
-
-## Retry the write
-
-Send the same batch again. Reusing `page-1` keeps the inbox at two rows.
-
-<!-- prettier-ignore -->
-```ts
-  yield* analytics.send(Failures, "page-1", page);
-```
-
-## Count a new occurrence
-
-Trace `c` repeats a message from the first page. Give this batch its own ID so the new trace counts.
-
-<!-- prettier-ignore -->
-```ts
-  const second = yield* analytics.send(Failures, "page-2", [
-    { traceId: "c", message: "Request timed out" },
-  ]);
-  yield* second.await;
-```
-
-## Read the dashboard
-
-`snapshot` reads the stored totals without starting any calls.
-
-<!-- prettier-ignore -->
-```ts
-  const { rows } = yield* analytics.snapshot(Totals);
-  yield* Console.log("totals", JSON.stringify(rows));
-```
-
-## Find the traces behind a count
-
-Ask a one-off question with `query`. It can start new calls, but both answers are already available here. Close the generator after printing the result.
-
-```ts
-  const timeouts = yield* analytics.query(
-    Query.from(Failures)
-      .where((f) => eq(Classify.call(f.message), "timeout"))
-      .select((f) => ({ traceId: f.traceId })),
-  );
-  yield* Console.log("timeouts", JSON.stringify(timeouts));
+  yield* analytics.send(Failures, "page-1", [{ traceId: "a", message: "Request timed out" }]);
+  const rows = yield* analytics.query(classified);
+  yield* Console.log(rows);
 });
+
+await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
 ```
 
-## Supply an offline classifier
-
-An Effect **layer** supplies a service. Give `Model` a local implementation that logs each input so you can count calls. To use your own classifier, replace `classify` here and keep the rest of the pipeline unchanged.
-
-```ts
-const ModelLive = Layer.succeed(Model, {
-  classify: (message) =>
-    Console.log("classify", message).pipe(
-      Effect.as(message.includes("timed out") ? ("timeout" as const) : ("other" as const)),
-    ),
-});
-```
-
-## Run it in memory
-
-`LocalPipelineEngine.layerMemory(Analytics)` runs the handlers in process. TypeScript rejects the program if you leave out `ModelLive`, because `Classify` needs `Model`.
-
-```ts
-const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
-
-await Effect.runPromise(program.pipe(Effect.provide(Live)));
-```
-
-```sh
-node examples/failures/Failures.ts
-```
-
-Here's one run with shortened delivery IDs. Row order and the grouping of changes into deliveries can vary.
+Run `node examples/First.ts` from the repository root after each step. Here's the first result:
 
 ```text
 classify Request timed out
-classify Permission denied
-deliver ["a",["f727e9e9-…","Metrics"]] [{"_tag":"Insert","row":{"reason":"timeout","failures":1}}]
-deliver ["a",["a7434245-…","Metrics"]] [{"_tag":"Insert","row":{"reason":"other","failures":1}}]
-deliver ["a",["66a42cf6-…","Metrics"]] [{"_tag":"Remove","row":{"reason":"timeout","failures":1}},{"_tag":"Insert","row":{"reason":"timeout","failures":2}}]
-totals [{"reason":"timeout","failures":2},{"reason":"other","failures":1}]
-timeouts [{"traceId":"a"},{"traceId":"c"}]
+[ { traceId: 'a', reason: 'timeout' } ]
 ```
 
-## Check the work behind the numbers
+### How the program works
 
-The repeated batch and the repeated message have different effects:
+`Failures` is an **inbox**. It describes the shape of each failure your application sends to Tractorbeam.
 
-| Input | Traces counted so far | Model calls so far |
-| --- | --: | --: |
-| `page-1`: `a` times out, `b` gets permission denied | 2 | 2 |
-| Retry `page-1` | 2 | 2 |
-| `page-2`: `c` times out with the same message as `a` | 3 | 2 |
+`Classify` is a **function**. It takes an error message and returns a reason. We're using a simple string check here, but this is where you could call a language model or run your own classifier.
 
-The retry produces no delivery. Trace `c` replaces the old timeout count of one with two, so the same delivery contains a removal and an insertion. Looking up the two trace IDs costs no extra inference.
+`classified` is a **query**. For every failure in the inbox, it keeps the trace ID and computes a reason using `Classify`.
 
-If the counts look low, inspect the [classifier's recorded outcomes](reference/fn.md#inspect-missing-results). A failed classification contributes no group to the dashboard. Waiting on the receipt tells you processing finished, not that every classification succeeded.
+Notice that defining the query doesn't run the classifier. Tractorbeam knows which inputs the classifier needs, but it doesn't need to compute anything until you ask for the result.
+
+`Analytics` is the **pipeline** that brings the inbox and function together. We're going to read the results ourselves, so we leave `outboxes` empty. You'd add an [outbox](reference/outbox.md) if you wanted to send changes to another system.
+
+### When the classifier runs
+
+Tractorbeam uses [Effect](https://effect.website/) to describe operations that can take time or fail. Inside `Effect.gen`, each `yield*` runs an operation and gives you its result. Here `yield* Analytics` gives you the running pipeline. `analytics.send` adds the first batch of failures, and `analytics.query(classified)` asks for the rows. That's when you see the `classify` line.
+
+The last line supplies an in-memory engine and runs the program. For the next few steps, each run starts with an empty inbox and no saved classifications. Make each change to the same file, keeping the changes from the previous step.
+
+## Send another failure
+
+Add a different message to the first batch:
+
+```diff
+-  yield* analytics.send(Failures, "page-1", [{ traceId: "a", message: "Request timed out" }]);
++  yield* analytics.send(Failures, "page-1", [
++    { traceId: "a", message: "Request timed out" },
++    { traceId: "b", message: "Permission denied" },
++  ]);
+```
+
+You'll see two `classify` lines and two rows. The new message doesn't contain `timed out`, so its row has the reason `other`.
+
+## Reuse a classification
+
+Send a second batch before running the query. This time the session is new but the message is familiar.
+
+```diff
++  yield* analytics.send(Failures, "page-2", [
++    { traceId: "c", message: "Request timed out" },
++  ]);
+   const rows = yield* analytics.query(classified);
+```
+
+You get **three rows and two classifications**. Tractorbeam makes two separate decisions here.
+
+First, should it add the new session to the inbox? Yes. You gave this batch a new ID, `page-2`. If you had used `page-1` again, Tractorbeam would have treated the send as a retry of the first batch and kept its original contents.
+
+Second, does the classifier need to run for both sessions that timed out? Look back at `Classify.call(f.message)`. The query passes only the message to the function. Sessions `a` and `c` have different IDs but the same message, so they can share an answer.
+
+> **Sessions a and c** → **One classification** → **Two timeout rows**
+
+Try changing the last message to `Gateway timed out`. You'll see a third call even though the reason is still `timeout`. Restore the original message before continuing.
+
+## Keep the count current
+
+So far, classification starts when you run the query. If you used that query to load a dashboard, the first person to open it after a busy weekend might have to wait for thousands of messages to be classified.
+
+A **view** lets you do that work as the messages arrive. Let's keep a count for each failure reason so the dashboard can read the totals immediately.
+
+```diff
+-import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/sdk";
++import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
+```
+
+```diff
++const totals = Query.from(classified)
++  .groupBy((f) => ({ reason: f.reason }))
++  .aggregate(() => ({ failures: count() }));
++const Totals = View.make("Totals", { query: totals });
++
+ const Analytics = Pipeline.make("Analytics", {
++  views: [Totals],
+```
+
+`Query.from(classified)` uses the rows you just printed. `groupBy` puts rows with the same reason together, and `count()` counts the rows in each group. The two timeout rows still count separately even though they share a classification.
+
+Registering `Totals` in the pipeline's `views` tells Tractorbeam to maintain those counts. Replace the one-off query with a read of the view:
+
+```diff
+-  yield* analytics.send(Failures, "page-2", [
++  const receipt = yield* analytics.send(Failures, "page-2", [
+     { traceId: "c", message: "Request timed out" },
+   ]);
+-  const rows = yield* analytics.query(classified);
++  yield* receipt.await;
++  const { rows } = yield* analytics.snapshot(Totals);
+```
+
+You should see the same two calls and these totals, in either order:
+
+```text
+[
+  { reason: 'timeout', failures: 2 },
+  { reason: 'other', failures: 1 }
+]
+```
+
+Why wait before reading? `send` returns a receipt as soon as the engine accepts the input. At that point the classifier may still be running. A `snapshot` gives you the rows available at the moment you read it. Waiting on the second receipt makes sure the pipeline has finished processing both batches before you print the counts.
 
 ## Keep state in SQLite
 
-To keep classifications and receipts across restarts, give `LocalPipelineEngine` a SQLite file. Add the SQLite client import and change the `Live` layer:
+Each time you've run this program, you've watched it classify the same messages all over again. If the classifier were a paid model, each restart would cost you money.
+
+To keep the inbox, classifications and counts between runs, tell the local engine to use SQLite. Choose a fresh filename and use one writer per pipeline and file. You can leave the query and the rest of the program alone.
 
 ```diff
 +import { SqliteClient } from "@effect/sql-sqlite-node";
- import { LocalPipelineEngine } from "@tractorbeam/engine-local";
+ import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
+ import * as Console from "effect/Console";
+ import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
 ```
 
 ```diff
--const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
-+const Live = LocalPipelineEngine.layerSql(Analytics).pipe(
+-await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
++const live = LocalPipelineEngine.layerSql(Analytics).pipe(
 +  Layer.provide(SqliteClient.layer({ filename: "analytics.db" })),
-+  Layer.provide(ModelLive),
 +);
++await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
-Run it twice from the `examples/failures` directory:
-
-```sh
-cd examples/failures
-node Failures.ts
-node Failures.ts
-```
-
-The first run produces the same counts as before. The second run reopens the `Analytics` pipeline from `analytics.db` and prints only the results:
-
-```text
-totals [{"reason":"timeout","failures":2},{"reason":"other","failures":1}]
-timeouts [{"traceId":"a"},{"traceId":"c"}]
-```
-
-The file kept the batch receipts, so both pages are duplicates. It kept the classifications, so the model is not called, and it kept the delivered totals, so no delivery is sent.
-
-Use one writer per pipeline and file. Choose a fresh filename when you change the declarations. The engine does not migrate stored state.
+Run `node examples/First.ts` twice. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch receipts and the answers. Sending the same batch IDs again doesn't add more failures.
 
 ## Next steps
 
-- [Query](reference/query.md) lists every operator and aggregate.
-- [Test the pipeline](testing.md) to catch duplicate work even when the counts look right.
-- [Run functions](functions.md) to share work between handlers and inspect retries.
-- [Worker](reference/worker.md) moves the handlers into another process.
-- [Engines](reference/engines.md) compares storage options and explains recovery limits.
+Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/Failures.ts) also delivers changes to an outbox. Run it with `node examples/failures/Failures.ts`.

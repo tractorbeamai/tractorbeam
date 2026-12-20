@@ -1,22 +1,21 @@
 # Engines
 
-If two traces share a classification, your query still counts both traces. Whether you can reuse yesterday's classification after restarting depends on your **engine**.
+Choose where your [workers](../concepts/engines-and-workers.md) need to run and what you want to keep after a restart. The local engine can run the same query in memory or with SQLite.
 
-**LocalPipelineEngine** runs your pipeline in one process and implements the [programming model](../../ENGINE.md#what-every-engine-owes-a-pipeline). Choose memory for temporary state or a SQLite file to resume after restarting. Both evaluate queries in TypeScript over the full input history. The experimental queue lets you run remote [workers](worker.md) while keeping pipeline state in memory.
+| If you need to… | Use | What survives a restart? |
+| --- | --- | --- |
+| Start each test with an empty pipeline | `LocalPipelineEngine.layerMemory` | Nothing. Closing the layer discards the data and recorded answers. |
+| Keep yesterday's results and resume unfinished work | `LocalPipelineEngine.layerSql` with a SQLite file | Reopen the same named pipeline in the same file to recover its history. |
+| Run handlers in another process | [Remote workers](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the experimental host loses them. |
 
-| Configuration | Import | State | Use it for |
-| --- | --- | --- | --- |
-| `LocalPipelineEngine.layerMemory` | `@tractorbeam/engine-local` | Process memory. Closing the layer loses everything, including receipts. | Tests and examples. |
-| `LocalPipelineEngine.layerSql` | `@tractorbeam/engine-local` | An Effect `SqlClient`, such as a SQLite file. | Reopening a pipeline after a restart, with one writer. |
-| `Assignments.makeMemory(...).engine` | `@tractorbeam/engine-local/Assignments` | Process memory, with a shared work queue. | Running handlers in [other processes](worker.md#run-it-in-another-process) and trying resource policies. |
+## Choose local storage
 
-## Choose storage for LocalPipelineEngine
-
-Both layer constructors take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from [Getting started](../getting-started.md):
+Both layers take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/Failures.ts):
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { LocalPipelineEngine } from "@tractorbeam/engine-local";
+import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import * as Layer from "effect/Layer";
 
 const Memory = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 
@@ -26,96 +25,34 @@ const Sqlite = LocalPipelineEngine.layerSql(Analytics).pipe(
 );
 ```
 
-Given a pipeline, they return the pipeline's own layer and require the services its handlers need. Given a [worker](worker.md), they return a `PipelineEngine` layer to provide to `Analytics.layer`. `LocalPipelineEngine.layerSql` also requires a `SqlClient`.
+Both choices return a layer for `Analytics`. Both need `ModelLive` because the classifier uses a model. `LocalPipelineEngine.layerSql` also needs a `SqlClient`, which tells it where to store the pipeline.
+
+If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`. You'll get a `PipelineEngine` layer to provide to `Analytics.layer`.
 
 ## Function attempts
 
-All three configurations use the [implementation's timeout and retry policy](fn.md#implementation-options). The defaults are one attempt and no timeout. These limits apply to function execution, not to the total time a receipt or query can take.
+The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one invocation. It doesn't set a deadline for the entire query or receipt.
 
-| Deployment | What the timeout covers |
+| Deployment | What to allow for |
 | --- | --- |
-| Memory or SQL with in-process handlers | One physical invocation, including reply validation. The engine requests interruption on timeout. It cannot preempt blocking JavaScript. |
-| Assignment queue with an outbound or forwarding slot | From admission until the host accepts the report, including network time. Waiting for capacity or a slot costs no attempt and has no deadline. A [lost grant](worker.md#when-a-slot-loses-contact) can end the attempt sooner. |
+| In-process worker | The timeout includes checking the reply. Blocking JavaScript can prevent the worker from stopping promptly. |
+| Remote worker | The timeout includes network time to return the answer. A call can wait indefinitely for an available worker without using an attempt. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
 
-For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Only inputs with a typed failure or no reply retry. If two of three inputs succeed, the engine keeps both successes. A malformed batch reply is a processing error, not a retryable function result.
+For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each invocation gets its own five-second timeout.
 
-After the last attempt, a typed failure is a recorded outcome. A missing reply leaves an `indeterminate` call with no outcome. Repeating a query doesn't reset the attempt budget. Inspect `logicalCalls` and `attempts` to see why a result is missing. [Functions](../functions.md) explains sharing and nested calls. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
+Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input. Only a typed failure or a missing reply qualifies for a retry. A malformed batch reply is a processing error.
+
+After the last attempt, a typed failure is a recorded outcome. A missing reply leaves an `indeterminate` call: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
 
 ## Storage and recovery
 
-`LocalPipelineEngine` commits the receipt, inputs, demand, current results and pending deliveries together on `send`. Workers run outside that transaction. The interpreter recomputes installed queries over the full inbox history on execution transitions and retains every relation version without compaction. It checks for [subscription](pipeline.md#subscribe) updates immediately, then polls every 25 milliseconds. Use one writer per pipeline and storage.
+When `send` returns a receipt, SQLite has saved your input. A worker might still be classifying it, or a destination might still be waiting for an update. Reopen the same pipeline against the same file to [resume after a crash](../recovery.md) without sending the data again.
 
-Reopen the same pipeline name against the same SQLite file to resume without another `send`:
+- Recorded answers remain available. A call that started but never reported counts as an attempt. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `indeterminate`.
+- A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
+- Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
+- If you need to wait for a batch again, send it with the original batch ID to get a new receipt handle. This won't append another copy.
 
-- The engine reuses recorded outcomes and queues unfinished work. A started attempt counts even without a reply. If budget remains, the next attempt waits its full backoff after reopening. Otherwise an interrupted running call is `indeterminate`.
-- A parent suspended on children resumes within the same attempt. The engine reuses finished children and applies the interrupted child's own retry policy.
-- Pending deliveries keep their IDs and attempt counts. An exhausted outbox stays stopped. Resend the original inbox batch ID to get a fresh receipt wait; in-memory handles don't survive restart.
+Use one writer per pipeline and file. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
 
-There is no automatic plan compatibility check or migration. Use fresh storage for incompatible declarations. The assignment queue keeps its state in memory.
-
-## Resources and scheduling are experimental
-
-`Resource` and `Scheduler` are unstable exports of `@tractorbeam/sdk`. Only the assignment queue enforces resources, and its accounting lives in memory. Dispatching a function with `resources` directly on a local engine is a defect.
-
-A **resource** is shared capacity that a function call must acquire before it runs, such as model tokens or a GPU slot. Declare one with an optional demand schema, and require it from an implementation:
-
-```ts
-const Inference = Resource.make("Inference", Schema.Struct({ tokens: Schema.Finite }));
-
-const Embed = Fn.make("Embed", {
-  input: Schema.Struct({ text: Schema.String, estimatedTokens: Schema.Finite }),
-  output: Schema.Array(Schema.Finite),
-});
-
-const EmbedLive = Embed.toLayer({
-  resources: [Inference.require({ tokens: "estimatedTokens" })],
-  run: ({ text }) => Effect.succeed([text.length]),
-});
-```
-
-List the resource itself in `resources` when the input already has the demand's fields. A resource with no demand schema, such as `Resource.make("GPU")`, counts slots only.
-
-A **policy** decides whether one proposed batch can run now. Provide it with `resource.layer(policy)`. A policy receives the batch's `demands`, the clock as `now` in milliseconds, and `read`, which evaluates a query over the resource's tables:
-
-| Table               | Rows                                                                   |
-| ------------------- | ---------------------------------------------------------------------- |
-| `resource.pending`  | One demand per queued input.                                           |
-| `resource.admitted` | Every admitted demand with its `grant` number and admission time `at`. |
-| `resource.active`   | Admitted demands whose grant still holds a slot.                       |
-
-It returns one of these:
-
-| Status | Meaning |
-| --- | --- |
-| `{ status: "ready", preference? }` | The batch can run now. Higher preference wins among ready batches. |
-| `{ status: "waiting", recheckAt? }` | Check again after a queue change or at a future absolute time in milliseconds. Without either, work can wait indefinitely. |
-| `{ status: "impossible" }` | This grouping can never run. FIFO halves the batch and tries again. An impossible single input at submission rejects the submission with `Unschedulable`. |
-
-```ts
-const occupancy = Query.from(Inference.active).aggregate((a) => ({
-  slots: count(distinct(a.grant)),
-}));
-
-const InferenceLive = Inference.layer(({ read }) =>
-  read(occupancy)[0]!.slots < 8 ? { status: "ready" } : { status: "waiting" },
-);
-```
-
-This limits concurrency to eight physical calls. `Embed` runs one input per call. If you enable batching, a batch of four charges four demands under one grant. Completion releases the grant from `active` but keeps the charges in `admitted`. A retry spends again. Policy queries can read the resource's tables but cannot call functions.
-
-`Resource.all(...policies)` combines policies: any `impossible` wins, then any `waiting` with the earliest future recheck, otherwise `ready` with the preferences summed. Provide the resource layers when building the queue:
-
-```ts
-import * as Assignments from "@tractorbeam/engine-local/Assignments";
-import { Worker } from "@tractorbeam/sdk";
-
-const makeQueue = Assignments.makeMemory(Worker.make(EmbedLive).rpcs).pipe(
-  Effect.provide(InferenceLive),
-);
-```
-
-[Scheduling.ts](../../examples/scheduling/Scheduling.ts) has policies for concurrency, a token bucket, tenant fair share, document locks and prompt cache warmth.
-
-`Scheduler.fifo` packs adjacent inputs from the same submission with matching batch keys up to `batch.maxSize`. It picks the highest-preference ready batch, breaking ties in queue order. All three configurations flush finite batches without waiting for `batch.maxWait`.
-
-Provide a `Scheduler.Scheduler` policy to change selection. Its `select` receives `pending`, `now` and `evaluate`. Return an Effect with a nonempty list of distinct pending IDs in `{ calls }`. The engine checks compatibility and size; the queue rechecks resources before admitting the batch. Only a queue selector can return `undefined` to wait. Local selectors must choose a batch until the finite input is exhausted.
+Tractorbeam doesn't automatically check or migrate stored data when you change a pipeline's declarations. If a new schema is incompatible with existing data, start with fresh storage and account for the cost of [processing the history again](../models.md#estimate-a-backfill-before-you-run-it).

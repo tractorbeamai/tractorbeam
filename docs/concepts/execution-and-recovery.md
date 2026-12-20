@@ -1,0 +1,30 @@
+# Execution and recovery
+
+Suppose your application sends a batch of documents to a pipeline that extracts their titles and updates a search index. The process stops halfway through. You want to finish indexing the documents without paying for the same extraction twice or creating duplicate search results.
+
+To decide what to do next, you need to know how far each operation got. The engine keeps separate records for the input it accepted, the functions it ran and the changes it delivered.
+
+## What did the engine record?
+
+> 1. **Input commits.** The sender gets a receipt. Sending the same batch ID again won't append another copy.
+> 2. **A worker runs the function.** The provider may have processed the request before the engine sees a reply.
+> 3. **The engine records the outcome.** Other queries can reuse it. A successful answer can change a view or produce a delivery.
+> 4. **The destination acknowledges the write.** Until the engine records that acknowledgement, the destination may see the same delivery again.
+
+With SQLite, the engine can reopen its records after a restart. It can't reconstruct what happened inside a remote service from a missing reply. In-memory engines lose those records when the host exits.
+
+## Retry the operation that failed
+
+If you never received a receipt, you can send the original batch with the same ID. The engine will either accept it for the first time or recognize a batch it already has. A new ID would tell the engine you meant to add another copy of those documents.
+
+If the extractor stops halfway through a document, the engine may have no answer to reuse. The function's [retry policy](../reference/fn.md#implementation-options) determines whether it can try again. The provider may already have done the work, so a second attempt can cost money even if you only see one answer.
+
+If the engine recorded the title but the search index didn't acknowledge the write, the outbox can deliver the changes again without rerunning extraction. The index might already have applied them. That's why the outbox sends the same delivery ID on every attempt.
+
+When the destination supports transactions, store the delivery ID and apply the changes in the same transaction. If you save the ID first and the process stops before the write, the next attempt will skip a write that never happened. If you write first and lose the ID, the next attempt can apply the change twice.
+
+## Check progress separately from success
+
+Waiting on a receipt tells you whether processing finished through that batch. A document that the extractor couldn't read can be missing from the index even after the wait succeeds. Check the [function outcomes](../reference/fn.md#inspect-missing-results) to tell a failed extraction from one that's still running.
+
+See [Recover after a failure](../recovery.md) for restart scenarios and [Pipeline](../reference/pipeline.md#send) for receipt guarantees.
