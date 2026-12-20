@@ -3,8 +3,10 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-// Canonical keys for the toy interpreter's data domain. Tag containers too so a
-// user's JSON can never impersonate a byte array or an integer.
+// Canonical equality keys for the interpreter's data domain: memo keys,
+// distinct rows, groups and diffs. Storage encodes rows with each table's
+// schema instead. Tag containers too so a user's JSON can never impersonate a
+// byte array or an integer.
 function pack(value: unknown): unknown {
   if (typeof value === "bigint") {
     return ["i", String(value)];
@@ -57,42 +59,5 @@ function pack(value: unknown): unknown {
   ];
 }
 
-const json = Schema.fromJsonString(Schema.Unknown);
-const stringify = Schema.encodeResult(json);
-const parse = Schema.decodeResult(json);
+const stringify = Schema.encodeResult(Schema.fromJsonString(Schema.Unknown));
 export const encode = (value: unknown) => Result.getOrThrow(stringify(pack(value)));
-
-function unpack(value: unknown): unknown {
-  if (!Array.isArray(value)) {
-    return value;
-  }
-
-  const [tag, data] = value;
-
-  switch (tag) {
-    case "some":
-      return Option.some(unpack(data));
-    case "none":
-      return Option.none();
-    case "success":
-      return Result.succeed(unpack(data));
-    case "failure":
-      return Result.fail(unpack(data));
-    case "utc":
-      return DateTime.makeUnsafe(data);
-    case "i":
-      return BigInt(data);
-    case "b":
-      return new Uint8Array(data);
-    case "a":
-      return data.map(unpack);
-    case "o":
-      return Object.fromEntries(data.map(([key, v]: [string, unknown]) => [key, unpack(v)]));
-    case "u":
-      return undefined;
-    default:
-      throw new TypeError("Invalid local value");
-  }
-}
-
-export const decode = (text: string) => parse(text).pipe(Result.getOrThrow, unpack);

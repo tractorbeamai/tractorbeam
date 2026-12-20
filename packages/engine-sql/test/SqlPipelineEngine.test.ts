@@ -8,7 +8,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -72,7 +71,6 @@ it.effect(
     const Analyze = Fn.make("Analyze", {
       input: Schema.String,
       output: Schema.String,
-      retry: { maxAttempts: 2 },
       run: (text) => Effect.sync(() => `${text}/${++analyses}`),
     });
 
@@ -107,17 +105,6 @@ it.effect(
 
       expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
       expect(decodes).toBe(1);
-
-      // Older snapshots numbered attempts by position and omitted the settled status.
-      const sql = yield* SqlClient.SqlClient;
-
-      const changed = yield* sql`UPDATE tb_versions
-        SET row_data = replace(replace(replace(row_data,
-          '["status","settled"]', '["status",["u"]]'),
-          '["attempt",1],', ''), '["reply",', '["result",')
-        WHERE instr(row_data, '["status","settled"]') > 0 RETURNING revision`;
-
-      expect(changed.length).toBeGreaterThan(0);
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
@@ -383,6 +370,7 @@ it.effect("transaction queries see staged inserts and rollback discards every wr
             Query.from(rows)
               .where((r) => eq(r.id, "b"))
               .select((r) => ({ id: r.id })),
+            [rows],
           );
 
           expect(found).toEqual([{ id: "b" }]);
@@ -392,7 +380,7 @@ it.effect("transaction queries see staged inserts and rollback discards every wr
       .pipe(Effect.flip);
 
     expect(aborted).toBe("abort");
-    const state = yield* db.snapshot("jobs");
+    const state = yield* db.snapshot(rows);
     expect(state.rows).toEqual([]);
   }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Sql)))),
 );

@@ -15,10 +15,11 @@ import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
-import { Database, Transaction } from "./database.ts";
+import { Database, type Table, Transaction } from "./database.ts";
 import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
@@ -42,6 +43,7 @@ function earliest(calls: readonly RecordedCall[]) {
 }
 
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
+const Receipt = Schema.Struct({ id: Schema.String, since: Schema.Int });
 const planId = ({ from, steps, select }: Query<Fields>) => encode([from, steps, select]);
 
 export function withStorage<E, R>(storage: Layer.Layer<Database, E, R>) {
@@ -98,9 +100,51 @@ export function layerWithDispatch<R>(
         // TODO: Check plan compatibility and migrate retained state on upgrades.
         // Deployment revisions must not reset receipts or pending deliveries.
         const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
-        const published = (query: Query<Fields>) => name("query", planId(query));
+
+        // Every relation the engine stores, with the schema storage encodes it
+        // with. A function's calls and an outbox's deliveries get their own
+        // tables so each table has one row type. A durable function stores
+        // all its calls; any other stores only the queued ones.
+        const cursor: Table<number> = { id: name("cursor"), schema: Schema.Int };
+        const eligibleCalls: Table<string> = { id: name("eligible"), schema: Schema.String };
+
+        const receipt = (inbox: string, id: string): Table<typeof Receipt.Type> => ({
+          id: name("receipt", encode([inbox, id])),
+          schema: Receipt,
+        });
+
+        const published = (query: Query<Fields>): Table<unknown> => ({
+          id: name("query", planId(query)),
+          schema: Schema.toType(query.schema),
+        });
+
+        const received = new Map(
+          pipeline.inboxes.map(({ id, schema }): [string, Table<unknown>] => [
+            id,
+            { id: name("input", id), schema: Schema.toType(schema) },
+          ]),
+        );
+
+        const recorded = new Map(
+          pipeline.functions.map((fn): [string, Table<RecordedCall>] => [
+            fn.id,
+            {
+              id: name(durable.has(fn.id) ? "history" : "demand", fn.id),
+              schema: Execution.RecordedCall(fn),
+            },
+          ]),
+        );
+
+        const undelivered = new Map(
+          pipeline.outboxes.map(({ id, query }): [string, Table<Delivery>] => [
+            id,
+            { id: name("deliveries", id), schema: Outbox.Delivery(query) },
+          ]),
+        );
+
         // Plan once per registration, including views with no downstream consumer.
         const plans = [...pipeline.views, ...pipeline.outboxes];
+        const results = new Map(plans.map(({ query }) => [query, published(query)]));
 
         const dependencies = new Map(
           plans.map((item) => [item.query, calledFunctions(item.query)]),
@@ -143,7 +187,7 @@ export function layerWithDispatch<R>(
         }
 
         // A view and an outbox can share stored rows. Only the view names a readable result.
-        const views = new Map(pipeline.views.map(({ id, query }) => [id, published(query)]));
+        const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
         // Waiting for the permit is interruptible; publishing a commit and
         // registering the work it exposes must finish together.
@@ -158,8 +202,8 @@ export function layerWithDispatch<R>(
 
         // A receipt fences an input prefix. Descendants inherit the position of
         // the work that unlocked them, even when newer inputs have arrived.
-        const cursor = yield* db.snapshot(name("position")).pipe(PipelineEngine.EngineError.refail);
-        let position = (cursor.rows[0] as number | undefined) ?? 0;
+        const stored = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
+        let position = stored.rows[0] ?? 0;
 
         const calls = new Map<
           string,
@@ -220,17 +264,16 @@ export function layerWithDispatch<R>(
         // The table owns delivery. A scoped FIFO per destination keeps an
         // unavailable sink from delaying inference or another destination.
         const queues = new Map<string, Queue.Queue<Delivery>>();
-        const deliveries = name("deliveries");
 
-        const enqueue = (delivery: Delivery) => {
+        const enqueue = (outbox: string, delivery: Delivery) => {
           track(delivery.since);
-          return Queue.offer(queues.get(delivery.target)!, delivery);
+          return Queue.offer(queues.get(outbox)!, delivery);
         };
 
         for (const outbox of pipeline.outboxes) {
           const { queue, run } = yield* Outbox.make(
             outbox.id,
-            deliveries,
+            undelivered.get(outbox.id)!,
             db,
             worker,
             withWriterLock,
@@ -238,7 +281,7 @@ export function layerWithDispatch<R>(
             finish,
           );
 
-          queues.set(`Outbox/${outbox.id}`, queue);
+          queues.set(outbox.id, queue);
           yield* Effect.forkIn(run, scope);
         }
 
@@ -262,44 +305,30 @@ export function layerWithDispatch<R>(
 
         let temporary: RecordedCall[] = [];
 
-        const readCalls = Effect.fnUntraced(function* (kind: "history" | "demand") {
-          const { rows } = yield* db.snapshot(name(kind));
-          // Before suspension each physical invocation consumed exactly one attempt.
-          return (rows as readonly RecordedCall[]).map((call): RecordedCall => {
-            if (call.attempts[0]?.attempt !== undefined) {
-              return call;
-            }
-
-            const attempts = call.attempts.map((report, index) => {
-              const { physicalCallId, startedAt, completedAt } = report;
-              const start = { physicalCallId, startedAt, attempt: index + 1 };
-
-              if (completedAt === undefined) {
-                return start;
-              }
-
-              const { result } = report as { result?: Result.Result<unknown, unknown> };
-              return { ...start, completedAt, reply: result };
-            });
-
-            return { ...call, attempts, status: call.status ?? "settled" };
-          });
-        });
-
         const evaluation = Effect.fnUntraced(function* (
           continuous: boolean,
           since: number | undefined,
           updates: readonly RecordedCall[] = [],
         ) {
           const outcomes = new Map<string, RecordedCall>();
-          const records = yield* readCalls("history");
-          const history = new Map(records.map((call) => [call.logicalCallId, call]));
+
+          const history = new Map<string, RecordedCall>();
+
+          for (const fn of pipeline.functions) {
+            if (durable.has(fn.id)) {
+              const { rows } = yield* db.snapshot(recorded.get(fn.id)!);
+
+              for (const call of rows) {
+                history.set(call.logicalCallId, call);
+              }
+            }
+          }
 
           for (const call of [...temporary, ...updates]) {
             history.set(call.logicalCallId, call);
           }
 
-          const retained = yield* db.snapshot(name("outcomes"));
+          const retained = yield* db.snapshot(eligibleCalls);
           const active = new Set(retained.rows);
 
           // Finite and installed queries share the same pending logical calls.
@@ -421,7 +450,7 @@ export function layerWithDispatch<R>(
               const fn = callTables.get(id);
 
               if (fn !== undefined && !sources.has(id)) {
-                yield* Execution.inspect(
+                Execution.inspect(
                   fn,
                   durable.has(fn.id) ? history.values() : [],
                   eligible,
@@ -455,22 +484,21 @@ export function layerWithDispatch<R>(
             save: Effect.gen(function* () {
               const tx = yield* Transaction;
 
-              yield* tx.replace(
-                name("history"),
-                [...history.values()].filter((call) => durable.has(call.functionId)),
-              );
+              for (const fn of pipeline.functions) {
+                yield* tx.replace(
+                  recorded.get(fn.id)!,
+                  [...history.values()].filter(
+                    (call) =>
+                      call.functionId === fn.id &&
+                      (durable.has(fn.id) ||
+                        call.status !== "settled" ||
+                        pinned.has(call.logicalCallId)),
+                  ),
+                );
+              }
 
               yield* tx.replace(
-                name("demand"),
-                [...history.values()].filter(
-                  (call) =>
-                    !durable.has(call.functionId) &&
-                    (call.status !== "settled" || pinned.has(call.logicalCallId)),
-                ),
-              );
-
-              yield* tx.replace(
-                name("outcomes"),
+                eligibleCalls,
                 [...outcomes.values()].filter(eligible).map((o) => o.logicalCallId),
               );
             }),
@@ -504,8 +532,10 @@ export function layerWithDispatch<R>(
                 return yield* error(`Unknown input: ${source}`);
               }
 
-              if (pipeline.inboxes.some((i) => i.id === source)) {
-                const input = yield* db.snapshot(name("input", source));
+              const inbox = received.get(source);
+
+              if (inbox) {
+                const input = yield* db.snapshot(inbox);
                 sources.set(source, input.rows);
               }
             }
@@ -557,16 +587,20 @@ export function layerWithDispatch<R>(
         function publish(
           updates: readonly RecordedCall[],
           since: number | undefined,
-          input?: { inbox: string; receipt: string; events: readonly unknown[] },
+          input?: {
+            inbox: string;
+            receipt: Table<typeof Receipt.Type>;
+            events: readonly unknown[];
+          },
         ): Effect.Effect<string, PipelineEngine.EngineError> {
           return Effect.gen(function* () {
             const commit = SecureRandom.uuidV4Unsafe();
-            const outgoing: Delivery[] = [];
+            const outgoing: [outbox: string, Delivery][] = [];
             const sources = new Map<string, readonly unknown[]>();
 
-            for (const source of pipeline.inboxes) {
-              const { rows } = yield* db.snapshot(name("input", source.id));
-              sources.set(source.id, rows);
+            for (const [source, table] of received) {
+              const { rows } = yield* db.snapshot(table);
+              sources.set(source, rows);
             }
 
             if (input) {
@@ -581,11 +615,11 @@ export function layerWithDispatch<R>(
             }
 
             const pass = yield* evaluation(true, since, updates);
-            const outputs = new Map<string, readonly unknown[]>();
+            const outputs = new Map<Table<unknown>, readonly unknown[]>();
 
             for (const item of queries) {
               const rows = yield* pass.resolve(item.query, sources);
-              outputs.set(published(item.query), rows);
+              outputs.set(results.get(item.query)!, rows);
 
               if (pipeline.views.includes(item)) {
                 sources.set(item.id, rows);
@@ -596,16 +630,17 @@ export function layerWithDispatch<R>(
               Effect.gen(function* () {
                 const tx = yield* Transaction;
 
-                if (input) {
-                  yield* tx.replace(name("position"), [since]);
+                // An input always advances the position.
+                if (input && since !== undefined) {
+                  yield* tx.replace(cursor, [since]);
                   yield* tx.insert(input.receipt, { id: commit, since });
-                  yield* tx.replace(name("input", input.inbox), sources.get(input.inbox)!);
+                  yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
                 }
 
                 yield* pass.save;
 
                 for (const outbox of pipeline.outboxes) {
-                  const relation = published(outbox.query);
+                  const relation = results.get(outbox.query)!;
                   const before = yield* tx.rows(relation);
 
                   const changes = yield* Effect.try({
@@ -614,8 +649,7 @@ export function layerWithDispatch<R>(
                   });
 
                   if (changes.length) {
-                    const delivery = {
-                      target: `Outbox/${outbox.id}`,
+                    const delivery: Delivery = {
                       deliveryId: encode([commit, outbox.id]),
                       logicalCallId: SecureRandom.uuidV4Unsafe(),
                       attempt: 0,
@@ -623,8 +657,8 @@ export function layerWithDispatch<R>(
                       changes,
                     };
 
-                    outgoing.push(delivery);
-                    yield* tx.insert(deliveries, delivery);
+                    outgoing.push([outbox.id, delivery]);
+                    yield* tx.insert(undelivered.get(outbox.id)!, delivery);
                   }
                 }
 
@@ -636,8 +670,8 @@ export function layerWithDispatch<R>(
 
             temporary = pass.temporary();
 
-            for (const delivery of outgoing) {
-              yield* enqueue(delivery);
+            for (const [outbox, delivery] of outgoing) {
+              yield* enqueue(outbox, delivery);
             }
 
             for (const call of pass.abandoned) {
@@ -706,8 +740,6 @@ export function layerWithDispatch<R>(
           )) {
             const rpc = yield* worker.lookup(group[0]!.functionId);
 
-            const record = Execution.record(functions.get(group[0]!.functionId)!);
-
             const report = (
               updates: readonly RecordedCall[],
               failure?: Cause.Cause<PipelineEngine.EngineError>,
@@ -748,15 +780,13 @@ export function layerWithDispatch<R>(
 
             const progress: Dispatch.Progress = (reports) =>
               withWriterLock(
-                Effect.gen(function* () {
-                  const updates = yield* Effect.forEach(
-                    reports,
-                    (update) => record(calls.get(update.logicalCallId)!.call, update),
-                    { concurrency: 1 },
-                  );
-
-                  yield* report(updates);
-                }),
+                Effect.suspend(() =>
+                  report(
+                    reports.map((update) =>
+                      Execution.transition(calls.get(update.logicalCallId)!.call, update),
+                    ),
+                  ),
+                ),
               );
 
             yield* Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
@@ -791,25 +821,35 @@ export function layerWithDispatch<R>(
 
         yield* withWriterLock(
           Effect.gen(function* () {
-            const queue = yield* db.snapshot(deliveries);
+            for (const [outbox, table] of undelivered) {
+              const { rows } = yield* db.snapshot(table);
 
-            for (const delivery of queue.rows as Delivery[]) {
-              yield* enqueue(delivery);
-            }
-
-            const history = yield* readCalls("history");
-            const demand = yield* readCalls("demand");
-            const resume: RecordedCall[] = demand.filter((call) => call.status === "settled");
-
-            for (const call of [...history, ...demand]) {
-              if (call.status === "settled") {
-                continue;
+              for (const delivery of rows) {
+                yield* enqueue(outbox, delivery);
               }
-
-              const rpc = yield* worker.lookup(call.functionId);
-              const budget = Context.get(rpc.annotations, Fn.Requirements).retry?.maxAttempts ?? 1;
-              resume.push(Execution.transition(call, Execution.Event.Resumed({ budget })));
             }
+
+            // A settled call outside durable history is a child that an
+            // unfinished parent replays, so it comes back before its parents.
+            const pinned: RecordedCall[] = [];
+            const unfinished: RecordedCall[] = [];
+
+            for (const table of recorded.values()) {
+              const { rows } = yield* db.snapshot(table);
+
+              for (const call of rows) {
+                if (call.status !== "settled") {
+                  const rpc = yield* worker.lookup(call.functionId);
+                  const { retry } = Context.get(rpc.annotations, Fn.Requirements);
+                  const resumed = Execution.Event.Resumed({ budget: retry?.maxAttempts ?? 1 });
+                  unfinished.push(Execution.transition(call, resumed));
+                } else if (!durable.has(call.functionId)) {
+                  pinned.push(call);
+                }
+              }
+            }
+
+            const resume = [...pinned, ...unfinished];
 
             if (resume.length) {
               yield* publish(resume, earliest(resume));
@@ -822,17 +862,17 @@ export function layerWithDispatch<R>(
           id: string,
           events: readonly unknown[],
         ) {
-          const receipt = name("receipt", encode([inbox, id]));
+          const table = receipt(inbox, id);
 
           const {
             rows: [seen],
-          } = yield* db.snapshot(receipt);
+          } = yield* db.snapshot(table);
 
-          let accepted = seen as { id: string; since: number } | undefined;
+          let accepted = seen;
 
           if (!accepted) {
             const since = position + 1;
-            const acceptedId = yield* publish([], since, { inbox, receipt, events });
+            const acceptedId = yield* publish([], since, { inbox, receipt: table, events });
             position = since;
             accepted = { id: acceptedId, since };
           }

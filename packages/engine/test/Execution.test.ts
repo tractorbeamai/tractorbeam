@@ -8,7 +8,9 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { Database, type Table, Transaction } from "../src/internal/database.ts";
 import * as Execution from "../src/internal/execution.ts";
+import * as Snapshots from "../src/internal/snapshots.ts";
 
 const Job = Fn.make("Job", {
   input: Schema.Int,
@@ -29,15 +31,21 @@ const Move = Schema.Union([
   Schema.TaggedStruct("Restart", {}),
 ]);
 
+// The engine stores every intermediate call in a table like this one.
+const History: Table<Execution.RecordedCall> = {
+  id: "history",
+  schema: Execution.RecordedCall(Job),
+};
+
 it.effect.prop(
-  "a call's transitions stay within its retry budget and stop once it settles",
+  "a call's transitions stay within its retry budget, stop once it settles and survive storage",
   {
     moves: Arbitrary.array(Arbitrary.schema(Move), { maxLength: 24 }),
     budget: Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 }))),
   },
   ({ moves, budget }) =>
     Effect.gen(function* () {
-      const record = Execution.record(Job);
+      const db = yield* Database;
       const logicalCallId = "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
       let call: Execution.RecordedCall = {
@@ -67,11 +75,11 @@ it.effect.prop(
           attempts.push(attempt);
         }
 
-        call = yield* Match.valueTags(move, {
+        call = Match.valueTags(move, {
           Start: () =>
             running
-              ? Effect.succeed(before)
-              : record(
+              ? before
+              : Execution.transition(
                   before,
                   Execution.Event.Started({
                     logicalCallId,
@@ -80,7 +88,7 @@ it.effect.prop(
                 ),
           Reply: ({ outcome }) => {
             if (!running && !settled) {
-              return Effect.succeed(before);
+              return before;
             }
 
             const { physicalCallId, startedAt } = before.attempts.at(-1) ?? {
@@ -88,7 +96,7 @@ it.effect.prop(
               startedAt: 0,
             };
 
-            return record(
+            return Execution.transition(
               before,
               Execution.Event.Replied({
                 logicalCallId,
@@ -110,9 +118,8 @@ it.effect.prop(
               }),
             );
           },
-          Abandon: () => Effect.succeed(Execution.transition(before, Execution.Event.Abandoned())),
-          Restart: () =>
-            Effect.succeed(Execution.transition(before, Execution.Event.Resumed({ budget }))),
+          Abandon: () => Execution.transition(before, Execution.Event.Abandoned()),
+          Restart: () => Execution.transition(before, Execution.Event.Resumed({ budget })),
         });
 
         const last = call.attempts.at(-1);
@@ -120,6 +127,11 @@ it.effect.prop(
         if (settled) {
           expect(call).toBe(before);
         }
+
+        const written = [call];
+        yield* db.commit(Effect.flatMap(Transaction, (tx) => tx.replace(History, written)));
+        const { rows } = yield* db.snapshot(History);
+        expect(rows).toEqual([call]);
 
         // Only the latest attempt can change; earlier ones are history.
         expect(call.attempts.length).toBeGreaterThanOrEqual(before.attempts.length);
@@ -150,7 +162,7 @@ it.effect.prop(
 
       // Only a settled call exposes an outcome, and its last attempt decides it.
       const sources = new Map<string, readonly unknown[]>();
-      yield* Execution.inspect(Job, [call], () => true, sources);
+      Execution.inspect(Job, [call], () => true, sources);
       const [row] = sources.get(Job.logicalCalls.id) as { status: string; outcome: unknown }[];
       expect(sources.get(Job.attempts.id)).toMatchObject(attempts.map((n) => ({ attempt: n })));
       const result = call.attempts.at(-1)?.reply;
@@ -165,5 +177,5 @@ it.effect.prop(
           outcome: Option.some(result),
         });
       }
-    }),
+    }).pipe(Effect.provide(Snapshots.layerMemory)),
 );

@@ -103,9 +103,10 @@ export const prepare = Effect.fnUntraced(function* (
       continue;
     }
 
-    // Execution history already stores failures as JSON.
-    const output = functions.get(functionId)!.output.pipe(Schema.toType, Schema.toCodecJson);
-    const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, Schema.Json))(child);
+    const fn = functions.get(functionId)!;
+    const output = fn.output.pipe(Schema.toType, Schema.toCodecJson);
+    const error = fn.error.pipe(Schema.toType, Schema.toCodecJson);
+    const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, error))(child);
 
     results.set(key, { functionId, input, result: value });
   }

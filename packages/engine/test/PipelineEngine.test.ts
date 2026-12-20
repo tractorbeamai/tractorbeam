@@ -44,6 +44,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
         Query.from(Eligible)
           .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
           .select((e) => ({ callId: e.callId })),
+        [Eligible],
       );
 
       if (Option.isNone(eligible)) {
@@ -60,15 +61,15 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
     yield* db.commit(Eligible.insert({ callId: "b", slotId: "gpu" }));
     const rejected = yield* Effect.flip(claim("a", "gpu", "try1"));
     expect(rejected).toEqual({ _tag: "Ineligible" });
-    const beforeClaims = yield* db.snapshot(Claims.id);
-    const beforeReservations = yield* db.snapshot(Reservations.id);
+    const beforeClaims = yield* db.snapshot(Claims);
+    const beforeReservations = yield* db.snapshot(Reservations);
     expect(beforeClaims.rows).toEqual([]);
     expect(beforeReservations.rows).toEqual([]);
     yield* db.commit(Eligible.insert({ callId: "a", slotId: "gpu" }));
     const accepted = yield* claim("a", "gpu", "try1");
     expect(accepted).toBe("try1");
-    const claims = yield* db.snapshot(Claims.id);
-    const reservations = yield* db.snapshot(Reservations.id);
+    const claims = yield* db.snapshot(Claims);
+    const reservations = yield* db.snapshot(Reservations);
     expect(claims.rows).toEqual([{ callId: "a", attemptId: "try1" }]);
     expect(reservations.rows).toEqual([{ slotId: "gpu", attemptId: "try1" }]);
   }).pipe(Effect.provide(Snapshots.layerMemory)),

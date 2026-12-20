@@ -23,31 +23,46 @@ export class SerializationError extends Schema.TaggedError<SerializationError>(
 
 export type Failure = DatabaseError | SerializationError;
 
+// A stored relation. Storage encodes its rows with the schema's JSON codec, so
+// a schema with transformations stores its encoded side. Storage provides no
+// services, so the schema must not need any.
+export interface Table<A> {
+  readonly id: string;
+  readonly schema: Schema.Schema<A>;
+}
+
 // Read current rows, including this transaction's own writes. Admission
 // requires authoritative reads. Never dispatch a Fn while resolving a query.
+// A query names its inputs, so collect and first take their tables.
 export class Transaction extends Context.Service<
   Transaction,
   {
-    readonly rows: (table: string) => Effect.Effect<readonly unknown[], Failure>;
-    readonly replace: (table: string, rows: readonly unknown[]) => Effect.Effect<void, Failure>;
+    readonly rows: <A>(table: Table<A>) => Effect.Effect<readonly A[], Failure>;
+    readonly replace: <A>(table: Table<A>, rows: readonly A[]) => Effect.Effect<void, Failure>;
+    readonly insert: <A>(table: Table<A>, row: A) => Effect.Effect<void, Failure>;
     readonly collect: <F extends Fields>(
       query: Query<F>,
+      tables: readonly Table<unknown>[],
     ) => Effect.Effect<readonly Schema.Struct.Type<F>[], Failure | Schema.SchemaError>;
     // Any matching witness suffices. Relations have no implicit order.
     readonly first: <F extends Fields>(
       query: Query<F>,
+      tables: readonly Table<unknown>[],
     ) => Effect.Effect<Option.Option<Schema.Struct.Type<F>>, Failure | Schema.SchemaError>;
-    readonly insert: (table: string, row: unknown) => Effect.Effect<void, Failure>;
   }
 >()("@tractorbeam/engine/internal/database/Transaction") {}
 
+// A table a query can read and a transaction can append to.
 export function table<const N extends string, F extends Fields>(id: N, schema: Schema.Struct<F>) {
-  return {
+  const self = {
     kind: "table" as const,
     id,
     schema,
-    insert: (row: Schema.Struct.Type<F>) => Effect.flatMap(Transaction, (tx) => tx.insert(id, row)),
+    insert: (row: Schema.Struct.Type<F>) =>
+      Effect.flatMap(Transaction, (tx) => tx.insert(self, row)),
   };
+
+  return self;
 }
 
 // TODO: Bind to #3355 Connection.commit. Supply Transaction for this body only,
@@ -58,13 +73,13 @@ export class Database extends Context.Service<
     readonly commit: <A, E>(
       body: Effect.Effect<A, E, Transaction>,
     ) => Effect.Effect<A, E | Failure>;
-    readonly snapshot: (relation: string) => Effect.Effect<Snapshot<unknown>, Failure>;
+    readonly snapshot: <A>(table: Table<A>) => Effect.Effect<Snapshot<A>, Failure>;
     // Each frame is a net delta. Intermediate insertions and retractions can cancel.
     // TODO: Round-trip #3355's full ReadPoint, including the refresh bound.
-    readonly subscribe: (
-      relation: string,
+    readonly subscribe: <A>(
+      table: Table<A>,
       after: string,
-    ) => Stream.Stream<Frame<unknown>, Failure | InvalidFrontier>;
+    ) => Stream.Stream<Frame<A>, Failure | InvalidFrontier>;
   }
 >()("@tractorbeam/engine/internal/database") {}
 

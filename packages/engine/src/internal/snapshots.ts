@@ -1,4 +1,5 @@
 import { InvalidFrontier } from "@tractorbeam/sdk/PipelineEngine";
+import type { Change } from "@tractorbeam/sdk/Query";
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -6,9 +7,8 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Database, DatabaseError, Transaction, type Failure } from "./database.ts";
+import { Database, DatabaseError, Transaction, type Failure, type Table } from "./database.ts";
 import { difference, evaluate, inputs } from "./evaluate.ts";
-import { decode, encode } from "./value.ts";
 
 const failure = (cause: unknown) => DatabaseError.make({ cause });
 const Frontier = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
@@ -21,20 +21,33 @@ export type Version = { revision: number; payload: string };
 
 // Reference backend: immutable snapshots trade space for simple recovery. No
 // notifications are needed to close the gap between a snapshot and a subscription.
+// Build each schema's storage codec once, as PersistedQueue caches its queue
+// schemas. Tables need no services, which Table's contract states.
+const codecs = new WeakMap<Schema.Top, Schema.Codec<readonly unknown[], string>>();
+
+function codec<A>({ schema }: Table<A>) {
+  let cached = codecs.get(schema);
+
+  if (cached === undefined) {
+    const json = schema.pipe(Schema.Array, Schema.toCodecJson, Schema.fromJsonString);
+    cached = json as unknown as Schema.Codec<readonly unknown[], string>;
+    codecs.set(schema, cached);
+  }
+
+  return cached as Schema.Codec<readonly A[], string>;
+}
+
 export function make(
   read: (name: string, revision?: number) => Effect.Effect<Version | undefined, Failure>,
   publish: (writes: ReadonlyMap<string, string>) => Effect.Effect<void, Failure>,
 ) {
-  const load = Effect.fnUntraced(function* (name: string, revision?: number) {
-    const record = yield* read(name, revision);
+  const load = Effect.fnUntraced(function* <A>(table: Table<A>, revision?: number) {
+    const record = yield* read(table.id, revision);
 
     return {
       revision: record?.revision ?? 0,
       rows: record
-        ? yield* Effect.try({
-            try: () => decode(record.payload) as readonly unknown[],
-            catch: failure,
-          })
+        ? yield* Schema.decodeEffect(codec(table))(record.payload).pipe(DatabaseError.refail)
         : [],
     };
   });
@@ -42,24 +55,33 @@ export function make(
   // A frontier must never identify a partial transaction, even when the
   // same relation receives several inserts in the body.
   const commit = Effect.fnUntraced(function* <A, E>(body: Effect.Effect<A, E, Transaction>) {
-    const staged = new Map<string, readonly unknown[]>();
+    const staged = new Map<string, { table: Table<unknown>; rows: readonly unknown[] }>();
 
-    const rows = (name: string) =>
+    const rows = <R>(table: Table<R>) =>
       Effect.suspend(() => {
-        const written = staged.get(name);
-        return written ? Effect.succeed(written) : Effect.map(load(name), (data) => data.rows);
+        const written = staged.get(table.id);
+
+        return written
+          ? Effect.succeed(written.rows as readonly R[])
+          : Effect.map(load(table), (data) => data.rows);
       });
 
-    const replace = (name: string, data: readonly unknown[]) =>
+    const replace = <R>(table: Table<R>, data: readonly R[]) =>
       Effect.sync(() => {
-        staged.set(name, data);
+        staged.set(table.id, { table, rows: data });
       });
 
-    const collect: Transaction["Service"]["collect"] = (query) =>
+    const collect: Transaction["Service"]["collect"] = (query, tables) =>
       Effect.flatMap(
         Effect.forEach(
           inputs(query),
-          (name) => Effect.map(rows(name), (data) => [name, data] as const),
+          (name) => {
+            const table = tables.find((t) => t.id === name);
+
+            return table
+              ? Effect.map(rows(table), (data) => [name, data] as const)
+              : Effect.fail(failure(`Unknown input: ${name}`));
+          },
           { concurrency: 1 },
         ),
         (input) =>
@@ -79,17 +101,19 @@ export function make(
     const tx = Transaction.of({
       rows,
       replace,
-      insert: (name, row) => Effect.flatMap(rows(name), (old) => replace(name, [...old, row])),
+      insert: (table, row) => Effect.flatMap(rows(table), (old) => replace(table, [...old, row])),
       collect,
-      first: (query) => Effect.map(collect(query), (found) => Arr.head(found)),
+      first: (query, tables) => Effect.map(collect(query, tables), Arr.head),
     });
 
     const result = yield* Effect.provideService(body, Transaction, tx);
 
-    const writes = yield* Effect.try({
-      try: () => new Map([...staged].map(([name, data]) => [name, encode(data)])),
-      catch: failure,
-    });
+    const writes = new Map<string, string>();
+
+    for (const [name, { table, rows }] of staged) {
+      const payload = yield* Schema.encodeEffect(codec(table))(rows).pipe(DatabaseError.refail);
+      writes.set(name, payload);
+    }
 
     yield* publish(writes);
 
@@ -98,33 +122,36 @@ export function make(
 
   return Database.of({
     commit,
-    snapshot: (name) =>
-      Effect.flatMap(load(name), (data) =>
-        Effect.map(encodeFrontier(name, data.revision), (frontier) => ({
+    snapshot: (table) =>
+      Effect.flatMap(load(table), (data) =>
+        Effect.map(encodeFrontier(table.id, data.revision), (frontier) => ({
           rows: data.rows,
           frontier,
         })),
       ),
-    subscribe: (name, after) =>
+    subscribe: <A>(table: Table<A>, after: string) =>
       Stream.unwrap(
         Effect.gen(function* () {
           const [relation, revision] = yield* decodeFrontier(after).pipe(
             Effect.mapError((cause) => InvalidFrontier.make({ cause })),
           );
 
-          if (relation !== name || revision < 0) {
+          if (relation !== table.id || revision < 0) {
             return yield* InvalidFrontier.make();
           }
 
-          const start = yield* load(name, revision);
+          const start = yield* load(table, revision);
 
           if (start.revision !== revision) {
             return yield* InvalidFrontier.make();
           }
 
+          // TODO: Explore Reactivity.stream keyed by relation instead of polling.
+          // SqlClient already defers invalidations until commit. Polling stays
+          // necessary only while another process can write the same storage.
           return Stream.unfold(start, (previous) =>
             Effect.gen(function* () {
-              const current = yield* load(name).pipe(
+              const current = yield* load(table).pipe(
                 Effect.repeat({
                   schedule: Schedule.spaced("25 millis"),
                   until: (latest) => latest.revision !== previous.revision,
@@ -133,8 +160,8 @@ export function make(
 
               return [
                 {
-                  frontier: yield* encodeFrontier(name, current.revision),
-                  changes: difference(current.rows, previous.rows),
+                  frontier: yield* encodeFrontier(table.id, current.revision),
+                  changes: difference(current.rows, previous.rows) as Change<A>[],
                 },
                 current,
               ] as const;

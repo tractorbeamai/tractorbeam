@@ -26,7 +26,7 @@ TODO: At the DataFusion boundary, lower `SchemaRepresentation` directly to Arrow
 
 `send` acknowledges a committed input. A snapshot with pending calls is valid even if inference takes twenty minutes. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. `receipt.await` waits for outstanding work through that input, including downstream calls and deliveries it unlocks. Later sends cannot extend the receipt's input range.
 
-Building a query does no work. Registering a view or outbox requests continuous maintenance, even without a subscriber. Running `pipeline.query(plan)` captures finite inbox inputs and waits for rows. `{ wait: false }` starts the same work and returns a handle. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts. Inside a private transaction, `tx.collect` and `tx.first` read staged data and never dispatch workers.
+Building a query does no work. Registering a view or outbox requests continuous maintenance, even without a subscriber. Running `pipeline.query(plan)` captures finite inbox inputs and waits for rows. `{ wait: false }` starts the same work and returns a handle. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts. Inside a private transaction, `tx.collect` and `tx.first` read the tables they are given, including staged writes, and never dispatch workers.
 
 ## Run one pipeline in three placements
 
@@ -424,7 +424,7 @@ The runtime selects a batch. In a short transaction it rechecks authorization, l
 
 ## Three operations at the database boundary
 
-The snapshot interpreter maps queries to relation identifiers. Its [storage adapter](packages/engine/src/SnapshotStorage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+The snapshot interpreter maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [storage adapter](packages/engine/src/SnapshotStorage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
 
 A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
 
@@ -439,6 +439,7 @@ const claim = Effect.fn("claim")(function* (callId: string, slotId: string, atte
     Query.from(Eligible)
       .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
       .select((e) => ({ callId: e.callId })),
+    [Eligible],
   );
   if (Option.isNone(eligible)) return yield* Effect.fail({ _tag: "Ineligible" as const });
   yield* Claims.insert({ callId, attemptId });

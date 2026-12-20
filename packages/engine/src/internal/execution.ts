@@ -1,14 +1,19 @@
 import type * as Fn from "@tractorbeam/sdk/Fn";
-import type { Call } from "@tractorbeam/sdk/WorkerProtocol";
+import { Call, Suspended } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type * as Dispatch from "./dispatch.ts";
 
+// TODO: Explore effect/workflow's WorkflowEngine for nested calls. Workers already
+// suspend with Workflow.suspend, and replay sends a parent its children's results
+// the way WorkflowEngine replays Activity results, with DurableDeferred-style
+// wake-ups. Calls here differ: they share outcomes across parents by memo key,
+// batch across logical calls and retire at zero demand, which one workflow
+// execution does not model.
 export type RecordedCall = {
   functionId: string;
   input: unknown;
@@ -17,15 +22,58 @@ export type RecordedCall = {
   retain: boolean;
   logicalCallId: string;
   attempts: readonly (Dispatch.Started | Dispatch.Report)[];
-  dependencies?: readonly (typeof Call.Type & {
-    childLogicalCallId: string;
-    physicalCallId: string;
-  })[];
+  dependencies?: readonly Dependency[];
   status: Status;
 };
 
-// A suspension ends a physical invocation but leaves its attempt open.
-export type Status = "queued" | "running" | "suspended" | "retrying" | "settled";
+// queued → running → (suspended | retrying → running)* → settled. A suspension
+// ends a physical invocation but leaves its attempt open. A dispatch failure
+// abandons unfinished work, and a restart requeues it while its retry budget
+// lasts. Settled is terminal, and its last attempt decides the outcome.
+const Status = Schema.Literals(["queued", "running", "suspended", "retrying", "settled"]);
+export type Status = typeof Status.Type;
+
+// A child call that one suspended physical invocation asked for.
+const Dependency = Schema.Struct({
+  ...Call.fields,
+  childLogicalCallId: Schema.String,
+  physicalCallId: Schema.String,
+});
+
+export type Dependency = typeof Dependency.Type;
+
+const Started = Schema.Struct({
+  physicalCallId: Schema.String,
+  attempt: Schema.Int,
+  startedAt: Schema.Finite,
+});
+
+// Stored calls of one function. Its schemas type the input and the outcome.
+export function RecordedCall(fn: Fn.Logical): Schema.Schema<RecordedCall> {
+  const Reply = Schema.Union([
+    Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error)),
+    Suspended,
+  ]);
+
+  const Report = Schema.Struct({
+    ...Started.fields,
+    completedAt: Schema.Finite,
+    reply: Schema.UndefinedOr(Reply),
+  });
+
+  return Schema.Struct({
+    functionId: Schema.String,
+    input: Schema.toType(fn.input),
+    key: Schema.String,
+    since: Schema.UndefinedOr(Schema.Int),
+    retain: Schema.Boolean,
+    logicalCallId: Schema.String,
+    // A started attempt has no completion time, so it never decodes as a reply.
+    attempts: Schema.Array(Schema.Union([Report, Started])),
+    dependencies: Dependency.pipe(Schema.Array, Schema.optionalKey),
+    status: Status,
+  });
+}
 
 export function result(call: RecordedCall) {
   const reply = call.attempts.at(-1)?.reply;
@@ -78,26 +126,9 @@ export function transition(call: RecordedCall, event: Event): RecordedCall {
   });
 }
 
-export function record(fn: Fn.Logical) {
-  const encode = fn.error.pipe(Schema.toType, Schema.toCodecJson, Schema.encodeEffect);
-  return Effect.fnUntraced(function* (call: RecordedCall, update: Dispatch.Update) {
-    const { reply } = update.report;
-
-    if (Event.$is("Replied")(update) && reply?._tag === "Failure") {
-      const failure = yield* encode(reply.failure);
-      return transition(call, {
-        ...update,
-        report: { ...update.report, reply: Result.fail(failure) },
-      });
-    }
-
-    return transition(call, update);
-  });
-}
-
 // Several logical calls can share one physical invocation. Project the
 // public relations together so they agree on running and uncertain attempts.
-export const inspect = Effect.fnUntraced(function* (
+export function inspect(
   fn: Fn.Logical,
   history: Iterable<RecordedCall>,
   eligible: (call: RecordedCall) => boolean,
@@ -107,7 +138,6 @@ export const inspect = Effect.fnUntraced(function* (
   const physical = new Map<string, unknown>();
   const attempts = [];
   const dependencies = [];
-  const decode = fn.error.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeUnknownEffect);
 
   for (const call of history) {
     if (call.functionId !== fn.id) {
@@ -128,12 +158,7 @@ export const inspect = Effect.fnUntraced(function* (
     for (const [i, report] of call.attempts.entries()) {
       const { physicalCallId, reply, attempt } = report;
 
-      if (reply?._tag === "Failure") {
-        const failure = yield* decode(reply.failure);
-        outcome = Option.some(Result.fail(failure));
-      } else {
-        outcome = reply?._tag === "Success" ? Option.some(reply) : Option.none();
-      }
+      outcome = Result.isResult(reply) ? Option.some(reply) : Option.none();
 
       attempts.push({
         logicalCallId: call.logicalCallId,
@@ -173,4 +198,4 @@ export const inspect = Effect.fnUntraced(function* (
   sources.set(fn.physicalCalls.id, [...physical.values()]);
   sources.set(fn.attempts.id, attempts);
   sources.set(fn.dependencies.id, dependencies);
-});
+}

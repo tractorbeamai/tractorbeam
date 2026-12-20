@@ -2,12 +2,39 @@ import { isDeepStrictEqual } from "node:util";
 
 import { expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { decode, encode } from "../src/internal/value.ts";
+import { encode } from "../src/internal/value.ts";
 
-// Engines key memo entries, distinct rows, groups and Z-set weights by `encode`,
-// and store snapshots with it. Equal encodings must mean strictly equal values.
+// Engines key memo entries, distinct rows, groups and Z-set weights by `encode`.
+// Equal encodings must mean strictly equal values, so decoding must restore them.
+const parse = Schema.decodeResult(Schema.fromJsonString(Schema.Unknown));
+
+function unpack(value: unknown): unknown {
+  if (!Array.isArray(value)) {
+    return value;
+  }
+
+  const [tag, data] = value;
+
+  switch (tag) {
+    case "i":
+      return BigInt(data);
+    case "b":
+      return new Uint8Array(data);
+    case "a":
+      return data.map(unpack);
+    case "o":
+      return Object.fromEntries(data.map(([key, v]: [string, unknown]) => [key, unpack(v)]));
+    case "u":
+      return undefined;
+    default:
+      throw new TypeError(`Unexpected tag: ${tag}`);
+  }
+}
+
+const decode = (text: string) => parse(text).pipe(Result.getOrThrow, unpack);
 type Local =
   | null
   | undefined
