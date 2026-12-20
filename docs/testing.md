@@ -1,6 +1,6 @@
 # Test the result and the cost of a pipeline
 
-Adding a trace ID to a classifier's input could double the number of calls in this example without changing a single number on the dashboard. Test both the **answer** and the **work** with the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest).
+Adding a trace ID to a classifier's input could double the number of calls in this example without changing a single number on the dashboard. Test both the **answer** and the **work** with `LocalPipelineEngine.layerMemory` and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest).
 
 ## Give each test a fresh pipeline
 

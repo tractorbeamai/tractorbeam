@@ -55,7 +55,7 @@ Within the pipeline, the function ID and memo key identify one logical call acro
 - `key: "input"` uses the full input without static configuration.
 - `key: ["model", "text"]` uses just those fields, excluding static configuration and other fields such as `requestId`. `key: []` gives every input the same key.
 
-The engine can pick any representative input for a key. Include every distinction that matters to the answer. Removing the last matching row removes its output, not its recorded answer. Returning demand can share in-flight work or reuse a terminal outcome, including a failure. Memory retains history for the engine lifetime; SQLite retains it across reopening the same stored pipeline.
+The engine can pick any representative input for a key. Include every distinction that matters to the answer. Removing the last matching row removes its output, not its recorded answer. Returning demand can share in-flight work or reuse a terminal outcome, including a failure. [LocalPipelineEngine](engines.md#storage-and-recovery) retains history for the layer's lifetime in memory or across restarts with a SQLite file.
 
 ## Call it from a query
 
@@ -114,7 +114,7 @@ The engine retries only declared failures and unknown results with budget left. 
 
 ## When to declare a function deterministic
 
-Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing or retries. Memory and SQLite retain both kinds of calls.
+Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing or retries. `LocalPipelineEngine` retains both kinds of calls.
 
 ## Batch calls
 
@@ -125,7 +125,7 @@ export const EmbedBatch = Embed.toLayer({
 });
 ```
 
-`EmbedBatch` is an alternative to `EmbedLive`. A batch handler receives a nonempty readonly array of at most `maxSize` inputs and must return one `Result` per input in order. Use a positive safe integer for `maxSize`. `maxWait` is required, but Memory and SQLite flush available work without waiting. `batch.key` lists top-level input fields that must match for calls to travel together. It doesn't affect memoization.
+`EmbedBatch` is an alternative to `EmbedLive`. A batch handler receives a nonempty readonly array of at most `maxSize` inputs and must return one `Result` per input in order. Use a positive safe integer for `maxSize`. `maxWait` is required, but `LocalPipelineEngine` dispatches available work without waiting for the batch to fill. `batch.key` lists top-level input fields that must match for calls to travel together. It doesn't affect memoization.
 
 Batch handlers can serve as children but cannot request children. Each answer must depend only on its own input: retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.
 

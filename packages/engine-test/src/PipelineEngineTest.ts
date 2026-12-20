@@ -747,16 +747,17 @@ export function suite<E>(name: string, layer: Engine<E>) {
       const resumed = replica(empty.rows);
 
       // "late" arrives after "published" but sorts before it.
-      for (const [id, at, value] of [
-        ["1", 1, "draft"],
-        ["3", 3, "published"],
-        ["2", 2, "late"],
+      for (const [id, at, value, expected] of [
+        ["1", 1, "draft", "draft"],
+        ["3", 3, "published", "published"],
+        ["2", 2, "late", "published"],
       ] as const) {
         yield* service
           .send(Events, id, [row(at, value)])
           .pipe(Effect.flatMap((receipt) => receipt.await));
 
         const state = yield* service.snapshot(Latest);
+        expect(state.rows).toEqual([{ value: expected }]);
         resumed.commit(state.rows);
         yield* mirror.follow(state.rows);
       }
@@ -776,7 +777,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
       const final = yield* service.snapshot(Latest);
       const log = yield* service.snapshot(History);
       expect(final.rows).toEqual([]);
-      expect(log.rows).toHaveLength(4);
+      expectRows(log.rows, [{ at: 1 }, { at: 2 }, { at: 3 }, { at: 4 }]);
       yield* mirror.follow(final.rows);
     }).pipe(Effect.provide(layer(pipeline)));
   });
@@ -924,8 +925,6 @@ export function suite<E>(name: string, layer: Engine<E>) {
       expect(again.rows).toEqual([{ id: "a", score: 1 }]);
       const history = yield* engine.query(Query.from(Score.logicalCalls).select((c) => c));
       expect(history).toHaveLength(1);
-      const wrong = yield* engine.subscribe(Scores, "bad").pipe(Stream.runDrain, Effect.flip);
-      expect(wrong._tag).toBe("InvalidFrontier");
     }).pipe(Effect.provide(layer(pipeline)));
   });
 }

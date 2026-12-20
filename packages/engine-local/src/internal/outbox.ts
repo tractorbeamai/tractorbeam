@@ -58,11 +58,7 @@ const updateRow = (
 
 // The committed table owns delivery. One sequential stream per destination
 // keeps retries in order without holding up inference or other destinations.
-// TODO: Explore effect/persistence/PersistedQueue for pending deliveries. Its SQL
-// store offers with a plain INSERT, so engine-sql could offer inside the commit
-// transaction. It reorders, though: a failed element waits out its retry delay
-// while later elements for the same destination go first. The memory engine also
-// has no SqlClient to share a transaction with.
+// PersistedQueue would let later deliveries overtake a failed one during backoff.
 export const make = Effect.fnUntraced(function* (
   outbox: string,
   table: Table<Delivery>,

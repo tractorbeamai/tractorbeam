@@ -13,7 +13,7 @@ pnpm install
 node examples/trace-mining/TraceDemo.ts
 ```
 
-The [demo](../examples/trace-mining/TraceDemo.ts) sends 20 synthetic transcripts to the in-memory engine, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
+The [demo](../examples/trace-mining/TraceDemo.ts) runs `LocalPipelineEngine` in memory and sends 20 synthetic transcripts, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
 
 | Model | Category             | Tool  | Findings | Traces |
 | ----- | -------------------- | ----- | -------: | -----: |
