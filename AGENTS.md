@@ -2,6 +2,7 @@
 
 ### Product
 
+- Before designing an SDK feature, choosing an example or writing user-facing docs, read the [user profiles](profiles/) and pick the decision you're helping someone make. For an introduction, lead with the workload and why it matters before showing the API.
 - Start with user-facing TypeScript. Work backward from the ideal user experience.
 - Prioritize real, expensive, continuously running computations over infrastructure demonstrations.
 - Make the programming model useful independently of Tractorbeam's proprietary database.
