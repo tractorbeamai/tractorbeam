@@ -140,9 +140,7 @@ it.effect(
             ? Deferred.succeed(idle, undefined).pipe(Effect.andThen(Effect.never))
             : Effect.sync(() => ({
                 ...jobs[reports.length]!,
-                traceId,
-                spanId: "0123456789abcdef",
-                sampled: true,
+                parent: { traceId, spanId: "0123456789abcdef", sampled: true },
                 token: `t${reports.length}`,
                 renewAfterMs: 1000,
               })),
@@ -428,9 +426,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
           Acquire: () =>
             Effect.succeed({
               token: "forward",
-              traceId,
-              spanId: "fedcba9876543210",
-              sampled: true,
+              parent: { traceId, spanId: "fedcba9876543210", sampled: true },
               renewAfterMs: 1000,
               tag: "EmbedTrace",
               payload: { ...assignmentIds(2), inputs: ["hello", "x"] as const },

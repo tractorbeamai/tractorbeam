@@ -97,9 +97,10 @@ export const Control = RpcGroup.make(
       renewAfterMs: Schema.Int.check(Schema.isGreaterThan(0)),
       tag: Schema.String,
       payload: Schema.Json,
-      traceId: Schema.optional(Schema.String),
-      spanId: Schema.optional(Schema.String),
-      sampled: Schema.optional(Schema.Boolean),
+      // The span that requested this execution, when the engine traced it.
+      parent: Schema.optional(
+        Schema.Struct({ traceId: Schema.String, spanId: Schema.String, sampled: Schema.Boolean }),
+      ),
     }),
   }),
   Rpc.make("Renew", { payload: { token: Token }, error: StaleAssignment }),
@@ -127,7 +128,7 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
   group: RpcGroup.RpcGroup<R>,
   client: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
 ) {
-  const { token, renewAfterMs, tag, payload, traceId, spanId, sampled } = yield* engine.Acquire();
+  const { token, renewAfterMs, tag, payload, parent } = yield* engine.Acquire();
   const rpc: Procedure | undefined = group.requests.get(tag);
 
   if (!rpc) {
@@ -150,9 +151,7 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
   const call = invoke(tag, input);
 
   const exit = yield* (
-    traceId && spanId
-      ? Effect.withParentSpan(call, Tracer.externalSpan({ traceId, spanId, sampled }))
-      : call
+    parent ? Effect.withParentSpan(call, Tracer.externalSpan(parent)) : call
   ).pipe(
     Effect.map(Exit.succeed),
     Effect.catchTag("Rejected", (rejection) => rejection.pipe(Exit.fail, Effect.succeed)),

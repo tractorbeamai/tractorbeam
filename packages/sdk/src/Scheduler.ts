@@ -5,6 +5,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 
+import type * as Resource from "./Resource.ts";
 import { project } from "./WorkerProtocol.ts";
 
 // Local ids are positions within a single finite queue. The application graph owns demand.
@@ -29,11 +30,8 @@ export type PhysicalCall = { readonly calls: Arr.NonEmptyReadonlyArray<number> }
 export type State = {
   readonly pending: readonly Computation[];
   readonly now: number;
-  readonly evaluate: (call: PhysicalCall) => {
-    readonly eligible: boolean;
-    readonly oversized: boolean;
-    readonly preference: number;
-  };
+  // Every resource's verdict on one proposed batch, combined as Resource.combine does.
+  readonly evaluate: (call: PhysicalCall) => Resource.Evaluation;
 };
 
 // The application graph says which results are needed. The execution graph chooses
@@ -88,15 +86,15 @@ export const fifo: Policy = {
           calls.push(pending[i + calls.length]!.id);
         }
 
-        let facts = evaluate({ calls });
+        let evaluation = evaluate({ calls });
 
-        while (facts.oversized && calls.length > 1) {
+        while (evaluation.status === "impossible" && calls.length > 1) {
           calls.length = Math.floor(calls.length / 2);
-          facts = evaluate({ calls });
+          evaluation = evaluate({ calls });
         }
 
-        if (facts.eligible && facts.preference > high) {
-          high = facts.preference;
+        if (evaluation.status === "ready" && (evaluation.preference ?? 0) > high) {
+          high = evaluation.preference ?? 0;
           best = { calls };
         }
 
@@ -139,7 +137,7 @@ export const schedule = Effect.fnUntraced(function* (
     const selected = yield* scheduler.select({
       now,
       pending: Array.from(pending.values()),
-      evaluate: () => ({ eligible: true, oversized: false, preference: 0 }),
+      evaluate: () => ({ status: "ready" }),
     });
 
     if (!selected) {

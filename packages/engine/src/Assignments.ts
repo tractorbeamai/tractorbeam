@@ -2,7 +2,7 @@
 import { Requirements } from "@tractorbeam/sdk/Fn";
 import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
 import type { Fields, Query } from "@tractorbeam/sdk/Query";
-import type * as Resource from "@tractorbeam/sdk/Resource";
+import * as Resource from "@tractorbeam/sdk/Resource";
 import * as Scheduler from "@tractorbeam/sdk/Scheduler";
 import {
   Control,
@@ -44,7 +44,6 @@ type Output<R> =
 type Resources<R> = R extends { readonly resourceIds?: string }
   ? Extract<R["resourceIds"], string>
   : never;
-type Demands = Arr.NonEmptyReadonlyArray<unknown>;
 type Budget = {
   key: string;
   policy: Resource.Policy<unknown>;
@@ -54,7 +53,7 @@ type Wave = {
   rpc: Procedure;
   attempt: number;
   timeoutMs: number;
-  trace: { traceId: string; spanId: string; sampled: boolean } | undefined;
+  parent: { traceId: string; spanId: string; sampled: boolean } | undefined;
   phase: Phase;
   remaining: number;
   starts: { ids: readonly string[]; report: Dispatch.Started }[];
@@ -124,34 +123,27 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
   }
 
   return (items: Claim["items"], now: number) => {
-    let eligible = true;
-    let oversized = false;
-    let preference = 0;
-    let deadline = Infinity;
-    const charges = new Map<Budget, Demands>();
+    const charges = new Map(
+      Array.from(items[0].demands.keys(), (budget) => [
+        budget,
+        Arr.map(items, (item) => item.demands.get(budget)),
+      ]),
+    );
 
-    for (const budget of items[0].demands.keys()) {
-      const demands = Arr.map(items, (item) => item.demands.get(budget));
-      charges.set(budget, demands);
+    const evaluation = Resource.combine(
+      charges
+        .entries()
+        .map(([budget, demands]) => budget.policy({ read: readers.get(budget)!, now, demands })),
+      now,
+    );
 
-      const result = budget.policy({ read: readers.get(budget)!, now, demands });
-
-      if (result.status === "impossible") {
-        oversized = true;
-      } else if (result.status === "waiting") {
-        eligible = false;
-
-        if (result.recheckAt !== undefined && result.recheckAt > now) {
-          deadline = Math.min(deadline, result.recheckAt);
-        }
-      } else {
-        preference += result.preference ?? 0;
-      }
-    }
-
-    return { eligible: eligible && !oversized, oversized, preference, deadline, charges };
+    return { evaluation, charges };
   };
 }
+
+// Only a waiting evaluation asks for another observation.
+const recheckAt = (evaluation: Resource.Evaluation) =>
+  evaluation.status === "waiting" ? (evaluation.recheckAt ?? Infinity) : Infinity;
 
 // A single input that exceeds a permanent resource ceiling.
 export class Unschedulable extends Schema.TaggedError<Unschedulable>(
@@ -163,6 +155,8 @@ const lifetime = 3 * renewAfterMs;
 
 // One trusted deployment, one JS runtime. Mutations between yields are atomic.
 // TODO: Persist the claim, charges and receipt transactionally before acking.
+// Then compare effect/cluster's MessageStorage and Sharding for leases and
+// redelivery. Keep resource admission and batching here.
 // Retain receipts and usage only for the required retry and accounting windows.
 export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
   group: RpcGroup.RpcGroup<R>,
@@ -200,6 +194,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
   let next = 0;
   let changed = Deferred.makeUnsafe<void>();
 
+  // A fresh Deferred per revision. Latch.release would lose a wake that lands
+  // between reading the queue and starting to wait.
   const wake = () => {
     const previous = changed;
     changed = Deferred.makeUnsafe();
@@ -282,13 +278,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
           now,
           pending: Array.from(entries.values()),
           evaluate: (call) => {
-            const facts = check(batch(call), now);
-            deadline = Math.min(deadline, facts.deadline);
-            return {
-              eligible: facts.eligible,
-              oversized: facts.oversized,
-              preference: facts.preference,
-            };
+            const { evaluation } = check(batch(call), now);
+            deadline = Math.min(deadline, recheckAt(evaluation));
+            return evaluation;
           },
         });
 
@@ -321,9 +313,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
             continue;
           }
 
-          const facts = check(items, at);
+          const { evaluation, charges } = check(items, at);
 
-          if (facts.eligible) {
+          if (evaluation.status === "ready") {
             const token = SecureRandom.uuidV4Unsafe();
 
             for (const id of selected.calls) {
@@ -346,7 +338,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
               expires: at + Math.min(lifetime, owner.timeoutMs),
             });
 
-            for (const [budget, demands] of facts.charges) {
+            for (const [budget, demands] of charges) {
               for (const demand of demands) {
                 budget.history.push({ grant, at, demand });
               }
@@ -358,17 +350,17 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
               renewAfterMs,
               tag: owner.rpc._tag,
               payload: encoded.success,
-              ...owner.trace,
+              ...(owner.parent && { parent: owner.parent }),
             };
           }
 
           // A time window may have closed during selection. Let another
           // eligible batch run instead of sleeping on this one's deadline.
-          if (at !== now && check(items, now).eligible) {
+          if (at !== now && check(items, now).evaluation.status === "ready") {
             continue;
           }
 
-          deadline = Math.min(deadline, facts.deadline);
+          deadline = Math.min(deadline, recheckAt(evaluation));
         }
       }
 
@@ -451,17 +443,17 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       return yield* Effect.die("Invalid batch size");
     }
 
-    const parent = yield* Effect.option(Effect.currentSpan);
+    const span = yield* Effect.option(Effect.currentSpan);
 
-    const trace = Option.getOrUndefined(
-      Option.map(parent, ({ traceId, spanId, sampled }) => ({ traceId, spanId, sampled })),
+    const parent = Option.getOrUndefined(
+      Option.map(span, ({ traceId, spanId, sampled }) => ({ traceId, spanId, sampled })),
     );
 
     const owner: Wave = {
       rpc,
       attempt,
       timeoutMs: Duration.toMillis(timeout ?? Duration.infinity),
-      trace,
+      parent,
       phase: Phase.Open(),
       remaining: calls.length,
       starts: [],
@@ -493,7 +485,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
       const item = { ...call, index, demands };
 
-      if (check([item], now).oversized) {
+      if (check([item], now).evaluation.status === "impossible") {
         return yield* Unschedulable.make({ tag: rpc._tag, index });
       }
 

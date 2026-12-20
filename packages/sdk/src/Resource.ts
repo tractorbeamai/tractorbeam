@@ -84,38 +84,45 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
 
 // Compose facts, not winners. With room for one call each, quota can prefer A while
 // a tenant budget prefers B. Intersecting those choices stalls both feasible calls.
+// Any impossible wins; otherwise any waiting wins with the earliest future recheck;
+// otherwise ready with summed preference. Stops reading at the first impossible.
 // TODO: Compare aging vs. fair share when warm-prefix preference starves cold tenants.
 /** @stability unstable */
+export function combine(evaluations: Iterable<Evaluation>, now: number): Evaluation {
+  let waiting = false;
+  let deadline = Infinity;
+  let preference = 0;
+
+  for (const result of evaluations) {
+    if (result.status === "impossible") {
+      return result;
+    }
+
+    if (result.status === "waiting") {
+      waiting = true;
+
+      if (result.recheckAt !== undefined && result.recheckAt > now) {
+        deadline = Math.min(deadline, result.recheckAt);
+      }
+    } else {
+      preference += result.preference ?? 0;
+    }
+  }
+
+  if (!waiting) {
+    return { status: "ready", preference };
+  }
+
+  return Number.isFinite(deadline)
+    ? { status: "waiting", recheckAt: deadline }
+    : { status: "waiting" };
+}
+
+/** @stability unstable */
 export function all<D>(...policies: readonly Policy<D>[]): Policy<D> {
-  return (state) => {
-    let waiting = false;
-    let deadline = Infinity;
-    let preference = 0;
-
-    for (const policy of policies) {
-      const result = policy(state);
-
-      if (result.status === "impossible") {
-        return result;
-      }
-
-      if (result.status === "waiting") {
-        waiting = true;
-
-        if (result.recheckAt !== undefined && result.recheckAt > state.now) {
-          deadline = Math.min(deadline, result.recheckAt);
-        }
-      } else {
-        preference += result.preference ?? 0;
-      }
-    }
-
-    if (!waiting) {
-      return { status: "ready", preference };
-    }
-
-    return Number.isFinite(deadline)
-      ? { status: "waiting", recheckAt: deadline }
-      : { status: "waiting" };
-  };
+  return (state) =>
+    combine(
+      policies.values().map((policy) => policy(state)),
+      state.now,
+    );
 }
