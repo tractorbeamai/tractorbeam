@@ -1,0 +1,40 @@
+import { LocalPipelineEngine, Pipeline, Query, Worker } from "@tractorbeam/sdk";
+import * as Engine from "@tractorbeam/sdk/PipelineEngine";
+import * as Layer from "effect/Layer";
+
+import {
+  AgentAnalytics,
+  AnalyticsWorker,
+  AnalyzeTrace,
+  FailedTraces,
+  type Model,
+} from "../../../examples/analytics/Analytics.ts";
+
+const worker: Worker.Worker<never, Model> = AnalyticsWorker;
+const Local = LocalPipelineEngine.layerMemory(worker);
+
+AgentAnalytics.layer.pipe(Layer.provide(Local)) satisfies Layer.Layer<
+  "Pipeline/AgentAnalytics",
+  Engine.EngineError,
+  Model
+>;
+
+const query = FailedTraces.select((row) => row);
+
+type Private<A extends never> = A;
+export type PrivateMembers = Private<
+  | Extract<keyof typeof query, "from" | "steps" | "select">
+  | Extract<keyof typeof AgentAnalytics, "logicalPlan">
+  | Extract<keyof typeof AnalyzeTrace.Live, "rpc">
+  | Extract<keyof typeof AnalyticsWorker, "rpcs">
+  | Extract<keyof typeof Engine, "makeUnsafe" | "PipelineEngine">
+  | Extract<keyof typeof LocalPipelineEngine, "layerAssignments">
+  | Extract<keyof typeof Query, "expression" | "columns" | "ExpressionTypeId">
+  | Extract<keyof typeof import("@tractorbeam/sdk"), "Scheduler" | "Resource" | "WorkerProtocol">
+>;
+// @ts-expect-error The engine's row encoding is private.
+export type Encoded = Pipeline.Encoded;
+// @ts-expect-error Policies are not an SDK subpath.
+export type Scheduler = typeof import("@tractorbeam/sdk/Scheduler");
+// @ts-expect-error The package blocks direct imports of internal modules.
+export type Protocol = typeof import("@tractorbeam/sdk/internal/workerProtocol");

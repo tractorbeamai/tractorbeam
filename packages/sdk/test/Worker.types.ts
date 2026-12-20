@@ -1,4 +1,4 @@
-import { Worker, WorkerHttp, WorkerProtocol } from "@tractorbeam/sdk";
+import { Worker, WorkerHttp } from "@tractorbeam/sdk";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
@@ -14,15 +14,17 @@ import {
   EmbeddingsLive,
   type Model,
 } from "../../../examples/analytics/Analytics.ts";
+import { Handlers, Rpcs } from "../src/internal/worker.ts";
+import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const embeddings = Worker.make(EmbeddingsLive);
 // @ts-expect-error A worker only hosts functions and outboxes.
 Worker.make(Deliveries);
 // @ts-expect-error A subset cannot implement the full pipeline protocol.
-embeddings.layer satisfies typeof AnalyticsWorker.layer;
+embeddings[Handlers] satisfies (typeof AnalyticsWorker)[typeof Handlers];
 // @ts-expect-error A declaration alone cannot run without an implementation.
 Worker.make(EmbedTrace);
-embeddings.layer satisfies Layer.Layer<never>;
+embeddings[Handlers] satisfies Layer.Layer<never>;
 
 type SlotError =
   | RpcClientError.RpcClientError
@@ -40,7 +42,7 @@ declare const model: Model;
 model satisfies Effect.Services<typeof push>;
 
 Effect.gen(function* () {
-  const client = yield* RpcTest.makeClient(embeddings.rpcs);
+  const client = yield* RpcTest.makeClient(embeddings[Rpcs]);
 
   const attempt = {
     physicalCallId: SecureRandom.uuidV4Unsafe(),

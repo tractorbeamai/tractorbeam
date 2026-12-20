@@ -60,6 +60,7 @@ For design precedents and source implementations, see [REFERENCES.md](REFERENCES
 
 # Engine implementations
 
+- Make programs portable across supported engines. Expose the choices applications make and the results they can inspect. Keep plan representations, registration, scheduling policies and worker protocols private to the SDK. A local engine or a test that needs them belongs beside the implementation, not behind a public adapter contract.
 - Resolve disagreements against [ENGINE.md](ENGINE.md). Test portable behavior through `PipelineEngine` in `packages/engine-test`. Keep storage and scheduling details in the implementation's own tests.
 - Favor clarity in [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md). SQLite provides local persistence. Keep production recovery requirements and throughput optimizations in the [Tractorbeam Database design](DATABASE.md).
 

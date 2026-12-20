@@ -9,7 +9,7 @@ import * as Scope from "effect/Scope";
 import * as Workflow from "effect/workflow/Workflow";
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine";
 
-import { type Call, type Results, Suspended } from "../WorkerProtocol.ts";
+import { type Call, type Results, Suspended } from "./workerProtocol.ts";
 
 const { WorkflowInstance } = WorkflowEngine;
 

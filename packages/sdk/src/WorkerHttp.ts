@@ -7,7 +7,7 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
-import * as Worker from "./Worker.ts";
+import * as Worker from "./internal/worker.ts";
 
 export const layer = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
   Worker.Client.layer.pipe(
@@ -19,8 +19,11 @@ export const layer = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]
 const serve = Effect.fnUntraced(function* <R extends Rpc.Any, E, Services>(
   worker: Worker.Worker<R, E, Services>,
 ) {
-  const services = yield* Layer.build(Layer.merge(worker.layer, RpcSerialization.layerJson));
-  return yield* RpcServer.toHttpEffect(worker.rpcs).pipe(Effect.provideContext(services));
+  const services = yield* Layer.build(
+    Layer.merge(worker[Worker.Handlers], RpcSerialization.layerJson),
+  );
+
+  return yield* RpcServer.toHttpEffect(worker[Worker.Rpcs]).pipe(Effect.provideContext(services));
 });
 
 // Mount behind the host's authentication boundary. The forwarding slot owns

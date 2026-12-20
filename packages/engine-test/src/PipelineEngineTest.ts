@@ -29,7 +29,6 @@ import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
-import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -41,8 +40,8 @@ export { properties } from "./internal/properties.ts";
 
 /** Builds a fresh engine for a worker, with backend dependencies supplied. */
 export interface Engine<Error> {
-  <R extends Rpc.Any, E, Services>(
-    worker: Worker.Worker<R, E, Services>,
+  <E, Services>(
+    worker: Worker.Worker<E, Services>,
   ): Layer.Layer<PipelineEngine, Error | E, Services>;
 }
 

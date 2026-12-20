@@ -1,12 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import { Worker } from "@tractorbeam/sdk";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
-import * as RpcTest from "effect/rpc/RpcTest";
+import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import { Handlers, Triage, Work } from "../../../examples/github-triage/Triage.ts";
+import { github, Triage, Work } from "../../../examples/github-triage/Triage.ts";
 
 it.effect("GitHub edits produce distinct refresh inputs and only the function reads GitHub", () => {
   const reads: string[] = [];
@@ -20,46 +18,41 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
   });
 
   return Effect.gen(function* () {
-    const events = yield* Triage.inboxes[0];
-    const client = yield* RpcTest.makeClient(Worker.from(Triage).rpcs);
-
-    const assignment = <A>(input: A) =>
-      ({
-        physicalCallId: SecureRandom.uuidV4Unsafe(),
-        attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
-        inputs: [input],
-      }) as const;
-
+    const triage = yield* Triage;
+    const [Events] = Triage.inboxes;
+    const events = yield* Events;
     const deliveries = yield* Stream.runCollect(events);
     expect(deliveries.map((d) => d.id)).toEqual(["ignore", "first", "edit", "delete"]);
+    expect(reads).toEqual([]);
 
-    const rows = yield* Effect.forEach(
-      deliveries.filter((d) => d.event === "issues"),
-      (d) =>
-        client["Work/DecodeIssue"](assignment(d)).pipe(
-          Effect.flatMap(([row]) =>
-            row?._tag === "Suspended"
-              ? Effect.die("DecodeIssue must complete in one pass")
-              : Effect.fromResult(row!),
-          ),
-        ),
+    const snapshots = yield* Effect.forEach(
+      deliveries,
+      (event) =>
+        Effect.gen(function* () {
+          const receipt = yield* triage.send(Events, event.id, [event]);
+          yield* receipt.await;
+
+          const { rows } = yield* triage.snapshot(github.Issues);
+          return rows;
+        }),
       { concurrency: 1 },
     );
 
-    expect(reads).toEqual([]);
-
-    expect(rows.map((row) => [row.refresh.deliveryId, row.deleted])).toEqual([
-      ["first", false],
-      ["edit", false],
-      ["delete", true],
+    expect(snapshots).toEqual([
+      [],
+      [{ id: "I_7", title: "Opened", state: "open" }],
+      [{ id: "I_7", title: "Edited", state: "open" }],
+      [],
     ]);
 
-    const issues = yield* client["Work/FetchIssue"](assignment(rows[1]!.refresh));
+    const calls = yield* triage.query(
+      Query.from(Triage.functions[1].logicalCalls).select((c) => ({ id: c.input.deliveryId })),
+    );
 
-    expect(reads).toEqual(["I_7"]);
-    expect(issues).toEqual([Result.succeed({ title: "Edited", state: "open" })]);
+    expect(calls).toEqual(expect.arrayContaining([{ id: "first" }, { id: "edit" }]));
+    expect(reads).toEqual(["I_7", "I_7"]);
   }).pipe(
-    Effect.provide(Handlers),
+    Effect.provide(Layer.merge(Triage.inboxes[0].Live, LocalPipelineEngine.layerMemory(Triage))),
     Effect.provideService(Work, {
       deliveries: Stream.make(
         { ...delivery("ignore", 0n, ""), event: "ping", body: new Uint8Array() },
@@ -70,7 +63,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       getIssue: (nodeId) =>
         Effect.sync(() => {
           reads.push(nodeId);
-          return { title: "Edited", state: "open" as const };
+          return { title: reads.length === 1 ? "Opened" : "Edited", state: "open" as const };
         }),
     }),
   );

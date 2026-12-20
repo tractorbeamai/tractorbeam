@@ -28,7 +28,7 @@ The pipeline name identifies both the service and its state within an engine. Us
 
 `Query` describes a relation. Its Effect schema describes the logical row type. Each engine decides how to lower that schema and whether to serialize any part of the graph. A remote adapter might transmit a compiled plan or a registered identifier. The in-process interpreter can use the original objects.
 
-`pipeline.logicalPlan` exposes the [logical plan](packages/sdk/src/Pipeline.ts) the engine receives at registration. A planner can inspect inboxes, function schemas and memo keys, execution relations, views and outboxes without building a worker. Each procedure name identifies one function or outbox. Each relation name identifies one inbox, view or generated execution relation. `Pipeline.make` rejects duplicates within either namespace.
+`Pipeline.make` closes over the [logical plan](packages/sdk/src/internal/pipeline.ts) the engine receives at registration. A planner can inspect inboxes, function schemas and memo keys, execution relations, views and outboxes without building a worker. Each procedure name identifies one function or outbox. Each relation name identifies one inbox, view or generated execution relation. `Pipeline.make` rejects duplicates within either namespace.
 
 `Fn.Logical` describes a function without its worker implementation. The engine uses its error schema to reconstruct typed failures when reading call history.
 
@@ -65,26 +65,26 @@ const current = Query.from(Events)
 
 | Boundary | Owns | Example |
 | --- | --- | --- |
-| Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/Pipeline.ts), [Query](packages/sdk/src/Query.ts), [Fn](packages/sdk/src/Fn.ts), views, inboxes and outboxes |
-| Engine contract | Register a plan. Provide `Pipeline.Service` for `send`, `query`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/PipelineEngine.ts) and its [schema checks](packages/engine-local/test/PipelineEngine.test.ts) |
-| Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/engine-local/src/LocalPipelineEngine.ts) orders views, [schedules](packages/sdk/src/Scheduler.ts) each wave of misses and [dispatches](packages/engine-local/src/internal/dispatch.ts) through Effect RPC. |
-| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine can store snapshots in [SQL](packages/engine-local/src/internal/sqlStorage.ts). The [database design](DATABASE.md) uses incremental circuits and persistent traces. |
+| Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/internal/pipeline.ts), [Query](packages/sdk/src/internal/query.ts), [Fn](packages/sdk/src/internal/fn.ts), views, inboxes and outboxes |
+| Engine contract | Register a plan. Provide `Pipeline.Service` for `send`, `query`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/internal/pipelineEngine.ts) and its [schema checks](packages/sdk/test/AnalyticsPipeline.test.ts) |
+| Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) orders views, [schedules](packages/sdk/src/internal/scheduler.ts) each wave of misses and [dispatches](packages/sdk/src/internal/dispatch.ts) through Effect RPC. |
+| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine can store snapshots in [SQL](packages/sdk/src/internal/sqlStorage.ts). The [database design](DATABASE.md) uses incremental circuits and persistent traces. |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `send`. Both can implement `PipelineEngine` without implementing a shared database API.
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
-Public modules correspond to user concepts. Import `{ Pipeline, PipelineEngine }` from `@tractorbeam/sdk` or `* as PipelineEngine` from `@tractorbeam/sdk/PipelineEngine`. As in `effect/workflow`, each public concept has a module alongside the namespace index. Implementation details stay under `internal/`, which the packages do not export. `Resource`, `Scheduler` and `WorkerProtocol`, the contract between an engine and its workers, follow the same import conventions and remain experimental.
+Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine` provides memory and SQL layers. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
 
 ## Where the contracts belong
 
 `PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
 
-Engines can implement the typed service directly or use [PipelineEngine.makeUnsafe](packages/sdk/src/PipelineEngine.ts) like [LocalPipelineEngine](packages/engine-local/src/LocalPipelineEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and frontier, which schema checks alone cannot establish.
+Engines can implement the typed service directly or use [PipelineEngine.makeUnsafe](packages/sdk/src/internal/pipelineEngine.ts) like [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and frontier, which schema checks alone cannot establish.
 
-A [worker](packages/sdk/src/Worker.ts) exposes an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.toLayer(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
+A [worker](packages/sdk/src/internal/worker.ts) holds an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.toLayer(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
 
-For outbound execution, `Worker.run(Analytics)` requires the handlers' dependencies and `Worker.Client`. [WorkerHttp.layer](packages/sdk/src/WorkerHttp.ts) supplies that typed control client using Fetch and JSON. To supply a different Effect RPC transport, provide its protocol to `Worker.Client.layer`.
+For outbound execution, `Worker.run(Analytics)` requires the handlers' dependencies and `Worker.Client`. [WorkerHttp.layer](packages/sdk/src/WorkerHttp.ts) supplies that typed control client using Fetch and JSON.
 
 ```ts
 const Live = Layer.merge(ModelLive, WorkerHttp.layer({ url }));
@@ -105,7 +105,7 @@ Group keys become output columns alongside the metrics. With no input, grouped q
 
 ## Fn maps values to values and preserves multiplicity
 
-Within an authorized pipeline, [Fn](packages/sdk/src/Fn.ts) prefixes the memo key with the function ID. The default key includes the whole input and, for curated functions, the function tag and static configuration. For example, a detector's template text and input paths participate in the key before a worker renders a transcript. An explicit `key` replaces this default: `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` makes every input interchangeable. These explicit choices allow reuse across prompt edits.
+Within an authorized pipeline, [Fn](packages/sdk/src/internal/fn.ts) prefixes the memo key with the function ID. The default key includes the whole input and, for curated functions, the function tag and static configuration. For example, a detector's template text and input paths participate in the key before a worker renders a transcript. An explicit `key` replaces this default: `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` makes every input interchangeable. These explicit choices allow reuse across prompt edits.
 
 Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a call or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code.
 
@@ -196,4 +196,4 @@ Register additional checks for the guarantees or comparisons you need:
 | [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention. Supply storage to exercise reopening too. |
 | [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against an independent SQLite evaluator. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 
-The [LocalPipelineEngine registrations](packages/engine-local/test/PipelineEngineProperties.test.ts) compare both storage options with SQLite because `LocalPipelineEngine` evaluates plans in TypeScript. The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.
+The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) compare both storage options with SQLite because `LocalPipelineEngine` evaluates plans in TypeScript. The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.

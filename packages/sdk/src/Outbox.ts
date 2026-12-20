@@ -2,8 +2,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as Procedure from "./internal/procedure.ts";
+import type { PhysicalRpc } from "./internal/workerProtocol.ts";
 import { Change, type Fields, type Output, type Query } from "./Query.ts";
-import type { PhysicalRpc } from "./WorkerProtocol.ts";
 
 // TODO: Commit the changes and their identity with the consumer checkpoint.
 // On a lost acknowledgment retry the same id. A destination must
@@ -32,7 +32,7 @@ export class Undeliverable extends Schema.TaggedError<Undeliverable>(
 
 // The logical declaration and its physical procedure, without a writer.
 export interface Outbox<N extends string, P extends Fields, F extends Fields> {
-  readonly rpc: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;
+  readonly [Procedure.ProcedureRpc]: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;
   readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
   readonly schema: Schema.Struct<P> | Schema.Struct<F>;
@@ -47,7 +47,7 @@ export type Implementation<
   P extends Fields,
   F extends Fields,
   R,
-> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>["rpc"], R>;
+> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>[typeof Procedure.ProcedureRpc], R>;
 
 // Any declaration or implementation a pipeline can list.
 export type Any = Procedure.Member<{
@@ -68,9 +68,13 @@ function declare<N extends string, P extends Fields, F extends Fields>(
 
   const definition: Outbox<N, P, F> = {
     id: name,
-    rpc: Procedure.procedure(name, { input, output: Schema.Void, error: OutboxError }),
+    [Procedure.ProcedureRpc]: Procedure.procedure(name, {
+      input,
+      output: Schema.Void,
+      error: OutboxError,
+    }),
     toLayer: (to) =>
-      Procedure.toLayer(definition, definition.rpc, {
+      Procedure.toLayer(definition, definition[Procedure.ProcedureRpc], {
         run: (delivery: Delivery<P>) =>
           to(delivery).pipe(
             Effect.mapError((cause) =>

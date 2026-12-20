@@ -29,7 +29,10 @@ import {
   Investigations,
   Model,
 } from "../../../examples/analytics/Analytics.ts";
-import * as WorkerProtocol from "../src/WorkerProtocol.ts";
+import { Requirements } from "../src/internal/fn.ts";
+import { ProcedureRpc } from "../src/internal/procedure.ts";
+import { Handlers, Rpcs } from "../src/internal/worker.ts";
+import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
@@ -37,9 +40,9 @@ const assignmentIds = (size = 1) => ({
 });
 
 it("a worker exposes only its chosen procedures and rejects duplicate names", () => {
-  expect([...Worker.make(EmbeddingsLive).rpcs.requests.keys()]).toEqual(["EmbedTrace"]);
+  expect([...Worker.make(EmbeddingsLive)[Rpcs].requests.keys()]).toEqual(["EmbedTrace"]);
 
-  expect([...AnalyticsWorker.rpcs.requests.keys()]).toEqual([
+  expect([...AnalyticsWorker[Rpcs].requests.keys()]).toEqual([
     "DecodeTrace",
     "AnalyzeTrace",
     "EmbedTrace",
@@ -80,8 +83,8 @@ it.effect(
     const one = Worker.make(size);
     const many = Worker.make(batched);
 
-    const singlePolicy = Context.get(one.rpcs.requests.get("Size")!.annotations, Fn.Requirements);
-    const batchPolicy = Context.get(many.rpcs.requests.get("Size")!.annotations, Fn.Requirements);
+    const singlePolicy = Context.get(one[Rpcs].requests.get("Size")!.annotations, Requirements);
+    const batchPolicy = Context.get(many[Rpcs].requests.get("Size")!.annotations, Requirements);
     expect(singlePolicy.batch).toBeUndefined();
     expect(singlePolicy.deterministic).toBe(false);
     expect(batchPolicy.batch?.maxSize).toBe(2);
@@ -89,8 +92,8 @@ it.effect(
 
     return Effect.gen(function* () {
       const request = { ...assignmentIds(2), inputs: ["x", "four"] as const };
-      const single = yield* RpcTest.makeClient(one.rpcs).pipe(Effect.provide(one.layer));
-      const batch = yield* RpcTest.makeClient(many.rpcs).pipe(Effect.provide(many.layer));
+      const single = yield* RpcTest.makeClient(one[Rpcs]).pipe(Effect.provide(one[Handlers]));
+      const batch = yield* RpcTest.makeClient(many[Rpcs]).pipe(Effect.provide(many[Handlers]));
       const rejection = yield* Effect.flip(single.Size(request));
       const result = yield* batch.Size(request);
       expect(rejection).toMatchObject({ reason: "InvalidBatch" });
@@ -113,7 +116,9 @@ it.effect(
       const jobs = [
         {
           tag: "DecodeTrace",
-          payload: yield* Schema.encodeEffect(Schema.toCodecJson(DecodeTrace.rpc.payloadSchema))({
+          payload: yield* Schema.encodeEffect(
+            Schema.toCodecJson(DecodeTrace[ProcedureRpc].payloadSchema),
+          )({
             ...assignmentIds(),
             inputs: [
               {
@@ -148,7 +153,7 @@ it.effect(
         Complete: (report) =>
           Effect.gen(function* () {
             const job = jobs[Number(report.token.slice(1))]!;
-            const rpc = worker.rpcs.requests.get(job.tag)!;
+            const rpc = worker[Rpcs].requests.get(job.tag)!;
 
             const exit = yield* Schema.decodeEffect(WorkerProtocol.exitCodec(rpc))(
               report.exit,
@@ -225,10 +230,10 @@ it.effect("a handler defect stays out of the completion RPC", () => {
 
   return Effect.gen(function* () {
     const engine = yield* RpcTest.makeClient(protocol);
-    const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true });
-    const exit = yield* Effect.exit(WorkerProtocol.take(engine, worker.rpcs, invoke));
+    const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true });
+    const exit = yield* Effect.exit(WorkerProtocol.take(engine, worker[Rpcs], invoke));
     expect(Exit.findDefect(exit)).toEqual(Result.succeed("private diagnostic"));
-  }).pipe(Effect.provide(Layer.merge(worker.layer, handlers)));
+  }).pipe(Effect.provide(Layer.merge(worker[Handlers], handlers)));
 });
 
 it.effect("a superseded assignment interrupts its handler without reporting a result", () => {
@@ -249,9 +254,9 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
   const protocol = WorkerProtocol.Control;
   return Effect.gen(function* () {
     const engine = yield* RpcTest.makeClient(protocol);
-    const invoke = yield* RpcTest.makeClient(worker.rpcs, { flatten: true });
+    const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true });
 
-    const slot = yield* WorkerProtocol.take(engine, worker.rpcs, invoke).pipe(
+    const slot = yield* WorkerProtocol.take(engine, worker[Rpcs], invoke).pipe(
       Effect.flip,
       Effect.forkChild,
     );
@@ -263,7 +268,7 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
   }).pipe(
     Effect.provide(
       Layer.merge(
-        worker.layer,
+        worker[Handlers],
         protocol.toLayer({
           Acquire: () =>
             Effect.succeed({
@@ -297,7 +302,7 @@ it.effect("a Web handler hosts an implemented pipeline without a control client"
 
     const serve = yield* WorkerHttp.toWebHandler(pipeline);
 
-    const client = yield* RpcClient.make(Worker.from(pipeline).rpcs).pipe(
+    const client = yield* RpcClient.make(Worker.from(pipeline)[Rpcs]).pipe(
       Effect.provide(
         RpcClient.layerProtocolHttp({ url: "https://worker.example/rpc" }).pipe(
           Layer.provide(RpcSerialization.layerJson),
@@ -341,7 +346,7 @@ it.effect("HTTP preserves ordered attempts and reports item and batch failures p
     const worker = Worker.make(lookup);
     const serve = yield* WorkerHttp.toWebHandler(worker);
 
-    const client = yield* RpcClient.make(worker.rpcs).pipe(
+    const client = yield* RpcClient.make(worker[Rpcs]).pipe(
       Effect.provide(
         RpcClient.layerProtocolHttp({ url: "https://worker.example/rpc" }).pipe(
           Layer.provide(RpcSerialization.layerJson),
@@ -404,7 +409,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       Layer.provide(FetchHttpClient.layer),
     );
 
-    const client = yield* RpcClient.make(worker.rpcs).pipe(
+    const client = yield* RpcClient.make(worker[Rpcs]).pipe(
       Effect.provide(Transport),
       Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
     );
@@ -415,7 +420,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
 
     const protocol = WorkerProtocol.Control;
 
-    const invoke = yield* RpcClient.make(worker.rpcs, { flatten: true }).pipe(
+    const invoke = yield* RpcClient.make(worker[Rpcs], { flatten: true }).pipe(
       Effect.provide(Transport),
       Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
     );
@@ -436,9 +441,9 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
             Effect.gen(function* () {
               expect(report.token).toBe("forward");
 
-              const exit = yield* Schema.decodeEffect(WorkerProtocol.exitCodec(embed.rpc))(
-                report.exit,
-              ).pipe(Effect.orDie);
+              const exit = yield* Schema.decodeEffect(
+                WorkerProtocol.exitCodec(embed[ProcedureRpc]),
+              )(report.exit).pipe(Effect.orDie);
 
               expect(exit).toEqual(Exit.succeed([Result.succeed([5]), Result.succeed([1])]));
             }),
@@ -446,7 +451,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       ),
     );
 
-    yield* WorkerProtocol.take(engine, worker.rpcs, invoke);
+    yield* WorkerProtocol.take(engine, worker[Rpcs], invoke);
     expect(traces[1]).toBe(traceId);
 
     const rejected = yield* Effect.flip(
@@ -521,7 +526,7 @@ it.effect("workers reject incompatible structural batch keys before invoking use
   });
 
   return Effect.gen(function* () {
-    const client = yield* RpcTest.makeClient(Worker.make(grouped).rpcs);
+    const client = yield* RpcTest.makeClient(Worker.make(grouped)[Rpcs]);
 
     const mixed = yield* Effect.flip(
       client.Grouped({
@@ -539,7 +544,7 @@ it.effect("workers reject incompatible structural batch keys before invoking use
 
 it.effect("a partial response cannot silently shift the logical result mapping", () =>
   Effect.gen(function* () {
-    const group = RpcGroup.make(EmbedTrace.rpc);
+    const group = RpcGroup.make(EmbedTrace[ProcedureRpc]);
     const client = yield* RpcTest.makeClient(group);
 
     const failure = yield* Effect.flip(

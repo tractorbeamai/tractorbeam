@@ -33,10 +33,10 @@ The test applies to the compiled circuit. Workers, clocks, networks and delivery
 
 | Abstraction | Circuit inputs and obligations |
 | --- | --- |
-| [Pipeline](packages/sdk/src/Pipeline.ts), [View](packages/sdk/src/View.ts), [Query](packages/sdk/src/Query.ts) | Fix the plan and literals at deployment. A view names a query. `latestBy` needs an explicit total order within each group, including ties. Worker completion order cannot break a tie. |
+| [Pipeline](packages/sdk/src/internal/pipeline.ts), [View](packages/sdk/src/View.ts), [Query](packages/sdk/src/internal/query.ts) | Fix the plan and literals at deployment. A view names a query. `latestBy` needs an explicit total order within each group, including ties. Worker completion order cannot break a tie. |
 | [Inbox](packages/sdk/src/Inbox.ts), [Connection](packages/sdk/src/Connection.ts) | Ingress records bytes, scoped identity and receipt offset. Bind credentials and clients outside the circuit. The [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) records a separate observation; a webhook cannot reconstruct what the API returned later. |
-| [Fn.call](packages/sdk/src/Fn.ts), [Execution](packages/sdk/src/Execution.ts) | Compile demand and join the recorded outcome. Pending, failure and success depend on input facts. Never invoke `run`, consult a process cache or allocate a fresh ID while evaluating a query. |
-| [Scheduler](packages/sdk/src/Scheduler.ts), [Resource](packages/sdk/src/Resource.ts) | Keep effectful selection outside. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
+| [Fn.call](packages/sdk/src/internal/fn.ts), [Execution](packages/sdk/src/Execution.ts) | Compile demand and join the recorded outcome. Pending, failure and success depend on input facts. Never invoke `run`, consult a process cache or allocate a fresh ID while evaluating a query. |
+| [Scheduler](packages/sdk/src/internal/scheduler.ts), [Resource](packages/sdk/src/internal/resource.ts) | Keep effectful selection outside. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
 | [Outbox](packages/sdk/src/Outbox.ts) | Commit delivery obligations at a defined boundary. Use immutable occurrence inputs when every event matters; a net frame can omit canceled changes. |
 
 For each lowering, test both laws independently. Shift the recorded inputs together and compare every output step. Then compare the integrated output with a fresh evaluation at each snapshot, including after a retraction. A fresh evaluation must never dispatch work.
@@ -47,19 +47,19 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
-2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries, regrouping and gaps in demand. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/Scheduler.ts#L12) cannot identify work across restarts.
+2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries, regrouping and gaps in demand. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/internal/scheduler.ts#L12) cannot identify work across restarts.
 
-3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/engine-local/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/Resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
+3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/sdk/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/internal/resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
 
-4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/Fn.ts#L68) independently of atomic publication. If one physical batch fails, let other valid claims renew and complete. Recovery must reuse completed durable calls without exposing partial query results or outbox changes. A [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
+4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/internal/fn.ts#L68) independently of atomic publication. If one physical batch fails, let other valid claims renew and complete. Recovery must reuse completed durable calls without exposing partial query results or outbox changes. A [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
 
    Retain attempts, outcomes, pending deliveries and receipts through recovery and deployment cutover. A lost acknowledgment leaves an uncertain delivery to retry under the same ID. Retracting the originating row cannot erase that obligation. Define retention against supported replay points before compacting history.
 
 5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine-test/src/PipelineEngineTest.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/connect-github/src/GitHub.ts#L73) orders notifications by receipt offset, independently of worker completion order or provider revision.
 
-6. **Safe feedback.** Let committed claims, results and receipts affect subsequent scheduling decisions. A [reservation](packages/engine-local/src/Assignments.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
+6. **Safe feedback.** Let committed claims, results and receipts affect subsequent scheduling decisions. A [reservation](packages/sdk/src/internal/assignments.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
 
-7. **Isolation and authorization.** Scope reads, claims, writes and result reuse to authorized pipeline and connection identities. Check access at execution as well as plan construction. Two [named connections](packages/sdk/src/Connection.ts) can share a client type without sharing inbox bytes or cached responses. The [worker layer](packages/sdk/src/Worker.ts) checks dependencies at compile time; it cannot authorize a runtime request.
+7. **Isolation and authorization.** Scope reads, claims, writes and result reuse to authorized pipeline and connection identities. Check access at execution as well as plan construction. Two [named connections](packages/sdk/src/Connection.ts) can share a client type without sharing inbox bytes or cached responses. The [worker layer](packages/sdk/src/internal/worker.ts) checks dependencies at compile time; it cannot authorize a runtime request.
 
 ## Resource policies as query plans
 
@@ -95,7 +95,7 @@ TODO: Verify assignment identity and authorization independently of RPC request 
 
 ## Tractorbeam's database owns the operator graph and storage
 
-Only the [Tractorbeam adapter](packages/engine-local/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. `LocalPipelineEngine` instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
+Only the [Tractorbeam adapter](packages/sdk/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. `LocalPipelineEngine` instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
 
 Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3355)'s `crates/database` as the execution substrate. The SDK boundary can change without replacing the Rust graph, circuit, Z-sets or SlateDB store. These are integration targets, not guarantees the branch already implements.
 
@@ -130,7 +130,7 @@ The runtime selects a batch. In a short transaction it rechecks authorization, l
 
 ## Three operations at the database boundary
 
-`LocalPipelineEngine` maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [internal storage](packages/engine-local/src/internal/storage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+`LocalPipelineEngine` maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [internal storage](packages/sdk/src/internal/storage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
 
 A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
 
@@ -138,7 +138,7 @@ A #3355 engine should implement `PipelineEngine` directly, lower queries to oper
 
 Inside a private transaction, `tx.collect` and `tx.first` read the tables they are given, including staged writes, and never dispatch workers.
 
-`Storage.transaction` supplies one `Transaction` for the eligibility check and both inserts. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/engine-local/test/PipelineEngine.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
+`Storage.transaction` supplies one `Transaction` for the eligibility check and both inserts. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/sdk/test/AnalyticsPipeline.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
 
 ```ts
 const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {

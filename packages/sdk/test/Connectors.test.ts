@@ -10,6 +10,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/analytics/Analytics.ts";
+import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
 const assignment = <A>(input: A) =>
   ({
@@ -22,7 +23,7 @@ it.effect("a malformed webhook fails its own call without stopping subsequent de
   Effect.gen(function* () {
     const trace = { id: "42", status: "ok", messages: "hi", durationMs: 2 };
     const stream = yield* Deliveries;
-    const client = yield* RpcTest.makeClient(Worker.make(DecodeTrace).rpcs);
+    const client = yield* RpcTest.makeClient(Worker.make(DecodeTrace)[Rpcs]);
     const seen: string[] = [];
 
     yield* Stream.runForEach(stream, (delivery) =>
@@ -96,7 +97,7 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
     );
 
     yield* Effect.gen(function* () {
-      const client = yield* RpcTest.makeClient(worker.rpcs);
+      const client = yield* RpcTest.makeClient(worker[Rpcs]);
 
       for (const i of [0, 1] as const) {
         const [result] = yield* client.Read(assignment(i));
@@ -110,7 +111,7 @@ it.effect("a triggered pull preserves change batches through an outbox layer", (
         expect(sent).toEqual([Result.succeed(undefined)]);
       }
     }).pipe(
-      Effect.provide(worker.layer),
+      Effect.provide(worker[Handlers]),
       Effect.provideService(Warehouse, {
         write: (batch) =>
           Effect.sync(() => {

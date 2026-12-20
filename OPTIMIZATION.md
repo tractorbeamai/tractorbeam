@@ -67,9 +67,9 @@ For API pricing, multiply uncached input, cached input and generated tokens by t
 
 ## Separate answer reuse, batching and prefix reuse
 
-An AI function is a curated [Fn](packages/sdk/src/Fn.ts). Its `_tag` identifies the kind of function, `config` holds static data, and `input` describes the argument to each call. [Ai.generateObject](packages/sdk/src/Ai.ts) captures literal text and ordered input paths in `config`. An empty path means the whole input. Engines can run unfamiliar functions through the ordinary worker. A tag alone cannot establish that a replacement implementation preserves behavior.
+An AI function is a curated [Fn](packages/sdk/src/internal/fn.ts). Its `_tag` identifies the kind of function, `config` holds static data, and `input` describes the argument to each call. [Ai.generateObject](packages/sdk/src/Ai.ts) captures literal text and ordered input paths in `config`. An empty path means the whole input. Engines can run unfamiliar functions through the ordinary worker. A tag alone cannot establish that a replacement implementation preserves behavior.
 
-The planner can predict prefix sharing from `pipeline.logicalPlan`: the three detectors use the same transcript expression and leading text, then ask different questions. At execution time, even different transcripts may begin with identical system instructions, tool definitions and repository context. Compare actual token prefixes within compatible cache scopes. A static match neither guarantees reuse nor limits which requests can share a prefix.
+The planner can predict prefix sharing from the registered plan: the three detectors use the same transcript expression and leading text, then ask different questions. At execution time, even different transcripts may begin with identical system instructions, tool definitions and repository context. Compare actual token prefixes within compatible cache scopes. A static match neither guarantees reuse nor limits which requests can share a prefix.
 
 | Reuse | What is shared | Condition |
 | --- | --- | --- |

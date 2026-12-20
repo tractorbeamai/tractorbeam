@@ -1,9 +1,11 @@
 import { expect, it } from "@effect/vitest";
-import { Resource, Scheduler } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
+
+import * as Resource from "../src/internal/resource.ts";
+import * as Scheduler from "../src/internal/scheduler.ts";
 
 it.effect("the scheduler rejects invalid selections before dispatch", () =>
   Effect.gen(function* () {

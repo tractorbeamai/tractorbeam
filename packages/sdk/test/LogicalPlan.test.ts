@@ -1,10 +1,12 @@
 import { expect, it } from "@effect/vitest";
-import { eq, Fn, isFailure, isSome, Pipeline, Query } from "@tractorbeam/sdk";
+import { eq, Fn, isFailure, isSome, Query } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+
+import { plan } from "../src/internal/pipeline.ts";
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
 
@@ -16,13 +18,13 @@ const Parse = Fn.make("Parse", {
 
 it("exposes the same logical contract with or without an implementation", () => {
   for (const member of [Parse, Parse.toLayer(() => Effect.succeed(42))]) {
-    const pipeline = Pipeline.make("ParseTraces", {
+    const pipeline = plan("ParseTraces", {
       inboxes: [],
       functions: [member],
       outboxes: [],
     });
 
-    expect(pipeline.logicalPlan.functions).toStrictEqual([
+    expect(pipeline.functions).toStrictEqual([
       {
         id: Parse.id,
         _tag: "Fn",
@@ -84,7 +86,7 @@ it.effect.prop(
 
       const fn = Fn.make("Nested", { input: Schema.String, output: schema, error: BadTrace });
 
-      const { logicalPlan } = Pipeline.make("Nested", {
+      const logicalPlan = plan("Nested", {
         inboxes: [],
         functions: [fn],
         outboxes: [],

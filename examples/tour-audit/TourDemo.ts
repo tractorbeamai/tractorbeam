@@ -1,4 +1,4 @@
-import { LocalPipelineEngine } from "@tractorbeam/engine-local";
+import { LocalPipelineEngine } from "@tractorbeam/sdk";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";

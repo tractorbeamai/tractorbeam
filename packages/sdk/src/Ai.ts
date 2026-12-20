@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as Fn from "./Fn.ts";
-import * as Query from "./Query.ts";
+import * as Query from "./internal/query.ts";
 
 export const GenerateObject = Schema.TaggedStruct("Ai.GenerateObject", {
   config: Schema.Struct({

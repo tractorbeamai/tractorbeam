@@ -14,6 +14,8 @@
     "./*/index": null
   },
   "scripts": {
+    "test": "vitest run",
+    "test:fuzz": "FUZZ=1 vitest run --testTimeout=0 -t '^fuzz: '",
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet ."
   },
@@ -24,6 +26,8 @@
     "vitest": "catalog:"
   },
   "devDependencies": {
+    "@effect/sql-sqlite-node": "catalog:",
+    "@tractorbeam/testing": "workspace:*",
     "@types/node": "catalog:",
     "typescript": "catalog:"
   }

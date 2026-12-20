@@ -8,10 +8,17 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
-import { Execution, fields } from "../Execution.ts";
-import type { Handler } from "../Fn.ts";
-import { type PhysicalRpc, project, Rejected, Results, Suspended } from "../WorkerProtocol.ts";
+import { Execution } from "../Execution.ts";
 import * as Evaluation from "./evaluation.ts";
+import type { Handler } from "./fn.ts";
+import {
+  executionFields,
+  type PhysicalRpc,
+  project,
+  Rejected,
+  Results,
+  Suspended,
+} from "./workerProtocol.ts";
 
 export function procedure<const N extends string, I extends Schema.Top, O, E>(
   name: N,
@@ -23,7 +30,7 @@ export function procedure<const N extends string, I extends Schema.Top, O, E>(
 ): PhysicalRpc<N, I, O, E> {
   return Rpc.make(name, {
     payload: {
-      ...fields,
+      ...executionFields,
       results: Schema.optional(Results),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
@@ -34,16 +41,18 @@ export function procedure<const N extends string, I extends Schema.Top, O, E>(
   });
 }
 
+export const ProcedureRpc = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
+
 export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
   never,
   never,
   object | string | symbol
 > & {
   readonly definition: D;
-  readonly rpc: P;
+  readonly [ProcedureRpc]: P;
 };
 
-export type Member<D> = (D & { readonly rpc: Rpc.Any }) | AnyImplementation<D>;
+export type Member<D> = (D & { readonly [ProcedureRpc]: Rpc.Any }) | AnyImplementation<D>;
 
 export type Implementation<D, P extends Rpc.Any, R> = Layer.Layer<
   Rpc.Handler<P["_tag"]>,
@@ -51,7 +60,7 @@ export type Implementation<D, P extends Rpc.Any, R> = Layer.Layer<
   Exclude<Exclude<R, Execution>, Scope.Scope>
 > & {
   readonly definition: D;
-  readonly rpc: P;
+  readonly [ProcedureRpc]: P;
 };
 
 export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
@@ -70,7 +79,10 @@ export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
     ) => Layer.Layer<Rpc.Handler<N>, never, Effect.Services<ReturnType<typeof execute>>>;
   };
 
-  return Object.assign(group.toLayerHandler(rpc._tag, execute), { definition, rpc });
+  return Object.assign(group.toLayerHandler(rpc._tag, execute), {
+    definition,
+    [ProcedureRpc]: rpc,
+  });
 }
 
 const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(

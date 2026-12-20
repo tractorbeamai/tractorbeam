@@ -1,9 +1,12 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, Outbox, Pipeline, PipelineEngine, Query, View } from "@tractorbeam/sdk";
+import { Fn, Inbox, Outbox, Query, View } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
+import * as Pipeline from "../src/internal/pipeline.ts";
+import * as PipelineEngine from "../src/internal/pipelineEngine.ts";
 
 it.prop(
   "a name identifies one relation and one procedure independently",
