@@ -747,12 +747,6 @@ export function layerWithDispatch<R>(
             for (const table of recorded.values()) {
               const { rows } = yield* db.snapshot(table);
 
-              if (new Set(rows.map((call) => call.key)).size !== rows.length) {
-                return yield* error(
-                  "Multiple calls share a key. Migrate the pipeline to distinct observation keys before reopening it.",
-                );
-              }
-
               for (const call of rows) {
                 committed.set(call.logicalCallId, call);
 

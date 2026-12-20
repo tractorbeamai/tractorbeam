@@ -94,7 +94,7 @@ With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run 
 
 Use a fresh SQLite file for this draft. The snapshot stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
-Use one writer per pipeline. The snapshot engine assumes compatible plans and does not migrate incompatible changes. If a SQLite file contains multiple durable observations for the same function key, migrate them to distinct keys or start with a fresh file before reopening it.
+Use one writer per pipeline. The snapshot engine assumes compatible plans and does not migrate incompatible changes.
 
 Physical batches run outside the writer lock and SQL transactions. In-process and remote workers use the same procedures and [retry policy](packages/engine/src/internal/dispatch.ts). An in-process worker takes a scheduled batch directly through Effect RPC. The assignment queue chooses batches at acquisition because only then does it know the available capacity. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted call with no reply stays `indeterminate` with no typed outcome.
 
