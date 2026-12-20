@@ -7,6 +7,7 @@ import { project } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -41,6 +42,20 @@ function earliest(calls: readonly RecordedCall[]) {
 
   return first;
 }
+
+// Unfinished work at one input position. Open counts its calls and deliveries
+// and wakes waiters when the count reaches zero or an attempt fails. Abandoned
+// is terminal: the work can never finish, so every receipt at or after the
+// position fails with its cause.
+type Outstanding = Data.TaggedEnum<{
+  Open: {
+    readonly count: number;
+    readonly done: Deferred.Deferred<void, PipelineEngine.EngineError>;
+  };
+  Abandoned: { readonly cause: Cause.Cause<PipelineEngine.EngineError> };
+}>;
+const Outstanding = Data.taggedEnum<Outstanding>();
+const isOpen = Outstanding.$is("Open");
 
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const Receipt = Schema.Struct({ id: Schema.String, since: Schema.Int });
@@ -197,18 +212,19 @@ export function layerWithDispatch<R>(
         const stored = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
         let position = stored.rows[0] ?? 0;
 
+        // A call this process owns until it settles. It counts toward the
+        // position it joined, which a private call gains only when a receipt
+        // demands it, and is dispatched while a physical invocation is in flight.
         const calls = new Map<
           string,
           {
+            since: number | undefined;
             dispatched: boolean;
             done: Deferred.Deferred<void, PipelineEngine.EngineError>;
           }
         >();
 
-        const outstanding = new Map<
-          number,
-          { count: number; done: Deferred.Deferred<void, PipelineEngine.EngineError> }
-        >();
+        const outstanding = new Map<number, Outstanding>();
 
         const track = (since: number | undefined) => {
           if (since === undefined) {
@@ -217,10 +233,10 @@ export function layerWithDispatch<R>(
 
           const work = outstanding.get(since);
 
-          if (work) {
-            work.count++;
-          } else {
-            outstanding.set(since, { count: 1, done: Deferred.makeUnsafe() });
+          if (work === undefined) {
+            outstanding.set(since, Outstanding.Open({ count: 1, done: Deferred.makeUnsafe() }));
+          } else if (isOpen(work)) {
+            outstanding.set(since, Outstanding.Open({ ...work, count: work.count + 1 }));
           }
         };
 
@@ -234,15 +250,11 @@ export function layerWithDispatch<R>(
 
           const work = outstanding.get(since)!;
 
-          // Abandoned work keeps its failure for every later waiter.
-          if (Deferred.isDoneUnsafe(work.done)) {
-            return;
+          if (isOpen(work)) {
+            // A waiter can resend synchronously when we wake it.
+            outstanding.set(since, Outstanding.Open({ ...work, done: Deferred.makeUnsafe() }));
+            Deferred.doneUnsafe(work.done, Effect.failCause(cause));
           }
-
-          // A waiter can resend synchronously when we wake it.
-          const previous = work.done;
-          work.done = Deferred.makeUnsafe();
-          Deferred.doneUnsafe(previous, Effect.failCause(cause));
         };
 
         const finish = (since: number | undefined) => {
@@ -252,20 +264,31 @@ export function layerWithDispatch<R>(
 
           const work = outstanding.get(since)!;
 
-          if (--work.count === 0) {
+          if (!isOpen(work)) {
+            return;
+          }
+
+          if (work.count > 1) {
+            outstanding.set(since, Outstanding.Open({ ...work, count: work.count - 1 }));
+          } else {
             outstanding.delete(since);
             Deferred.doneUnsafe(work.done, Effect.void);
           }
         };
 
-        // The work can never finish, so its position stays outstanding and
-        // every receipt at or after it fails with this cause.
         const abandon = (
           since: number | undefined,
           cause: Cause.Cause<PipelineEngine.EngineError>,
         ) => {
-          if (since !== undefined) {
-            Deferred.doneUnsafe(outstanding.get(since)!.done, Effect.failCause(cause));
+          if (since === undefined) {
+            return;
+          }
+
+          const work = outstanding.get(since)!;
+
+          if (isOpen(work)) {
+            outstanding.set(since, Outstanding.Abandoned({ cause }));
+            Deferred.doneUnsafe(work.done, Effect.failCause(cause));
           }
         };
 
@@ -522,11 +545,11 @@ export function layerWithDispatch<R>(
             calls.delete(call.logicalCallId);
 
             if (failure) {
-              notifyFailure(call.since, failure);
+              notifyFailure(owner.since, failure);
             }
 
             Deferred.doneUnsafe(owner.done, failure ? Effect.failCause(failure) : Effect.void);
-            finish(call.since);
+            finish(owner.since);
           }
         }
 
@@ -620,7 +643,6 @@ export function layerWithDispatch<R>(
               }),
             );
 
-            const previous = committed;
             committed = pass.history;
 
             for (const [outbox, delivery] of outgoing) {
@@ -635,7 +657,7 @@ export function layerWithDispatch<R>(
               }
             }
 
-            yield* start([...pass.queued.values()], previous);
+            yield* start([...pass.queued.values()]);
             settle(pass.settled, failure);
 
             return commit;
@@ -644,22 +666,21 @@ export function layerWithDispatch<R>(
 
         // Register children before completing their parents. The writer is
         // the only place a call can acquire an owner, including on restart.
-        const start = Effect.fnUntraced(function* (
-          batch: readonly RecordedCall[],
-          previous: ReadonlyMap<string, RecordedCall>,
-        ) {
+        const start = Effect.fnUntraced(function* (batch: readonly RecordedCall[]) {
           const history = committed;
 
           const fresh = batch.filter((call) => {
             let owner = calls.get(call.logicalCallId);
 
-            if (!owner || previous.get(call.logicalCallId)?.since === undefined) {
-              track(call.since);
+            if (!owner) {
+              owner = { since: undefined, done: Deferred.makeUnsafe(), dispatched: false };
+              calls.set(call.logicalCallId, owner);
             }
 
-            if (!owner) {
-              owner = { done: Deferred.makeUnsafe(), dispatched: false };
-              calls.set(call.logicalCallId, owner);
+            // A call's position never changes once it has one.
+            if (owner.since === undefined && call.since !== undefined) {
+              owner.since = call.since;
+              track(call.since);
             }
 
             if (owner.dispatched || (call.status === "suspended" && !Replay.ready(call, history))) {
@@ -781,7 +802,12 @@ export function layerWithDispatch<R>(
 
           const waits = [...outstanding]
             .filter(([at]) => at <= accepted.since)
-            .map(([, work]) => Deferred.await(work.done));
+            .map(([, work]) =>
+              Outstanding.$match(work, {
+                Open: ({ done }) => Deferred.await(done),
+                Abandoned: ({ cause }) => Effect.failCause(cause),
+              }),
+            );
 
           return {
             id: accepted.id,
