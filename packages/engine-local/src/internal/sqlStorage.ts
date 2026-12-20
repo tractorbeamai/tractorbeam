@@ -3,11 +3,10 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { Database, DatabaseError } from "./database.ts";
-import { make, type Version } from "./snapshots.ts";
+import { DatabaseError, make, Storage, type Version } from "./storage.ts";
 
 export const layer = Layer.effect(
-  Database,
+  Storage,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
@@ -34,7 +33,7 @@ export const layer = Layer.effect(
         ),
     );
 
-    return Database.of({
+    return Storage.of({
       ...db,
       commit: (body) =>
         sql

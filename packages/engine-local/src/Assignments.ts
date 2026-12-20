@@ -23,7 +23,6 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
@@ -33,8 +32,7 @@ import * as Schema from "effect/Schema";
 
 import * as Dispatch from "./internal/dispatch.ts";
 import { evaluate } from "./internal/evaluate.ts";
-import * as SnapshotEngine from "./internal/snapshotEngine.ts";
-import * as Snapshots from "./internal/snapshots.ts";
+import * as LocalPipelineEngine from "./LocalPipelineEngine.ts";
 
 export { Control };
 
@@ -573,9 +571,5 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     (_, inputs) => Effect.succeed([{ calls: inputs.map((_, i) => i) }]),
   );
 
-  const Engine = SnapshotEngine.layerWithDispatch(Effect.succeed(dispatch)).pipe(
-    Layer.provide(Snapshots.layerMemory),
-  );
-
-  return { layer, run, engine: Engine };
+  return { layer, run, engine: LocalPipelineEngine.layerAssignments(dispatch) };
 });

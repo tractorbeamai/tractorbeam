@@ -10,8 +10,8 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Database, type Table, Transaction } from "./database.ts";
 import type * as Dispatch from "./dispatch.ts";
+import { type Storage, type Table, Transaction } from "./storage.ts";
 
 export type Delivery = {
   since: number | undefined;
@@ -62,7 +62,7 @@ const updateRow = (
 export const make = Effect.fnUntraced(function* (
   outbox: string,
   table: Table<Delivery>,
-  db: Database["Service"],
+  db: Storage["Service"],
   worker: ReturnType<typeof Dispatch.from>,
   withWriterLock: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, EngineError>,
   notifyFailure: (since: number | undefined, cause: Cause.Cause<EngineError>) => void,

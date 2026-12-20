@@ -51,7 +51,7 @@ Reopen the same pipeline name against the same SQLite file to resume without ano
 - A parent suspended on children resumes within the same attempt. The engine reuses finished children and applies the interrupted child's own retry policy.
 - Pending deliveries keep their IDs and attempt counts. An exhausted outbox stays stopped. Resend the original inbox batch ID to get a fresh receipt wait; in-memory handles don't survive restart.
 
-There is no automatic plan compatibility check or migration. Use fresh storage for incompatible declarations. The assignment queue has no SQL persistence. To supply storage for the local interpreter, see the unstable [SnapshotStorage](../../packages/engine-local/src/SnapshotStorage.ts) adapter and the [SQL implementation](../../packages/engine-local/src/internal/sqlDatabase.ts).
+There is no automatic plan compatibility check or migration. Use fresh storage for incompatible declarations. The assignment queue keeps its state in memory.
 
 ## Resources and scheduling are experimental
 

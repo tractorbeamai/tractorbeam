@@ -95,7 +95,7 @@ TODO: Verify assignment identity and authorization independently of RPC request 
 
 ## Tractorbeam's database owns the operator graph and storage
 
-Only the [Tractorbeam adapter](packages/engine-local/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. The snapshot interpreter instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
+Only the [Tractorbeam adapter](packages/engine-local/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. `LocalPipelineEngine` instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
 
 Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3355)'s `crates/database` as the execution substrate. The SDK boundary can change without replacing the Rust graph, circuit, Z-sets or SlateDB store. These are integration targets, not guarantees the branch already implements.
 
@@ -130,7 +130,7 @@ The runtime selects a batch. In a short transaction it rechecks authorization, l
 
 ## Three operations at the database boundary
 
-The snapshot interpreter maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [storage adapter](packages/engine-local/src/SnapshotStorage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+`LocalPipelineEngine` maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [internal storage](packages/engine-local/src/internal/storage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
 
 A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
 
@@ -138,11 +138,11 @@ A #3355 engine should implement `PipelineEngine` directly, lower queries to oper
 
 Inside a private transaction, `tx.collect` and `tx.first` read the tables they are given, including staged writes, and never dispatch workers.
 
-`Database.transaction` supplies one `Transaction` for the eligibility check and both inserts. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/engine-local/test/PipelineEngine.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
+`Storage.transaction` supplies one `Transaction` for the eligibility check and both inserts. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/engine-local/test/PipelineEngine.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
 
 ```ts
 const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
-  const tx = yield* Database.Transaction;
+  const tx = yield* Storage.Transaction;
   const eligible = yield* tx.first(
     Query.from(Eligible)
       .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
@@ -153,14 +153,14 @@ const claim = Effect.fn("claim")(function* (callId: string, slotId: string, atte
   yield* Claims.insert({ callId, attemptId });
   yield* Reservations.insert({ slotId, attemptId });
   return attemptId;
-}, Database.transaction);
+}, Storage.transaction);
 ```
 
 Start with the existing local Effect binding. `packages/database/src/database.ts:96–125,604–633` supplies `Transaction` inside `Connection.commit`. The adapter can query the guard and insert both rows there. The Node binding (`crates/database-node/src/database.rs:1460–1479`) runs a local callback; only trusted adapter code belongs in it. The binding exposes keyed row operations, so arbitrary signed Z-set writes still need a mapping. If a remote deployment needs one round trip, expose the same guarded mutation as one generic database request. Keep `eligible`, claims and reservations in the compiled Tractorbeam graph.
 
 `Connection::commit` (`src/commit.rs:31–53`) accepts a Rust transaction body. `Transaction::query` (`src/output_type.rs:1163–1177`) records reads and `Transaction::write` (`src/table.rs:790–796`) stages Z-sets. `src/transaction.rs:375–395` validates ranges, including insertions into a previously empty range. A blind append skips validation. `tests/workflows/constraints.rs:352–374` exercises two writers observing the same missing key. The adapter still needs to bind the operator and table references, reject eventual state in guards and enforce the principal's write permissions.
 
-`Ineligible` means no positive witness. `SerializationError` means another commit invalidated the reads: reconsider at a fresh snapshot. Dispatch only after the transaction succeeds. Resolve an uncertain response by checking the stable identity before attempting more work. Never retry external effects inside a transaction.
+`Ineligible` means no positive witness. If another writer invalidates the transaction's reads, reconsider at a fresh snapshot. Dispatch only after the transaction succeeds. Resolve an uncertain response by checking the stable identity before attempting more work. Never retry external effects inside a transaction.
 
 ### Snapshot and subscribe maintain state
 

@@ -27,7 +27,7 @@ import { apply, multiset } from "./internal/rows.ts";
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 
 /**
- * Checks the snapshot interpreter's concurrent dispatch, delivery policy and
+ * Checks LocalPipelineEngine's concurrent dispatch, delivery policy and
  * full version history. With persistent storage, also reopen during a run.
  */
 export function properties<E, R, SE>(

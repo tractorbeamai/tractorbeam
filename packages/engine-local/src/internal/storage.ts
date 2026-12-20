@@ -1,14 +1,80 @@
-import { InvalidFrontier } from "@tractorbeam/sdk/PipelineEngine";
-import type { Change } from "@tractorbeam/sdk/Query";
+import { type Frame, InvalidFrontier, type Snapshot } from "@tractorbeam/sdk/PipelineEngine";
+import type { Change, Fields, Query } from "@tractorbeam/sdk/Query";
 import * as Arr from "effect/Array";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Database, DatabaseError, Transaction, type Failure, type Table } from "./database.ts";
 import { difference, evaluate, inputs } from "./evaluate.ts";
+
+export class DatabaseError extends Schema.TaggedError<DatabaseError>(
+  "@tractorbeam/engine-local/internal/storage/DatabaseError",
+)("DatabaseError", { cause: Schema.Defect() }) {
+  static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, DatabaseError, R> {
+    return Effect.mapError(effect, (cause) => DatabaseError.make({ cause }));
+  }
+}
+
+// Store the encoded side of each schema so transformations round-trip on read.
+export interface Table<A> {
+  readonly id: string;
+  readonly schema: Schema.Schema<A>;
+}
+
+// Transaction reads include staged writes and never dispatch a function.
+export class Transaction extends Context.Service<
+  Transaction,
+  {
+    readonly rows: <A>(table: Table<A>) => Effect.Effect<readonly A[], DatabaseError>;
+    readonly replace: <A>(
+      table: Table<A>,
+      rows: readonly A[],
+    ) => Effect.Effect<void, DatabaseError>;
+    readonly insert: <A>(table: Table<A>, row: A) => Effect.Effect<void, DatabaseError>;
+    readonly collect: <F extends Fields>(
+      query: Query<F>,
+      tables: readonly Table<unknown>[],
+    ) => Effect.Effect<readonly Schema.Struct.Type<F>[], DatabaseError | Schema.SchemaError>;
+    readonly first: <F extends Fields>(
+      query: Query<F>,
+      tables: readonly Table<unknown>[],
+    ) => Effect.Effect<Option.Option<Schema.Struct.Type<F>>, DatabaseError | Schema.SchemaError>;
+  }
+>()("@tractorbeam/engine-local/internal/storage/Transaction") {}
+
+export function table<const N extends string, F extends Fields>(id: N, schema: Schema.Struct<F>) {
+  const self = {
+    kind: "table" as const,
+    id,
+    schema,
+    insert: (row: Schema.Struct.Type<F>) =>
+      Effect.flatMap(Transaction, (tx) => tx.insert(self, row)),
+  };
+
+  return self;
+}
+
+export class Storage extends Context.Service<
+  Storage,
+  {
+    readonly commit: <A, E>(
+      body: Effect.Effect<A, E, Transaction>,
+    ) => Effect.Effect<A, E | DatabaseError>;
+    readonly snapshot: <A>(table: Table<A>) => Effect.Effect<Snapshot<A>, DatabaseError>;
+    readonly subscribe: <A>(
+      table: Table<A>,
+      after: string,
+    ) => Stream.Stream<Frame<A>, DatabaseError | InvalidFrontier>;
+  }
+>()("@tractorbeam/engine-local/internal/storage") {}
+
+export function transaction<A, E>(body: Effect.Effect<A, E, Transaction>) {
+  return Effect.flatMap(Storage, (db) => db.commit(body));
+}
 
 const failure = (cause: unknown) => DatabaseError.make({ cause });
 const Frontier = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
@@ -38,8 +104,8 @@ function codec<A>({ schema }: Table<A>) {
 }
 
 export function make(
-  read: (name: string, revision?: number) => Effect.Effect<Version | undefined, Failure>,
-  publish: (writes: ReadonlyMap<string, string>) => Effect.Effect<void, Failure>,
+  read: (name: string, revision?: number) => Effect.Effect<Version | undefined, DatabaseError>,
+  publish: (writes: ReadonlyMap<string, string>) => Effect.Effect<void, DatabaseError>,
 ) {
   const load = Effect.fnUntraced(function* <A>(table: Table<A>, revision?: number) {
     const record = yield* read(table.id, revision);
@@ -120,7 +186,7 @@ export function make(
     return result;
   });
 
-  return Database.of({
+  return Storage.of({
     commit,
     snapshot: (table) =>
       Effect.flatMap(load(table), (data) =>
@@ -172,7 +238,7 @@ export function make(
   });
 }
 
-export const layerMemory = Layer.sync(Database, () => {
+export const layerMemory = Layer.sync(Storage, () => {
   const history = new Map<string, Version[]>();
   return make(
     (name, revision) =>

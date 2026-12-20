@@ -15,30 +15,29 @@ import {
   Investigations,
   Model,
 } from "../../../examples/analytics/Analytics.ts";
-import * as Database from "../src/internal/database.ts";
-import * as Snapshots from "../src/internal/snapshots.ts";
+import * as Storage from "../src/internal/storage.ts";
 
 const row = { traceId: "42", category: "timeout", severity: 8 };
 
 it.effect("a claim requires a positive witness in the transaction that reserves its slot", () =>
   Effect.gen(function* () {
-    const Eligible = Database.table(
+    const Eligible = Storage.table(
       "Eligible",
       Schema.Struct({ callId: Schema.String, slotId: Schema.String }),
     );
 
-    const Claims = Database.table(
+    const Claims = Storage.table(
       "Claims",
       Schema.Struct({ callId: Schema.String, attemptId: Schema.String }),
     );
 
-    const Reservations = Database.table(
+    const Reservations = Storage.table(
       "Reservations",
       Schema.Struct({ slotId: Schema.String, attemptId: Schema.String }),
     );
 
     const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
-      const tx = yield* Database.Transaction;
+      const tx = yield* Storage.Transaction;
 
       const eligible = yield* tx.first(
         Query.from(Eligible)
@@ -54,9 +53,9 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
       yield* Claims.insert({ callId, attemptId });
       yield* Reservations.insert({ slotId, attemptId });
       return attemptId;
-    }, Database.transaction);
+    }, Storage.transaction);
 
-    const db = yield* Database.Database;
+    const db = yield* Storage.Storage;
     yield* db.commit(Eligible.insert({ callId: "a", slotId: "cpu" }));
     yield* db.commit(Eligible.insert({ callId: "b", slotId: "gpu" }));
     const rejected = yield* Effect.flip(claim("a", "gpu", "try1"));
@@ -72,7 +71,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
     const reservations = yield* db.snapshot(Reservations);
     expect(claims.rows).toEqual([{ callId: "a", attemptId: "try1" }]);
     expect(reservations.rows).toEqual([{ slotId: "gpu", attemptId: "try1" }]);
-  }).pipe(Effect.provide(Snapshots.layerMemory)),
+  }).pipe(Effect.provide(Storage.layerMemory)),
 );
 
 it.effect(

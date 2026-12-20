@@ -18,7 +18,7 @@ import {
   isSome,
   or,
 } from "@tractorbeam/sdk";
-import type { Frame, PipelineEngine } from "@tractorbeam/sdk/PipelineEngine";
+import type { EngineError, Frame, PipelineEngine } from "@tractorbeam/sdk/PipelineEngine";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -39,12 +39,8 @@ import { apply, encode as canonical } from "./internal/rows.ts";
 
 export { properties } from "./internal/properties.ts";
 
-/**
- * Builds an engine the way `LocalPipelineEngine.layerMemory` does, with every backend service
- * provided: from a pipeline with its handlers, or from a worker to provide
- * to pipeline declarations.
- */
-export interface Engine<Error> extends PipelineLayer<never, Error> {
+/** Builds a fresh engine for a worker, with backend dependencies supplied. */
+export interface Engine<Error> {
   <R extends Rpc.Any, E, Services>(
     worker: Worker.Worker<R, E, Services>,
   ): Layer.Layer<PipelineEngine, Error | E, Services>;
@@ -166,7 +162,13 @@ const current = Query.from(Events)
  * fresh engine. The examples check observable results, identities and
  * outcomes, never batch composition, frame grouping or row order.
  */
-export function suite<E>(name: string, layer: Engine<E>) {
+export function suite<E>(name: string, engine: Engine<E>) {
+  function layer<P extends Worker.Implemented, Id>(
+    pipeline: P & { layer: Layer.Layer<Id, EngineError, PipelineEngine> },
+  ) {
+    return pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))));
+  }
+
   it.effect(
     `${name}: repeated findings count once per trace and a new leader displaces the old one`,
     () => {
@@ -789,14 +791,14 @@ export function suite<E>(name: string, layer: Engine<E>) {
     return Effect.gen(function* () {
       const exit = yield* pipeline.layer.pipe(Layer.build, Effect.exit);
       expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
-    }).pipe(Effect.provide(layer(Worker.make())));
+    }).pipe(Effect.provide(engine(Worker.make())));
   });
 
   it.effect(`${name}: named pipelines on one engine isolate inbox rows and receipts`, () => {
     const members = { inboxes: [Requests], functions: [], outboxes: [] };
     const East = Pipeline.make("East", members);
     const West = Pipeline.make("West", members);
-    const Live = Layer.merge(East.layer, West.layer).pipe(Layer.provide(layer(Worker.make())));
+    const Live = Layer.merge(East.layer, West.layer).pipe(Layer.provide(engine(Worker.make())));
     const ids = Query.from(Requests).select((r) => ({ id: r.id }));
 
     return Effect.gen(function* () {

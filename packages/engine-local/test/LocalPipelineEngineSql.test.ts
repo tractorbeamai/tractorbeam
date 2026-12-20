@@ -1,12 +1,6 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { LocalPipelineEngine } from "@tractorbeam/engine-local";
-import {
-  Database,
-  table,
-  Transaction,
-  withStorage,
-} from "@tractorbeam/engine-local/SnapshotStorage";
 import { PipelineEngineTest } from "@tractorbeam/engine-test";
 import { Execution, Fn, Inbox, Outbox, Pipeline, Query, View, Worker, eq } from "@tractorbeam/sdk";
 import * as Deferred from "effect/Deferred";
@@ -16,11 +10,14 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import * as SqlStorage from "../src/internal/sqlStorage.ts";
+import { Storage, table, Transaction } from "../src/internal/storage.ts";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
-PipelineEngineTest.suite("sqlite", withStorage(SqlDatabase.layer.pipe(Layer.provide(Sql))));
+PipelineEngineTest.suite("sqlite", (worker) =>
+  LocalPipelineEngine.layerSql(worker).pipe(Layer.provide(Sql)),
+);
 
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
@@ -364,7 +361,7 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
 
 it.effect("transaction queries see staged inserts and rollback discards every write", () =>
   Effect.gen(function* () {
-    const db = yield* Database;
+    const db = yield* Storage;
     const rows = table("jobs", Requests.schema);
 
     const aborted = yield* db
@@ -391,5 +388,5 @@ it.effect("transaction queries see staged inserts and rollback discards every wr
     expect(aborted).toBe("abort");
     const state = yield* db.snapshot(rows);
     expect(state.rows).toEqual([]);
-  }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Sql)))),
+  }).pipe(Effect.provide(SqlStorage.layer.pipe(Layer.provide(Sql)))),
 );
