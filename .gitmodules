@@ -1,0 +1,24 @@
+[submodule ".agents/references/alchemy"]
+	path = .agents/references/alchemy
+	url = https://github.com/alchemy-run/alchemy
+	shallow = true
+[submodule ".agents/references/constellation"]
+	path = .agents/references/constellation
+	url = https://github.com/tractorbeamai/constellation
+	shallow = true
+[submodule ".agents/references/daft"]
+	path = .agents/references/daft
+	url = https://github.com/Eventual-Inc/Daft
+	shallow = true
+[submodule ".agents/references/effect"]
+	path = .agents/references/effect
+	url = https://github.com/Effect-TS/effect
+	shallow = true
+[submodule ".agents/references/effect-smol"]
+	path = .agents/references/effect-smol
+	url = https://github.com/Effect-TS/effect-smol
+	shallow = true
+[submodule ".agents/references/foldkit"]
+	path = .agents/references/foldkit
+	url = https://github.com/foldkit/foldkit
+	shallow = true
