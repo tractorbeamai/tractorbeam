@@ -629,7 +629,6 @@ export function layerWithDispatch<R>(
                       attempt: 0,
                       since,
                       changes,
-                      status: "pending",
                     };
 
                     outgoing.push([outbox.id, delivery]);

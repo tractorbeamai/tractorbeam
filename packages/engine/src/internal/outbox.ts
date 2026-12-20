@@ -19,7 +19,6 @@ export type Delivery = {
   changes: readonly Change<unknown>[];
   attempt: number;
   logicalCallId: string;
-  status: "pending" | "undeliverable";
 };
 
 // Pending deliveries of one outbox. Its query's schema types the changes.
@@ -30,12 +29,12 @@ export function Delivery(query: Query<Fields>): Schema.Schema<Delivery> {
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
     attempt: Schema.Int,
     logicalCallId: Schema.String,
-    status: Schema.Literals(["pending", "undeliverable"]),
   });
 }
 
 // Effect's PersistedQueue defaults: 10 attempts, backing off from 1 second to 5 minutes.
-// The persisted attempt count carries the budget across restarts.
+// The persisted attempt count carries the budget across restarts. A delivery
+// that has used it up is undeliverable, as a call with no budget left settles.
 // TODO: Let an outbox declaration choose its retry policy, as a Fn does.
 const maxAttempts = 10;
 const backoff = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("5 minutes")]);
@@ -90,8 +89,8 @@ export const make = Effect.fnUntraced(function* (
       )
       .pipe(withWriterLock);
 
-  // Sends until acknowledged or out of attempts, and returns the last attempt.
-  // Each count is saved before sending, so a restart resumes it.
+  // Sends until acknowledged or out of attempts, and returns the attempts used
+  // when it gives up. Each count is saved before sending, so a restart resumes it.
   const send = Effect.fnUntraced(function* (delivery: Delivery) {
     const { deliveryId, changes, logicalCallId, since } = delivery;
     let attempt = delivery.attempt;
@@ -120,47 +119,26 @@ export const make = Effect.fnUntraced(function* (
     const sent = yield* once.pipe(
       Effect.tapCause((cause) => Effect.sync(() => notifyFailure(since, cause))),
       Effect.retry({ schedule: backoff, times: maxAttempts - attempt - 1 }),
-      Effect.result,
+      Effect.isSuccess,
     );
 
-    return { sent, attempt };
-  });
-
-  // Marks the outbox undeliverable. The saved status keeps it so after a
-  // restart even if this write fails, because the attempt count is already saved.
-  const deadLetter = Effect.fnUntraced(function* (delivery: Delivery, attempts: number) {
-    if (delivery.status === "pending") {
-      yield* save(delivery.deliveryId, (row) => ({ ...row, status: "undeliverable" })).pipe(
-        Effect.catchCause((cause) => Effect.logWarning("Outbox state not saved", cause)),
-      );
-    }
-
-    const error = Undeliverable.make({ outbox, deliveryId: delivery.deliveryId, attempts });
-    state = State.Undeliverable({ error });
-    yield* Effect.logError(`Outbox ${outbox} is undeliverable`, error);
-
-    return error;
+    return sent ? undefined : attempt;
   });
 
   const deliver = Effect.fnUntraced(function* (delivery: Delivery) {
-    const error = yield* State.$match(state, {
-      Undeliverable: ({ error }) => Effect.succeed(error),
-      Delivering: Effect.fnUntraced(function* () {
-        if (delivery.status === "undeliverable" || delivery.attempt >= maxAttempts) {
-          return yield* deadLetter(delivery, delivery.attempt);
-        }
+    if (State.$is("Delivering")(state)) {
+      const attempts = delivery.attempt < maxAttempts ? yield* send(delivery) : delivery.attempt;
 
-        const { sent, attempt } = yield* send(delivery);
+      if (attempts === undefined) {
+        return finish(delivery.since);
+      }
 
-        return Result.isSuccess(sent) ? undefined : yield* deadLetter(delivery, attempt);
-      }),
-    });
-
-    if (error === undefined) {
-      return finish(delivery.since);
+      const error = Undeliverable.make({ outbox, deliveryId: delivery.deliveryId, attempts });
+      state = State.Undeliverable({ error });
+      yield* Effect.logError(`Outbox ${outbox} is undeliverable`, error);
     }
 
-    abandon(delivery.since, Cause.fail(EngineError.make({ cause: error })));
+    abandon(delivery.since, Cause.fail(EngineError.make({ cause: state.error })));
   });
 
   return { queue, run: Stream.fromQueue(queue).pipe(Stream.runForEach(deliver)) };
