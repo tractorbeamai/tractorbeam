@@ -659,11 +659,10 @@ export function suite<E>(name: string, layer: Engine<E>) {
   it.effect(`${name}: one-shot queries share demand without publishing results`, () => {
     const calls: string[] = [];
 
-    const label = (id: string, memo: boolean) =>
+    const label = (id: string) =>
       Fn.make(id, {
         input: Schema.String,
         output: Schema.String,
-        memo,
         run: (text) =>
           Effect.sync(() => {
             calls.push(id);
@@ -671,14 +670,14 @@ export function suite<E>(name: string, layer: Engine<E>) {
           }),
       });
 
-    const Cached = label("Cached", true);
-    const Fresh = label("Fresh", false);
+    const Cached = label("Cached");
+    const Other = label("Other");
     const texts = Query.from(Requests).select((r) => ({ text: r.text }));
     const Texts = View.make("Texts", { query: texts });
 
     const query = Query.from(Texts).select((r) => ({
       cached: Cached.call(r.text),
-      fresh: Fresh.call(r.text),
+      other: Other.call(r.text),
     }));
 
     const mirror = destination<{ text: string }>();
@@ -689,7 +688,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
 
     const pipeline = Pipeline.make("AdHoc", {
       inboxes: [Requests],
-      functions: [Cached, Fresh],
+      functions: [Cached, Other],
       views: [Texts, History],
       outboxes: [Mirror],
     });
@@ -700,7 +699,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
       const before = yield* service.snapshot(Texts);
       yield* mirror.follow(before.rows);
       expect(calls).toEqual([]);
-      const result = { cached: "HELLO", fresh: "HELLO" };
+      const result = { cached: "HELLO", other: "HELLO" };
       const first = yield* service.query(query);
       const installed = yield* service.snapshot(History);
       const observed = yield* service.query(history);
@@ -716,8 +715,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
 
       expect(direct).toEqual([{ value: "HELLO" }, { value: "HELLO" }]);
 
-      // Concurrent demand shares a call. Only a memoized outcome outlives it.
-      expect(calls.toSorted()).toEqual(["Cached", "Fresh", "Fresh"]);
+      expect(calls.toSorted()).toEqual(["Cached", "Other"]);
       const after = yield* service.snapshot(Texts);
       expect(after.rows).toEqual(before.rows);
       const unpublished = yield* Effect.flip(service.snapshot(View.make("Unpublished", { query })));
@@ -856,74 +854,67 @@ export function suite<E>(name: string, layer: Engine<E>) {
     }).pipe(Effect.provide(layer(pipeline)));
   });
 
-  for (const memo of [true, false]) {
-    it.effect(
-      `${name}: shared demand retires after the last deletion according to memo=${memo}`,
-      () => {
-        let runs = 0;
+  it.effect(`${name}: deleting the last consumer preserves the answer for returning demand`, () => {
+    let runs = 0;
 
-        const Score = Fn.make("Score", {
-          input: Events.schema,
-          output: Schema.Finite,
-          key: ["value"],
-          memo,
-          run: () => Effect.sync(() => ++runs),
-        });
+    const Score = Fn.make("Score", {
+      input: Events.schema,
+      output: Schema.Finite,
+      key: ["value"],
+      run: () => Effect.sync(() => ++runs),
+    });
 
-        const query = current.select((r) => ({ id: r.id, score: Score.call(r) }));
+    const query = current.select((r) => ({ id: r.id, score: Score.call(r) }));
 
-        const Scores = View.make("Scores", { query });
+    const Scores = View.make("Scores", { query });
 
-        const pipeline = Pipeline.make("Scoring", {
-          inboxes: [Events],
-          functions: [Score],
-          views: [Scores],
-          outboxes: [],
-        });
+    const pipeline = Pipeline.make("Scoring", {
+      inboxes: [Events],
+      functions: [Score],
+      views: [Scores],
+      outboxes: [],
+    });
 
-        return Effect.gen(function* () {
-          const engine = yield* pipeline;
-          const events = [row(1, "hello"), row(1, "hello", "b")];
-          yield* engine.send(Events, "1", events).pipe(Effect.flatMap((receipt) => receipt.await));
-          yield* engine.send(Events, "1", events).pipe(Effect.flatMap((receipt) => receipt.await));
-          const start = yield* engine.snapshot(Scores);
+    return Effect.gen(function* () {
+      const engine = yield* pipeline;
+      const events = [row(1, "hello"), row(1, "hello", "b")];
+      yield* engine.send(Events, "1", events).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.send(Events, "1", events).pipe(Effect.flatMap((receipt) => receipt.await));
+      const start = yield* engine.snapshot(Scores);
 
-          expectRows(start.rows, [
-            { id: "a", score: 1 },
-            { id: "b", score: 1 },
-          ]);
+      expectRows(start.rows, [
+        { id: "a", score: 1 },
+        { id: "b", score: 1 },
+      ]);
 
-          yield* engine
-            .send(Events, "2", [row(2, "deleted")])
-            .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine
+        .send(Events, "2", [row(2, "deleted")])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
 
-          const resumed = replica(start.rows);
-          const removed = yield* engine.snapshot(Scores);
-          expect(removed.rows).toEqual([{ id: "b", score: 1 }]);
-          resumed.commit(removed.rows);
-          yield* follow(resumed, engine.subscribe(Scores, start.frontier));
+      const resumed = replica(start.rows);
+      const removed = yield* engine.snapshot(Scores);
+      expect(removed.rows).toEqual([{ id: "b", score: 1 }]);
+      resumed.commit(removed.rows);
+      yield* follow(resumed, engine.subscribe(Scores, start.frontier));
 
-          yield* engine
-            .send(Events, "3", [row(2, "deleted", "b")])
-            .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine
+        .send(Events, "3", [row(2, "deleted", "b")])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
 
-          const empty = yield* engine.snapshot(Scores);
-          expect(empty.rows).toEqual([]);
-          expect(runs).toBe(1);
+      const empty = yield* engine.snapshot(Scores);
+      expect(empty.rows).toEqual([]);
+      expect(runs).toBe(1);
 
-          yield* engine
-            .send(Events, "4", [row(3, "hello")])
-            .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine
+        .send(Events, "4", [row(3, "hello")])
+        .pipe(Effect.flatMap((receipt) => receipt.await));
 
-          const again = yield* engine.snapshot(Scores);
-          expect(again.rows).toEqual([{ id: "a", score: memo ? 1 : 2 }]);
-          const history = yield* engine.query(Query.from(Score.logicalCalls).select((c) => c));
-          expect(history.filter((c) => c.isEligibleMemoTarget)).toHaveLength(1);
-          expect(history).toHaveLength(memo ? 1 : 2);
-          const wrong = yield* engine.subscribe(Scores, "bad").pipe(Stream.runDrain, Effect.flip);
-          expect(wrong._tag).toBe("InvalidFrontier");
-        }).pipe(Effect.provide(layer(pipeline)));
-      },
-    );
-  }
+      const again = yield* engine.snapshot(Scores);
+      expect(again.rows).toEqual([{ id: "a", score: 1 }]);
+      const history = yield* engine.query(Query.from(Score.logicalCalls).select((c) => c));
+      expect(history).toHaveLength(1);
+      const wrong = yield* engine.subscribe(Scores, "bad").pipe(Stream.runDrain, Effect.flip);
+      expect(wrong._tag).toBe("InvalidFrontier");
+    }).pipe(Effect.provide(layer(pipeline)));
+  });
 }

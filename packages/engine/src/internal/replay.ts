@@ -6,12 +6,10 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type * as Dispatch from "./dispatch.ts";
-import { type RecordedCall, result } from "./execution.ts";
+import { dependencies, type RecordedCall, result } from "./execution.ts";
 import { encode } from "./value.ts";
 
-// Returns every dependency of a newly suspended parent, or undefined when its
-// latest invocation is already bound. Bind a request once: a later computation
-// with the same memo key must never substitute a different result.
+// Preserve request order even when different inputs share a logical child.
 export const bind = Effect.fnUntraced(function* (
   parent: RecordedCall,
   functions: ReadonlyMap<string, Fn.Logical>,
@@ -22,12 +20,12 @@ export const bind = Effect.fnUntraced(function* (
 
   if (
     !Predicate.isTagged(report?.reply, "Suspended") ||
-    parent.dependencies?.at(-1)?.physicalCallId === report.physicalCallId
+    "childLogicalCallId" in report.reply.calls[0]
   ) {
     return undefined;
   }
 
-  const edges = [...(parent.dependencies ?? [])];
+  const childIds = [];
 
   for (const request of report.reply.calls) {
     const fn = functions.get(request.functionId);
@@ -53,26 +51,22 @@ export const bind = Effect.fnUntraced(function* (
       const call = history.get(id)!;
 
       if (call.status !== "settled") {
-        for (const edge of call.dependencies ?? []) {
+        for (const edge of dependencies(call)) {
           reachable.add(edge.childLogicalCallId);
         }
       }
     }
 
-    edges.push({
-      ...request,
-      physicalCallId: report.physicalCallId,
-      childLogicalCallId: child.logicalCallId,
-    });
+    childIds.push(child.logicalCallId);
   }
 
-  return edges;
+  return childIds;
 });
 
 // Earlier results are replayed but must not wake the parent again.
 export function ready(parent: RecordedCall, history: ReadonlyMap<string, RecordedCall>) {
   const latest = parent.attempts.at(-1)?.physicalCallId;
-  return parent.dependencies?.some(
+  return dependencies(parent).some(
     ({ physicalCallId, childLogicalCallId }) =>
       physicalCallId === latest && history.get(childLogicalCallId)!.status === "settled",
   );
@@ -85,13 +79,9 @@ export const prepare = Effect.fnUntraced(function* (
 ) {
   const call: Dispatch.Call = { logicalCallId: parent.logicalCallId, input: parent.input };
 
-  if (!parent.dependencies) {
-    return call;
-  }
-
   const results = new Map<string, (typeof Results.Type)[number]>();
 
-  for (const { functionId, input, childLogicalCallId } of parent.dependencies) {
+  for (const { functionId, input, childLogicalCallId } of dependencies(parent)) {
     const child = result(history.get(childLogicalCallId)!);
 
     if (!child) {
@@ -112,5 +102,5 @@ export const prepare = Effect.fnUntraced(function* (
     results.set(key, { functionId, input, result: value });
   }
 
-  return { ...call, results: [...results.values()] };
+  return results.size ? { ...call, results: [...results.values()] } : call;
 });

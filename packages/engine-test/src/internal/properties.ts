@@ -168,9 +168,8 @@ function suite<E, R, SE>(
     `${name}: a receipt follows downstream work but excludes a later blocked call`,
     {
       copies: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
-      memo: Schema.Boolean,
     },
-    ({ copies, memo }) =>
+    ({ copies }) =>
       Effect.gen(function* () {
         const source = Inbox.make("Source", { schema: Schema.Struct({ value: Schema.Int }) });
         const first = yield* Deferred.make<void>();
@@ -180,7 +179,6 @@ function suite<E, R, SE>(
         const classify = Fn.make("Classify", {
           input: Schema.Int,
           output: Schema.Int,
-          memo,
           run: (value) =>
             Effect.gen(function* () {
               if (value === 2) {
@@ -524,9 +522,93 @@ function suite<E, R, SE>(
   );
 
   it.effect.prop(
+    `${name}: only a new observation key starts a fresh call across a demand gap`,
+    { inFlight: Schema.Boolean, observation: Schema.String },
+    ({ inFlight, observation }) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+
+        const events = Inbox.make("Events", {
+          schema: Schema.Struct({
+            id: Schema.String,
+            at: Schema.Int,
+            observation: Schema.String,
+            active: Schema.Boolean,
+          }),
+        });
+
+        let runs = 0;
+
+        const read = Fn.make("Read", {
+          input: events.schema,
+          key: ["id", "observation"],
+          output: Schema.Int,
+          run: () =>
+            Effect.gen(function* () {
+              const answer = ++runs;
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return answer;
+            }),
+        });
+
+        const results = View.make("Results", {
+          query: Query.from(events)
+            .latestBy(
+              (e) => e.id,
+              (e) => e.at,
+            )
+            .where((e) => e.active)
+            .select((e) => ({ answer: read.call(e) })),
+        });
+
+        const pipeline = Pipeline.make("Observations", {
+          inboxes: [events],
+          functions: [read],
+          views: [results],
+          outboxes: [],
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+
+          const send = (at: number, active: boolean, key = observation) =>
+            service.send(events, String(at), [{ id: "a", at, observation: key, active }]);
+
+          const first = yield* send(1, true);
+          yield* Deferred.await(started);
+
+          if (!inFlight) {
+            yield* Deferred.succeed(release, undefined);
+            yield* first.await;
+          }
+
+          yield* send(2, false);
+          const empty = yield* service.snapshot(results);
+          expect(empty.rows).toEqual([]);
+          const again = yield* send(3, true);
+
+          if (inFlight) {
+            yield* Deferred.succeed(release, undefined);
+          }
+
+          yield* again.await;
+          const reused = yield* service.snapshot(results);
+          expect(reused.rows).toEqual([{ answer: 1 }]);
+          const fresh = yield* send(4, true, `${observation}!`);
+          yield* fresh.await;
+          const updated = yield* service.snapshot(results);
+          expect(updated.rows).toEqual([{ answer: 2 }]);
+          expect(runs).toBe(2);
+        }).pipe(Effect.provide(engine(pipeline)), durable);
+      }),
+  );
+
+  it.effect.prop(
     `${name}: installed demand joins an in-flight finite call`,
-    { value: Schema.Int, memo: Schema.Boolean },
-    ({ value, memo }) =>
+    { value: Schema.Int, nested: Schema.Boolean },
+    ({ value, nested }) =>
       Effect.gen(function* () {
         const started = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
@@ -538,7 +620,6 @@ function suite<E, R, SE>(
         const slow = Fn.make("Slow", {
           input: Schema.Int,
           output: Schema.Int,
-          memo,
           run: (input) =>
             Effect.gen(function* () {
               calls++;
@@ -546,6 +627,12 @@ function suite<E, R, SE>(
               yield* Deferred.await(release);
               return input;
             }),
+        });
+
+        const parent = Fn.make("Parent", {
+          input: Schema.Int,
+          output: Schema.Int,
+          run: (n) => slow(n),
         });
 
         const query = Query.from(live).select((r) => ({ value: slow.call(r.value) }));
@@ -556,7 +643,7 @@ function suite<E, R, SE>(
 
         const pipeline = Pipeline.make("Shared", {
           inboxes: [source, live],
-          functions: [slow],
+          functions: [slow, parent],
           views: [Results, History],
           outboxes: [],
         });
@@ -567,7 +654,7 @@ function suite<E, R, SE>(
           yield* first.await;
 
           const evaluation = yield* service.query(
-            Query.from(source).select((r) => ({ value: slow.call(r.value) })),
+            Query.from(source).select((r) => ({ value: (nested ? parent : slow).call(r.value) })),
             { wait: false },
           );
 

@@ -47,84 +47,87 @@ const current = Query.from(Events)
   )
   .where((r) => eq(r.deleted, false));
 
-it.effect(
-  "recovery recomputes normalization and removes one duplicate without repeating analysis",
-  () => {
-    let decodes = 0;
-    let analyses = 0;
+it.effect("recovery removes one duplicate and reuses results regardless of determinism", () => {
+  let decodes = 0;
+  let analyses = 0;
 
-    const Normalize = Fn.make("Normalize", {
-      input: Events.schema,
-      key: ["value"],
-      output: Schema.String,
-    });
+  const Normalize = Fn.make("Normalize", {
+    input: Events.schema,
+    key: ["value"],
+    output: Schema.String,
+  });
 
-    const normalize = Normalize.toLayer({
-      execution: "recomputable",
-      run: (input) =>
-        Effect.sync(() => {
-          decodes++;
-          return input.value.toUpperCase();
-        }),
-    });
+  const normalize = Normalize.toLayer({
+    deterministic: true,
+    run: (input) =>
+      Effect.sync(() => {
+        decodes++;
+        return input.value.toUpperCase();
+      }),
+  });
 
-    const Analyze = Fn.make("Analyze", {
-      input: Schema.String,
-      output: Schema.String,
-      run: (text) => Effect.sync(() => `${text}/${++analyses}`),
-    });
+  const Analyze = Fn.make("Analyze", {
+    input: Schema.String,
+    output: Schema.String,
+    run: (text) => Effect.sync(() => `${text}/${++analyses}`),
+  });
 
-    const normalized = View.make("Normalized", {
-      query: current.select((r) => ({ text: Normalize.call(r) })),
-    });
+  const normalized = View.make("Normalized", {
+    query: current.select((r) => ({ text: Normalize.call(r) })),
+  });
 
-    const query = Query.from(normalized).select((r) => ({ analysis: Analyze.call(r.text) }));
+  const query = Query.from(normalized).select((r) => ({ analysis: Analyze.call(r.text) }));
 
-    const Results = View.make("Results", { query });
+  const Results = View.make("Results", { query });
 
-    const pipeline = Pipeline.make("Recovery", {
-      inboxes: [Events],
-      functions: [Normalize, Analyze],
-      views: [Results, normalized],
-      outboxes: [],
-    });
+  const pipeline = Pipeline.make("Recovery", {
+    inboxes: [Events],
+    functions: [Normalize, Analyze],
+    views: [Results, normalized],
+    outboxes: [],
+  });
 
-    const Engine = pipeline.layer.pipe(
-      Layer.provide(SqlPipelineEngine.layer(Worker.make(normalize, Analyze))),
-    );
+  const Engine = pipeline.layer.pipe(
+    Layer.provide(SqlPipelineEngine.layer(Worker.make(normalize, Analyze))),
+  );
 
-    return Effect.gen(function* () {
-      const start = yield* Effect.gen(function* () {
-        const service = yield* pipeline;
+  return Effect.gen(function* () {
+    const start = yield* Effect.gen(function* () {
+      const service = yield* pipeline;
 
-        const receipt = yield* service.send(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
-        yield* receipt.await;
+      const receipt = yield* service.send(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
+      yield* receipt.await;
 
-        return yield* service.snapshot(Results);
-      }).pipe(Effect.provide(Engine));
+      return yield* service.snapshot(Results);
+    }).pipe(Effect.provide(Engine));
 
-      expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
-      expect(decodes).toBe(1);
+    expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
+    expect(decodes).toBe(1);
 
-      yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        const restored = yield* service.snapshot(Results);
-        expect(restored).toEqual(start);
-        const receipt = yield* service.send(Events, "two", [row(2, "deleted")]);
-        yield* receipt.await;
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      const restored = yield* service.snapshot(Results);
+      expect(restored).toEqual(start);
 
-        const changes = yield* service
-          .subscribe(Results, start.frontier)
-          .pipe(Stream.take(1), Stream.runCollect);
+      const calls = yield* service.query(
+        Query.from(Normalize.logicalCalls).select((r) => ({ status: r.status })),
+      );
 
-        expect(changes[0]?.changes).toEqual([{ _tag: "Remove", row: { analysis: "HELLO/1" } }]);
-      }).pipe(Effect.provide(Engine));
+      expect(calls).toEqual([{ status: "succeeded" }]);
+      const receipt = yield* service.send(Events, "two", [row(2, "deleted")]);
+      yield* receipt.await;
 
-      expect(decodes).toBe(2);
-      expect(analyses).toBe(1);
-    }).pipe(Effect.provide(Sql));
-  },
-);
+      const changes = yield* service
+        .subscribe(Results, start.frontier)
+        .pipe(Stream.take(1), Stream.runCollect);
+
+      expect(changes[0]?.changes).toEqual([{ _tag: "Remove", row: { analysis: "HELLO/1" } }]);
+    }).pipe(Effect.provide(Engine));
+
+    expect(decodes).toBe(1);
+    expect(analyses).toBe(1);
+  }).pipe(Effect.provide(Sql));
+});
 
 for (const interrupted of ["parent", "child"]) {
   it.effect(
@@ -138,7 +141,6 @@ for (const interrupted of ["parent", "child"]) {
         const first = Fn.make("First", {
           input: Schema.Struct({ text: Schema.String }),
           output: Schema.String,
-          memo: false,
           run: ({ text }) => Effect.sync(() => `${text}/${++reads}`),
         });
 

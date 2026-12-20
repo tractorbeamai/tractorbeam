@@ -120,7 +120,6 @@ export function make<const N extends string, const M extends Members>(name: N, m
         "_tag",
         "config",
         "key",
-        "memo",
         "logicalCalls",
         "physicalCalls",
         "dependencies",

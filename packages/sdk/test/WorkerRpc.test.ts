@@ -50,7 +50,7 @@ it("a worker exposes only its chosen procedures and rejects duplicate names", ()
 });
 
 it.effect(
-  "workers choose independent batching for one declaration and scope each invocation",
+  "workers declare batching and determinism independently and scope each invocation",
   () => {
     const released: string[] = [];
 
@@ -61,6 +61,7 @@ it.effect(
     });
 
     const batched = size.toLayer({
+      deterministic: true,
       batch: { maxSize: 2, maxWait: "1 second" },
       run: (inputs) =>
         Effect.gen(function* () {
@@ -79,13 +80,12 @@ it.effect(
     const one = Worker.make(size);
     const many = Worker.make(batched);
 
-    expect(
-      Context.get(one.rpcs.requests.get("Size")!.annotations, Fn.Requirements).batch,
-    ).toBeUndefined();
-
-    expect(
-      Context.get(many.rpcs.requests.get("Size")!.annotations, Fn.Requirements).batch?.maxSize,
-    ).toBe(2);
+    const singlePolicy = Context.get(one.rpcs.requests.get("Size")!.annotations, Fn.Requirements);
+    const batchPolicy = Context.get(many.rpcs.requests.get("Size")!.annotations, Fn.Requirements);
+    expect(singlePolicy.batch).toBeUndefined();
+    expect(singlePolicy.deterministic).toBe(false);
+    expect(batchPolicy.batch?.maxSize).toBe(2);
+    expect(batchPolicy.deterministic).toBe(true);
 
     return Effect.gen(function* () {
       const request = { ...assignmentIds(2), inputs: ["x", "four"] as const };

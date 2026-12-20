@@ -1,8 +1,10 @@
 import type * as Fn from "@tractorbeam/sdk/Fn";
-import { Call, Suspended } from "@tractorbeam/sdk/WorkerProtocol";
+import { Call } from "@tractorbeam/sdk/WorkerProtocol";
+import * as Arr from "effect/Array";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -11,18 +13,15 @@ import type * as Dispatch from "./dispatch.ts";
 // TODO: Explore effect/workflow's WorkflowEngine for nested calls. Workers already
 // suspend with Workflow.suspend, and replay sends a parent its children's results
 // the way WorkflowEngine replays Activity results, with DurableDeferred-style
-// wake-ups. Calls here differ: they share outcomes across parents by memo key,
-// batch across logical calls and retire at zero demand, which one workflow
-// execution does not model.
+// wake-ups. Calls here share outcomes across parents by memo key and batch
+// across logical calls, which one workflow execution does not model.
 export type RecordedCall = {
   functionId: string;
   input: unknown;
   key: string;
   since: number | undefined;
-  retain: boolean;
   logicalCallId: string;
   attempts: readonly (Dispatch.Started | Dispatch.Report)[];
-  dependencies?: readonly Dependency[];
   status: Status;
 };
 
@@ -33,14 +32,29 @@ export type RecordedCall = {
 const Status = Schema.Literals(["queued", "running", "suspended", "retrying", "settled"]);
 export type Status = typeof Status.Type;
 
-// A child call that one suspended physical invocation asked for.
-const Dependency = Schema.Struct({
-  ...Call.fields,
-  childLogicalCallId: Schema.String,
-  physicalCallId: Schema.String,
+// The worker supplies requests. The engine binds their IDs before publication.
+const Suspended = Schema.TaggedStruct("Suspended", {
+  calls: Schema.NonEmptyArray(
+    Schema.Struct({
+      ...Call.fields,
+      childLogicalCallId: Schema.optionalKey(Schema.String),
+    }),
+  ),
 });
 
-export type Dependency = typeof Dependency.Type;
+export function* dependencies(call: RecordedCall) {
+  for (const { physicalCallId, reply } of call.attempts) {
+    if (Predicate.isTagged(reply, "Suspended")) {
+      const suspension: typeof Suspended.Type = reply;
+
+      for (const request of suspension.calls) {
+        if (request.childLogicalCallId !== undefined) {
+          yield { ...request, physicalCallId, childLogicalCallId: request.childLogicalCallId };
+        }
+      }
+    }
+  }
+}
 
 const Started = Schema.Struct({
   physicalCallId: Schema.String,
@@ -66,11 +80,9 @@ export function RecordedCall(fn: Fn.Logical): Schema.Schema<RecordedCall> {
     input: Schema.toType(fn.input),
     key: Schema.String,
     since: Schema.UndefinedOr(Schema.Int),
-    retain: Schema.Boolean,
     logicalCallId: Schema.String,
     // A started attempt has no completion time, so it never decodes as a reply.
     attempts: Schema.Array(Schema.Union([Report, Started])),
-    dependencies: Dependency.pipe(Schema.Array, Schema.optionalKey),
     status: Status,
   });
 }
@@ -92,7 +104,7 @@ export type Event = Data.TaggedEnum<{
     readonly retry: boolean;
   };
   // The engine records the children a suspended attempt asked for.
-  Bound: { readonly dependencies: readonly Dependency[] };
+  Bound: { readonly childIds: readonly string[] };
   Abandoned: {};
   Resumed: { readonly budget: number };
 }>;
@@ -120,7 +132,23 @@ export function transition(call: RecordedCall, event: Event): RecordedCall {
         report,
       ]);
     },
-    Bound: ({ dependencies }) => (call.status === "suspended" ? { ...call, dependencies } : call),
+    Bound: ({ childIds }) => {
+      const report = call.attempts.at(-1);
+
+      if (report?.completedAt === undefined || !Predicate.isTagged(report.reply, "Suspended")) {
+        return call;
+      }
+
+      const calls = Arr.map(report.reply.calls, (request, i) => ({
+        ...request,
+        childLogicalCallId: childIds[i]!,
+      }));
+
+      return to("suspended", [
+        ...call.attempts.slice(0, -1),
+        { ...report, reply: { ...report.reply, calls } },
+      ]);
+    },
     Abandoned: () => to("settled"),
     Resumed: ({ budget }) =>
       call.status === "suspended"
@@ -134,13 +162,12 @@ export function transition(call: RecordedCall, event: Event): RecordedCall {
 export function inspect(
   fn: Fn.Logical,
   history: Iterable<RecordedCall>,
-  eligible: (call: RecordedCall) => boolean,
   sources: Map<string, readonly unknown[]>,
 ) {
   const logical = [];
   const physical = new Map<string, unknown>();
   const attempts = [];
-  const dependencies = [];
+  const edges = [];
 
   for (const call of history) {
     if (call.functionId !== fn.id) {
@@ -149,8 +176,8 @@ export function inspect(
 
     let outcome = Option.none<Result.Result<unknown, unknown>>();
 
-    for (const { physicalCallId, childLogicalCallId, functionId } of call.dependencies ?? []) {
-      dependencies.push({
+    for (const { physicalCallId, childLogicalCallId, functionId } of dependencies(call)) {
+      edges.push({
         parentLogicalCallId: call.logicalCallId,
         physicalCallId,
         childLogicalCallId,
@@ -185,7 +212,6 @@ export function inspect(
       logicalCallId: call.logicalCallId,
       input: call.input,
       memoKey: call.key,
-      isEligibleMemoTarget: eligible(call),
       outcome: call.status === "settled" ? outcome : Option.none(),
       status:
         call.status === "settled"
@@ -200,5 +226,5 @@ export function inspect(
   sources.set(fn.logicalCalls.id, logical);
   sources.set(fn.physicalCalls.id, [...physical.values()]);
   sources.set(fn.attempts.id, attempts);
-  sources.set(fn.dependencies.id, dependencies);
+  sources.set(fn.dependencies.id, edges);
 }

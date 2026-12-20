@@ -68,6 +68,6 @@ const TelemetryLive = Layer.succeed(Telemetry, {
 const DeliveriesLive = Deliveries.Live.pipe(Layer.provide(TelemetryLive));
 ```
 
-Decode the bytes with a [Fn](fn.md) in a query, so a decoder change can replay the stored deliveries. Declare it `recomputable`, because decoding the same bytes always gives the same answer. [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts) decodes traces this way.
+Decode the bytes with a [Fn](fn.md) in a query. Set `deterministic: true` when decoding the same delivery always gives the same answer and is safe to repeat. [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts) decodes traces this way.
 
 The SDK does not yet receive HTTP requests, verify signatures or persist deliveries before acknowledging them. You supply the stream.

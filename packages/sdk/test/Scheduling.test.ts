@@ -1,15 +1,9 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Resource, Scheduler } from "@tractorbeam/sdk";
+import { Resource, Scheduler } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-
-it("Fn defaults to retaining outcomes and accepts an explicit opt-out", () => {
-  const schemas = { input: Schema.String, output: Schema.String };
-  expect(Fn.make("Shared", schemas).memo).toBe(true);
-  expect(Fn.make("ActiveOnly", { ...schemas, memo: false }).memo).toBe(false);
-});
 
 it.effect("the scheduler rejects invalid selections before dispatch", () =>
   Effect.gen(function* () {

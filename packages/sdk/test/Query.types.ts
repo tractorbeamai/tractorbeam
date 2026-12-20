@@ -54,7 +54,6 @@ const Length = Fn.make("Length", {
   input,
   output: Schema.Finite,
   key: ["model", "text"],
-  memo: false,
   run: (value) => Effect.succeed(value.text.length),
 });
 
@@ -71,8 +70,8 @@ export const failed: typeof AnalyzeTrace.outcome.Type = Option.some(
 export const defect: typeof AnalyzeTrace.outcome.Type = Option.some(Result.fail(new Error()));
 
 AnalyzeTrace.toLayer({
-  // @ts-expect-error Only durable or recomputable execution is supported.
-  execution: "ephemeral",
+  // @ts-expect-error Determinism requires a boolean.
+  deterministic: "false",
   run: () => Effect.fail({ _tag: "RateLimited" as const }),
 });
 
@@ -80,8 +79,8 @@ AnalyzeTrace.toLayer({
 EmbedTrace.toLayer(() => Effect.fail("timeout"));
 // @ts-expect-error The key must reference an input field.
 Fn.make("Typo", { input, output: Schema.Finite, key: ["typo"] });
-// @ts-expect-error Only key accepts a projection.
-Fn.make("InvalidMemo", { input, output: Schema.Finite, memo: () => "shared" });
+// @ts-expect-error Fresh observations require distinct keys.
+Fn.make("InvalidMemo", { input, output: Schema.Finite, memo: false });
 // @ts-expect-error The inline implementation must return a number.
 Fn.make("Wrong", { input, output: Schema.Finite, run: (value) => Effect.succeed(value.text) });
 // @ts-expect-error An abstract function has no default implementation.

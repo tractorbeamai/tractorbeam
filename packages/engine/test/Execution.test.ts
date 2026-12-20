@@ -55,7 +55,6 @@ it.effect.prop(
         input: 0,
         key: "0",
         since: undefined,
-        retain: false,
         logicalCallId,
         attempts: [],
         status: "queued",
@@ -121,20 +120,7 @@ it.effect.prop(
             );
           },
           Bind: () =>
-            Execution.transition(
-              before,
-              Execution.Event.Bound({
-                dependencies: [
-                  ...(before.dependencies ?? []),
-                  {
-                    functionId: "Child",
-                    input: step,
-                    childLogicalCallId: `c${step}`,
-                    physicalCallId: before.attempts.at(-1)?.physicalCallId ?? "none",
-                  },
-                ],
-              }),
-            ),
+            Execution.transition(before, Execution.Event.Bound({ childIds: [`c${step}`] })),
           Abandon: () => Execution.transition(before, Execution.Event.Abandoned()),
           Restart: () => Execution.transition(before, Execution.Event.Resumed({ budget })),
         });
@@ -147,9 +133,13 @@ it.effect.prop(
 
         if (move._tag === "Bind" && before.status === "suspended") {
           expect(call.status).toBe("suspended");
-          expect(call.dependencies?.length).toBe((before.dependencies?.length ?? 0) + 1);
+
+          expect([...Execution.dependencies(call)].at(-1)).toMatchObject({
+            physicalCallId: last?.physicalCallId,
+            childLogicalCallId: `c${step}`,
+          });
         } else {
-          expect(call.dependencies).toBe(before.dependencies);
+          expect([...Execution.dependencies(call)]).toEqual([...Execution.dependencies(before)]);
         }
 
         const written = [call];
@@ -186,7 +176,7 @@ it.effect.prop(
 
       // Only a settled call exposes an outcome, and its last attempt decides it.
       const sources = new Map<string, readonly unknown[]>();
-      Execution.inspect(Job, [call], () => true, sources);
+      Execution.inspect(Job, [call], sources);
       const [row] = sources.get(Job.logicalCalls.id) as { status: string; outcome: unknown }[];
       expect(sources.get(Job.attempts.id)).toMatchObject(attempts.map((n) => ({ attempt: n })));
       const result = call.attempts.at(-1)?.reply;

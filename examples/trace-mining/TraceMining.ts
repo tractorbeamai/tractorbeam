@@ -160,9 +160,7 @@ export const Suspicious = View.make("Suspicious", {
 });
 
 // Count traces, including those sharing one inference. Reading history never calls the model.
-const extractions = Query.from(ExtractFailures.logicalCalls)
-  .where((c) => c.isEligibleMemoTarget)
-  .select((c) => c);
+const extractions = ExtractFailures.logicalCalls;
 
 export const ExtractionCoverage = Query.from(Candidates)
   .leftJoin(extractions, (t, c) => eq(ExtractFailures.memoKey(t.messages), c.memoKey))

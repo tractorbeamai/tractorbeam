@@ -60,12 +60,11 @@ export function issues<N extends string>(connection: ReturnType<typeof make<N>>)
   });
 
   // A read observes GitHub at fetch time. Scope reuse to this delivery: an edit
-  // of the same issue needs a new read. TODO: Pin successful reads across replay.
+  // of the same issue needs a new read.
   const Fetch = Fn.make(`${connection.id}/FetchIssue`, {
     input: Refresh,
     output: Issue,
     error: ReadError,
-    memo: true,
     retry: { maxAttempts: 3 },
     run: ({ nodeId }) => Effect.flatMap(connection, (client) => client.getIssue(nodeId)),
   });

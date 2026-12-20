@@ -45,7 +45,7 @@ Both HTTP examples use one `Assignments.makeMemory(worker.rpcs)` instance. Provi
 The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed plan, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
 
 - **Input:** An inbox emits a `Stream<A>`. `send(inbox, id, rows)` accepts a batch of immutable facts together. Retrying the same batch ID within a pipeline and inbox must not add copies. Distinct batches can contain identical facts. The ID identifies the batch, not a business entity.
-- **Execution:** Share active demand by function and key. Keep the result for every consumer. Preserve durable observations for the engine's stated lifetime. Only a `recomputable` implementation may be rerun in place of a retained result. Neither handler placement nor batch composition may change the answer.
+- **Execution:** Share active demand by function and key. Preserve committed outcomes for the engine's stated lifetime. Only `deterministic: true` allows the engine to reconstruct an outcome instead of retaining it. Neither handler placement nor batch composition may change the answer.
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its frontier. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidFrontier`.
 - **Delivery:** An outbox requests change batches. A retry must preserve the delivery ID and payload. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
@@ -94,13 +94,13 @@ With Node 26, run `pnpm install` and `pnpm demo` for an in-memory database. Run 
 
 Use a fresh SQLite file for this draft. The snapshot stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
-Use one writer per pipeline. The snapshot engine assumes compatible plans and does not detect or migrate incompatible changes. For incompatible plans or SQLite files keyed by deployment revision, migrate explicitly or start with a fresh file.
+Use one writer per pipeline. The snapshot engine assumes compatible plans and does not migrate incompatible changes. If a SQLite file contains multiple durable observations for the same function key, migrate them to distinct keys or start with a fresh file before reopening it.
 
 Physical batches run outside the writer lock and SQL transactions. In-process and remote workers use the same procedures and [retry policy](packages/engine/src/internal/dispatch.ts). An in-process worker takes a scheduled batch directly through Effect RPC. The assignment queue chooses batches at acquisition because only then does it know the available capacity. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted call with no reply stays `indeterminate` with no typed outcome.
 
 The [snapshot evaluator](packages/engine/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls`, `Fn.attempts` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
-Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), demand, retained outcome references, history, view rows and outbox changes. Splitting execution storage would require coordinating those writes across stores. Keep that decision open until another engine needs it.
+Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), call history, view rows and outbox changes. Unfinished calls in that history tell the engine what to resume. Splitting execution storage would require coordinating those writes across stores. Keep that decision open until another engine needs it.
 
 ### Follow one input through the reference engine
 
@@ -121,12 +121,12 @@ Memory and SQLite recompute installed queries on each input and local execution 
 
 | Immutable facts | Derived relations |
 | --- | --- |
-| Inbox envelopes, call creation and retirement | Current demand and live calls |
+| Inbox envelopes and call creation | Current demand and live calls |
 | Physical calls, ordered membership, grants, renewals and completions | Pending work, unexpired grants, occupancy and consumption |
-| Terminal outcomes, retirements and invalidations | Authorized reusable memo entries |
+| Terminal outcomes | Answers by function key |
 | Outbox obligations and delivery receipts | Outstanding deliveries |
 
-Completion frees a slot without refunding the grant. Retirement ends in-flight sharing; `memo: false` keeps the historical outcome out of future reuse. Removing the last input cannot retract a committed delivery. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.
+Completion frees a slot without refunding the grant. Removing the last input cannot retract a committed delivery or change a call's identity. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.
 
 These are production requirements. The local snapshot examples replace current state directly and do not implement a durable execution journal.
 
@@ -156,7 +156,7 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
-2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries and regrouping, in input order. Retiring a call ends its identity even if its memo key returns. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/Scheduler.ts#L12) cannot identify work across restarts. Keep optional result reuse separate from delivery identity.
+2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries, regrouping and gaps in demand. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/Scheduler.ts#L12) cannot identify work across restarts.
 
 3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/engine/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/Resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
 
@@ -193,7 +193,7 @@ The engine forms a physical batch, reserves capacity and records the ordered map
 
 ### A worker can only acquire work that fits the shared budget
 
-The [in-memory assignment engine](packages/engine/src/Assignments.ts) shares the [example quota](examples/scheduling/Scheduling.ts) across every function and worker slot using the same resource in one queue. Declare `resources: [Inference]` on the implementation when its input has a numeric `tokens` field. Use `Inference.require({ tokens: "estimatedTokens" })` to rename it. A slot-only resource like `Resource.make("GPU")` needs no fields. Compute estimates upstream in a recomputable Fn. Only trusted engine layers run policy code. Direct snapshot dispatch rejects resource requirements because it has no shared admission queue.
+The [in-memory assignment engine](packages/engine/src/Assignments.ts) shares the [example quota](examples/scheduling/Scheduling.ts) across every function and worker slot using the same resource in one queue. Declare `resources: [Inference]` on the implementation when its input has a numeric `tokens` field. Use `Inference.require({ tokens: "estimatedTokens" })` to rename it. A slot-only resource like `Resource.make("GPU")` needs no fields. Compute estimates upstream in a deterministic Fn. Only trusted engine layers run policy code. Direct snapshot dispatch rejects resource requirements because it has no shared admission queue.
 
 ```ts
 import * as Assignments from "@tractorbeam/engine/Assignments";
@@ -349,19 +349,17 @@ WHERE o.status = 'success';
 
 `outcomes` contains at most one current terminal result per key. Both success and terminal failure suppress dispatch. `analyzed` projects only successes. Workers record attempts separately. A physical call may batch several computations, and a retry can regroup them.
 
-### Execution determines what must survive a restart
+### Determinism lets an engine reconstruct outcomes
 
-`execution: "durable"` is the default. Preserve committed observations, including typed failures, because another read or model invocation may produce a different answer. Durability does not guarantee exactly one external invocation before commit.
+`deterministic` defaults to `false`. Preserve committed observations, including typed failures, because another read or model invocation may produce a different answer. Durability does not guarantee exactly one external invocation before commit.
 
-`execution: "recomputable"` promises that every representative of a key produces the same value or typed failure under the fixed implementation. Repeating it must be safe. Decoding immutable bytes qualifies. Fetching current GitHub state, reading a clock or sending a notification does not. This promise comes from the author; TypeScript cannot verify it.
+`deterministic: true` promises that every representative of a key produces the same value or typed failure under the fixed implementation. Repeating it must be safe. Decoding immutable bytes qualifies. Fetching current GitHub state, reading a clock or sending a notification does not. This promise comes from the author; TypeScript cannot verify it.
 
-The engine may discard execution progress and reconstruct results from retained inputs. The snapshot interpreter shares recomputable results within one evaluation and omits them from stored call records. It still stores published relations and outbox obligations. The [recovery test](packages/engine-sql/test/SqlPipelineEngine.test.ts) reopens a named pipeline and appends a deletion event. The query removes one of two copies, repeats normalization and reuses the durable analysis.
+Memory and SQLite keep every call in one queryable history, so finite queries, installed views and suspended parents all reuse the same result. The [recovery test](packages/engine-sql/test/SqlPipelineEngine.test.ts) reopens a named pipeline and removes one of two copies without repeating normalization or analysis.
 
-### Memo controls reuse after demand ends
+### Demand controls output multiplicity, not observation identity
 
-`memo` applies equally to default and custom keys. With `memo: true` (the default), the engine reuses an outcome when demand returns. For recomputable implementations it can reconstruct the same outcome instead. With `memo: false`, it shares work only for the current lifetime of the key. Disabling memo does not make an external observation safe to recompute.
-
-At weight 3 → 2, retract one output copy and keep the outcome. At zero, the join removes all output. For `memo: false`, retire the current outcome and invalidate any active claim in a transaction that verifies demand is still absent. Preserve historical records for recovery. If demand returns before retirement commits, the same execution can continue. A fresh execution gets a new ID. Accept a completion only for the current execution and attempt, even if the same key is demanded again.
+At weight 3 → 2, retract one output copy. At zero, the join removes all output. If demand returns for the same key, it joins the in-flight call or reuses its recorded outcome, including a typed failure. Otherwise, combining a deletion and reinsertion into one update could change which answer a query sees. A fresh observation needs a distinct key in the input data.
 
 - TODO: Warn at deployment when an implementation changes without a corresponding key change.
 - `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. Output length alone cannot establish independence.
@@ -390,7 +388,7 @@ const Extract = Fn.make("Extract", {
 
 `Fn.all` lets each branch discover missing calls independently and returns results in input order. Ordinary concurrent `Effect.all` can interrupt siblings on the first suspension. The worker uses Effect's `Workflow.suspend` and `Workflow.intoResult` and releases its slot when it reports missing inputs. Tractorbeam owns the dependency graph. It doesn't implement `WorkflowEngine` or inherit parent interruption, durable clocks or deferreds.
 
-Each physical invocation returns an Effect `Result` or suspends with a list of child calls. `Query.from(Extract.dependencies)` shows which invocation requested each child. The engine pins the logical call ID selected by the child's memo policy. Two requests with different inputs can share that ID. On replay the worker receives the result paired with each input the parent requested.
+Each physical invocation returns an Effect `Result` or suspends with a list of child calls. The engine records each requested input and the child's logical call ID together on the suspension. `Query.from(Extract.dependencies)` projects those requests from invocation history. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
 
 The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
 

@@ -30,7 +30,6 @@ it("exposes the same logical contract with or without an implementation", () => 
         output: Parse.output,
         error: BadTrace,
         key: Parse.key,
-        memo: Parse.memo,
         logicalCalls: Parse.logicalCalls,
         physicalCalls: Parse.physicalCalls,
         dependencies: Parse.dependencies,

@@ -31,13 +31,12 @@ List the declaration or an implementation in the [Pipeline](pipeline.md). An eng
 
 ## Declaration options
 
-| Option   | Default         | Meaning                                                      |
-| -------- | --------------- | ------------------------------------------------------------ |
-| `input`  | required        | Schema of the argument.                                      |
-| `output` | required        | Schema of the result.                                        |
-| `error`  | `Schema.Never`  | Schema of typed failures `run` may return.                   |
-| `key`    | the whole input | Top-level input fields that identify interchangeable calls.  |
-| `memo`   | `true`          | Keep the outcome after the last row that needs it goes away. |
+| Option   | Default         | Meaning                                                     |
+| -------- | --------------- | ----------------------------------------------------------- |
+| `input`  | required        | Schema of the argument.                                     |
+| `output` | required        | Schema of the result.                                       |
+| `error`  | `Schema.Never`  | Schema of typed failures `run` may return.                  |
+| `key`    | the whole input | Top-level input fields that identify interchangeable calls. |
 
 ## Implementation options
 
@@ -46,7 +45,7 @@ Pass these to `Fn.make` alongside `run`, or to `toLayer` as an object.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `run` | required | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
-| `execution` | `"durable"` | `"recomputable"` promises the same outcome for every call with the same key. |
+| `deterministic` | `false` | Set to `true` if repeating the call is safe and the key determines the outcome. |
 | `batch` | none | `{ maxSize, maxWait, key? }`. `run` receives a non-empty array and returns one `Result` per input, in order. |
 | `resources` | none | [Resources](engines.md#resources-and-scheduling-are-experimental) a call must acquire before it runs. |
 | `timeout` | none | Time limit per local attempt, excluding backoff. |
@@ -69,7 +68,7 @@ const failed = Query.from(Classify.logicalCalls)
 - `physicalCalls` records each authorized invocation, including its authorization time and optional completion time. One invocation can serve many logical calls.
 - `attempts` links the two UUIDs. Each row has a one-based attempt number within its logical call and that input's optional result.
 
-To count affected input rows, join on `Classify.memoKey(message)` and filter calls by `isEligibleMemoTarget`. Eligibility means the engine would use that record for matching demand. It does not prove a cache hit. Retired calls remain in history. See [trace coverage](../../examples/trace-mining/TraceMining.ts).
+To count affected input rows, join `Classify.memoKey(message)` to the `memoKey` column of `Classify.logicalCalls`. Several rows can match one call. See [trace coverage](../../examples/trace-mining/TraceMining.ts).
 
 ## Call it from a query
 
@@ -101,17 +100,15 @@ const Summarize = Fn.make("Summarize", {
 });
 ```
 
-`key: []` makes every input interchangeable. To ask the same question several times on purpose, put a distinct sample or event ID in the key.
+Deleting the last matching row removes its output. If the same key returns, it still shares the running call or its durable outcome. To ask for a fresh observation per request, include `requestId` in the key: `key: ["model", "text", "requestId"]`. Retrying the same request with the same ID still shares its answer. `key: []` makes every input interchangeable.
 
-## Memo keeps outcomes after demand ends
+## When to declare a function deterministic
 
-With `memo: true`, the engine keeps a durable outcome after the last row that needs it is gone, and reuses it if the key comes back. With `memo: false`, calls are shared only while some row needs the key; when it returns later, the function runs again.
+By default, the engine keeps the committed outcome. Leave `deterministic` unset for model calls, clock reads and requests for current data. A second invocation could give a different answer.
 
-## Durable or recomputable
+Set `deterministic: true` to let the engine rerun the function instead of storing its outcome. Every input sharing a key must produce the same value or typed failure, and repetition must be safe. Decoding immutable bytes qualifies. Sending an email and always returning `true` does not.
 
-A durable function's outcome is an observation the engine keeps, because running it again could give a different answer: a model call, a read of current state, a clock. This is the default.
-
-Declare `execution: "recomputable"` only when every call with the same key gives the same value or typed failure and running it again is safe, such as decoding immutable bytes. The engine may then run it again instead of storing its outcome. TypeScript cannot check this promise.
+The flag leaves key sharing and retries unchanged. Memory and SQLite retain all calls and expose them through the same execution relations.
 
 ## Batch calls
 

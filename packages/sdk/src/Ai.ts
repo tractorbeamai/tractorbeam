@@ -55,7 +55,7 @@ export function generateObject<
 >(
   name: N,
   options: Fn.Execution &
-    Pick<Fn.Options<I, O, never>, "input" | "output" | "key" | "memo"> & {
+    Pick<Fn.Options<I, O, never>, "input" | "output" | "key"> & {
       prompt: (input: Input<I>) => ReturnType<typeof prompt>;
     },
 ) {

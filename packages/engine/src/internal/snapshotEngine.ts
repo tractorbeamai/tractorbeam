@@ -87,14 +87,8 @@ export function layerWithDispatch<R>(
       const worker = yield* make;
 
       const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
-        const durable = new Set<string>();
-
         for (const procedure of [...pipeline.functions, ...pipeline.outboxes]) {
-          const rpc = yield* worker.lookup(procedure.id);
-
-          if (Context.get(rpc.annotations, Fn.Requirements).execution === "durable") {
-            durable.add(procedure.id);
-          }
+          yield* worker.lookup(procedure.id);
         }
 
         // TODO: Check plan compatibility and migrate retained state on upgrades.
@@ -103,10 +97,8 @@ export function layerWithDispatch<R>(
 
         // Every relation the engine stores, with the schema storage encodes it
         // with. A function's calls and an outbox's deliveries get their own
-        // tables so each table has one row type. A durable function stores
-        // all its calls; any other stores only the queued ones.
+        // tables so each table has one row type.
         const cursor: Table<number> = { id: name("cursor"), schema: Schema.Int };
-        const eligibleCalls: Table<string> = { id: name("eligible"), schema: Schema.String };
 
         const receipt = (inbox: string, id: string): Table<typeof Receipt.Type> => ({
           id: name("receipt", encode([inbox, id])),
@@ -129,7 +121,7 @@ export function layerWithDispatch<R>(
           pipeline.functions.map((fn): [string, Table<RecordedCall>] => [
             fn.id,
             {
-              id: name(durable.has(fn.id) ? "history" : "demand", fn.id),
+              id: name("history", fn.id),
               schema: Execution.RecordedCall(fn),
             },
           ]),
@@ -208,9 +200,8 @@ export function layerWithDispatch<R>(
         const calls = new Map<
           string,
           {
-            call: RecordedCall;
             dispatched: boolean;
-            done: Deferred.Deferred<RecordedCall, PipelineEngine.EngineError>;
+            done: Deferred.Deferred<void, PipelineEngine.EngineError>;
           }
         >();
 
@@ -303,8 +294,6 @@ export function layerWithDispatch<R>(
           yield* Effect.forkIn(run, scope);
         }
 
-        // A continuous pass owns the full set of live keys. A one-shot pass
-        // can add memoized outcomes but cannot retire another consumer's key.
         const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
 
         function memoKey(functionId: string, arg: unknown) {
@@ -321,76 +310,35 @@ export function layerWithDispatch<R>(
           return encode([functionId, fn.key && fn.key !== "input" ? project(arg, fn.key) : arg]);
         }
 
-        let temporary: RecordedCall[] = [];
+        let committed = new Map<string, RecordedCall>();
 
         const evaluation = Effect.fnUntraced(function* (
           continuous: boolean,
           since: number | undefined,
           updates: readonly RecordedCall[] = [],
         ) {
-          const outcomes = new Map<string, RecordedCall>();
+          const history = new Map(committed);
 
-          const history = new Map<string, RecordedCall>();
-
-          for (const fn of pipeline.functions) {
-            if (durable.has(fn.id)) {
-              const { rows } = yield* db.snapshot(recorded.get(fn.id)!);
-
-              for (const call of rows) {
-                history.set(call.logicalCallId, call);
-              }
-            }
-          }
-
-          for (const call of [...temporary, ...updates]) {
-            history.set(call.logicalCallId, call);
-          }
-
-          const retained = yield* db.snapshot(eligibleCalls);
-          const active = new Set(retained.rows);
-
-          // Finite and installed queries share the same pending logical calls.
           for (const call of updates) {
-            active.add(call.logicalCallId);
-          }
-
-          for (const row of history.values()) {
-            if (active.has(row.logicalCallId)) {
-              outcomes.set(row.key, row);
-            }
-          }
-
-          const live = new Set<string>();
-
-          const eligible = (call: RecordedCall) =>
-            outcomes.get(call.key)?.logicalCallId === call.logicalCallId &&
-            (call.retain ||
-              call.status !== "settled" ||
-              (continuous ? live.has(call.key) : active.has(call.logicalCallId)));
-
-          const queued: RecordedCall[] = [];
-
-          // Calls are immutable. Store a transition's result wherever this pass
-          // reads calls; queued entries are looked up again by id.
-          const replace = (call: RecordedCall) => {
             history.set(call.logicalCallId, call);
+          }
 
-            if (outcomes.get(call.key)?.logicalCallId === call.logicalCallId) {
-              outcomes.set(call.key, call);
-            }
-
-            return call;
-          };
+          const byKey = new Map(Array.from(history.values(), (call) => [call.key, call]));
+          const queued = new Map<string, RecordedCall>();
 
           const demand = (functionId: string, input: unknown) => {
             const key = memoKey(functionId, input);
-            let call = outcomes.get(key);
+            const previous = byKey.get(key);
 
-            if (!live.has(key)) {
-              live.add(key);
+            if (previous?.status === "settled") {
+              return previous;
+            }
 
-              if (!call) {
-                call = {
+            // A private call joins a receipt when an installed query demands it,
+            // even if a suspended parent already depends on it.
+            const call: RecordedCall = previous
+              ? { ...previous, since: previous.since ?? since }
+              : {
                   functionId,
                   input,
                   key,
@@ -398,56 +346,34 @@ export function layerWithDispatch<R>(
                   logicalCallId: SecureRandom.uuidV4Unsafe(),
                   attempts: [],
                   status: "queued",
-                  retain: functions.get(functionId)!.memo && durable.has(functionId),
                 };
 
-                outcomes.set(key, call);
-                history.set(call.logicalCallId, call);
-              }
-
-              if (call.status !== "settled") {
-                // A private invocation joins a receipt only when an installed
-                // query actually demands its value.
-                if (continuous && call.since === undefined && since !== undefined) {
-                  call = replace({ ...call, since });
-                }
-
-                queued.push(call);
-              }
-            }
-
-            return call!;
+            byKey.set(key, call);
+            history.set(call.logicalCallId, call);
+            queued.set(call.logicalCallId, call);
+            return call;
           };
 
-          const pinned = new Set<string>();
-          const abandoned: RecordedCall[] = [];
+          const settled = updates.filter((call) => call.status === "settled");
 
           if (continuous) {
             for (const { logicalCallId } of updates) {
               const call = history.get(logicalCallId)!;
 
               if (call.status === "suspended") {
-                const dependencies = yield* Replay.bind(call, functions, history, demand);
+                const childIds = yield* Replay.bind(call, functions, history, demand);
 
-                if (dependencies) {
-                  replace(Execution.transition(call, Execution.Event.Bound({ dependencies })));
+                if (childIds) {
+                  const bound = Execution.transition(call, Execution.Event.Bound({ childIds }));
+                  history.set(logicalCallId, bound);
+                  byKey.set(call.key, bound);
                 }
               }
             }
 
             for (const call of history.values()) {
-              if (call.status === "settled" || !call.dependencies) {
-                continue;
-              }
-
-              for (const edge of call.dependencies) {
-                const child = history.get(edge.childLogicalCallId)!;
-                pinned.add(child.logicalCallId);
-                live.add(child.key);
-              }
-
               if (call.status === "suspended" || call.status === "queued") {
-                queued.push(call);
+                queued.set(call.logicalCallId, call);
               }
             }
 
@@ -457,16 +383,20 @@ export function layerWithDispatch<R>(
             do {
               changed = false;
 
-              for (const { logicalCallId } of queued) {
-                const call = history.get(logicalCallId)!;
+              for (const call of queued.values()) {
+                const indeterminate = Execution.dependencies(call).some(
+                  ({ childLogicalCallId }) => {
+                    const child = history.get(childLogicalCallId)!;
+                    return child.status === "settled" && !Execution.result(child);
+                  },
+                );
 
-                const indeterminate = call.dependencies?.some(({ childLogicalCallId }) => {
-                  const child = history.get(childLogicalCallId)!;
-                  return child.status === "settled" && !Execution.result(child);
-                });
-
-                if (call.status !== "settled" && indeterminate) {
-                  abandoned.push(replace(Execution.transition(call, Execution.Event.Abandoned())));
+                if (indeterminate) {
+                  const abandoned = Execution.transition(call, Execution.Event.Abandoned());
+                  history.set(call.logicalCallId, abandoned);
+                  byKey.set(call.key, abandoned);
+                  queued.delete(call.logicalCallId);
+                  settled.push(abandoned);
                   changed = true;
                 }
               }
@@ -481,12 +411,7 @@ export function layerWithDispatch<R>(
               const fn = callTables.get(id);
 
               if (fn !== undefined && !sources.has(id)) {
-                Execution.inspect(
-                  fn,
-                  durable.has(fn.id) ? history.values() : [],
-                  eligible,
-                  sources,
-                );
+                Execution.inspect(fn, history.values(), sources);
               }
             }
 
@@ -498,42 +423,12 @@ export function layerWithDispatch<R>(
 
             return yield* Effect.try({
               try: () =>
-                evaluate(query, sources, lookup, memoKey, () => !continuous && queued.length > 0),
+                evaluate(query, sources, lookup, memoKey, () => !continuous && queued.size > 0),
               catch: error,
             });
           });
 
-          return {
-            resolve,
-            queued,
-            history,
-            abandoned,
-            temporary: () =>
-              [...outcomes.values()].filter(
-                (call) => !durable.has(call.functionId) && eligible(call),
-              ),
-            save: Effect.gen(function* () {
-              const tx = yield* Transaction;
-
-              for (const fn of pipeline.functions) {
-                yield* tx.replace(
-                  recorded.get(fn.id)!,
-                  [...history.values()].filter(
-                    (call) =>
-                      call.functionId === fn.id &&
-                      (durable.has(fn.id) ||
-                        call.status !== "settled" ||
-                        pinned.has(call.logicalCallId)),
-                  ),
-                );
-              }
-
-              yield* tx.replace(
-                eligibleCalls,
-                [...outcomes.values()].filter(eligible).map((o) => o.logicalCallId),
-              );
-            }),
-          };
+          return { resolve, queued, history, settled };
         });
 
         const submit = Effect.fn(`${pipeline.name}.submit`, { captureStackTrace: false })(
@@ -573,14 +468,13 @@ export function layerWithDispatch<R>(
 
             const steps = [...ancestors.map((item) => item.query), query];
 
-            // Keep private answers across steps (including memo:false). Each
-            // step joins already running calls before claiming any new ones.
-            const answers: RecordedCall[] = [];
+            const evaluateStep = Effect.fnUntraced(function* (target: Query<Fields>) {
+              const pass = yield* evaluation(false, undefined);
+              const rows = yield* pass.resolve(target, sources);
 
-            const evaluateStep = Effect.fnUntraced(function* (step: Query<Fields>) {
-              const pass = yield* evaluation(false, undefined, answers);
-              const rows = yield* pass.resolve(step, sources);
-              const fresh = pass.queued.filter((call) => !calls.has(call.logicalCallId));
+              const fresh = [...pass.queued.values()].filter(
+                (call) => !calls.has(call.logicalCallId),
+              );
 
               if (fresh.length) {
                 yield* publish(fresh, undefined);
@@ -588,7 +482,7 @@ export function layerWithDispatch<R>(
 
               return {
                 rows,
-                waiting: pass.queued.map((call) => calls.get(call.logicalCallId)!.done),
+                waiting: Array.from(pass.queued.keys(), (id) => calls.get(id)!.done),
               };
             });
 
@@ -598,8 +492,7 @@ export function layerWithDispatch<R>(
 
                 if (evaluated.waiting.length) {
                   for (const done of evaluated.waiting) {
-                    const answer = yield* Deferred.await(done);
-                    answers.push(answer);
+                    yield* Deferred.await(done);
                   }
                 } else if (index === ancestors.length) {
                   return evaluated.rows;
@@ -615,6 +508,28 @@ export function layerWithDispatch<R>(
           },
         );
 
+        function settle(
+          batch: readonly RecordedCall[],
+          failure?: Cause.Cause<PipelineEngine.EngineError>,
+        ) {
+          for (const call of batch) {
+            const owner = calls.get(call.logicalCallId);
+
+            if (!owner) {
+              continue;
+            }
+
+            calls.delete(call.logicalCallId);
+
+            if (failure) {
+              notifyFailure(call.since, failure);
+            }
+
+            Deferred.doneUnsafe(owner.done, failure ? Effect.failCause(failure) : Effect.void);
+            finish(call.since);
+          }
+        }
+
         function publish(
           updates: readonly RecordedCall[],
           since: number | undefined,
@@ -623,6 +538,7 @@ export function layerWithDispatch<R>(
             receipt: Table<typeof Receipt.Type>;
             events: readonly unknown[];
           },
+          failure?: Cause.Cause<PipelineEngine.EngineError>,
         ): Effect.Effect<string, PipelineEngine.EngineError> {
           return Effect.gen(function* () {
             const commit = SecureRandom.uuidV4Unsafe();
@@ -668,7 +584,11 @@ export function layerWithDispatch<R>(
                   yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
                 }
 
-                yield* pass.save;
+                const history = Map.groupBy(pass.history.values(), (call) => call.functionId);
+
+                for (const [id, table] of recorded) {
+                  yield* tx.replace(table, history.get(id) ?? []);
+                }
 
                 for (const outbox of pipeline.outboxes) {
                   const relation = results.get(outbox.query)!;
@@ -700,43 +620,23 @@ export function layerWithDispatch<R>(
               }),
             );
 
-            temporary = pass.temporary();
+            const previous = committed;
+            committed = pass.history;
 
             for (const [outbox, delivery] of outgoing) {
               yield* enqueue(outbox, delivery);
             }
 
-            for (const call of pass.abandoned) {
+            for (const call of updates) {
               const owner = calls.get(call.logicalCallId);
 
-              if (!owner) {
-                continue;
-              }
-
-              calls.delete(call.logicalCallId);
-              Deferred.doneUnsafe(owner.done, Effect.succeed(call));
-              finish(call.since);
-            }
-
-            // The committed version can carry more than the update, such as a
-            // suspended parent's dependencies. Later transitions start from it.
-            for (const { logicalCallId } of updates) {
-              const owner = calls.get(logicalCallId);
-              const call = pass.history.get(logicalCallId)!;
-
-              if (owner && call.status !== "settled") {
-                owner.call = call;
-
-                if (call.status === "suspended") {
-                  owner.dispatched = false;
-                }
+              if (owner && call.status === "suspended") {
+                owner.dispatched = false;
               }
             }
 
-            yield* start(
-              [...pass.queued, ...updates.filter((call) => call.status === "queued")],
-              pass.history,
-            );
+            yield* start([...pass.queued.values()], previous);
+            settle(pass.settled, failure);
 
             return commit;
           }).pipe(PipelineEngine.EngineError.refail);
@@ -746,25 +646,19 @@ export function layerWithDispatch<R>(
         // the only place a call can acquire an owner, including on restart.
         const start = Effect.fnUntraced(function* (
           batch: readonly RecordedCall[],
-          history: ReadonlyMap<string, RecordedCall>,
+          previous: ReadonlyMap<string, RecordedCall>,
         ) {
-          const latest = batch.map((call) => history.get(call.logicalCallId) ?? call);
+          const history = committed;
 
-          const fresh = latest.filter((call) => {
-            if (call.status === "settled") {
-              return false;
-            }
-
+          const fresh = batch.filter((call) => {
             let owner = calls.get(call.logicalCallId);
 
-            if (owner) {
-              if (owner.call.since === undefined && call.since !== undefined) {
-                track(call.since);
-                owner.call = call;
-              }
-            } else {
+            if (!owner || previous.get(call.logicalCallId)?.since === undefined) {
               track(call.since);
-              owner = { call, done: Deferred.makeUnsafe(), dispatched: false };
+            }
+
+            if (!owner) {
+              owner = { done: Deferred.makeUnsafe(), dispatched: false };
               calls.set(call.logicalCallId, owner);
             }
 
@@ -781,51 +675,15 @@ export function layerWithDispatch<R>(
           )) {
             const rpc = yield* worker.lookup(group[0]!.functionId);
 
-            const report = (
-              updates: readonly RecordedCall[],
-              failure?: Cause.Cause<PipelineEngine.EngineError>,
-            ) => {
-              const commit = publish(updates, earliest(updates));
-
-              const settle = Effect.sync(() => {
-                for (const call of updates) {
-                  const owner = calls.get(call.logicalCallId);
-
-                  if (!owner) {
-                    continue;
-                  }
-
-                  if (call.status === "settled") {
-                    if (failure) {
-                      notifyFailure(call.since, failure);
-                    }
-
-                    calls.delete(call.logicalCallId);
-
-                    Deferred.doneUnsafe(
-                      owner.done,
-                      failure ? Effect.failCause(failure) : Effect.succeed(call),
-                    );
-
-                    finish(call.since);
-                  }
-                }
-              });
-
-              // Never expose an uncommitted answer. On dispatch failure wake
-              // waiters even if recording the abandoned attempts also fails.
-              return failure ? Effect.ensuring(commit, settle) : Effect.andThen(commit, settle);
-            };
-
             const progress: Dispatch.Progress = (reports) =>
               withWriterLock(
-                Effect.suspend(() =>
-                  report(
-                    reports.map((update) =>
-                      Execution.transition(calls.get(update.logicalCallId)!.call, update),
-                    ),
-                  ),
-                ),
+                Effect.gen(function* () {
+                  const updates = reports.map((update) =>
+                    Execution.transition(committed.get(update.logicalCallId)!, update),
+                  );
+
+                  yield* publish(updates, earliest(updates));
+                }),
               );
 
             yield* Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
@@ -840,15 +698,19 @@ export function layerWithDispatch<R>(
                 (cause) =>
                   withWriterLock(
                     Effect.gen(function* () {
-                      const abandoned = group.flatMap(({ logicalCallId }) => {
-                        const owner = calls.get(logicalCallId);
-                        return owner
-                          ? [Execution.transition(owner.call, Execution.Event.Abandoned())]
-                          : [];
-                      });
+                      const abandoned = group
+                        .filter(({ logicalCallId }) => calls.has(logicalCallId))
+                        .map(({ logicalCallId }) =>
+                          Execution.transition(
+                            committed.get(logicalCallId)!,
+                            Execution.Event.Abandoned(),
+                          ),
+                        );
 
                       if (abandoned.length) {
-                        yield* report(abandoned, cause);
+                        yield* publish(abandoned, earliest(abandoned), undefined, cause).pipe(
+                          Effect.onError(() => Effect.sync(() => settle(abandoned, cause))),
+                        );
                       }
                     }),
                   ).pipe(Effect.orDie),
@@ -860,6 +722,29 @@ export function layerWithDispatch<R>(
 
         yield* withWriterLock(
           Effect.gen(function* () {
+            const resume: RecordedCall[] = [];
+
+            for (const table of recorded.values()) {
+              const { rows } = yield* db.snapshot(table);
+
+              if (new Set(rows.map((call) => call.key)).size !== rows.length) {
+                return yield* error(
+                  "Multiple calls share a key. Migrate the pipeline to distinct observation keys before reopening it.",
+                );
+              }
+
+              for (const call of rows) {
+                committed.set(call.logicalCallId, call);
+
+                if (call.status !== "settled") {
+                  const rpc = yield* worker.lookup(call.functionId);
+                  const { retry } = Context.get(rpc.annotations, Fn.Requirements);
+                  const resumed = Execution.Event.Resumed({ budget: retry?.maxAttempts ?? 1 });
+                  resume.push(Execution.transition(call, resumed));
+                }
+              }
+            }
+
             for (const [outbox, table] of undelivered) {
               const { rows } = yield* db.snapshot(table);
 
@@ -867,28 +752,6 @@ export function layerWithDispatch<R>(
                 yield* enqueue(outbox, delivery);
               }
             }
-
-            // A settled call outside durable history is a child that an
-            // unfinished parent replays, so it comes back before its parents.
-            const pinned: RecordedCall[] = [];
-            const unfinished: RecordedCall[] = [];
-
-            for (const table of recorded.values()) {
-              const { rows } = yield* db.snapshot(table);
-
-              for (const call of rows) {
-                if (call.status !== "settled") {
-                  const rpc = yield* worker.lookup(call.functionId);
-                  const { retry } = Context.get(rpc.annotations, Fn.Requirements);
-                  const resumed = Execution.Event.Resumed({ budget: retry?.maxAttempts ?? 1 });
-                  unfinished.push(Execution.transition(call, resumed));
-                } else if (!durable.has(call.functionId)) {
-                  pinned.push(call);
-                }
-              }
-            }
-
-            const resume = [...pinned, ...unfinished];
 
             if (resume.length) {
               yield* publish(resume, earliest(resume));

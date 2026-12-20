@@ -32,7 +32,7 @@ export const DecodeTrace = Fn.make("DecodeTrace", {
   input: Inbox.Delivery,
   output: Trace,
   error: Schema.TaggedStruct("InvalidTrace", { deliveryId: Schema.String }),
-  execution: "recomputable",
+  deterministic: true,
   run: ({ id, body }) =>
     decodeTrace(new TextDecoder().decode(body)).pipe(
       Effect.mapError(() => ({ _tag: "InvalidTrace" as const, deliveryId: id })),

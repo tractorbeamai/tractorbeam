@@ -15,10 +15,9 @@ export { all } from "./internal/evaluation.ts";
 
 type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never;
 
-// Recomputable promises the same value or typed failure for every representative
-// of a key. The engine may discard execution progress and derive it again.
 export const Requirements = Context.Reference<
   Execution & {
+    readonly deterministic: boolean;
     readonly resources?: readonly Requirement<never>[];
     readonly batch?:
       | {
@@ -28,10 +27,11 @@ export const Requirements = Context.Reference<
         }
       | undefined;
   }
->("@tractorbeam/sdk/Fn/Requirements", { defaultValue: () => ({ execution: "durable" }) });
+>("@tractorbeam/sdk/Fn/Requirements", { defaultValue: () => ({ deterministic: false }) });
 
 export type Execution = {
-  readonly execution?: "durable" | "recomputable";
+  /** Set only when rerunning is safe and every input sharing a key gives the same value or typed failure. Defaults to false. */
+  readonly deterministic?: boolean;
   readonly timeout?: Duration.Input;
   // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
   readonly retry?: {
@@ -70,8 +70,6 @@ export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema
   // Equal keys within this function must designate interchangeable inputs.
   // Explicit keys omit static configuration. An empty projection gives one key for all rows.
   key?: "input" | Key<NoInfer<I["Type"]>>;
-  // Active demand always shares work. False retires the outcome at zero demand.
-  memo?: boolean;
 };
 
 const MemoKey = Schema.String.pipe(Schema.brand("MemoKey"));
@@ -94,7 +92,6 @@ function relations<
         logicalCallId,
         input,
         memoKey: MemoKey,
-        isEligibleMemoTarget: Schema.Boolean,
         // TODO: Merge status and outcome into one tagged column once Query can
         // filter and narrow tagged unions. Today outcome is Some exactly when
         // status is succeeded or failed.
@@ -156,7 +153,6 @@ interface Contract<
   readonly _tag: string;
   readonly config?: Schema.JsonObject;
   readonly key: "input" | readonly string[] | undefined;
-  readonly memo: boolean;
 }
 
 export interface Logical extends Contract {
@@ -217,7 +213,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
   options: Options<S, O, Schema.Schema<E>>,
 ): Fn<N, S, O, Schema.Schema<E>> {
   type I = S["Type"];
-  const { input, output, key, memo = true, error = Schema.Never } = options;
+  const { input, output, key, error = Schema.Never } = options;
 
   const call = <R extends string>(arg: Expression<I, R>) =>
     expression(arg[ExpressionTypeId].relation, output, {
@@ -236,7 +232,6 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       ...(options.config && { config: options.config }),
       ...relations(name, input, output, error),
       key,
-      memo,
       memoKey: <R extends string>(arg: Expression<I, R>) =>
         expression(arg[ExpressionTypeId].relation, MemoKey, {
           memoKey: name,
@@ -255,7 +250,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     // scoped acquisition and idle teardown. Separate warm-worker placement from local reuse.
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
-    const { execution = "durable", batch, timeout, retry, resources } = handler;
+    const { deterministic = false, batch, timeout, retry, resources } = handler;
 
     if (retry && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
       throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
@@ -269,7 +264,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     }
 
     const rpc = definition.rpc.annotate(Requirements, {
-      execution,
+      deterministic,
       batch,
       ...(resources && { resources }),
       ...(timeout !== undefined && { timeout }),

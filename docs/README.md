@@ -45,7 +45,7 @@ The packages are private to this repository and unpublished. The table lists wha
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Works in both local engines |
-| Batch deduplication by ID, shared function calls by key, `memo` and `recomputable` | Works in both local engines |
+| Batch deduplication by ID and shared function calls by key | Works in both local engines |
 | `send`, `query`, `snapshot` and `subscribe` | Work in both local engines |
 | Outbox delivery with a stable delivery ID across retries | Each outbox retries automatically while the engine runs |
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
