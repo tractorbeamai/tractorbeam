@@ -1,4 +1,4 @@
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -59,5 +59,5 @@ const demo = Effect.gen(function* () {
     .pipe(Effect.flatMap((receipt) => receipt.await));
 });
 
-const Live = layerMemory(TourAudit).pipe(Layer.provide(Offline));
+const Live = LocalPipelineEngine.layerMemory(TourAudit).pipe(Layer.provide(Offline));
 await Effect.runPromise(demo.pipe(Effect.provide(Live)));

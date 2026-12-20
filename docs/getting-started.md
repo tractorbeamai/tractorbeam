@@ -8,7 +8,7 @@ Build the counts behind that dashboard. You'll send three traces, retry a write 
 
 - Node.js 26.15.1, which runs TypeScript files directly.
 - pnpm 12.28.0.
-- A clone of this repository. The SDK packages are not published yet, so the example lives in the workspace's `examples` package, which already depends on `@tractorbeam/sdk`, `@tractorbeam/engine` and `effect`.
+- A clone of this repository. The SDK packages are not published yet, so the example lives in the workspace's `examples` package, which already depends on `@tractorbeam/sdk`, `@tractorbeam/engine-local` and `effect`.
 
 ```sh
 git clone https://github.com/tractorbeamai/tractorbeam
@@ -22,7 +22,7 @@ Add each snippet below to the end of `examples/failures/Failures.ts`, in order. 
 ## Import the SDK
 
 ```ts title="examples/failures/Failures.ts"
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { count, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
@@ -185,10 +185,10 @@ const ModelLive = Layer.succeed(Model, {
 
 ## Run it in memory
 
-`layerMemory(Analytics)` runs the handlers in process. TypeScript rejects the program if you leave out `ModelLive`, because `Classify` needs `Model`.
+`LocalPipelineEngine.layerMemory(Analytics)` runs the handlers in process. TypeScript rejects the program if you leave out `ModelLive`, because `Classify` needs `Model`.
 
 ```ts
-const Live = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
+const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 
 await Effect.runPromise(program.pipe(Effect.provide(Live)));
 ```
@@ -225,17 +225,16 @@ If the counts look low, inspect the [classifier's recorded outcomes](reference/f
 
 ## Keep state in SQLite
 
-Swap the in-memory engine for `SqlPipelineEngine`, backed by an Effect SQL client. Change the engine import and the `Live` layer:
+To keep classifications and receipts across restarts, give `LocalPipelineEngine` a SQLite file. Add the SQLite client import and change the `Live` layer:
 
 ```diff
--import { layerMemory } from "@tractorbeam/engine";
 +import { SqliteClient } from "@effect/sql-sqlite-node";
-+import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+ import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 ```
 
 ```diff
--const Live = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
-+const Live = SqlPipelineEngine.layer(Analytics).pipe(
+-const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
++const Live = LocalPipelineEngine.layerSql(Analytics).pipe(
 +  Layer.provide(SqliteClient.layer({ filename: "analytics.db" })),
 +  Layer.provide(ModelLive),
 +);
@@ -266,4 +265,4 @@ Use one writer per pipeline and file. Choose a fresh filename when you change th
 - [Test the pipeline](testing.md) to catch duplicate work even when the counts look right.
 - [Run functions](functions.md) to share work between handlers and inspect retries.
 - [Worker](reference/worker.md) moves the handlers into another process.
-- [Engines](reference/engines.md) compares the engines and their limits.
+- [Engines](reference/engines.md) compares storage options and explains recovery limits.

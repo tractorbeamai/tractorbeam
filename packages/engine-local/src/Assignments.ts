@@ -147,7 +147,7 @@ const recheckAt = (evaluation: Resource.Evaluation) =>
 
 // A single input that exceeds a permanent resource ceiling.
 export class Unschedulable extends Schema.TaggedError<Unschedulable>(
-  "@tractorbeam/engine/Assignments/Unschedulable",
+  "@tractorbeam/engine-local/Assignments/Unschedulable",
 )("Unschedulable", { tag: Schema.String, index: Schema.Int }) {}
 
 const renewAfterMs = 10_000;

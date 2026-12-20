@@ -1,0 +1,184 @@
+# Tractorbeam Database design
+
+This is the production design target for implementing the [engine contract](ENGINE.md) with incremental maintenance and distributed workers. The requirements below describe what a deployment must establish before claiming those capabilities. [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md) exercises a different execution strategy and cannot establish distributed recovery or isolation.
+
+## Architectural invariants
+
+- The SDK describes relations. Tractorbeam Database will analyze them as DataFusion logical plans and lower supported operators to incremental circuits. Z-sets, indexes and SlateDB belong to that implementation. Other engines can evaluate snapshots. Reject unsupported plans rather than silently changing semantics.
+- Workers run arbitrary customer computations as Fns. Effect services and Layers supply implementations, Schema describes values, and RPC transports work. Resource checks happen before dispatch. The engine owns accounting and conditionally commits admission outside the circuit.
+- Record committed execution facts in append-only relations. Derive current state with ordinary queries. Keep hypothetical batches and scores ephemeral. Feed clock observations in as data and delay committed execution feedback by a logical step.
+
+### Execution history outlives derived state
+
+| Immutable facts | Derived relations |
+| --- | --- |
+| Inbox envelopes and call creation | Current demand and live calls |
+| Physical calls, ordered membership, grants, renewals and completions | Pending work, unexpired grants, occupancy and consumption |
+| Terminal outcomes | Answers by function key |
+| Outbox obligations and delivery receipts | Outstanding deliveries |
+
+Completion frees a slot without refunding the grant. Removing the last input cannot retract a committed delivery or change a call's identity. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.
+
+These are production requirements. LocalPipelineEngine replaces current state directly and does not implement a durable execution journal.
+
+## Tractorbeam's DBSP operators must commute with delay
+
+[DBSP §2.2.1, Definition 2.6](https://www.vldb.org/pvldb/vol16/p1601-budiu.pdf#page=3) imposes time invariance (TI): “DBSP only uses TI operators.” For a circuit operator `S`, require `S(delay(inputs)) = delay(S(inputs))`. Prepend one zero step to **all** input streams together. The output must gain exactly one leading zero step, with every subsequent row and signed weight unchanged. Delay moves a record without rewriting its fields. An operator that stamps rows with its current step fails this test. An operator that copies an input timestamp can pass it.
+
+Tractorbeam also requires **snapshot equivalence** for ordinary queries. For a fixed plan, equal snapshots of all declared and compiler-supplied input relations must produce equal result Z-sets. TI alone permits memory: a one-step delay is TI but can return different previous values for identical current inputs. A snapshot query must also respect TI at startup. If it produces a row on empty input, supply an explicit initialization input rather than synthesizing a row on step zero.
+
+The test applies to the compiled circuit. Workers, clocks, networks and delivery attempts live outside it. When their observations affect a query, persist those facts as inputs. Replay reads the recorded facts. Calling a model again is a new observation, even with the same prompt.
+
+### How each abstraction crosses the boundary
+
+| Abstraction | Circuit inputs and obligations |
+| --- | --- |
+| [Pipeline](packages/sdk/src/Pipeline.ts), [View](packages/sdk/src/View.ts), [Query](packages/sdk/src/Query.ts) | Fix the plan and literals at deployment. A view names a query. `latestBy` needs an explicit total order within each group, including ties. Worker completion order cannot break a tie. |
+| [Inbox](packages/sdk/src/Inbox.ts), [Connection](packages/sdk/src/Connection.ts) | Ingress records bytes, scoped identity and receipt offset. Bind credentials and clients outside the circuit. The [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) records a separate observation; a webhook cannot reconstruct what the API returned later. |
+| [Fn.call](packages/sdk/src/Fn.ts), [Execution](packages/sdk/src/Execution.ts) | Compile demand and join the recorded outcome. Pending, failure and success depend on input facts. Never invoke `run`, consult a process cache or allocate a fresh ID while evaluating a query. |
+| [Scheduler](packages/sdk/src/Scheduler.ts), [Resource](packages/sdk/src/Resource.ts) | Keep effectful selection outside. A relational policy needs explicit capacity, ordered consumption and clock inputs. Delay the clock stream too. Commit accepted claims and reservations before dispatch. |
+| [Outbox](packages/sdk/src/Outbox.ts) | Commit delivery obligations at a defined boundary. Use immutable occurrence inputs when every event matters; a net frame can omit canceled changes. |
+
+For each lowering, test both laws independently. Shift the recorded inputs together and compare every output step. Then compare the integrated output with a fresh evaluation at each snapshot, including after a retraction. A fresh evaluation must never dispatch work.
+
+## Production deployments need additional guarantees
+
+These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. The memory layer makes no restart guarantee. LocalPipelineEngine with SQL storage supports single-writer recovery only.
+
+1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
+
+2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries, regrouping and gaps in demand. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/Scheduler.ts#L12) cannot identify work across restarts.
+
+3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/engine-local/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/Resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
+
+4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/Fn.ts#L68) independently of atomic publication. If one physical batch fails, let other valid claims renew and complete. Recovery must reuse completed durable calls without exposing partial query results or outbox changes. A [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
+
+   Retain attempts, outcomes, pending deliveries and receipts through recovery and deployment cutover. A lost acknowledgment leaves an uncertain delivery to retry under the same ID. Retracting the originating row cannot erase that obligation. Define retention against supported replay points before compacting history.
+
+5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine-test/src/PipelineEngineTest.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/connect-github/src/GitHub.ts#L73) orders notifications by receipt offset, independently of worker completion order or provider revision.
+
+6. **Safe feedback.** Let committed claims, results and receipts affect subsequent scheduling decisions. A [reservation](packages/engine-local/src/Assignments.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
+
+7. **Isolation and authorization.** Scope reads, claims, writes and result reuse to authorized pipeline and connection identities. Check access at execution as well as plan construction. Two [named connections](packages/sdk/src/Connection.ts) can share a client type without sharing inbox bytes or cached responses. The [worker layer](packages/sdk/src/Worker.ts) checks dependencies at compile time; it cannot authorize a runtime request.
+
+## Resource policies as query plans
+
+The [assignment prototype](LOCAL_PIPELINE_ENGINE.md) evaluates a callback. For hosted execution, the deployment constructs a query plan once from symbolic inputs. The engine receives the plan and never executes the customer's builder. The builder receives `{ call, pending, active, admitted, clock }` scoped to the resource. `call` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. A policy may use pure relational operators; evaluating it must never dispatch a Fn or spend capacity.
+
+### One policy answers one question about one physical call
+
+Return exactly one row per evaluation, even when the policy reads an empty history. `status` is required. A query can omit `preference` and `recheckAt`; the engine treats missing columns as zero and null respectively.
+
+| Status | Meaning | Scheduler action |
+| --- | --- | --- |
+| `ready` | The grouping fits this resource now. | Add its finite preference to the score, with higher scores first. |
+| `waiting` | A change in observed facts could make this grouping fit. | Leave it queued. A future `recheckAt` requests another observation at that absolute time. |
+| `impossible` | This grouping cannot fit under the deployed policy, regardless of time or other calls. | Split an unissued batch. Reject an impossible singleton as `Unschedulable`. |
+
+Only `ready` contributes preference. Only `waiting` contributes a wakeup. Null or elapsed deadlines add no timer. A plan returning no rows, multiple rows, an unknown status or malformed values is an engine configuration error. Surface the error without issuing a grant. Never interpret a missing row as permission, a permanent rejection of the input or an indefinite wait.
+
+`Resource.all` and requirements across resources use the same rule: any `impossible` wins; otherwise any `waiting` wins with the earliest future wakeup; otherwise return `ready` with summed preference. FIFO breaks ties. A waiting policy cannot hide a permanent veto. An expired timer cannot grant permission. The engine rechecks all hard constraints and commits the grant and charges together.
+
+For example, with one slot left, two independently evaluated batches can both be `ready`. Only one may commit. The second must observe the first grant before it can proceed. A batch too large for the bucket is `impossible` even when every slot is occupied; a batch that fits a full bucket but exceeds its current balance is `waiting`.
+
+### Lowering a parameterized policy
+
+Treat one physical call's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. Only admission writes a grant.
+
+DataFusion 55 binds [scalar placeholders](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#method.with_param_values) to values. A [table scan](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#variant.TableScan) gives the lowerer a named, typed input independent of batch length. TODO: lower that scan to a local input port. Compare evaluating one call at a time with batching alternatives under a private grouping key. Isolate each call's aggregates and windows, including global aggregates over empty filtered inputs. Never partition shared history by the grouping key.
+
+## Assignment recovery and authorization
+
+TODO: Authenticate deployment binding and persist claims, reservations and completion receipts before acknowledgement. Fence stale tokens even after a restart. Sign hosted push requests over the serialized HTTP body and verify before decoding. Test lost replies across restarts and bound renewal and completion deadlines against the remaining grant lifetime.
+
+TODO: Verify assignment identity and authorization independently of RPC request IDs. Effect Cluster's persisted reply keys are a useful reference, but entity sharding would constrain placement before the scheduler compares available workers.
+
+## Tractorbeam's database owns the operator graph and storage
+
+Only the [Tractorbeam adapter](packages/engine-local/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. The snapshot interpreter instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
+
+Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3355)'s `crates/database` as the execution substrate. The SDK boundary can change without replacing the Rust graph, circuit, Z-sets or SlateDB store. These are integration targets, not guarantees the branch already implements.
+
+- Lower symbolic queries into `algebra/operator.rs`. Let `circuit.rs` maintain traces and compute signed steps over `zset.rs`. Never run a TypeScript handler inside a retriable `commit.rs` transaction.
+- `subscriptions.rs` shares output streams. `store/refreshes.rs` can publish two refreshes at the same as-of commit. A snapshot's resume token must bind the stream and refresh position, not just the branch head. Resume strictly after that position or fail if history has expired.
+- Keep `transaction.rs` and `store/mod.rs` responsible for validation, ordering and SlateDB recovery. The progress that must commit with an obligation is the outbox consumer's own checkpoint. The underlying view can refresh independently if its changes remain replayable until consumed.
+- Retire #3355's Actions, `CallAction`, dedicated call discovery and branch-shared result cache. Tractorbeam owns the schemas, lifetime and access policy for ordinary outcome and receipt tables. Authorize reuse before grouping consumers. Equal input values alone do not grant access to another connection's results.
+
+TODO: At the DataFusion boundary, lower `SchemaRepresentation` directly to Arrow. Choose layouts for DateTime, bigint and bytes. Preserve struct presence separately from nullable fields so an unmatched join, `None` and `Some(Success(null))` stay distinct. Reject ambiguous tags and unsupported shapes with their field paths. Query predicates can narrow the possible cases beyond what the layout alone expresses.
+
+## An outbox records history before scheduling
+
+For [Investigations](examples/analytics/Analytics.ts#L88), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
+
+```sql
+CREATE VIEW outstanding AS
+SELECT d.* FROM deliveries d
+WHERE NOT EXISTS (SELECT 1 FROM receipts r WHERE r.id = d.id);
+
+CREATE VIEW ready_deliveries AS
+SELECT d.* FROM outstanding d
+WHERE NOT EXISTS (SELECT 1 FROM outstanding prior
+                  WHERE prior.lane = d.lane AND prior.seq < d.seq)
+  AND NOT EXISTS (SELECT 1 FROM delivery_claims c WHERE c.id = d.id);
+```
+
+This example uses one ordered lane per partition, with unique sequence numbers per lane. `TopK(1)` per lane can select the head. Exclude claimed or delayed heads **after** selecting the oldest outstanding obligation. Otherwise a retry lets later changes overtake it. An unordered connector can omit the head selection. Never split a multi-key transaction into independent lanes unless the connector allows it.
+
+## Feedback crosses a commit
+
+The runtime selects a batch. In a short transaction it rechecks authorization, live demand or outstanding identity, eligibility, and capacity, then writes claims and reservations. Use authoritative transactional reads here: an eventual view alone can be stale. After commit, workers run outside the transaction. Another transaction checks the attempt token, releases reservations and writes the outcome or receipt. Retryable failures record an attempt and next eligible time without writing a terminal result. The next circuit step sees these writes. There is no recursive `Fix` around external work.
+
+## Three operations at the database boundary
+
+The snapshot interpreter maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [storage adapter](packages/engine-local/src/SnapshotStorage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+
+A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
+
+### Conditional commits can use the existing transaction model
+
+Inside a private transaction, `tx.collect` and `tx.first` read the tables they are given, including staged writes, and never dispatch workers.
+
+`Database.transaction` supplies one `Transaction` for the eligibility check and both inserts. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/engine-local/test/PipelineEngine.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
+
+```ts
+const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
+  const tx = yield* Database.Transaction;
+  const eligible = yield* tx.first(
+    Query.from(Eligible)
+      .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
+      .select((e) => ({ callId: e.callId })),
+    [Eligible],
+  );
+  if (Option.isNone(eligible)) return yield* Effect.fail({ _tag: "Ineligible" as const });
+  yield* Claims.insert({ callId, attemptId });
+  yield* Reservations.insert({ slotId, attemptId });
+  return attemptId;
+}, Database.transaction);
+```
+
+Start with the existing local Effect binding. `packages/database/src/database.ts:96–125,604–633` supplies `Transaction` inside `Connection.commit`. The adapter can query the guard and insert both rows there. The Node binding (`crates/database-node/src/database.rs:1460–1479`) runs a local callback; only trusted adapter code belongs in it. The binding exposes keyed row operations, so arbitrary signed Z-set writes still need a mapping. If a remote deployment needs one round trip, expose the same guarded mutation as one generic database request. Keep `eligible`, claims and reservations in the compiled Tractorbeam graph.
+
+`Connection::commit` (`src/commit.rs:31–53`) accepts a Rust transaction body. `Transaction::query` (`src/output_type.rs:1163–1177`) records reads and `Transaction::write` (`src/table.rs:790–796`) stages Z-sets. `src/transaction.rs:375–395` validates ranges, including insertions into a previously empty range. A blind append skips validation. `tests/workflows/constraints.rs:352–374` exercises two writers observing the same missing key. The adapter still needs to bind the operator and table references, reject eventual state in guards and enforce the principal's write permissions.
+
+`Ineligible` means no positive witness. `SerializationError` means another commit invalidated the reads: reconsider at a fresh snapshot. Dispatch only after the transaction succeeds. Resolve an uncertain response by checking the stable identity before attempting more work. Never retry external effects inside a transaction.
+
+### Snapshot and subscribe maintain state
+
+`snapshot(view)` returns rows and an opaque frontier from one read. `subscribe(view, after)` returns net deltas. `src/sessions.rs:170–185` sums changes; `src/client.rs:303–344` can reconstruct the difference between two results. The reopen case in `tests/workflows/storage.rs:342–378` expects one combined delta across many commits. Use this for mirrors and candidate discovery.
+
+The live `ReadPoint` tracks commit and refresh time (`src/sessions.rs:87–93`), while `Subscription::offset` exposes only a commit and reconnect sets `refreshed: None` (`src/client.rs:82–86,151–164`). An eventual view can refresh twice at one commit. Round-trip the full read position, scoped to the query, branch, revision and authorized reader. Return `InvalidFrontier` if it cannot be reconstructed. A mirror can explicitly reconcile against a fresh snapshot.
+
+### Record occurrences before they can cancel
+
+For an insertion followed by a retraction between polls, a net subscription correctly returns zero. For event delivery, write two immutable rows with different IDs and positions, each carrying its signed payload. Both remain visible in a snapshot. The subscription wakes the consumer; ordered reads from retained rows drive recovery. Advance a per-partition checkpoint only through a contiguous published prefix and commit the obligations with it. Retain rows until every required consumer has advanced. Session pins expire (`src/sessions.rs:38–46`); they are not durable consumer acknowledgments.
+
+This works when Tractorbeam controls the original write. For every transition of an arbitrary derived view, a downstream consumer cannot reconstruct canceled changes. TODO: verify an authorized per-commit reader for strong views (`src/store/log.rs:155–181` stores their deltas). For eventual views, investigate capture at refresh publication or require an explicit upstream event relation. Never promise a transition per input commit if the circuit itself coalesces those inputs.
+
+## Distributed recovery and isolation tests
+
+Run these cases against deployments that claim distributed recovery and isolation. The [connector tests](packages/sdk/test/Connectors.test.ts) exercise local handlers only.
+
+- Crash before and after each commit. Redeliver an input and resume a snapshot subscription at the boundary. Observe one accepted occurrence and no missing or duplicated output.
+- Race two claims on the final slot. Expire the winner, reassign it, then deliver the old completion. Only the current owner may advance state.
+- Lose a destination acknowledgment, append a deletion event, then deploy a new graph. Recover the original delivery with its original identity and payload. A retry may reach the destination twice.
+- Replay an edit and a distinct edit of the same issue. Reuse the first recorded result only within its authorized scope. Revoke access between selection and dispatch and verify the engine denies the stale request.

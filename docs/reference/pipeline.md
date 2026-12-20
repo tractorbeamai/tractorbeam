@@ -24,14 +24,14 @@ const Analytics = Pipeline.make("Analytics", {
 
 List every declaration, including functions used only in one-off queries or nested calls. `Pipeline.make` throws if two procedures (functions and outboxes) share a name or two relations (inboxes, views and function history tables) share a name. At registration, missing inputs and cyclic view or execution dependencies fail with `EngineError`. A missing worker procedure is a defect, even for an unused declaration.
 
-The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
+The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Check [storage and recovery](engines.md#storage-and-recovery) before relying on that state across restarts.
 
 ## Provide an engine
 
 `Analytics.layer` needs a `PipelineEngine`. When every function and outbox is implemented, pass the pipeline to the engine, which provides the layer for you:
 
 ```ts
-const Live = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
+const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 ```
 
 When you assemble a [Worker](worker.md) separately, provide the engine to the pipeline's layer instead:
@@ -39,12 +39,12 @@ When you assemble a [Worker](worker.md) separately, provide the engine to the pi
 ```ts
 const worker = Worker.make(Classify, Metrics);
 const FromWorker = Analytics.layer.pipe(
-  Layer.provide(layerMemory(worker)),
+  Layer.provide(LocalPipelineEngine.layerMemory(worker)),
   Layer.provide(ModelLive),
 );
 ```
 
-[Engines](engines.md) lists the engines.
+[Engines](engines.md) explains how to configure storage and workers for `LocalPipelineEngine`.
 
 ## Use the running pipeline
 
@@ -114,7 +114,7 @@ analytics.subscribe(view, after): Stream<{ frontier: string; changes }, EngineEr
 
 Streams net changes to a registered view after a `frontier`. Each frame holds `Insert` and `Remove` changes, one per row occurrence, and the frontier it reaches. Applying a frame to the rows at its preceding frontier gives the rows at its own frontier. A frame can combine several commits, but never splits a replacement.
 
-The engines check for a new version immediately, then poll every 25 milliseconds while waiting. A frame can have an empty `changes` array, for example while classification is running. To wait for the first visible change on a fresh pipeline, filter those frames out:
+A frame can have an empty `changes` array, for example while classification is running. To wait for the first visible change on a fresh pipeline, filter those frames out:
 
 ```ts
 import * as Stream from "effect/Stream";

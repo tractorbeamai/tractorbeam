@@ -39,9 +39,9 @@ List either in the pipeline's `outboxes`. [Worker](worker.md) shows how to host 
 
 ## When deliveries happen
 
-Each commit with nonempty net changes creates a pending delivery in the same transaction. One input batch can produce several deliveries as function calls finish. Unlike a [subscription](pipeline.md#subscribe), the outbox keeps changes from separate commits separate. A row inserted and removed within one commit never appears. If every event matters, deliver a query over [immutable event rows](../changes.md).
+One input batch can produce several deliveries as function calls finish. Once the engine commits a delivery, a later removal cannot cancel it. If every event matters, deliver a query over [immutable event rows](../changes.md).
 
-Each outbox delivers in commit order, one delivery at a time. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
+[LocalPipelineEngine](engines.md) creates a pending delivery in the same transaction as each nonempty net change batch. A row inserted and removed within one commit never appears. `LocalPipelineEngine` sends one delivery at a time per outbox, in commit order. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
 
 ## Handle a lost acknowledgement
 
@@ -55,7 +55,7 @@ Two distinct deliveries can change the same review item. Deduplicating on the it
 
 ## Failed deliveries
 
-On a failed attempt, `receipt.await` can fail with `EngineError` while the delivery is still pending. The engine retries automatically with the same ID and changes. The fixed budget is **10 attempts including the first**, independent of `Fn.retry`. Delays start at one second and double with a five-minute cap. SQLite saves the count before each attempt. Reopening resumes pending deliveries without new input; it does not preserve a running backoff timer.
+On a failed attempt, `receipt.await` can fail with `EngineError` while the delivery is still pending. `LocalPipelineEngine` retries automatically with the same ID and changes. Its fixed budget is **10 attempts including the first**, independent of `Fn.retry`. Delays start at one second and double with a five-minute cap. SQLite saves the count before each attempt. Reopening resumes pending deliveries without new input; it does not preserve a running backoff timer.
 
 Resend the original inbox batch ID to get a fresh wait. Repeating the failed wait itself returns the same error. To distinguish a stopped outbox from a single failed attempt, inspect `EngineError.cause`:
 

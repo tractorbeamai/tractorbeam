@@ -58,7 +58,7 @@ Each path fills the gap between two consecutive strings. `[]` means the entire i
 
 Within a function, equal memo keys share the running call or its stored outcome. The default key includes the entire input, even fields the prompt omits, plus the function tag and template configuration. Changing the instruction or switching input paths gives the same input a new key.
 
-An explicit `key` leaves the template out. For a function with `id` and `details` fields, the [SQLite test](../../packages/engine-sql/test/Ai.test.ts) demonstrates the difference when you reopen the same pipeline with a changed instruction:
+An explicit `key` leaves the template out. For a function with `id` and `details` fields, the [SQLite test](../../packages/engine-local/test/Ai.test.ts) demonstrates the difference when you reopen the same pipeline with a changed instruction:
 
 | `key`     | What must match          | Same input, edited prompt       |
 | --------- | ------------------------ | ------------------------------- |

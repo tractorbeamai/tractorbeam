@@ -27,7 +27,7 @@ Give the worker to a local engine and the engine to the pipeline:
 
 ```ts
 const InProcess = Analytics.layer.pipe(
-  Layer.provide(layerMemory(worker)),
+  Layer.provide(LocalPipelineEngine.layerMemory(worker)),
   Layer.provide(ModelLive),
 );
 ```
@@ -43,7 +43,7 @@ const slot = (url: string) =>
 
 Run several slots to process several assignments at once. A parent that requests a nested call gives up its slot, so even one slot can run the child and then replay the parent. See [Functions](../functions.md).
 
-The engine side needs a queue that hands out assignments. `Assignments.makeMemory(worker.rpcs)` from `@tractorbeam/engine/Assignments` returns:
+The engine side needs a queue that hands out assignments. `Assignments.makeMemory(worker.rpcs)` from `@tractorbeam/engine-local/Assignments` returns:
 
 | Field | Use |
 | --- | --- |

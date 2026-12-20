@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { and, Pipeline, eq, Execution, Query, View, Worker } from "@tractorbeam/sdk";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -128,7 +128,7 @@ it.effect(
       const expired = yield* service.subscribe(Bytes, "expired").pipe(Stream.runDrain, Effect.flip);
 
       expect(expired._tag).toBe("InvalidFrontier");
-    }).pipe(Effect.provide(layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
   },
 );
 

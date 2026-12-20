@@ -63,7 +63,7 @@ At ten conversations per second, one extra model input per conversation adds **8
 
 Filter before inference. Give a function only the inputs that determine its answer. Reuse that function across reports. A second report asking for the same promise can share the answer. Asking whether the customer sounded frustrated is a different question and needs its own work.
 
-The local engines still scan the input history to evaluate queries. The saving in this example is specific: the [offline demo](README.md#see-what-changes-after-a-conversation-ends) processes four booking updates without another model call.
+`LocalPipelineEngine` scans the input history to evaluate queries. The saving in this example is specific: the [offline demo](README.md#see-what-changes-after-a-conversation-ends) processes four booking updates without another model call.
 
 ## Start in one process
 

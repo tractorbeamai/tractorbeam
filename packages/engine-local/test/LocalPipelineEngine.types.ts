@@ -1,4 +1,4 @@
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { Pipeline, type PipelineEngine } from "@tractorbeam/sdk";
 import type * as Layer from "effect/Layer";
 
@@ -9,7 +9,7 @@ import {
 } from "../../../examples/analytics/Analytics.ts";
 
 // @ts-expect-error EmbedTrace is declared but has no local implementation.
-layerMemory(AgentAnalytics);
+LocalPipelineEngine.layerMemory(AgentAnalytics);
 
 const analytics = Pipeline.make("Local", {
   inboxes: AgentAnalytics.inboxes,
@@ -17,7 +17,7 @@ const analytics = Pipeline.make("Local", {
   outboxes: AgentAnalytics.outboxes,
 });
 
-const Local = layerMemory(analytics);
+const Local = LocalPipelineEngine.layerMemory(analytics);
 Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError, Model>;
 // @ts-expect-error Pipelines with the same operations have distinct service keys.
 Local satisfies Layer.Layer<"Pipeline/Other", PipelineEngine.EngineError, Model>;

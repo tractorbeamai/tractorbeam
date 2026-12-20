@@ -1,8 +1,10 @@
-import { Database, DatabaseError, make, type Version } from "@tractorbeam/engine/SnapshotStorage";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+
+import { Database, DatabaseError } from "./database.ts";
+import { make, type Version } from "./snapshots.ts";
 
 export const layer = Layer.effect(
   Database,

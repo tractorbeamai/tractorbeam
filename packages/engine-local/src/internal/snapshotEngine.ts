@@ -28,7 +28,6 @@ import type { RecordedCall } from "./execution.ts";
 import * as Outbox from "./outbox.ts";
 import type { Delivery } from "./outbox.ts";
 import * as Replay from "./replay.ts";
-import * as Snapshots from "./snapshots.ts";
 import { encode } from "./value.ts";
 
 function earliest(calls: readonly RecordedCall[]) {
@@ -80,8 +79,6 @@ export function withStorage<E, R>(storage: Layer.Layer<Database, E, R>) {
 
   return local;
 }
-
-export const layerMemory = withStorage(Snapshots.layerMemory);
 
 // The writer publishes one transition at a time. Workers never hold its permit.
 function layer<R extends Rpc.Any, E, Services>({

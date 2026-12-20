@@ -24,6 +24,8 @@ function sortKeys(value: unknown): unknown {
 
 export const encode = (value: unknown) => Result.getOrThrow(json(sortKeys(value)));
 
+export const multiset = (rows: readonly unknown[]) => rows.map(encode).toSorted();
+
 export function apply<A>(rows: readonly A[], changes: readonly Change<A>[]) {
   const result = [...rows];
 

@@ -1,6 +1,5 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { layerMemory } from "@tractorbeam/engine";
-import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -18,8 +17,10 @@ import {
 const filename = process.argv[2];
 
 const Engine = filename
-  ? SqlPipelineEngine.layer(AnalyticsWorker).pipe(Layer.provide(SqliteClient.layer({ filename })))
-  : layerMemory(AnalyticsWorker);
+  ? LocalPipelineEngine.layerSql(AnalyticsWorker).pipe(
+      Layer.provide(SqliteClient.layer({ filename })),
+    )
+  : LocalPipelineEngine.layerMemory(AnalyticsWorker);
 
 const Live = AgentAnalytics.layer.pipe(Layer.provide(Engine), Layer.provide(ModelTest));
 

@@ -1,8 +1,8 @@
 {
-  "name": "@tractorbeam/engine-sql",
+  "name": "@tractorbeam/engine-local",
   "version": "0.0.0",
   "private": true,
-  "description": "Effect SQL storage for the Tractorbeam snapshot engine.",
+  "description": "Tractorbeam's local pipeline engine with memory or Effect SQL storage.",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -20,14 +20,13 @@
     "test:fuzz": "FUZZ=1 vitest run --testTimeout=0 -t '^fuzz: '"
   },
   "dependencies": {
-    "@tractorbeam/engine": "workspace:*",
+    "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {
     "@effect/sql-sqlite-node": "catalog:",
     "@effect/vitest": "catalog:",
     "@tractorbeam/engine-test": "workspace:*",
-    "@tractorbeam/sdk": "workspace:*",
     "@tractorbeam/testing": "workspace:*",
     "@types/node": "catalog:",
     "typescript": "catalog:",

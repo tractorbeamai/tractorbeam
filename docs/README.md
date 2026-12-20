@@ -45,18 +45,18 @@ Read [What is Tractorbeam?](what-is-tractorbeam.md) to see how the audit works. 
 
 ## What works today
 
-The SDK packages are private to this repository. Run examples from a checkout. The local engines share function results by key but reevaluate queries over the full input history. Reusing a model answer can save inference even when the engine still scans every row.
+The SDK packages are private to this repository. Run examples from a checkout. The [programming model](../ENGINE.md#what-every-engine-owes-a-pipeline) explains why two traces can share an answer and still count twice. [LocalPipelineEngine](reference/engines.md) scans the full history to compute that count, even when it reuses the answer. Choose memory or a SQLite file for storage. The table describes this checkout; [Tractorbeam Database](../DATABASE.md) is a production design target.
 
 | Capability | Status |
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
-| Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Works in both local engines |
-| Batch deduplication by ID and shared function calls by key | Works in both local engines |
-| `send`, `query`, `snapshot` and `subscribe` | Work in both local engines |
+| Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Works with memory or SQL storage |
+| Batch deduplication by ID and shared function calls by key | Works with memory or SQL storage |
+| `send`, `query`, `snapshot` and `subscribe` | Work with memory or SQL storage |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. After 10 unsuccessful attempts that outbox stops. |
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
 | Workers over Effect RPC, outbound (`Worker.run`) or push (`WorkerHttp.toWebHandler`) | Works over loopback HTTP, without authentication |
 | Shared admission queue with resource policies (`Assignments.makeMemory`) | Experimental. State lives in process memory |
-| `Fn` `timeout` and `retry` | Local engines enforce them in process. The assignment queue limits the grant lifetime and retries within the attempt budget. [An expired grant cannot stop remote code.](reference/worker.md#current-limits) |
+| `Fn` `timeout` and `retry` | `LocalPipelineEngine` enforces them in process. The assignment queue limits the grant lifetime and retries within the attempt budget. [An expired grant cannot stop remote code.](reference/worker.md#current-limits) |
 | `batch.maxWait` | Declared only. Engines flush finite waves immediately. |
 | Webhook inboxes | Read a stream you supply. Receiving HTTP requests and verifying signatures are not available |

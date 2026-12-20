@@ -40,7 +40,7 @@ import { apply, encode as canonical } from "./internal/rows.ts";
 export { properties } from "./internal/properties.ts";
 
 /**
- * Builds an engine the way `layerMemory` does, with every backend service
+ * Builds an engine the way `LocalPipelineEngine.layerMemory` does, with every backend service
  * provided: from a pipeline with its handlers, or from a worker to provide
  * to pipeline declarations.
  */
@@ -717,7 +717,7 @@ export function suite<E>(name: string, layer: Engine<E>) {
 
       expect(calls.toSorted()).toEqual(["Cached", "Other"]);
       const after = yield* service.snapshot(Texts);
-      expect(after.rows).toEqual(before.rows);
+      expectRows(after.rows, before.rows);
       const unpublished = yield* Effect.flip(service.snapshot(View.make("Unpublished", { query })));
       const unknown = yield* Effect.flip(service.query(current.select((r) => ({ id: r.id }))));
       expect(unpublished._tag).toBe("EngineError");
@@ -761,7 +761,13 @@ export function suite<E>(name: string, layer: Engine<E>) {
         yield* mirror.follow(state.rows);
       }
 
-      yield* follow(resumed, service.subscribe(Latest, empty.frontier));
+      yield* follow(resumed, service.subscribe(Latest, empty.frontier)).pipe(
+        Effect.catchTag("InvalidFrontier", () =>
+          Effect.map(service.snapshot(Latest), ({ rows }) =>
+            expectRows(rows, [{ value: "published" }]),
+          ),
+        ),
+      );
 
       yield* service
         .send(Events, "4", [row(4, "deleted")])
@@ -895,7 +901,12 @@ export function suite<E>(name: string, layer: Engine<E>) {
       const removed = yield* engine.snapshot(Scores);
       expect(removed.rows).toEqual([{ id: "b", score: 1 }]);
       resumed.commit(removed.rows);
-      yield* follow(resumed, engine.subscribe(Scores, start.frontier));
+
+      yield* follow(resumed, engine.subscribe(Scores, start.frontier)).pipe(
+        Effect.catchTag("InvalidFrontier", () =>
+          Effect.map(engine.snapshot(Scores), ({ rows }) => expectRows(rows, removed.rows)),
+        ),
+      );
 
       yield* engine
         .send(Events, "3", [row(2, "deleted", "b")])
@@ -916,5 +927,73 @@ export function suite<E>(name: string, layer: Engine<E>) {
       const wrong = yield* engine.subscribe(Scores, "bad").pipe(Stream.runDrain, Effect.flip);
       expect(wrong._tag).toBe("InvalidFrontier");
     }).pipe(Effect.provide(layer(pipeline)));
+  });
+}
+
+/** Rebuild the engine over the same storage without assuming any frontier retention period. */
+export function durability<R, E, SE>(
+  name: string,
+  engine: PipelineLayer<R, E>,
+  storage: Layer.Layer<R, SE>,
+) {
+  it.effect(`${name}: receipts, outcomes and acknowledged deliveries survive reopening`, () => {
+    let runs = 0;
+
+    const score = Fn.make("Score", {
+      input: Schema.String,
+      output: Schema.Int,
+      run: () => Effect.sync(() => ++runs),
+    });
+
+    const query = Query.from(Requests).select((r) => ({ id: r.id, score: score.call(r.text) }));
+    const scores = View.make("Scores", { query });
+    const deliveries: string[] = [];
+
+    const mirror = Outbox.make("Mirror", {
+      query,
+      to: ({ deliveryId }) =>
+        Effect.sync(() => {
+          deliveries.push(deliveryId);
+        }),
+    });
+
+    const pipeline = Pipeline.make("Reopen", {
+      inboxes: [Requests],
+      functions: [score],
+      views: [scores],
+      outboxes: [mirror],
+    });
+
+    const live = engine(pipeline);
+    return Effect.gen(function* () {
+      const original = yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const receipt = yield* service.send(Requests, "one", [a]);
+        yield* receipt.await;
+        expect(deliveries).toHaveLength(1);
+        return receipt.id;
+      }).pipe(Effect.provide(live));
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const retry = yield* service.send(Requests, "one", [b]);
+        yield* retry.await;
+        expect(retry.id).toBe(original);
+        const reopened = yield* service.snapshot(scores);
+        expect(reopened.rows).toEqual([{ id: "a", score: 1 }]);
+        expect(deliveries).toHaveLength(1);
+        const next = yield* service.send(Requests, "two", [b]);
+        yield* next.await;
+        const updated = yield* service.snapshot(scores);
+
+        expectRows(updated.rows, [
+          { id: "a", score: 1 },
+          { id: "b", score: 1 },
+        ]);
+
+        expect(runs).toBe(1);
+        expect(new Set(deliveries).size).toBe(2);
+      }).pipe(Effect.provide(live));
+    }).pipe(Effect.provide(storage));
   });
 }

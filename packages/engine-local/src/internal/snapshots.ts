@@ -19,7 +19,7 @@ const encodeFrontier = (relation: string, revision: number) =>
 
 export type Version = { revision: number; payload: string };
 
-// Reference backend: immutable snapshots trade space for simple recovery. No
+// Immutable snapshots trade space for simple recovery. No
 // notifications are needed to close the gap between a snapshot and a subscription.
 // Build each schema's storage codec once, as PersistedQueue caches its queue
 // schemas. Tables need no services, which Table's contract states.

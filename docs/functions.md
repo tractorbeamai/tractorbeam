@@ -7,7 +7,7 @@ Separate the expensive question, “What does this page say?”, from the assemb
 After [Getting started](getting-started.md), put the following snippets in order in `examples/Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
 
 ```ts
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { Execution, Fn, Inbox, Pipeline, Query, View } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -92,7 +92,7 @@ const program = Effect.gen(function* () {
   yield* Console.log(yield* library.query(Query.from(ReadPage.attempts).select((a) => a)));
 });
 
-await Effect.runPromise(program.pipe(Effect.provide(layerMemory(Library))));
+await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Library))));
 ```
 
 Run `node examples/Documents.ts`. Document A contains `MAP\nMAP` and B contains `MAP`. The history queries don't ask for any more recognition. Match rows by ID, not by print order.

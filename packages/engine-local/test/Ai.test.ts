@@ -1,6 +1,6 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { Ai, Inbox, Pipeline, Query } from "@tractorbeam/sdk";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Arbitrary from "effect/Arbitrary";
@@ -72,7 +72,7 @@ it.effect.prop(
             Query.from(Traces).select((t) => ({ result: detect.call(t) })),
           );
         }).pipe(
-          Effect.provide(SqlPipelineEngine.layer(pipeline)),
+          Effect.provide(LocalPipelineEngine.layerSql(pipeline)),
           Effect.provideService(LanguageModel.LanguageModel, model),
         );
       };

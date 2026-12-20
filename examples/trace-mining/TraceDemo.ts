@@ -1,4 +1,4 @@
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
@@ -138,5 +138,7 @@ const demo = Effect.gen(function* () {
 });
 
 await Effect.runPromise(
-  demo.pipe(Effect.provide(layerMemory(TraceMining).pipe(Layer.provide(Offline)))),
+  demo.pipe(
+    Effect.provide(LocalPipelineEngine.layerMemory(TraceMining).pipe(Layer.provide(Offline))),
+  ),
 );

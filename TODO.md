@@ -62,8 +62,8 @@
 - [x] [P0] Identify the writes that must commit together before deciding whether a separate `ExecutionStorage` service earns its place.
 - [x] [P0] Materialize demand in memory and SQLite. Recompute relations from scratch on each transition to keep reference semantics clear, even when that costs more.
 - [x] [P0] Acknowledge deduplicated inbox writes without waiting for inference or delivery so long calls cannot block ingestion.
-- [x] [P0] Generate overlapping input, finite evaluation, replay and delivery workloads on both engines to check sharing and snapshot consistency.
-- [x] [P0] Vary batch sizes and per-input failure counts to check both engines against the same attempt budgets.
+- [x] [P0] Generate overlapping input, finite evaluation, replay and delivery workloads with both storage options to check sharing and snapshot consistency.
+- [x] [P0] Vary batch sizes and per-input failure counts to check both storage options against the same attempt budgets.
 
 ## Simplify execution
 

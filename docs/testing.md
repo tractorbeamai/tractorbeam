@@ -8,7 +8,7 @@ After `pnpm install`, put the following snippets in `packages/e2e/test/Failures.
 
 ```ts title="packages/e2e/test/Failures.test.ts"
 import { expect, it } from "@effect/vitest";
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { Fn, Inbox, Pipeline, Query, View, count } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -49,7 +49,7 @@ const Analytics = Pipeline.make("Analytics", {
 
 ## Retry one write and send one new fact
 
-Use `it.effect` to return an Effect directly. Provide `layerMemory(Analytics)` inside the test so the next test starts without its receipts or results.
+Use `it.effect` to return an Effect directly. Provide `LocalPipelineEngine.layerMemory(Analytics)` inside the test so the next test starts without its receipts or results.
 
 ```ts
 it.effect("two traces share one classification even after a duplicate send", () =>
@@ -74,7 +74,7 @@ it.effect("two traces share one classification even after a duplicate send", () 
       Query.from(Classify.attempts).select((a) => ({ attempt: a.attempt })),
     );
     expect(attempts).toEqual([{ attempt: 1 }]);
-  }).pipe(Effect.provide(layerMemory(Analytics))),
+  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))),
 );
 ```
 

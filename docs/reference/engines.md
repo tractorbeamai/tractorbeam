@@ -1,37 +1,36 @@
 # Engines
 
-Choose an **engine** by what you need to keep after a restart and where your [workers](worker.md) run. If losing yesterday's classifications means paying to read every transcript again, use SQLite. If you need a shared queue for remote workers, the experimental queue keeps state in memory. It doesn't give you SQLite recovery.
+If two traces share a classification, your query still counts both traces. Whether you can reuse yesterday's classification after restarting depends on your **engine**.
 
-The engine stores inbox rows, requests the calls a query needs, records outcomes and publishes results. The same facts and recorded outcomes give the same rows across engines.
+**LocalPipelineEngine** runs your pipeline in one process and implements the [programming model](../../ENGINE.md#what-every-engine-owes-a-pipeline). Choose memory for temporary state or a SQLite file to resume after restarting. Both evaluate queries in TypeScript over the full input history. The experimental queue lets you run remote [workers](worker.md) while keeping pipeline state in memory.
 
-| Engine | Import | State | Use it for |
+| Configuration | Import | State | Use it for |
 | --- | --- | --- | --- |
-| `layerMemory` | `@tractorbeam/engine` | Process memory. Closing the layer loses everything, including receipts. | Tests and examples. |
-| `SqlPipelineEngine.layer` | `@tractorbeam/engine-sql` | An Effect `SqlClient`, such as a SQLite file. | Reopening a pipeline after a restart, with one writer. |
-| `Assignments.makeMemory(...).engine` | `@tractorbeam/engine/Assignments` | Process memory, with a shared work queue. | Running handlers in [other processes](worker.md#run-it-in-another-process) and trying resource policies. |
+| `LocalPipelineEngine.layerMemory` | `@tractorbeam/engine-local` | Process memory. Closing the layer loses everything, including receipts. | Tests and examples. |
+| `LocalPipelineEngine.layerSql` | `@tractorbeam/engine-local` | An Effect `SqlClient`, such as a SQLite file. | Reopening a pipeline after a restart, with one writer. |
+| `Assignments.makeMemory(...).engine` | `@tractorbeam/engine-local/Assignments` | Process memory, with a shared work queue. | Running handlers in [other processes](worker.md#run-it-in-another-process) and trying resource policies. |
 
-## Choose a local engine
+## Choose storage for LocalPipelineEngine
 
-Both local engines take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from [Getting started](../getting-started.md):
+Both layer constructors take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from [Getting started](../getting-started.md):
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { layerMemory } from "@tractorbeam/engine";
-import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 
-const Memory = layerMemory(Analytics).pipe(Layer.provide(ModelLive));
+const Memory = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 
-const Sqlite = SqlPipelineEngine.layer(Analytics).pipe(
+const Sqlite = LocalPipelineEngine.layerSql(Analytics).pipe(
   Layer.provide(SqliteClient.layer({ filename: "analytics.db" })),
   Layer.provide(ModelLive),
 );
 ```
 
-Given a pipeline, they return the pipeline's own layer and require the services its handlers need. Given a [worker](worker.md), they return a `PipelineEngine` layer to provide to `Analytics.layer`. `SqlPipelineEngine.layer` also requires a `SqlClient`.
+Given a pipeline, they return the pipeline's own layer and require the services its handlers need. Given a [worker](worker.md), they return a `PipelineEngine` layer to provide to `Analytics.layer`. `LocalPipelineEngine.layerSql` also requires a `SqlClient`.
 
 ## Function attempts
 
-All three engines use the [implementation's timeout and retry policy](fn.md#implementation-options). The defaults are one attempt and no timeout. These limits apply to function execution, not to the total time a receipt or query can take.
+All three configurations use the [implementation's timeout and retry policy](fn.md#implementation-options). The defaults are one attempt and no timeout. These limits apply to function execution, not to the total time a receipt or query can take.
 
 | Deployment | What the timeout covers |
 | --- | --- |
@@ -44,7 +43,7 @@ After the last attempt, a typed failure is a recorded outcome. A missing reply l
 
 ## Storage and recovery
 
-`send` commits the receipt, inputs, demand, current results and pending deliveries together. Workers run outside that transaction. All three engines recompute installed queries over the full inbox history on execution transitions, retain every relation version without compaction and poll for [subscription](pipeline.md#subscribe) updates. Use one writer per pipeline and storage.
+`LocalPipelineEngine` commits the receipt, inputs, demand, current results and pending deliveries together on `send`. Workers run outside that transaction. The interpreter recomputes installed queries over the full inbox history on execution transitions and retains every relation version without compaction. It checks for [subscription](pipeline.md#subscribe) updates immediately, then polls every 25 milliseconds. Use one writer per pipeline and storage.
 
 Reopen the same pipeline name against the same SQLite file to resume without another `send`:
 
@@ -52,7 +51,7 @@ Reopen the same pipeline name against the same SQLite file to resume without ano
 - A parent suspended on children resumes within the same attempt. The engine reuses finished children and applies the interrupted child's own retry policy.
 - Pending deliveries keep their IDs and attempt counts. An exhausted outbox stays stopped. Resend the original inbox batch ID to get a fresh receipt wait; in-memory handles don't survive restart.
 
-There is no automatic plan compatibility check or migration. Use fresh storage for incompatible declarations. The assignment queue has no SQL persistence. To supply storage for the local interpreter, see the unstable [SnapshotStorage](../../packages/engine/src/SnapshotStorage.ts) adapter and the [SQL implementation](../../packages/engine-sql/src/internal/sqlDatabase.ts).
+There is no automatic plan compatibility check or migration. Use fresh storage for incompatible declarations. The assignment queue has no SQL persistence. To supply storage for the local interpreter, see the unstable [SnapshotStorage](../../packages/engine-local/src/SnapshotStorage.ts) adapter and the [SQL implementation](../../packages/engine-local/src/internal/sqlDatabase.ts).
 
 ## Resources and scheduling are experimental
 
@@ -107,7 +106,7 @@ This limits concurrency to eight physical calls. `Embed` runs one input per call
 `Resource.all(...policies)` combines policies: any `impossible` wins, then any `waiting` with the earliest future recheck, otherwise `ready` with the preferences summed. Provide the resource layers when building the queue:
 
 ```ts
-import * as Assignments from "@tractorbeam/engine/Assignments";
+import * as Assignments from "@tractorbeam/engine-local/Assignments";
 import { Worker } from "@tractorbeam/sdk";
 
 const makeQueue = Assignments.makeMemory(Worker.make(EmbedLive).rpcs).pipe(
@@ -117,6 +116,6 @@ const makeQueue = Assignments.makeMemory(Worker.make(EmbedLive).rpcs).pipe(
 
 [Scheduling.ts](../../examples/scheduling/Scheduling.ts) has policies for concurrency, a token bucket, tenant fair share, document locks and prompt cache warmth.
 
-`Scheduler.fifo` packs adjacent inputs from the same submission with matching batch keys up to `batch.maxSize`. It picks the highest-preference ready batch, breaking ties in queue order. All three engines flush finite batches without waiting for `batch.maxWait`.
+`Scheduler.fifo` packs adjacent inputs from the same submission with matching batch keys up to `batch.maxSize`. It picks the highest-preference ready batch, breaking ties in queue order. All three configurations flush finite batches without waiting for `batch.maxWait`.
 
 Provide a `Scheduler.Scheduler` policy to change selection. Its `select` receives `pending`, `now` and `evaluate`. Return an Effect with a nonempty list of distinct pending IDs in `{ calls }`. The engine checks compatibility and size; the queue rechecks resources before admitting the batch. Only a queue selector can return `undefined` to wait. Local selectors must choose a batch until the finite input is exhausted.

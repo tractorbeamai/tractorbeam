@@ -1,8 +1,13 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { SqlPipelineEngine } from "@tractorbeam/engine-sql";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
+import {
+  Database,
+  table,
+  Transaction,
+  withStorage,
+} from "@tractorbeam/engine-local/SnapshotStorage";
 import { PipelineEngineTest } from "@tractorbeam/engine-test";
-import { Database, table, Transaction, withStorage } from "@tractorbeam/engine/SnapshotStorage";
 import { Execution, Fn, Inbox, Outbox, Pipeline, Query, View, Worker, eq } from "@tractorbeam/sdk";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -88,7 +93,7 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
   });
 
   const Engine = pipeline.layer.pipe(
-    Layer.provide(SqlPipelineEngine.layer(Worker.make(normalize, Analyze))),
+    Layer.provide(LocalPipelineEngine.layerSql(Worker.make(normalize, Analyze))),
   );
 
   return Effect.gen(function* () {
@@ -186,7 +191,7 @@ for (const interrupted of ["parent", "child"]) {
           functions: [first, last, parent],
         });
 
-        const Engine = SqlPipelineEngine.layer(pipeline);
+        const Engine = LocalPipelineEngine.layerSql(pipeline);
 
         const calls = Query.from(parent.logicalCalls).select((r) => ({
           id: r.logicalCallId,
@@ -259,7 +264,7 @@ for (const maxAttempts of [1, 2]) {
           outboxes: [],
         });
 
-        const Engine = SqlPipelineEngine.layer(pipeline);
+        const Engine = LocalPipelineEngine.layerSql(pipeline);
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
@@ -336,7 +341,7 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
     const receipt = yield* engine.send(Requests, "one", [a]);
     yield* receipt.await;
     return receipt.id;
-  }).pipe(Effect.provide(SqlPipelineEngine.layer(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline)));
 
   return Effect.gen(function* () {
     yield* Effect.flip(run);

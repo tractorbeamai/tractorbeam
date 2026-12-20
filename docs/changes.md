@@ -28,7 +28,7 @@ Use the revision from the booking system to decide which record wins. The order 
 Put the TypeScript snippets below in `examples/tour-audit/Changes.ts` in order. They reuse the demo's `Tours` inbox.
 
 ```ts
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { Pipeline, Query, View, eq } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
@@ -114,7 +114,7 @@ const demo = Effect.gen(function* () {
   );
 });
 
-await Effect.runPromise(demo.pipe(Effect.provide(layerMemory(Schedule))));
+await Effect.runPromise(demo.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Schedule))));
 ```
 
 Run `node examples/tour-audit/Changes.ts`. One `Remove` subtracts **one copy**, leaving one booking:

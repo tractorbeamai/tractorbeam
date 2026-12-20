@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { layerMemory } from "@tractorbeam/engine";
+import { LocalPipelineEngine } from "@tractorbeam/engine-local";
 import { PipelineEngineTest } from "@tractorbeam/engine-test";
 import {
   Execution,
@@ -19,7 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-PipelineEngineTest.suite("memory", layerMemory);
+PipelineEngineTest.suite("memory", LocalPipelineEngine.layerMemory);
 
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
@@ -119,7 +119,9 @@ it.effect.prop(
       expect(started).toEqual(planned);
       expect(physical.size).toBe(planned.length);
       expect(logical.size).toBe(inputs.length);
-    }).pipe(Effect.provide(layerMemory(pipeline).pipe(Layer.provide(Scattered))));
+    }).pipe(
+      Effect.provide(LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(Scattered))),
+    );
   },
 );
 
@@ -166,7 +168,7 @@ it.effect(
         { id: "b", label: "B" },
         { id: "c", label: "C" },
       ]);
-    }).pipe(Effect.provide(layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
   },
 );
 
@@ -215,14 +217,14 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
       ["hello", "slow", "bad"],
       ["slow", "bad"],
     ]);
-  }).pipe(Effect.provide(layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 });
 
 it.effect("non-finite inputs fail as EngineError without consuming the receipt", () => {
   const Raw = Inbox.make("Raw", { schema: Schema.Struct({ value: Schema.Unknown }) });
   const pipeline = Pipeline.make("Numbers", { inboxes: [Raw], functions: [], outboxes: [] });
 
-  const Live = layerMemory(pipeline);
+  const Live = LocalPipelineEngine.layerMemory(pipeline);
 
   return Effect.gen(function* () {
     const engine = yield* pipeline;
@@ -258,7 +260,7 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = layerMemory(pipeline);
+    const Live = LocalPipelineEngine.layerMemory(pipeline);
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
@@ -324,7 +326,7 @@ it.effect("a malformed batch reply fails processing without retrying the handler
 
     expect(history).toEqual([{ status: "indeterminate" }, { status: "indeterminate" }]);
     expect(calls).toBe(1);
-  }).pipe(Effect.provide(layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 });
 
 it.effect(
@@ -359,7 +361,7 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = layerMemory(pipeline);
+    const Live = LocalPipelineEngine.layerMemory(pipeline);
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;

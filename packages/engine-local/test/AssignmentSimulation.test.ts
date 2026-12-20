@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import * as Assignments from "@tractorbeam/engine/Assignments";
+import * as Assignments from "@tractorbeam/engine-local/Assignments";
 import { Fn, Resource, Worker } from "@tractorbeam/sdk";
 import { exitCodec, Rejected } from "@tractorbeam/sdk/WorkerProtocol";
 import * as Arbitrary from "effect/Arbitrary";

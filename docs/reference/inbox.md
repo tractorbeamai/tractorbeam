@@ -12,7 +12,7 @@ const Failures = Inbox.make("Failures", {
 
 `schema` is an Effect `Schema.Struct`. Pass the typed values to `send`. For example, if a field uses `Schema.NumberFromString`, send a number. Decode text from a source before sending it.
 
-Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engines also recognize Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
+Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. `LocalPipelineEngine` also recognizes Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
 
 ## Choose a batch ID
 

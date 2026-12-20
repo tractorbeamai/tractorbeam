@@ -11,8 +11,7 @@
   "dependencies": {
     "@effect/sql-sqlite-node": "catalog:",
     "@tractorbeam/connect-github": "workspace:*",
-    "@tractorbeam/engine": "workspace:*",
-    "@tractorbeam/engine-sql": "workspace:*",
+    "@tractorbeam/engine-local": "workspace:*",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
   },

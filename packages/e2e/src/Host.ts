@@ -1,5 +1,5 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import * as Assignments from "@tractorbeam/engine/Assignments";
+import * as Assignments from "@tractorbeam/engine-local/Assignments";
 import * as Effect from "effect/Effect";
 import * as HttpServer from "effect/http/HttpServer";
 import * as Layer from "effect/Layer";

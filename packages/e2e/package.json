@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@effect/platform-node": "catalog:",
-    "@tractorbeam/engine": "workspace:*",
+    "@tractorbeam/engine-local": "workspace:*",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
   },
