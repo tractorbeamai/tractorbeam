@@ -242,6 +242,12 @@ export function layerWithDispatch<R>(
           }
 
           const work = outstanding.get(since)!;
+
+          // Abandoned work keeps its failure for every later waiter.
+          if (Deferred.isDoneUnsafe(work.done)) {
+            return;
+          }
+
           // A waiter can resend synchronously when we wake it.
           const previous = work.done;
           work.done = Deferred.makeUnsafe();
@@ -258,6 +264,17 @@ export function layerWithDispatch<R>(
           if (--work.count === 0) {
             outstanding.delete(since);
             Deferred.doneUnsafe(work.done, Effect.void);
+          }
+        };
+
+        // The work can never finish, so its position stays outstanding and
+        // every receipt at or after it fails with this cause.
+        const abandon = (
+          since: number | undefined,
+          cause: Cause.Cause<PipelineEngine.EngineError>,
+        ) => {
+          if (since !== undefined) {
+            Deferred.doneUnsafe(outstanding.get(since)!.done, Effect.failCause(cause));
           }
         };
 
@@ -279,6 +296,7 @@ export function layerWithDispatch<R>(
             withWriterLock,
             notifyFailure,
             finish,
+            abandon,
           );
 
           queues.set(outbox.id, queue);
@@ -655,6 +673,7 @@ export function layerWithDispatch<R>(
                       attempt: 0,
                       since,
                       changes,
+                      status: "pending",
                     };
 
                     outgoing.push([outbox.id, delivery]);

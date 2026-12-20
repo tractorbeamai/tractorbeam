@@ -22,6 +22,14 @@ export class OutboxError extends Schema.TaggedError<OutboxError>(
   cause: Schema.Unknown,
 }) {}
 
+// A delivery used up its attempts. Its outbox delivers nothing more, so every
+// receipt that waits on this or a later delivery to it fails with this error.
+// TODO: Expose undeliverable outboxes as a relation, as Fn exposes logicalCalls,
+// and let an operator resume one after fixing its destination.
+export class Undeliverable extends Schema.TaggedError<Undeliverable>(
+  "@tractorbeam/sdk/Outbox/Undeliverable",
+)("Undeliverable", { outbox: Schema.String, deliveryId: Schema.String, attempts: Schema.Int }) {}
+
 // The logical declaration and its physical procedure, without a writer.
 export interface Outbox<N extends string, P extends Fields, F extends Fields> {
   readonly rpc: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;

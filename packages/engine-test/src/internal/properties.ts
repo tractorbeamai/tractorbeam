@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -324,6 +325,77 @@ function suite<E, R, SE>(
           expect(deliveries).toHaveLength(3);
         }).pipe(Effect.provide(engine(pipeline)), durable);
       }),
+  );
+
+  it.effect(`${name}: an outbox that uses up its attempts stops without blocking another`, () =>
+    Effect.gen(function* () {
+      const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+      const query = Query.from(source).select((r) => ({ id: r.id }));
+      const attempts: string[] = [];
+      const mirrored = yield* Queue.unbounded<number>();
+
+      const broken = Outbox.make("Broken", {
+        query,
+        to: ({ deliveryId }) =>
+          Effect.suspend(() => {
+            attempts.push(deliveryId);
+            return Effect.fail("offline");
+          }),
+      });
+
+      const mirror = Outbox.make("Mirror", {
+        query,
+        to: ({ changes }) =>
+          Effect.forEach(changes, (c) => Queue.offer(mirrored, c.row.id), { concurrency: 1 }),
+      });
+
+      const pipeline = Pipeline.make("DeadLetter", {
+        inboxes: [source],
+        functions: [],
+        outboxes: [broken, mirror],
+      });
+
+      // Later receipts fail at once, the healthy outbox still delivers, and
+      // the broken one never sends again.
+      const stopped = (id: number) =>
+        Effect.gen(function* () {
+          const service = yield* pipeline;
+          const receipt = yield* service.send(source, String(id), [{ id }]);
+          const failure = yield* Effect.flip(receipt.await);
+          const delivered = yield* Queue.take(mirrored);
+          expect(Schema.is(Outbox.Undeliverable)(failure.cause)).toBe(true);
+          expect(failure.cause).toMatchObject({ outbox: "Broken", attempts: 10 });
+          expect(delivered).toBe(id);
+          yield* TestClock.adjust("1 hour");
+          expect(attempts).toHaveLength(10);
+        });
+
+      const exhaust = Effect.gen(function* () {
+        const service = yield* pipeline;
+        const receipt = yield* service.send(source, "1", [{ id: 1 }]);
+        const failure = yield* Effect.flip(receipt.await);
+        const delivered = yield* Queue.take(mirrored);
+        expect(failure._tag).toBe("EngineError");
+        expect(delivered).toBe(1);
+
+        for (let i = 0; i < 100 && attempts.length < 10; i++) {
+          yield* TestClock.adjust("10 seconds");
+        }
+
+        yield* TestClock.adjust("1 hour");
+        expect(new Set(attempts).size).toBe(1);
+        yield* stopped(2);
+      });
+
+      // A restart on the same storage resumes the undeliverable state.
+      yield* Effect.gen(function* () {
+        yield* exhaust.pipe(Effect.provide(engine(pipeline)));
+
+        if (reopen) {
+          yield* stopped(3).pipe(Effect.provide(engine(pipeline)));
+        }
+      }).pipe(durable);
+    }),
   );
 
   it.effect.prop(
