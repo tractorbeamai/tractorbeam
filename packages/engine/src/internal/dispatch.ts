@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Predicate from "effect/Predicate";
+import * as Pull from "effect/Pull";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
@@ -71,6 +72,32 @@ type Dispatch<P, E> = (
   started?: OnStart,
 ) => Effect.Effect<readonly Report[], E>;
 
+// The delay a schedule gives after this many attempts, replayed from the start
+// so a restart waits as long as an uninterrupted run would. Copied from
+// effect/persistence/PersistedQueue, which does not export it.
+const retryDelay = Effect.fnUntraced(function* (
+  schedule: Schedule.Schedule<Duration.Duration>,
+  attempts: number,
+) {
+  const step = yield* Schedule.toStep(schedule);
+  let now = 0;
+  let delay = Duration.zero;
+
+  for (let i = 0; i < attempts; i++) {
+    const result = yield* Pull.catchDone(step(now, i + 1), () => Effect.undefined);
+
+    // A finished schedule keeps its final delay.
+    if (result === undefined) {
+      break;
+    }
+
+    delay = result[1];
+    now += Duration.toMillis(delay);
+  }
+
+  return delay;
+});
+
 // Keep final replies in input order even when retries regroup the failures.
 export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
   rpc: P,
@@ -84,23 +111,26 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
   const policy = Context.get(rpc.annotations, Requirements).retry;
   const cap = Duration.fromInputUnsafe(policy?.maxDelay ?? Duration.infinity);
 
-  const delay = Duration.fromInputUnsafe(policy?.initialDelay ?? 0);
-  const multiplier = policy?.multiplier ?? 2;
-
-  const backoff = Schedule.exponential(
-    Duration.times(delay, multiplier ** (attempt - 1)),
-    multiplier,
-  ).pipe(Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, cap))));
+  const backoff = Schedule.exponential(policy?.initialDelay ?? 0, policy?.multiplier ?? 2).pipe(
+    Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, cap))),
+  );
 
   const results: Report[] = [];
 
   let remaining = calls.map((call, index) => ({ call, index }));
 
-  if (last && !suspended) {
-    yield* Effect.sleep(Duration.min(Duration.times(delay, multiplier ** (last.attempt - 1)), cap));
-  }
+  // Every attempt after the first waits out the backoff for the attempts before
+  // it, including the first one after a restart. Resuming a suspension does not.
+  let wait = last !== undefined && !suspended;
 
   const round = Effect.gen(function* () {
+    if (wait) {
+      const delay = yield* retryDelay(backoff, attempt - 1);
+      yield* Effect.sleep(delay);
+    }
+
+    wait = true;
+
     const retrying = ({ reply }: Report) =>
       attempt < (policy?.maxAttempts ?? 1) && (!reply || Predicate.isTagged(reply, "Failure"));
 
@@ -134,10 +164,7 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
     attempt++;
   });
 
-  yield* Effect.repeat(round, {
-    until: () => remaining.length === 0,
-    schedule: backoff,
-  });
+  yield* Effect.repeat(round, { until: () => remaining.length === 0 });
 
   return results;
 });
