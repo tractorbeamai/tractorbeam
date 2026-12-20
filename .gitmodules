@@ -14,10 +14,6 @@
 	path = .agents/references/effect
 	url = https://github.com/Effect-TS/effect
 	shallow = true
-[submodule ".agents/references/effect-smol"]
-	path = .agents/references/effect-smol
-	url = https://github.com/Effect-TS/effect-smol
-	shallow = true
 [submodule ".agents/references/foldkit"]
 	path = .agents/references/foldkit
 	url = https://github.com/foldkit/foldkit
