@@ -1,6 +1,8 @@
-# Functions
+# Share work across documents and retry failed calls
 
-Suppose two documents share a scanned page. You want to pay for text recognition once, but keep every occurrence of the page in the right place. Give the page reader and the document assembler separate identities.
+Two documents contain the same scanned page. One includes it twice. You want the text in all three places, but you only need to recognize the page once. What happens if the recognition service is busy on the first try?
+
+Separate the expensive question, “What does this page say?”, from the assembly step, “Which pages belong in this document, and in what order?” You can retry the reader without losing the order or charging each document for its own copy.
 
 After [Getting started](getting-started.md), put the following snippets in order in `examples/Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
 
@@ -53,7 +55,7 @@ Inside a single-input handler, `yield* ReadPage({ page, index })` asks the engin
 
 The pages are independent, so `Fn.all` lets every branch request its missing children before the parent stops. A concurrent `Effect.all` can interrupt siblings at the first suspension. `Fn.all` returns answers in input order, including duplicates. Catching a declared failure inside each branch keeps the other pages intact.
 
-## Create demand from a query
+## Keep the extracted text ready to read
 
 ```ts
 const Documents = Inbox.make("Documents", {

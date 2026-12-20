@@ -1,6 +1,6 @@
 # Inbox
 
-An **inbox** is an append-only relation of immutable facts. Rows enter through `send` on the [Pipeline](pipeline.md), in batches with an ID, and never change afterwards. To model an update or a deletion, append a new fact and derive the current state with a query, such as [`latestBy`](query.md#latestby).
+An **inbox** keeps the facts your application receives. Send a booking and its cancellation as two rows so you can answer both “What happened?” and “Is the tour still booked?” Rows enter through `send` on the [pipeline](pipeline.md) in batches with an ID. You can append rows but can't edit them. Derive current state with a query such as [`latestBy`](query.md#latestby).
 
 ## Declare an inbox
 
@@ -38,6 +38,8 @@ const forward = Effect.gen(function* () {
 ```
 
 `Inbox.make` without `from` returns the same service with a `layer(stream)` function, so a deployment can bind the stream later. A stream failure surfaces as `InboxError`, with the inbox name.
+
+Run `node examples/analytics/Demo.ts` from the repository root to see a [local stream](../../examples/analytics/Demo.ts) feed a pipeline. Pass a SQLite filename as the first argument to keep the results.
 
 ## Receive webhooks
 

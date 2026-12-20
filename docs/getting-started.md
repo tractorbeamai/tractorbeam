@@ -1,6 +1,8 @@
 # Getting started
 
-Classify three traces with two model calls. You'll run a local stand-in for the model, watch the counts change and reopen the same pipeline from SQLite. You don't need an API key.
+Your team wants to know how many agent sessions failed because a request timed out. The traces contain free-form messages. You have a classifier that can read one message. How do you keep a dashboard current without paying to classify the same message over and over?
+
+Build the counts behind that dashboard. You'll send three traces, retry a write and restart the application. Look for **three failures, two classifications and no new calls on restart**. A local stand-in for the model lets you run the whole example without an API key.
 
 ## Prerequisites
 
@@ -29,9 +31,9 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 ```
 
-## Declare an inbox
+## Record one failure per trace
 
-An inbox holds immutable facts. Its Effect schema describes one row.
+Keep the trace ID so you can open the original session from the dashboard. The **inbox** holds every failure you send. Its schema describes the fields on one row.
 
 ```ts
 const Failures = Inbox.make("Failures", {
@@ -41,7 +43,7 @@ const Failures = Inbox.make("Failures", {
 
 ## Describe the model
 
-The model assigns one of two reasons to a message. `Model` is an Effect service, so you choose its implementation when you run the pipeline.
+Your classifier takes a message and returns either `timeout` or `other`. Declare that contract as an [Effect](https://effect.website) service. `Effect.Effect<typeof Reason.Type>` describes work that produces one of those two values. You'll supply the code that does the work when you run the program.
 
 ```ts
 const Reason = Schema.Literals(["timeout", "other"]);
@@ -54,7 +56,7 @@ class Model extends Context.Service<
 
 ## Make the model callable from a query
 
-`Fn.make` tells the engine what goes into a call and what comes back. The worker runs `run` when the query needs an answer.
+Pass the message alone to `Classify`. By default Tractorbeam shares one answer for each distinct input. Including the trace ID would make every trace a different question.
 
 ```ts
 const Classify = Fn.make("Classify", {
@@ -66,7 +68,7 @@ const Classify = Fn.make("Classify", {
 
 ## Count failures by reason
 
-A query describes a relation. `Classify.call` uses the function inside it, and `count()` counts the rows in each group.
+Group traces by the classifier's answer. `count()` counts every trace in the group, even when several share an answer. Defining `totals` doesn't call the model.
 
 ```ts
 const totals = Query.from(Failures)
@@ -76,7 +78,7 @@ const totals = Query.from(Failures)
 
 ## Keep the totals readable
 
-A view keeps the counts up to date between reads.
+Register `totals` as a **view** to keep counting while the dashboard is closed. This can start paid work even when nobody is looking. For a report you only need occasionally, run a [one-off query](reference/pipeline.md#query) instead and leave out both the view and the outbox below.
 
 ```ts
 const Totals = View.make("Totals", { query: totals });
@@ -170,7 +172,7 @@ Ask a one-off question with `query`. It can start new calls, but both answers ar
 
 ## Supply an offline classifier
 
-Log each message the model actually sees.
+An Effect **layer** supplies a service. Give `Model` a local implementation that logs each input so you can count calls. To use your own classifier, replace `classify` here and keep the rest of the pipeline unchanged.
 
 ```ts
 const ModelLive = Layer.succeed(Model, {
@@ -207,7 +209,19 @@ totals [{"reason":"timeout","failures":2},{"reason":"other","failures":1}]
 timeouts [{"traceId":"a"},{"traceId":"c"}]
 ```
 
-The model runs twice for three traces. Trace `c` has the same message as `a`, so it reuses that outcome, but it still raises the timeout count. The second `page-1` produced no delivery. The update to the timeout count arrives as one removal and one insertion in the same delivery. The one-off query found both outcomes recorded and skipped inference. Delivery IDs are opaque and differ on every run.
+## Check the work behind the numbers
+
+The repeated batch and the repeated message have different effects:
+
+| Input | Traces counted so far | Model calls so far |
+| --- | --: | --: |
+| `page-1`: `a` times out, `b` gets permission denied | 2 | 2 |
+| Retry `page-1` | 2 | 2 |
+| `page-2`: `c` times out with the same message as `a` | 3 | 2 |
+
+The retry produces no delivery. Trace `c` replaces the old timeout count of one with two, so the same delivery contains a removal and an insertion. Looking up the two trace IDs costs no extra inference.
+
+If the counts look low, inspect the [classifier's recorded outcomes](reference/fn.md#inspect-missing-results). A failed classification contributes no group to the dashboard. Waiting on the receipt tells you processing finished, not that every classification succeeded.
 
 ## Keep state in SQLite
 

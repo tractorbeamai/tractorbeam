@@ -1,6 +1,8 @@
 # View
 
-A **view** is a named, materialized [query](query.md). Registering it asks the engine to keep the result up to date even with no readers. That can run expensive functions. If you only want to reuse a query, pass the TypeScript value to `Query.from(query)` instead.
+A **view** is a named [query](query.md) result that the engine keeps current. Use one when a dashboard needs the latest counts as soon as it opens. You pay for any classifications the view needs even while the dashboard is closed.
+
+If you only want to reuse a query definition, pass the TypeScript value to `Query.from(query)`. If you need to notify another system whenever the count changes, use an [outbox](outbox.md).
 
 ## Infer the row type
 

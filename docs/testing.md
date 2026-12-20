@@ -1,6 +1,6 @@
-# Test a pipeline
+# Test the result and the cost of a pipeline
 
-A count of two failures tells you nothing about how many times you paid to classify them. Check the **answer** and the **work** separately. You can do both with the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest).
+Adding a trace ID to a classifier's input could double the number of calls in this example without changing a single number on the dashboard. Test both the **answer** and the **work** with the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest).
 
 ## Give each test a fresh pipeline
 
@@ -89,6 +89,8 @@ If the engine counted a retried page, you'd see three failures. If it dropped a 
 ## Check that different inputs stay separate
 
 Change only `b`'s message to `Gateway timed out`. The stand-in still returns `timeout`, so the total stays at two. The last assertion should fail until you expect `[{ attempt: 1 }, { attempt: 1 }]`. Each distinct message starts its own first attempt.
+
+This test uses one model input per invocation and no retries. If you add batching or child calls, [distinguish invocations from attempts](reference/fn.md#inspect-missing-results). To check actual provider usage, count inputs at the provider as in [trace mining](trace-mining.md#check-the-inference-cost).
 
 ## Choose what to run for real
 

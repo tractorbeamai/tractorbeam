@@ -1,6 +1,8 @@
 # Ai
 
-Import `Ai` from `@tractorbeam/sdk`. `Ai.generateObject` turns a prompt and an output schema into a [function](fn.md) you can call from a query. The [trace mining tutorial](../trace-mining.md) runs a complete pipeline with offline models.
+Use `Ai.generateObject` when you need a structured answer from text, such as whether an agent repeated a failed action. You can filter on the answer, inspect the prompt before spending money and choose when a prompt edit should trigger fresh inference.
+
+Import `Ai` from `@tractorbeam/sdk`. The prompt and output schema define a [function](fn.md) you can call from a query. The [trace mining tutorial](../trace-mining.md) runs a complete pipeline with offline models.
 
 ## Generate a structured answer
 

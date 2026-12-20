@@ -1,6 +1,6 @@
 # Outbox
 
-An **outbox** delivers a finished [query](query.md)'s changes to a destination you implement: a warehouse table, a queue, a notification service. Each delivery carries a batch of `Insert` and `Remove` changes and an ID that stays the same when the delivery is retried.
+Use an **outbox** when another system needs to act on a [query](query.md)'s results. For example, add a reply to a review queue when you detect a double booking and remove it when someone cancels the original tour. Each delivery carries a batch of `Insert` and `Remove` changes and an ID that stays the same across retries.
 
 ## Declare an outbox
 
@@ -43,7 +43,15 @@ Each commit with nonempty net changes creates a pending delivery in the same tra
 
 Each outbox delivers in commit order, one delivery at a time. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
 
-If the destination writes the changes but its acknowledgement is lost, it can receive the same batch again. Store `deliveryId` in the same transaction as the changes and acknowledge duplicates without reapplying them. For a keyed mirror, also guard against stale writes from an expired [worker assignment](worker.md#when-a-slot-loses-contact).
+## Handle a lost acknowledgement
+
+Suppose a database commits a review item, then the connection drops before your handler receives the reply. The engine can't tell whether the write succeeded. Make it safe to deliver the same changes twice:
+
+1. In the destination transaction, claim `deliveryId` using a unique constraint. If it's new, apply the changes and commit both together.
+2. If the handler reports a failure, the outbox retries with the same `deliveryId`. If the first transaction rolled back, the retry can claim the ID and apply the changes.
+3. If the first transaction committed, acknowledge the duplicate without applying the changes again.
+
+Two distinct deliveries can change the same review item. Deduplicating on the item's ID would discard the later removal. For a keyed mirror, also guard against stale writes from an expired [worker assignment](worker.md#when-a-slot-loses-contact).
 
 ## Failed deliveries
 

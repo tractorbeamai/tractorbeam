@@ -1,6 +1,6 @@
-# Changing results
+# Keep a review queue correct as bookings change
 
-“I've moved your tour to 4 pm.” Should a reviewer check whether the assistant forgot to cancel the 3 pm booking?
+The assistant says it moved a tour to 4 pm. Both appointments are still booked, so a reviewer gets a warning. Someone cancels the original tour. Then an older event arrives saying it's booked. Should the warning come back?
 
 Run the [offline tour audit](../examples/tour-audit/TourDemo.ts) from the repository root after `pnpm install`. It uses a fixed model response and needs no API key.
 
@@ -23,7 +23,9 @@ The scenario comes from a [course trace and reviewer note](https://github.com/ai
 
 ## Choose the current booking
 
-Let's follow just the booking records. Put the TypeScript snippets below in `examples/tour-audit/Changes.ts` in order. They reuse the demo's `Tours` inbox.
+Use the revision from the booking system to decide which record wins. The order in which your application receives messages can change when a sender retries a delivery.
+
+Put the TypeScript snippets below in `examples/tour-audit/Changes.ts` in order. They reuse the demo's `Tours` inbox.
 
 ```ts
 import { layerMemory } from "@tractorbeam/engine";
@@ -53,11 +55,11 @@ const booked = Query.from(latest)
   .select((t) => ({ status: t.status }));
 ```
 
-The audit keeps IDs to check both bookings. Here we keep only `status` so we can see what happens when two rows look identical.
+The audit keeps IDs to check both bookings. For a count, keep only `status`. Two different bookings can now produce identical rows. Dropping one would undercount appointments.
 
 ## Read a snapshot
 
-Register the query as a [view](reference/view.md) so we can read its rows now and follow changes later.
+Register the query as a [view](reference/view.md) so you can load the count when a dashboard opens and follow changes afterward.
 
 ```ts
 const Booked = View.make("Booked", { query: booked });

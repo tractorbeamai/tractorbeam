@@ -1,6 +1,8 @@
 # Find recurring failures in agent traces
 
-An agent runs a command twice, gets `command not found` both times and reports “All green”. That's two findings in one session. Build a report that counts both findings but ranks failure patterns by the number of sessions they affect.
+Your team wants to review every coding session for recurring mistakes. At ten sessions per second, running three detectors on every transcript would send 2,592,000 inputs to a model each day. Which sessions can you skip? What will retries cost? Will a second consumer double the work?
+
+Start with 20 sessions. An agent runs a command twice, gets `command not found` both times and reports “All green”. Count both findings, but rank failure patterns by the number of sessions they affect.
 
 ## Run the offline demo
 
@@ -128,4 +130,8 @@ Compare the final `Provider inputs` counters with the rows at each stage:
 
 That's **70 language-model inputs and one embedding input**. These counters measure work, not dollars or billed tokens. The token counts on `Traces` describe the original agent sessions. To try real inference, replace the `LanguageModel` and `EmbeddingModel` layers in [TraceDemo.ts](../examples/trace-mining/TraceDemo.ts). Different answers can change both the ranking and the amount of downstream work.
 
-The [optimization notes](../OPTIMIZATION.md) estimate where the work goes at 10 traces per second.
+## Price the next change
+
+Suppose the team asks for a second dashboard and a fourth detector. The dashboard can reuse the same classifications. A new question about each eligible transcript adds 16 first attempts in this sample. At the same 80% eligibility rate and ten sessions per second, that's **691,200 additional inputs per day** before retries.
+
+To turn that estimate into a budget, measure input and output tokens on representative transcripts and apply your provider's rates. Check [which prompt edits require new answers](reference/ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer) before a backfill. For your own workers, measure throughput with [batches](reference/fn.md#batch-calls) and check [capacity limits](reference/engines.md#resources-and-scheduling-are-experimental). The [optimization notes](../OPTIMIZATION.md) separate possible savings from what the local engines do today.

@@ -1,8 +1,8 @@
 # Pipeline
 
-A **pipeline** is a named set of declarations: inboxes, functions, views and outboxes. `Pipeline.make` returns an Effect service of the same name. Building its layer registers the pipeline with an engine, and `yield*` gives you the running pipeline.
+A **pipeline** ties the data you receive to the results your application reads and delivers. Give it a stable name so you can reopen its state. Use `send` to append facts, `query` to ask a one-off question, and `snapshot` and `subscribe` to load a view and keep a client up to date.
 
-The examples on this page use the declarations from [Getting started](../getting-started.md).
+`Pipeline.make` returns an Effect service. Building its layer registers the pipeline with an engine, and `yield*` gives you the running pipeline. The examples use the failure dashboard from [Getting started](../getting-started.md).
 
 ## Declare a pipeline
 

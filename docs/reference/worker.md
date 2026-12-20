@@ -1,6 +1,8 @@
 # Worker
 
-A **worker** runs function and outbox implementations when an engine asks. Each implementation becomes an [Effect RPC](https://effect.website) procedure with its own schemas. The examples use `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the pipeline from [Getting started](../getting-started.md).
+A **worker** runs your functions and writes to your destinations. Put it where it can reach the model and data it needs. Start in the engine's process. If your network allows only outbound connections, run a slot that polls for work. If your platform starts code on an incoming request, expose an HTTP handler behind your own authentication boundary.
+
+Each implementation becomes an Effect RPC procedure with its own schemas. The examples use `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the pipeline from [Getting started](../getting-started.md).
 
 ## Make a worker
 

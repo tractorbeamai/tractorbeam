@@ -1,6 +1,8 @@
 # Fn
 
-`Fn.make(name, options)` declares a named computation from one input to one output or typed failure. A query uses `F.call(expression)`. A single-input handler uses `yield* F(value)`. Both share the same logical calls. See [Functions](../functions.md) for a runnable example and [replay timeline](../functions.md#one-document-four-invocations).
+Use a **function** for work you want to share, retry or inspect independently. For example, if several documents contain the same scanned page, you can record the text once and reuse it at every position. Keep ordinary helpers like joining the pages into a string in TypeScript.
+
+`Fn.make(name, options)` declares one input and one output or typed failure. A query uses `F.call(expression)`. A single-input handler uses `yield* F(value)`. Both can share the same answer. [Run the document example](../functions.md) or [trace a retry](../functions.md#one-document-four-invocations).
 
 ## Declare and implement
 

@@ -1,23 +1,33 @@
-# Tractorbeam SDK
+# Tractorbeam
 
-Tractorbeam keeps query results up to date as data arrives. Write a pipeline in TypeScript with [Effect](https://effect.website) and call your own code inside a query. For example, ask a model to classify failure messages and count the traces in each category:
+Tractorbeam is an efficient runtime for continuous computation over unstructured data.
 
-```ts
-const totals = Query.from(Failures)
-  .groupBy((f) => ({ reason: Classify.call(f.message) }))
-  .aggregate(() => ({ failures: count() }));
+Use language models, embedding models and your own TypeScript code to turn conversations, documents and agent traces into data your application can use. As new records arrive, Tractorbeam keeps results current and reuses answers you've already paid for.
+
+## See what changes after a conversation ends
+
+Your leasing assistant tells a customer, “I've moved your tour to 4 pm.” Did it cancel the 3 pm booking? Read the conversation once with a model, then check the booking records as they change.
+
+Run the [tour audit](../examples/tour-audit/TourDemo.ts) from the repository root with Node.js 26.15.1 and pnpm 12.28.0. It uses a simulated model and needs no API key.
+
+```sh
+pnpm install
+node examples/tour-audit/TourDemo.ts
 ```
 
-If a hundred traces have the same message, they share one classification. All hundred count.
+Watch the reply enter the review queue when both bookings are active and leave when the original is canceled. Four booking updates, **one model call**.
 
 ## Where to start
 
-- [What is Tractorbeam?](what-is-tractorbeam.md) Follow three traces through two calls and one dashboard update.
-- [Getting started](getting-started.md) Build the classifier, run it offline and reopen it from SQLite.
-- [Mine agent traces](trace-mining.md) Filter before inference and find the trace that failed after three attempts.
-- [Follow changing results](changes.md) Check an agent's claim against live bookings and watch a review item disappear.
-- [Run functions](functions.md) See what runs again when a handler waits for a child call.
-- [Test a pipeline](testing.md) Check the rows and the work it took to produce them.
+Read [What is Tractorbeam?](what-is-tractorbeam.md) to see how the audit works. Or [build a failure dashboard](getting-started.md) in TypeScript and keep its results in SQLite.
+
+| Question | Example |
+| --- | --- |
+| Can I afford to analyze every session? | [Mine 20 agent traces](trace-mining.md) and account for every model input, including retries. |
+| Can a late event undo a correction? | [Follow booking changes](changes.md) from a snapshot to a live count. |
+| What runs again after a failure? | [Extract text from scanned pages](functions.md) and trace a retry through two documents. |
+| What if a write succeeds but the reply gets lost? | [Handle a repeated delivery](reference/outbox.md#handle-a-lost-acknowledgement) without applying it twice. |
+| Would my tests catch twice as many model calls? | [Check the work behind a count](testing.md) even when the result looks right. |
 
 ## API reference
 
@@ -33,19 +43,9 @@ If a hundred traces have the same message, they share one classification. All hu
 | Choose storage or schedule work | [Engines](reference/engines.md) |
 | Run handlers locally or over HTTP | [Worker](reference/worker.md) |
 
-## Run an example
-
-Run `pnpm install` at the repository root, then choose a demo. All three run offline without API keys.
-
-| Command | What to watch for |
-| --- | --- |
-| `node examples/trace-mining/TraceDemo.ts` | Fourteen findings share one embedding. |
-| `node examples/tour-audit/TourDemo.ts` | Four booking updates cost no further inference. |
-| `node examples/analytics/Demo.ts` | A webhook stream feeds a pipeline. Pass a SQLite filename to keep the results. |
-
 ## What works today
 
-The packages are private to this repository and unpublished. The table lists what each part does today, and its limits.
+The SDK packages are private to this repository. Run examples from a checkout. The local engines share function results by key but reevaluate queries over the full input history. Reusing a model answer can save inference even when the engine still scans every row.
 
 | Capability | Status |
 | --- | --- |

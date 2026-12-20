@@ -1,8 +1,10 @@
 # Query
 
-A **query** describes a relation: rows derived from inboxes, views and other queries. Rows are a multiset. Duplicates count, and a result has no defined order. A query only describes the relation; an engine evaluates it.
+A **query** describes which rows you want from inboxes, views and other queries. Build it once, then [run it on demand](pipeline.md#query) or [keep the result current](view.md). Building the query never runs a model.
 
-The examples on this page read these inboxes:
+Rows form a **multiset**: duplicates count, and the result has no defined order. Two traces with identical messages still contribute two rows even when they share one classification.
+
+The examples read these inboxes:
 
 ```ts
 import {

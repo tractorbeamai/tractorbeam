@@ -1,6 +1,8 @@
 # Engines
 
-An **engine** registers a pipeline and runs it. It stores inbox rows, decides which function calls each query needs, sends them to a [worker](worker.md), records the outcomes and publishes views and outbox deliveries. Every engine gives the same rows for the same input facts and recorded outcomes; they differ in where state lives and what survives a restart.
+Choose an **engine** by what you need to keep after a restart and where your [workers](worker.md) run. If losing yesterday's classifications means paying to read every transcript again, use SQLite. If you need a shared queue for remote workers, the experimental queue keeps state in memory. It doesn't give you SQLite recovery.
+
+The engine stores inbox rows, requests the calls a query needs, records outcomes and publishes results. The same facts and recorded outcomes give the same rows across engines.
 
 | Engine | Import | State | Use it for |
 | --- | --- | --- | --- |
