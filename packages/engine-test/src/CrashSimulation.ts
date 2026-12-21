@@ -42,6 +42,16 @@ const maxCrashes = 4;
 const faults = 2;
 const maxAttempts = 1 + maxCrashes + faults;
 
+// A fault fires at about one opportunity in `n`, and never at 0. Swarm testing
+// draws a separate rate for each fault per run, so one run crashes at nearly
+// every commit while another never loses a reply or stays offline.
+const odds = Arbitrary.schema(Schema.Literals([0, 2, 4, 8, 16, 64]));
+
+// Once faults stop, the engine has this long to finish everything accepted.
+// Retry delays dominate it: attempts that faults consumed can leave a call
+// and then its delivery each waiting up to 32 seconds.
+const convergence = "2 minutes";
+
 const Score = Fn.make("Score", {
   input: Schema.Int,
   output: Schema.Int,
@@ -49,14 +59,18 @@ const Score = Fn.make("Score", {
 });
 
 // One process: its storage connection and the workers inside it.
-type Life = { readonly index: number; readonly final: boolean; started: boolean; crashed: boolean };
+// `healed` means every fault has stopped.
+type Life = { readonly index: number; started: boolean; crashed: boolean; healed: boolean };
 
 /**
  * Runs an application against an engine whose process crashes at generated
  * points: just before or just after any commit, or between commits while
  * calls and deliveries are in flight. Each restart opens the same database
- * file. The application follows the documented recovery protocol, resending
- * each batch under its ID, then checks what it can observe through the SDK.
+ * file. When the script runs out, every fault stops in whichever process is
+ * running, and that process must finish all accepted work within
+ * `convergence`. The application follows the documented recovery protocol,
+ * resending each batch under its ID, then checks what it can observe through
+ * the SDK.
  */
 export function suite<E, SE>(
   name: string,
@@ -77,11 +91,17 @@ export function suite<E, SE>(
       // Drives the application, the handlers and the crash at each commit.
       script: Arbitrary.array(between(0, 65535), { minLength: 300, maxLength: 1000 }),
       crashes: between(0, maxCrashes),
-      // About one commit or finished handler in `rate` crashes until the
-      // budget runs out.
-      rate: between(2, 24),
+      swarm: Arbitrary.all({
+        beforeCommit: odds,
+        afterCommit: odds,
+        afterCall: odds,
+        betweenCommits: odds,
+        declined: odds,
+        offline: odds,
+        unacknowledged: odds,
+      }),
     },
-    ({ seed, query, left, right, cuts, script, crashes: budget, rate }) =>
+    ({ seed, query, left, right, cuts, script, crashes: budget, swarm }) =>
       Effect.gen(function* () {
         const c = new Choices(script);
         const generated = generate(query);
@@ -99,7 +119,7 @@ export function suite<E, SE>(
         const disk = new DatabaseSync(filename);
         yield* Effect.addFinalizer(() => Effect.sync(() => disk.close()));
 
-        let life: Life = { index: 0, final: false, started: false, crashed: false };
+        let life: Life = { index: 0, started: false, crashed: false, healed: false };
 
         const stats = {
           before: 0,
@@ -108,13 +128,16 @@ export function suite<E, SE>(
           finished: 0,
           startup: false,
           inFlight: false,
+          healedRunning: false,
+          healedRestarted: false,
         };
 
         const crashes = () => stats.before + stats.after + stats.kills + stats.finished;
 
-        // Consumes a choice only while a crash is still possible, so an
-        // exhausted script or budget leaves the rest of the run fault-free.
-        const due = () => !life.final && crashes() < budget && c.pick(rate) === rate - 1;
+        // Consumes a choice only while the fault can still fire. An exhausted
+        // script picks 0, which never fires.
+        const chance = (n: number) => !life.healed && n > 0 && c.pick(n) === n - 1;
+        const due = (n: number) => crashes() < budget && chance(n);
 
         const crash = (how: string) => {
           life.crashed = true;
@@ -152,7 +175,7 @@ export function suite<E, SE>(
 
             // The work finished, but the process dies before the engine
             // records the answer.
-            if (due()) {
+            if (due(swarm.afterCall)) {
               stats.finished++;
               crash(`after ${label} finished`);
             }
@@ -184,7 +207,7 @@ export function suite<E, SE>(
                 inputs.map((v) => {
                   const failures = declined.get(v) ?? 0;
 
-                  if (failures < faults && c.pick(3) === 2) {
+                  if (failures < faults && chance(swarm.declined)) {
                     declined.set(v, failures + 1);
                     return Result.fail("busy" as const);
                   }
@@ -209,10 +232,18 @@ export function suite<E, SE>(
             invoke(
               `deliver ${deliveryId.slice(0, 8)}`,
               Effect.suspend(() => {
-                const fault = (refused.get(deliveryId) ?? 0) < faults ? c.pick(4) : 0;
+                const fault = (n: number) => {
+                  const count = refused.get(deliveryId) ?? 0;
+                  const fires = count < faults && chance(n);
 
-                if (fault === 2) {
-                  refused.set(deliveryId, (refused.get(deliveryId) ?? 0) + 1);
+                  if (fires) {
+                    refused.set(deliveryId, count + 1);
+                  }
+
+                  return fires;
+                };
+
+                if (fault(swarm.offline)) {
                   return Effect.fail("offline");
                 }
 
@@ -229,8 +260,7 @@ export function suite<E, SE>(
                   redelivered ||= first.life < life.index;
                 }
 
-                if (fault === 3) {
-                  refused.set(deliveryId, (refused.get(deliveryId) ?? 0) + 1);
+                if (fault(swarm.unacknowledged)) {
                   return Effect.fail("acknowledgment lost");
                 }
 
@@ -303,15 +333,13 @@ export function suite<E, SE>(
                     .withTransaction(
                       Effect.flatMap(body, (value) =>
                         Effect.suspend(() => {
-                          const outcome = due() ? 1 + c.pick(2) : 0;
-
-                          if (outcome === 1) {
+                          if (due(swarm.beforeCommit)) {
                             stats.before++;
                             crash(`before commit ${commits}`);
                             return lost;
                           }
 
-                          after = outcome === 2;
+                          after = due(swarm.afterCommit);
                           return Effect.succeed(value);
                         }),
                       ),
@@ -387,21 +415,9 @@ export function suite<E, SE>(
                 waits.push(fiber);
               });
 
-            if (current.final) {
-              for (const batch of batches) {
-                yield* attempt(insert(batch));
-              }
+            let actions = 0;
 
-              const finished = yield* Fiber.joinAll(waits).pipe(Effect.timeoutOption("1 day"));
-
-              if (Option.isNone(finished)) {
-                fail("The last life's evaluations were still waiting after a day");
-              }
-
-              return true;
-            }
-
-            while (!c.done && !current.crashed) {
+            for (; !current.healed && !c.done && !current.crashed; actions++) {
               const action = c.pick(8);
 
               if (action <= 1) {
@@ -415,7 +431,7 @@ export function suite<E, SE>(
                 if (Exit.isSuccess(exit)) {
                   snapshots.push({ ...exit.value, life: current.index });
                 }
-              } else if (action === 4 && c.pick(8) === 7 && crashes() < budget) {
+              } else if (action === 4 && due(swarm.betweenCommits)) {
                 stats.kills++;
                 crash("between commits");
               } else {
@@ -425,14 +441,43 @@ export function suite<E, SE>(
               }
             }
 
-            return false;
+            if (current.crashed) {
+              return false;
+            }
+
+            // Every fault stops, possibly in the middle of retries and
+            // recovery. Resending every batch then waits for all accepted work.
+            current.healed = true;
+            stats.healedRunning ||= crashes() > 0 && actions > 0;
+            stats.healedRestarted ||= crashes() > 0 && actions === 0;
+
+            log.push(`  faults stop`);
+
+            for (const batch of batches) {
+              yield* attempt(insert(batch));
+            }
+
+            const finished = yield* Fiber.joinAll(waits).pipe(Effect.timeoutOption(convergence));
+
+            if (Option.isNone(finished)) {
+              fail(`Accepted work was still waiting ${convergence} after the faults stopped`);
+            }
+
+            return true;
           });
 
         for (let finished = false; !finished;) {
-          const final = c.done || crashes() >= budget;
-          const current: Life = { index: life.index + 1, final, started: false, crashed: false };
+          const current: Life = {
+            index: life.index + 1,
+            started: false,
+            crashed: false,
+            // A process that starts after the last crash the budget allows
+            // may heal at once. Otherwise faults stop when the script runs out.
+            healed: budget > 0 && crashes() >= budget && c.pick(2) === 0,
+          };
+
           life = current;
-          log.push(`life ${current.index}${final ? " (no more crashes)" : ""}`);
+          log.push(`life ${current.index}`);
 
           const exit = yield* run(current).pipe(
             Effect.provide(engine(pipeline).pipe(Layer.provide(storage(current)))),
@@ -448,7 +493,7 @@ export function suite<E, SE>(
 
         // Read the results through a new process, so the checks see only
         // what storage retained.
-        const final: Life = { index: life.index + 1, final: true, started: false, crashed: false };
+        const final: Life = { index: life.index + 1, started: false, crashed: false, healed: true };
         life = final;
         let resumed = false;
 
@@ -572,6 +617,12 @@ export function suite<E, SE>(
           "a function ran again after a crash lost its answer",
         );
 
+        sometimes(
+          stats.healedRunning,
+          "faults stopped in a process that kept running after a crash",
+        );
+
+        sometimes(stats.healedRestarted, "faults stopped just after a restart");
         sometimes(declined.size > 0, "a declared failure was retried");
         sometimes(confirmed, "a resent batch returned its original evaluation");
         sometimes(resumed, "a cursor from an earlier life resumed");
