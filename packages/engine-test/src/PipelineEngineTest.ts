@@ -763,8 +763,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
         yield* mirror.follow(state.rows);
       }
 
-      yield* follow(resumed, service.subscribe(Latest, empty.frontier)).pipe(
-        Effect.catchTag("InvalidFrontier", () =>
+      yield* follow(resumed, service.subscribe(Latest, empty.cursor)).pipe(
+        Effect.catchTag("InvalidCursor", () =>
           Effect.map(service.snapshot(Latest), ({ rows }) =>
             expectRows(rows, [{ value: "published" }]),
           ),
@@ -904,8 +904,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(removed.rows).toEqual([{ id: "b", score: 1 }]);
       resumed.commit(removed.rows);
 
-      yield* follow(resumed, engine.subscribe(Scores, start.frontier)).pipe(
-        Effect.catchTag("InvalidFrontier", () =>
+      yield* follow(resumed, engine.subscribe(Scores, start.cursor)).pipe(
+        Effect.catchTag("InvalidCursor", () =>
           Effect.map(engine.snapshot(Scores), ({ rows }) => expectRows(rows, removed.rows)),
         ),
       );
@@ -930,7 +930,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
   });
 }
 
-/** Rebuild the engine over the same storage without assuming any frontier retention period. */
+/** Rebuild the engine over the same storage without assuming any cursor retention period. */
 export function durability<R, E, SE>(
   name: string,
   engine: PipelineLayer<R, E>,

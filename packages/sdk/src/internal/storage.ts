@@ -8,7 +8,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { difference, evaluate, inputs } from "./evaluate.ts";
-import { type Frame, InvalidFrontier, type Snapshot } from "./pipelineEngine.ts";
+import { type Frame, InvalidCursor, type Snapshot } from "./pipelineEngine.ts";
 import type { Change, Fields, Query } from "./query.ts";
 
 export class DatabaseError extends Schema.TaggedError<DatabaseError>(
@@ -68,7 +68,7 @@ export class Storage extends Context.Service<
     readonly subscribe: <A>(
       table: Table<A>,
       after: string,
-    ) => Stream.Stream<Frame<A>, DatabaseError | InvalidFrontier>;
+    ) => Stream.Stream<Frame<A>, DatabaseError | InvalidCursor>;
   }
 >()("@tractorbeam/sdk/internal/storage") {}
 
@@ -77,11 +77,11 @@ export function transaction<A, E>(body: Effect.Effect<A, E, Transaction>) {
 }
 
 const failure = (cause: unknown) => DatabaseError.make({ cause });
-const Frontier = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
-const decodeFrontier = Schema.decodeUnknownEffect(Frontier);
+const Cursor = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
+const decodeCursor = Schema.decodeUnknownEffect(Cursor);
 
-const encodeFrontier = (relation: string, revision: number) =>
-  Schema.encodeEffect(Frontier)([relation, revision]).pipe(DatabaseError.refail);
+const encodeCursor = (relation: string, revision: number) =>
+  Schema.encodeEffect(Cursor)([relation, revision]).pipe(DatabaseError.refail);
 
 export type Version = { revision: number; payload: string };
 
@@ -118,7 +118,7 @@ export function make(
     };
   });
 
-  // A frontier must never identify a partial transaction, even when the
+  // A cursor must never identify a partial transaction, even when the
   // same relation receives several inserts in the body.
   const commit = Effect.fnUntraced(function* <A, E>(body: Effect.Effect<A, E, Transaction>) {
     const staged = new Map<string, { table: Table<unknown>; rows: readonly unknown[] }>();
@@ -190,26 +190,26 @@ export function make(
     commit,
     snapshot: (table) =>
       Effect.flatMap(load(table), (data) =>
-        Effect.map(encodeFrontier(table.id, data.revision), (frontier) => ({
+        Effect.map(encodeCursor(table.id, data.revision), (cursor) => ({
           rows: data.rows,
-          frontier,
+          cursor,
         })),
       ),
     subscribe: <A>(table: Table<A>, after: string) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          const [relation, revision] = yield* decodeFrontier(after).pipe(
-            Effect.mapError((cause) => InvalidFrontier.make({ cause })),
+          const [relation, revision] = yield* decodeCursor(after).pipe(
+            Effect.mapError((cause) => InvalidCursor.make({ cause })),
           );
 
           if (relation !== table.id || revision < 0) {
-            return yield* InvalidFrontier.make();
+            return yield* InvalidCursor.make();
           }
 
           const start = yield* load(table, revision);
 
           if (start.revision !== revision) {
-            return yield* InvalidFrontier.make();
+            return yield* InvalidCursor.make();
           }
 
           // TODO: Explore Reactivity.stream keyed by relation instead of polling.
@@ -226,7 +226,7 @@ export function make(
 
               return [
                 {
-                  frontier: yield* encodeFrontier(table.id, current.revision),
+                  cursor: yield* encodeCursor(table.id, current.revision),
                   changes: difference(current.rows, previous.rows) as Change<A>[],
                 },
                 current,

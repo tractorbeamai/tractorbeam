@@ -13,7 +13,7 @@ import {
   type EngineError,
   type Snapshot,
   type Frame,
-  type InvalidFrontier,
+  type InvalidCursor,
 } from "./pipelineEngine.ts";
 import type { Fields, Query } from "./query.ts";
 import { named } from "./service.ts";
@@ -66,7 +66,7 @@ export interface Encoded {
   readonly subscribe: (
     view: string,
     after: string,
-  ) => Stream.Stream<Frame<unknown>, EngineError | InvalidFrontier>;
+  ) => Stream.Stream<Frame<unknown>, EngineError | InvalidCursor>;
 }
 
 export interface Service {
@@ -90,7 +90,7 @@ export interface Service {
   readonly subscribe: <F extends Fields>(
     view: View<F>,
     after: string,
-  ) => Stream.Stream<Frame<Schema.Struct.Type<F>>, ReadError | InvalidFrontier>;
+  ) => Stream.Stream<Frame<Schema.Struct.Type<F>>, ReadError | InvalidCursor>;
 }
 
 function unique(kind: string, members: readonly { readonly id: string }[]) {

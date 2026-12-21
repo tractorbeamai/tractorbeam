@@ -164,9 +164,9 @@ Start with the existing local Effect binding. `packages/database/src/database.ts
 
 ### Snapshot and subscribe maintain state
 
-`snapshot(view)` returns rows and an opaque frontier from one read. `subscribe(view, after)` returns net deltas. `src/sessions.rs:170–185` sums changes; `src/client.rs:303–344` can reconstruct the difference between two results. The reopen case in `tests/workflows/storage.rs:342–378` expects one combined delta across many commits. Use this for mirrors and candidate discovery.
+`snapshot(view)` returns rows and an opaque cursor from one read. `subscribe(view, after)` returns net deltas. `src/sessions.rs:170–185` sums changes; `src/client.rs:303–344` can reconstruct the difference between two results. The reopen case in `tests/workflows/storage.rs:342–378` expects one combined delta across many commits. Use this for mirrors and candidate discovery.
 
-The live `ReadPoint` tracks commit and refresh time (`src/sessions.rs:87–93`), while `Subscription::offset` exposes only a commit and reconnect sets `refreshed: None` (`src/client.rs:82–86,151–164`). An eventual view can refresh twice at one commit. Round-trip the full read position, scoped to the query, branch, revision and authorized reader. Return `InvalidFrontier` if it cannot be reconstructed. A mirror can explicitly reconcile against a fresh snapshot.
+The live `ReadPoint` tracks commit and refresh time (`src/sessions.rs:87–93`), while `Subscription::offset` exposes only a commit and reconnect sets `refreshed: None` (`src/client.rs:82–86,151–164`). An eventual view can refresh twice at one commit. Round-trip the full read position, scoped to the query, branch, revision and authorized reader. Return `InvalidCursor` if it cannot be reconstructed. A mirror can explicitly reconcile against a fresh snapshot.
 
 ### Record occurrences before they can cancel
 

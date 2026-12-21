@@ -326,7 +326,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
             const snapshot = yield* service.snapshot(Scores);
 
             const rejected = yield* service
-              .subscribe(alias, snapshot.frontier)
+              .subscribe(alias, snapshot.cursor)
               .pipe(Stream.runDrain, Effect.flip);
 
             expect(rejected._tag).toBe("EngineError");
@@ -619,7 +619,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
   );
 
   it.effect.prop(
-    `${name}: pending inference leaves inboxes and execution queryable at a fixed input frontier`,
+    `${name}: pending inference leaves inboxes and execution queryable over a fixed set of inputs`,
     { copies: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 8 })), value: Schema.Int },
     ({ copies, value }) =>
       Effect.gen(function* () {

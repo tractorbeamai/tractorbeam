@@ -44,7 +44,7 @@ The programming model describes relations. Incremental maintenance is an executi
 
 - **Input:** `send(inbox, id, rows)` accepts a batch of immutable facts together. Within a pipeline and inbox, the first valid submission wins. Resending the ID with different valid rows returns the original receipt and ignores the new rows. Distinct batches can contain identical facts.
 - **Execution:** Share active demand by function and key. Preserve committed outcomes for the engine's stated lifetime. Only `deterministic: true` allows the engine to reconstruct an outcome instead of retaining it. Neither handler placement nor batch composition may change the answer.
-- **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its frontier. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidFrontier`.
+- **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its cursor. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidCursor`.
 - **Delivery:** An outbox requests change batches. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
 Engines can choose different batch boundaries, polling intervals, storage layouts and commit protocols. Their execution histories can differ. A query over attempts reports the work that actually ran. Equal application inputs alone do not imply equal attempt counts, costs or intermediate snapshots.
@@ -80,7 +80,7 @@ Applications choose a supported engine by providing a layer. `PipelineEngine` na
 
 `PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
 
-Engines can implement the typed service directly or use [PipelineEngine.makeUnsafe](packages/sdk/src/internal/pipelineEngine.ts) like [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and frontier, which schema checks alone cannot establish.
+Engines can implement the typed service directly or use [PipelineEngine.makeUnsafe](packages/sdk/src/internal/pipelineEngine.ts) like [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts). The adapter checks inbox rows before dispatch and decodes collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and cursor, which schema checks alone cannot establish.
 
 A [worker](packages/sdk/src/internal/worker.ts) holds an Effect `RpcGroup` and its handler layer. Pass the implemented pipeline directly to host all its procedures. Use `Worker.make(EmbedTrace.toLayer(...))` to host just the embedding function. A queue must only assign procedures its connected workers can execute. Implementations annotate their RPC with physical requirements so a planner can read them without building clients or resolving secrets.
 
@@ -113,7 +113,9 @@ Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engi
 
 Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
 
-A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts. A started attempt counts even if the worker never replies. Exhausting the budget without a reply leaves an `indeterminate` call with no typed outcome. Reading `Fn.logicalCalls`, `Fn.physicalCalls`, `Fn.attempts` or `Fn.dependencies` creates no demand.
+A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. `Fn.attempts` links the two: each row records one logical call's participation in one physical call, including its attempt number and any result. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
+
+Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Exhausting the budget without a reply leaves an `indeterminate` call with no typed outcome. Reading `Fn.logicalCalls`, `Fn.physicalCalls`, `Fn.attempts` or `Fn.dependencies` creates no demand.
 
 Demand contains distinct keys across all uses of a function. Joining successes back to the original rows preserves duplicates. For one use with non-null string inputs, the relational model is:
 
@@ -192,7 +194,7 @@ Register additional checks for the guarantees or comparisons you need:
 
 | Registration | What it checks |
 | --- | --- |
-| [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify receipts, recorded answers and acknowledged deliveries survive without requiring old frontiers to remain readable. |
+| [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify receipts, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
 | [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention. Supply storage to exercise reopening too. |
 | [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against an independent SQLite evaluator. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 

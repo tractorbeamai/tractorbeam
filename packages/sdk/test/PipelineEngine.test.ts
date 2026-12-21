@@ -79,7 +79,7 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
             return { id: "first", await: Effect.void };
           }),
         submit: () => Effect.succeed({ await: Effect.succeed([{ count: 7, id: 1 }]) }),
-        snapshot: () => Effect.succeed({ frontier: "first", rows: [{ count: "7", id: 1 }] }),
+        snapshot: () => Effect.succeed({ cursor: "first", rows: [{ count: "7", id: 1 }] }),
         subscribe: () => Stream.empty,
       } satisfies Pipeline.Encoded),
   });

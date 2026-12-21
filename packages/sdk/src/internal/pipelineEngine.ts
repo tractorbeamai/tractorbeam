@@ -18,12 +18,12 @@ export class EngineError extends Schema.TaggedError<EngineError>(
 }
 
 // The engine cannot resume from this snapshot position.
-export class InvalidFrontier extends Schema.TaggedError<InvalidFrontier>(
-  "@tractorbeam/sdk/PipelineEngine/InvalidFrontier",
-)("InvalidFrontier", { cause: Schema.optional(Schema.Defect()) }) {}
+export class InvalidCursor extends Schema.TaggedError<InvalidCursor>(
+  "@tractorbeam/sdk/PipelineEngine/InvalidCursor",
+)("InvalidCursor", { cause: Schema.optional(Schema.Defect()) }) {}
 
-export type Snapshot<A> = { readonly frontier: string; readonly rows: readonly A[] };
-export type Frame<A> = { readonly frontier: string; readonly changes: readonly Change<A>[] };
+export type Snapshot<A> = { readonly cursor: string; readonly rows: readonly A[] };
+export type Frame<A> = { readonly cursor: string; readonly changes: readonly Change<A>[] };
 
 // Like WorkflowEngine.register, this is where a backend takes responsibility
 // for planning, admission, dispatch and recovery. A remote engine may do all
@@ -42,7 +42,7 @@ export interface Encoded {
 /**
  * Builds a typed service from a trusted backend. The adapter checks row
  * shapes; the backend must bind them to the authorized pipeline, requested
- * query and correct frontier.
+ * query and correct cursor.
  */
 export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
   PipelineEngine.of({
@@ -82,7 +82,7 @@ export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
             impl.snapshot(view.id),
             Schema.decodeUnknownEffect(
               Schema.Struct({
-                frontier: Schema.String,
+                cursor: Schema.String,
                 rows: view.schema.pipe(Schema.toType, Schema.Array),
               }),
             ),
@@ -90,7 +90,7 @@ export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
         subscribe: (view, after) => {
           const decode = Schema.decodeUnknownEffect(
             Schema.Struct({
-              frontier: Schema.String,
+              cursor: Schema.String,
               changes: view.schema.pipe(Change, Schema.Array),
             }),
           );

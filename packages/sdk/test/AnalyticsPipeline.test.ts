@@ -129,14 +129,14 @@ it.effect(
       expect(mismatch._tag).toBe("SchemaError");
 
       const error = yield* service
-        .subscribe(WrongSchema, before.frontier)
+        .subscribe(WrongSchema, before.cursor)
         .pipe(Stream.take(1), Stream.runDrain, Effect.flip);
 
       expect(error._tag).toBe("SchemaError");
 
       const expired = yield* service.subscribe(Bytes, "expired").pipe(Stream.runDrain, Effect.flip);
 
-      expect(expired._tag).toBe("InvalidFrontier");
+      expect(expired._tag).toBe("InvalidCursor");
     }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
   },
 );

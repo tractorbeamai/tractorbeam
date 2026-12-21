@@ -74,7 +74,7 @@ const Schedule = Pipeline.make("Schedule", {
 });
 ```
 
-Send both bookings together and wait for the view to catch up. A snapshot gives you the rows and a `frontier`, a bookmark for that version of the view.
+Send both bookings together and wait for the view to catch up. A snapshot gives you the rows and a `cursor`, a bookmark for that version of the view.
 
 ```ts
 const load = Effect.gen(function* () {
@@ -94,7 +94,7 @@ When we run `load`, `rows` contains `[{ status: "booked" }, { status: "booked" }
 
 What if someone cancels a tour between the time the dashboard loads and the time it starts listening for updates? If we only listened for new changes, we'd miss the cancellation and keep showing two bookings.
 
-To try this, cancel the original tour and wait for the cancellation to take effect **before** opening the stream. Pass `start.frontier` to `subscribe` so Tractorbeam knows which version the dashboard already has.
+To try this, cancel the original tour and wait for the cancellation to take effect **before** opening the stream. Pass `start.cursor` to `subscribe` so Tractorbeam knows which version the dashboard already has.
 
 ```ts
 const demo = Effect.gen(function* () {
@@ -106,7 +106,7 @@ const demo = Effect.gen(function* () {
   yield* receipt.await;
 
   let bookings = start.rows.length;
-  yield* schedule.subscribe(Booked, start.frontier).pipe(
+  yield* schedule.subscribe(Booked, start.cursor).pipe(
     Stream.take(1),
     Stream.runForEach((frame) =>
       Effect.sync(() => {
@@ -128,6 +128,6 @@ Run `node examples/tour-audit/Changes.ts`. One `Remove` subtracts **one copy**, 
 [ { _tag: 'Remove', row: { status: 'booked' } } ] 1
 ```
 
-The first frame includes the cancellation even though we subscribed afterward. `Stream.take(1)` stops the example there. For a live dashboard, keep listening and save each frame's frontier together with the updated count. That way, when you reconnect, you can pick up from the version your count represents.
+The first frame includes the cancellation even though we subscribed afterward. `Stream.take(1)` stops the example there. For a live dashboard, keep listening and save each frame's cursor together with the updated count. That way, when you reconnect, you can pick up from the version your count represents.
 
 [Subscriptions](reference/pipeline.md#subscribe) report net changes. A frame can combine several commits, so a booking added and canceled between updates might never appear on the dashboard. That's fine for a current count. If you need to know every revision a booking went through, keep the inbox history.

@@ -280,7 +280,7 @@ function suite<E, R, SE>(
           });
 
         const receipts = new Map<string, string>();
-        const snapshots: { frontier: string; rows: readonly unknown[] }[] = [];
+        const snapshots: { cursor: string; rows: readonly unknown[] }[] = [];
 
         const run = (from: number, to: number) =>
           Effect.gen(function* () {
@@ -320,16 +320,16 @@ function suite<E, R, SE>(
 
             // The snapshot store retains every version, even across a reopen.
             for (const start of snapshots) {
-              if (start.frontier === last.frontier) {
+              if (start.cursor === last.cursor) {
                 continue;
               }
 
-              const frames = yield* service.subscribe(Output, start.frontier).pipe(
-                Stream.takeUntil((frame) => frame.frontier === last.frontier),
+              const frames = yield* service.subscribe(Output, start.cursor).pipe(
+                Stream.takeUntil((frame) => frame.cursor === last.cursor),
                 Stream.runCollect,
               );
 
-              expect(frames.at(-1)?.frontier, context).toBe(last.frontier);
+              expect(frames.at(-1)?.cursor, context).toBe(last.cursor);
               const rows = frames.reduce((rows, frame) => apply(rows, frame.changes), start.rows);
               expect(multiset(rows), context).toEqual(multiset(last.rows));
             }

@@ -125,12 +125,12 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
       yield* receipt.await;
 
       const changes = yield* service
-        .subscribe(Results, start.frontier)
+        .subscribe(Results, start.cursor)
         .pipe(Stream.take(1), Stream.runCollect);
 
       expect(changes[0]?.changes).toEqual([{ _tag: "Remove", row: { analysis: "HELLO/1" } }]);
       const invalid = yield* service.subscribe(Results, "bad").pipe(Stream.runDrain, Effect.flip);
-      expect(invalid._tag).toBe("InvalidFrontier");
+      expect(invalid._tag).toBe("InvalidCursor");
     }).pipe(Effect.provide(Engine));
 
     expect(decodes).toBe(1);

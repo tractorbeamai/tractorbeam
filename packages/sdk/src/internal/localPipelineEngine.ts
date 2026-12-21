@@ -447,7 +447,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       query: Query<Fields>,
     ) {
       // Freeze base rows, not partial view outputs. Rebuild only the
-      // submitted query's ancestors at that finite input frontier.
+      // submitted query's ancestors for that fixed set of inputs.
       const sources = new Map<string, readonly unknown[]>();
       const needed = inputs(query);
       const ancestors: typeof queries = [];
@@ -813,7 +813,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
         return db
           .subscribe(relation, after)
-          .pipe(Stream.mapError((e) => (Predicate.isTagged(e, "InvalidFrontier") ? e : error(e))));
+          .pipe(Stream.mapError((e) => (Predicate.isTagged(e, "InvalidCursor") ? e : error(e))));
       },
     } satisfies Pipeline.Encoded;
   });

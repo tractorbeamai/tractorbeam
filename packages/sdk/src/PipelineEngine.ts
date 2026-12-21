@@ -1,6 +1,6 @@
 export {
   EngineError,
-  InvalidFrontier,
+  InvalidCursor,
   type Frame,
   type PipelineEngine,
   type Snapshot,

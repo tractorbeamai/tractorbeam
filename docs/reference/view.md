@@ -43,13 +43,13 @@ const readTimeouts = Effect.gen(function* () {
 
 ## Follow changes
 
-Each snapshot includes a `frontier` that marks the version you read. Pass it to [subscribe](pipeline.md#subscribe) so that even a classification that finishes between the two calls can appear in your updates:
+Each snapshot includes a `cursor` that marks the version you read. Pass it to [subscribe](pipeline.md#subscribe) so that even a classification that finishes between the two calls can appear in your updates:
 
 ```ts
 const follow = Effect.gen(function* () {
   const pipeline = yield* WithViews;
-  const { rows, frontier } = yield* pipeline.snapshot(Timeouts);
-  return { rows, updates: pipeline.subscribe(Timeouts, frontier) };
+  const { rows, cursor } = yield* pipeline.snapshot(Timeouts);
+  return { rows, updates: pipeline.subscribe(Timeouts, cursor) };
 });
 ```
 
