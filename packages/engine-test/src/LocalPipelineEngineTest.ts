@@ -60,7 +60,6 @@ function suite<E, R, SE>(
         const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
         const release = yield* Deferred.make<void>();
         const healthy = yield* Deferred.make<number>();
-        const recovered = yield* Deferred.make<void>();
         let calls = 0;
 
         const process = Fn.make("Process", {
@@ -86,14 +85,9 @@ function suite<E, R, SE>(
         const flaky = Outbox.make("Flaky", {
           query,
           to: ({ deliveryId }) =>
-            Effect.gen(function* () {
+            Effect.suspend(() => {
               deliveries.push(deliveryId);
-
-              if (deliveries.length === 1) {
-                return yield* Effect.fail("offline");
-              }
-
-              yield* Deferred.succeed(recovered, undefined);
+              return deliveries.length === 1 ? Effect.fail("offline") : Effect.void;
             }),
         });
 
@@ -117,18 +111,21 @@ function suite<E, R, SE>(
             (reverse ? [2, 1] : [1, 2]).map((id) => ({ id })),
           );
 
-          const failure = yield* Effect.flip(receipt.await);
+          const waiting = yield* Effect.forkChild(receipt.await);
           const delivered = yield* Deferred.await(healthy);
-          expect(failure._tag).toBe("EngineError");
           expect(delivered).toBe(2);
           expect(calls).toBe(failures + 1);
-          yield* TestClock.adjust("1 second");
-          yield* Deferred.await(recovered);
+
+          yield* TestClock.adjust("1 second").pipe(
+            Effect.repeat({ times: 100, until: () => deliveries.length >= 2 }),
+          );
+
+          expect(waiting.pollUnsafe()).toBeUndefined();
           expect(deliveries).toEqual([deliveries[0], deliveries[0]]);
           yield* Deferred.succeed(release, undefined);
-          const duplicate = yield* service.send(source, "jobs", []);
-          yield* duplicate.await;
+          yield* Fiber.join(waiting);
           expect(deliveries).toHaveLength(3);
+          expect(deliveries[2]).not.toBe(deliveries[0]);
         }).pipe(Effect.provide(engine(pipeline)), durable);
       }),
   );
@@ -142,6 +139,7 @@ function suite<E, R, SE>(
 
       const broken = Outbox.make("Broken", {
         query,
+        retry: { maxAttempts: 4, initialDelay: 10, multiplier: 3, maxDelay: 35 },
         to: ({ deliveryId }) =>
           Effect.suspend(() => {
             attempts.push(deliveryId);
@@ -161,6 +159,9 @@ function suite<E, R, SE>(
         outboxes: [broken, mirror],
       });
 
+      const deliveries = Query.from(broken.deliveries).select((r) => r);
+      const terminal = () => ({ outbox: "Broken", deliveryId: attempts[0], attempts: 4 });
+
       // Later receipts fail at once, the healthy outbox still delivers, and
       // the broken one never sends again.
       const stopped = (id: number) =>
@@ -170,25 +171,55 @@ function suite<E, R, SE>(
           const failure = yield* Effect.flip(receipt.await);
           const delivered = yield* Queue.take(mirrored);
           expect(Schema.is(Outbox.Undeliverable)(failure.cause)).toBe(true);
-          expect(failure.cause).toMatchObject({ outbox: "Broken", attempts: 10 });
+          expect(failure.cause).toMatchObject(terminal());
           expect(delivered).toBe(id);
           yield* TestClock.adjust("1 hour");
-          expect(attempts).toHaveLength(10);
+          expect(attempts).toHaveLength(4);
+          const rows = yield* service.query(deliveries);
+          expect(rows).toHaveLength(id);
+
+          expect(rows.find((r) => r.deliveryId === attempts[0])).toEqual({
+            deliveryId: attempts[0],
+            changes: [Query.Change(query.schema).cases.Insert.make({ row: { id: 1 } })],
+            attempt: 4,
+            status: Outbox.Status.cases.Failed.make({ error: "offline" }),
+          });
+
+          for (const row of rows.filter((r) => r.deliveryId !== attempts[0])) {
+            expect(row).toMatchObject({ attempt: 0, status: Outbox.Status.cases.Queued.make({}) });
+          }
         });
 
       const exhaust = Effect.gen(function* () {
         const service = yield* pipeline;
         const receipt = yield* service.send(source, "1", [{ id: 1 }]);
-        const failure = yield* Effect.flip(receipt.await);
+        const waiting = yield* receipt.await.pipe(Effect.flip, Effect.forkChild);
         const delivered = yield* Queue.take(mirrored);
-        expect(failure._tag).toBe("EngineError");
         expect(delivered).toBe(1);
 
-        for (let i = 0; i < 100 && attempts.length < 10; i++) {
-          yield* TestClock.adjust("10 seconds");
+        for (const [i, delay] of [10, 30, 35].entries()) {
+          const rows = yield* service.query(deliveries).pipe(
+            Effect.repeat({
+              times: 100,
+              until: ([row]) => row?.attempt === i + 1 && Outbox.Status.guards.Retrying(row.status),
+            }),
+          );
+
+          expect(rows[0]).toMatchObject({
+            attempt: i + 1,
+            status: Outbox.Status.cases.Retrying.make({ error: "offline" }),
+          });
+
+          yield* TestClock.adjust(delay - 1);
+          expect(attempts).toHaveLength(i + 1);
+          expect(waiting.pollUnsafe()).toBeUndefined();
+          yield* TestClock.adjust(1);
         }
 
-        yield* TestClock.adjust("1 hour");
+        const failure = yield* Fiber.join(waiting);
+        expect(Schema.is(Outbox.Undeliverable)(failure.cause)).toBe(true);
+        expect(failure.cause).toMatchObject(terminal());
+        expect(attempts).toHaveLength(4);
         expect(new Set(attempts).size).toBe(1);
         yield* stopped(2);
       });
@@ -212,7 +243,7 @@ function suite<E, R, SE>(
       right: data.right,
       cuts: flags,
       retries: flags,
-      // This property needs eventual success. The exhaustion case above covers ten failures.
+      // Leave one successful attempt within the default delivery budget.
       failures: Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 9 }),
       restart: Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8 }))),
     },
@@ -263,20 +294,17 @@ function suite<E, R, SE>(
           })),
         ];
 
-        const appendUntilAccepted = (service: Pipeline.Service, item: (typeof appends)[number]) =>
+        const append = (service: Pipeline.Service, item: (typeof appends)[number]) =>
           Effect.gen(function* () {
-            const receipt = yield* item.send(service).pipe(
-              Effect.flatMap((accepted) => Effect.as(accepted.await, accepted.id)),
-              Effect.retry({ times: failures.length }),
-              Effect.orDie,
-              Effect.forkChild,
-            );
+            const receipt = yield* item.send(service);
+            const waiting = yield* Effect.forkChild(receipt.await);
 
             yield* TestClock.adjust("1 second").pipe(
-              Effect.repeat({ until: () => receipt.pollUnsafe() !== undefined }),
+              Effect.repeat({ until: () => waiting.pollUnsafe() !== undefined }),
             );
 
-            return yield* Fiber.join(receipt);
+            yield* Fiber.join(waiting);
+            return receipt.id;
           });
 
         const receipts = new Map<string, string>();
@@ -287,7 +315,7 @@ function suite<E, R, SE>(
             const service = yield* pipeline;
 
             for (const [index, item] of appends.slice(from, to).entries()) {
-              const receipt = yield* appendUntilAccepted(service, item);
+              const receipt = yield* append(service, item);
               const snapshot = yield* service.snapshot(Output).pipe(Effect.orDie);
               receipts.set(item.id, receipt);
               snapshots.push(snapshot);
@@ -295,7 +323,7 @@ function suite<E, R, SE>(
               // Retrying an accepted batch returns its receipt and adds nothing.
               if (retries[from + index]) {
                 const earlier = appends[Math.floor((from + index) / 2)]!;
-                const again = yield* appendUntilAccepted(service, earlier);
+                const again = yield* append(service, earlier);
 
                 expect(again, context).toBe(receipts.get(earlier.id));
                 const after = yield* service.snapshot(Output).pipe(Effect.orDie);

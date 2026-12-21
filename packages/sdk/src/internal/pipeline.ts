@@ -25,6 +25,14 @@ export type Members = {
   outboxes: readonly Outbox.Any[];
 };
 
+export type LogicalOutbox = {
+  readonly id: string;
+  readonly query: Query<Fields>;
+  readonly retry: NonNullable<Fn.ExecutionOptions["retry"]>;
+  readonly deliveries: { id: string; schema: Schema.Top };
+  readonly physicalCalls: { id: string; schema: Schema.Top };
+};
+
 // Only logical data crosses into the engine. Even inline handlers belong to
 // the worker, and a namespace includes declarations unreachable from outboxes.
 export type LogicalPlan = {
@@ -32,7 +40,7 @@ export type LogicalPlan = {
   readonly inboxes: readonly Pick<Inbox.Any, "id" | "schema">[];
   readonly functions: readonly Fn.Logical[];
   readonly views: readonly { id: string; query: Query<Fields> }[];
-  readonly outboxes: readonly { id: string; query: Query<Fields> }[];
+  readonly outboxes: readonly LogicalOutbox[];
 };
 
 type ReadError = EngineError | Schema.SchemaError;
@@ -123,10 +131,15 @@ export function plan(name: string, members: Members) {
       ]),
     ),
     views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
-    outboxes: members.outboxes.map((member) => {
-      const { id, query } = "definition" in member ? member.definition : member;
-      return { id, query };
-    }),
+    outboxes: members.outboxes.map((member) =>
+      Struct.pick("definition" in member ? member.definition : member, [
+        "id",
+        "query",
+        "retry",
+        "deliveries",
+        "physicalCalls",
+      ]),
+    ),
   };
 
   unique("function or outbox name", [...logicalPlan.functions, ...logicalPlan.outboxes]);
@@ -135,6 +148,7 @@ export function plan(name: string, members: Members) {
     ...logicalPlan.inboxes,
     ...logicalPlan.views,
     ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.dependencies]),
+    ...logicalPlan.outboxes.flatMap((outbox) => [outbox.deliveries, outbox.physicalCalls]),
   ]);
 
   return logicalPlan;

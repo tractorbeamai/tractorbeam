@@ -16,7 +16,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 
 import { Event } from "./execution.ts";
-import { Requirements } from "./fn.ts";
+import { type ExecutionOptions, Requirements } from "./fn.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { schedule, Scheduler } from "./scheduler.ts";
 import type { PhysicalRpc, Results } from "./workerProtocol.ts";
@@ -78,8 +78,8 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
   dispatch: Dispatch<P, E>,
   progress?: Progress,
   batches?: Batches<P>,
+  policy = Context.get(rpc.annotations, Requirements).retry,
 ) {
-  const policy = Context.get(rpc.annotations, Requirements).retry;
   const initial = Duration.toMillis(policy?.initialDelay ?? 0);
   const cap = Duration.toMillis(policy?.maxDelay ?? Duration.infinity);
   const results: Report[] = [];
@@ -185,10 +185,14 @@ export function from<R extends Rpc.Any>(
       : Effect.die(`Missing implementation for function or outbox: ${name}`);
   };
 
-  const execute = (rpc: PhysicalRpc, group: readonly Call[], progress: Progress) =>
-    Effect.asVoid(retry(rpc, group, dispatch, progress, batches));
+  const execute = (
+    rpc: PhysicalRpc,
+    group: readonly Call[],
+    progress: Progress,
+    policy?: ExecutionOptions["retry"],
+  ) => Effect.asVoid(retry(rpc, group, dispatch, progress, batches, policy));
 
-  return { lookup, dispatch, execute };
+  return { lookup, execute };
 }
 
 // RpcTest skips wire codecs, so validate both sides of the erased boundary.

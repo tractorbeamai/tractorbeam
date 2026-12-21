@@ -23,7 +23,7 @@ export function LogicalCall(fn: Fn.Logical) {
 
 export type LogicalCall = ReturnType<typeof LogicalCall>["Type"];
 
-export function PhysicalCall(fn: Fn.Logical) {
+export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
   const reply = Schema.Union([
     Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error)),
     Suspended,
@@ -124,7 +124,7 @@ export function transition(call: LogicalCall, event: Event): LogicalCall {
 
 // A queue can return several batches together, in a different order from
 // authorization. Keep each physical call's original input order.
-export function record(history: History, reports: readonly Dispatch.Update[]) {
+export function record(history: History, reports: readonly Dispatch.Update[], outbox?: string) {
   const starts = reports.filter(Event.$is("Started"));
   const responses = reports.filter(Event.$is("Replied"));
 
@@ -133,7 +133,7 @@ export function record(history: History, reports: readonly Dispatch.Update[]) {
     const { physicalCallId } = first.report;
 
     history.physical.set(physicalCallId, {
-      functionId: history.logical.get(first.logicalCallId)!.functionId,
+      functionId: outbox ?? history.logical.get(first.logicalCallId)!.functionId,
       physicalCallId,
       authorizedAt: first.report.startedAt,
       completedAt: undefined,
@@ -190,10 +190,16 @@ export function inspect(
     }
   }
 
+  sources.set(fn.logicalCalls.id, logical);
+  sources.set(fn.physicalCalls.id, physicalRows(fn.id, history));
+  sources.set(fn.dependencies.id, edges);
+}
+
+export function physicalRows(id: string, history: History) {
   const physical = [];
 
   for (const call of history.physical.values()) {
-    if (call.functionId !== fn.id) {
+    if (call.functionId !== id) {
       continue;
     }
 
@@ -213,7 +219,5 @@ export function inspect(
     });
   }
 
-  sources.set(fn.logicalCalls.id, logical);
-  sources.set(fn.physicalCalls.id, physical);
-  sources.set(fn.dependencies.id, edges);
+  return physical;
 }

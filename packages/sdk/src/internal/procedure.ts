@@ -41,6 +41,21 @@ export function procedure<const N extends string, I extends Schema.Top, O, E>(
   });
 }
 
+export function delivery<const N extends string, I, E>(
+  name: N,
+  input: Schema.Codec<I>,
+  error: Schema.Schema<E>,
+) {
+  return Rpc.make(name, {
+    payload: {
+      ...executionFields,
+      inputs: input.pipe(Schema.toType, Schema.NonEmptyArray),
+    },
+    success: Schema.Array(Schema.Result(Schema.Void, Schema.toType(error))),
+    error: Rejected,
+  });
+}
+
 export const RpcId = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
 
 export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
@@ -68,15 +83,39 @@ export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
   rpc: PhysicalRpc<N, I, O, E>,
   handler: Handler<I["Type"], O, E, R>,
 ): Implementation<D, PhysicalRpc<N, I, O, E>, R> {
-  const execute = (assignment: Rpc.Payload<typeof rpc>) =>
-    Effect.scoped(executeBatch(handler, assignment));
+  return layer(definition, rpc, (assignment) => Effect.scoped(executeBatch(handler, assignment)));
+}
 
+export function writerLayer<D, N extends string, I, E, R>(
+  definition: D,
+  rpc: ReturnType<typeof delivery<N, I, E>>,
+  write: (input: I) => Effect.Effect<void, E, R>,
+) {
+  return layer(definition, rpc, ({ inputs, ...execution }) => {
+    if (inputs.length !== 1 || execution.attempts.length !== 1) {
+      return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+    }
+
+    return write(inputs[0]).pipe(
+      Effect.provideService(Execution, execution),
+      Effect.scoped,
+      Effect.result,
+      Effect.map((result) => [result]),
+    );
+  });
+}
+
+function layer<D, P extends Rpc.Any, R>(
+  definition: D,
+  rpc: P,
+  execute: (assignment: Rpc.Payload<P>) => Effect.Effect<Rpc.Success<P>, Rejected, R>,
+) {
   // Specialize RpcGroup's union lookup to this single, non-streaming procedure.
   const group = RpcGroup.make(rpc) as RpcGroup.RpcGroup<typeof rpc> & {
     toLayerHandler: (
-      tag: N,
+      tag: P["_tag"],
       run: typeof execute,
-    ) => Layer.Layer<Rpc.Handler<N>, never, Effect.Services<ReturnType<typeof execute>>>;
+    ) => Layer.Layer<Rpc.Handler<P["_tag"]>, never, R>;
   };
 
   return Object.assign(group.toLayerHandler(rpc._tag, execute), {

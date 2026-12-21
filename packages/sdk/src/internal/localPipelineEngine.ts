@@ -1,17 +1,16 @@
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
-import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
@@ -29,31 +28,7 @@ import { encode } from "./value.ts";
 import * as Worker from "./worker.ts";
 import { project } from "./workerProtocol.ts";
 
-function earliest(calls: readonly LogicalCall[]) {
-  let first: number | undefined;
-
-  for (const { since } of calls) {
-    if (since !== undefined && (first === undefined || since < first)) {
-      first = since;
-    }
-  }
-
-  return first;
-}
-
-// Unfinished work at one input position. Open counts its calls and deliveries
-// and wakes waiters when the count reaches zero or an attempt fails. Abandoned
-// is terminal: the work can never finish, so every receipt at or after the
-// position fails with its cause.
-type Outstanding = Data.TaggedEnum<{
-  Open: {
-    readonly count: number;
-    readonly done: Deferred.Deferred<void, PipelineEngine.EngineError>;
-  };
-  Abandoned: { readonly cause: Cause.Cause<PipelineEngine.EngineError> };
-}>;
-const Outstanding = Data.taggedEnum<Outstanding>();
-const isOpen = Outstanding.$is("Open");
+type History = Execution.History & { deliveries: Map<string, readonly Delivery[]> };
 
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const Receipt = Schema.Struct({ id: Schema.String, since: Schema.Int });
@@ -137,11 +112,24 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
     const edges = { id: name("dependencies"), schema: Execution.Dependency };
 
-    const undelivered = new Map(
-      pipeline.outboxes.map(({ id, query }): [string, Table<Delivery>] => [
-        id,
-        { id: name("deliveries", id), schema: Outbox.Delivery(query) },
+    const destinations = new Map(
+      pipeline.outboxes.map((outbox) => [
+        outbox.id,
+        {
+          ...outbox,
+          rows: { id: name("deliveries", outbox.id), schema: Outbox.Delivery(outbox.query) },
+          physical: {
+            id: name("physicalCalls", outbox.id),
+            schema: Execution.PhysicalCall({ output: Schema.Void, error: Schema.String }),
+          },
+        },
       ]),
+    );
+
+    const deliveryTables = new Map(
+      pipeline.outboxes.flatMap((outbox) =>
+        [outbox.deliveries, outbox.physicalCalls].map((table) => [table.id, outbox] as const),
+      ),
     );
 
     // Plan once per registration, including views with no downstream consumer.
@@ -181,6 +169,10 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
       if (pipeline.views.includes(ready)) {
         known.add(ready.id);
+      } else {
+        const outbox = destinations.get(ready.id)!;
+        known.add(outbox.deliveries.id);
+        known.add(outbox.physicalCalls.id);
       }
 
       remaining.delete(ready);
@@ -201,115 +193,16 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
     const stored = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
     let position = stored.rows[0] ?? 0;
 
-    // A call this process owns until it settles. It counts toward the
-    // position it joined, which a private call gains only when a receipt
-    // demands it, and is dispatched while a physical invocation is in flight.
-    const calls = new Map<
-      string,
-      {
-        since: number | undefined;
-        dispatched: boolean;
-        failure?: Cause.Cause<PipelineEngine.EngineError>;
-        done: Deferred.Deferred<void, PipelineEngine.EngineError>;
-      }
-    >();
+    // Dispatch ownership spans admission and backoff. Neither is a running
+    // physical call. A rejected dispatch blocks work only until restart.
+    const active = new Set<string>();
+    const blocked = new Map<string, Cause.Cause<PipelineEngine.EngineError>>();
+    let changed = Deferred.makeUnsafe<void>();
 
-    const outstanding = new Map<number, Outstanding>();
-
-    const track = (since: number | undefined) => {
-      if (since === undefined) {
-        return;
-      }
-
-      const work = outstanding.get(since);
-
-      if (work === undefined) {
-        outstanding.set(since, Outstanding.Open({ count: 1, done: Deferred.makeUnsafe() }));
-      } else if (isOpen(work)) {
-        outstanding.set(since, Outstanding.Open({ ...work, count: work.count + 1 }));
-      }
-    };
-
-    const notifyFailure = (
-      since: number | undefined,
-      cause: Cause.Cause<PipelineEngine.EngineError>,
-    ) => {
-      if (since === undefined) {
-        return;
-      }
-
-      const work = outstanding.get(since)!;
-
-      if (isOpen(work)) {
-        // A waiter can resend synchronously when we wake it.
-        outstanding.set(since, Outstanding.Open({ ...work, done: Deferred.makeUnsafe() }));
-        Deferred.doneUnsafe(work.done, Effect.failCause(cause));
-      }
-    };
-
-    const finish = (since: number | undefined) => {
-      if (since === undefined) {
-        return;
-      }
-
-      const work = outstanding.get(since)!;
-
-      if (!isOpen(work)) {
-        return;
-      }
-
-      if (work.count > 1) {
-        outstanding.set(since, Outstanding.Open({ ...work, count: work.count - 1 }));
-      } else {
-        outstanding.delete(since);
-        Deferred.doneUnsafe(work.done, Effect.void);
-      }
-    };
-
-    const abandon = (since: number | undefined, cause: Cause.Cause<PipelineEngine.EngineError>) => {
-      if (since === undefined) {
-        return;
-      }
-
-      const work = outstanding.get(since)!;
-
-      if (isOpen(work)) {
-        outstanding.set(since, Outstanding.Abandoned({ cause }));
-        Deferred.doneUnsafe(work.done, Effect.failCause(cause));
-      }
-    };
-
-    // A dispatch error stops these calls for this engine's lifetime only.
-    function block(id: string, cause: Cause.Cause<PipelineEngine.EngineError>) {
-      const owner = calls.get(id)!;
-      owner.failure = cause;
-      abandon(owner.since, cause);
-      Deferred.doneUnsafe(owner.done, Effect.failCause(cause));
-    }
-
-    // The table owns delivery. A scoped FIFO per destination keeps an
-    // unavailable sink from delaying inference or another destination.
-    const queues = new Map<string, Queue.Queue<Delivery>>();
-
-    const enqueue = (outbox: string, delivery: Delivery) => {
-      track(delivery.since);
-      return Queue.offer(queues.get(outbox)!, delivery);
-    };
-
-    for (const outbox of pipeline.outboxes) {
-      const { queue, run } = yield* Outbox.make(
-        outbox.id,
-        undelivered.get(outbox.id)!,
-        db,
-        worker,
-        withWriterLock,
-        notifyFailure,
-        finish,
-        abandon,
-      );
-
-      queues.set(outbox.id, queue);
-      yield* Effect.forkIn(run, scope);
+    function wake() {
+      const previous = changed;
+      changed = Deferred.makeUnsafe();
+      Deferred.doneUnsafe(previous, Effect.void);
     }
 
     const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
@@ -330,24 +223,29 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       return encode([functionId, fn.key && fn.key !== "input" ? project(arg, fn.key) : arg]);
     }
 
-    let committed: Execution.History = {
+    let committed: History = {
       logical: new Map(),
       physical: new Map(),
       dependencies: new Map(),
+      deliveries: new Map(),
     };
+
+    function copyHistory(source = committed): History {
+      return {
+        logical: new Map(source.logical),
+        physical: new Map(source.physical),
+        dependencies: new Map(source.dependencies),
+        deliveries: new Map(source.deliveries),
+      };
+    }
 
     const evaluation = Effect.fnUntraced(function* (
       continuous: boolean,
       since: number | undefined,
+      history: History = copyHistory(),
       updates: readonly LogicalCall[] = [],
-      reports: readonly Dispatch.Update[] = [],
+      reports: ReturnType<typeof Execution.record> = [],
     ) {
-      const history: Execution.History = {
-        logical: new Map(committed.logical),
-        physical: new Map(committed.physical),
-        dependencies: new Map(committed.dependencies),
-      };
-
       for (const call of updates) {
         history.logical.set(call.logicalCallId, call);
       }
@@ -355,7 +253,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       const byKey = new Map(Array.from(history.logical.values(), (call) => [call.memoKey, call]));
       const queued = new Map<string, LogicalCall>();
 
-      const demand = (functionId: string, input: unknown) => {
+      const demand = (functionId: string, input: unknown, existing?: Map<string, number>) => {
         const key = memoKey(functionId, input);
         const previous = byKey.get(key);
 
@@ -363,10 +261,22 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           return previous;
         }
 
-        // A private call joins a receipt when an installed query demands it,
-        // even if a suspended parent already depends on it.
+        // Only a new occurrence can move shared work to an earlier position.
+        // Re-reading an unrelated pending row must not extend the earlier wait.
+        const copies = existing?.get(key) ?? 0;
+
+        if (copies) {
+          existing!.set(key, copies - 1);
+        }
+
+        const at = previous?.since;
+
         const call: LogicalCall = previous
-          ? { ...previous, since: previous.since ?? since }
+          ? {
+              ...previous,
+              since:
+                !copies && since !== undefined && (at === undefined || since < at) ? since : at,
+            }
           : {
               functionId,
               input,
@@ -383,10 +293,8 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         return call;
       };
 
-      const settled = updates.filter(Execution.settled);
-
       if (continuous) {
-        for (const update of Execution.record(history, reports)) {
+        for (const update of reports) {
           yield* Replay.bind(
             history.logical.get(update.logicalCallId)!,
             update.report,
@@ -400,6 +308,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         for (const [id, physical] of history.physical) {
           if (
             physical.status === "running" &&
+            functions.has(physical.functionId) &&
             physical.calls.every(
               (item) => !Status.guards.Running(history.logical.get(item.logicalCallId)!.status),
             )
@@ -425,10 +334,10 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
             const indeterminate = history.dependencies
               .get(call.logicalCallId)
               ?.some(({ childLogicalCallId }) => {
-                const cause = calls.get(childLogicalCallId)?.failure;
+                const cause = blocked.get(childLogicalCallId);
 
-                if (cause && !calls.get(call.logicalCallId)?.failure) {
-                  block(call.logicalCallId, cause);
+                if (cause && !blocked.has(call.logicalCallId)) {
+                  blocked.set(call.logicalCallId, cause);
                   changed = true;
                 }
 
@@ -440,7 +349,6 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
               history.logical.set(call.logicalCallId, abandoned);
               byKey.set(call.memoKey, abandoned);
               queued.delete(call.logicalCallId);
-              settled.push(abandoned);
               changed = true;
             }
           }
@@ -450,6 +358,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       const resolve = Effect.fnUntraced(function* (
         query: Query<Fields>,
         sources: Map<string, readonly unknown[]>,
+        existing?: Map<string, number>,
       ) {
         for (const id of inputs(query)) {
           const fn = callTables.get(id);
@@ -457,21 +366,50 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           if (fn !== undefined && !sources.has(id)) {
             Execution.inspect(fn, history, sources);
           }
+
+          const outbox = deliveryTables.get(id);
+
+          if (outbox && !sources.has(id)) {
+            sources.set(
+              id,
+              id === outbox.physicalCalls.id
+                ? Execution.physicalRows(outbox.id, history)
+                : history.deliveries
+                    .get(outbox.id)!
+                    .map(({ deliveryId, changes, attempt, status }) => ({
+                      deliveryId,
+                      changes,
+                      attempt,
+                      status,
+                    })),
+            );
+          }
         }
 
         const lookup = (functionId: string, input: unknown) => {
-          const { status } = demand(functionId, input);
-          return Status.guards.Succeeded(status) ? status.value : pending;
+          const call = demand(functionId, input, continuous ? existing : undefined);
+
+          if (!continuous && existing && !Execution.settled(call)) {
+            existing.set(call.memoKey, (existing.get(call.memoKey) ?? 0) + 1);
+          }
+
+          return Status.guards.Succeeded(call.status) ? call.status.value : pending;
         };
 
         return yield* Effect.try({
           try: () =>
-            evaluate(query, sources, lookup, memoKey, () => !continuous && queued.size > 0),
+            evaluate(
+              query,
+              sources,
+              lookup,
+              memoKey,
+              () => !continuous && !existing && queued.size > 0,
+            ),
           catch: error,
         });
       });
 
-      return { resolve, queued, history, settled };
+      return { resolve, queued };
     });
 
     const submit = Effect.fn(`${pipeline.name}.submit`, { captureStackTrace: false })(function* (
@@ -516,26 +454,31 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         const pass = yield* evaluation(false, undefined);
         const rows = yield* pass.resolve(target, sources);
 
-        const fresh = [...pass.queued.values()].filter((call) => !calls.has(call.logicalCallId));
+        const fresh = [...pass.queued.values()].filter(
+          (call) => !committed.logical.has(call.logicalCallId),
+        );
 
         if (fresh.length) {
-          yield* publish(fresh, undefined);
+          yield* publish({ updates: fresh });
         }
 
-        return {
-          rows,
-          waiting: Array.from(pass.queued.keys(), (id) => calls.get(id)!.done),
-        };
+        for (const id of pass.queued.keys()) {
+          const failure = blocked.get(id);
+
+          if (failure) {
+            return yield* Effect.failCause(failure);
+          }
+        }
+
+        return { rows, waiting: pass.queued.size ? changed : undefined };
       });
 
       const run = Effect.gen(function* () {
         for (let index = 0; ;) {
           const evaluated = yield* withWriterLock(evaluateStep(steps[index]!));
 
-          if (evaluated.waiting.length) {
-            for (const done of evaluated.waiting) {
-              yield* Deferred.await(done);
-            }
+          if (evaluated.waiting) {
+            yield* Deferred.await(evaluated.waiting);
           } else if (index === ancestors.length) {
             return evaluated.rows;
           } else {
@@ -549,33 +492,27 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       return { await: Fiber.join(fiber) };
     });
 
-    function settle(batch: readonly LogicalCall[]) {
-      for (const call of batch) {
-        const owner = calls.get(call.logicalCallId);
+    type Write = { outbox: string; delivery: Delivery; report?: Dispatch.Update };
 
-        if (!owner) {
-          continue;
-        }
-
-        calls.delete(call.logicalCallId);
-        Deferred.doneUnsafe(owner.done, Effect.void);
-        finish(owner.since);
-      }
-    }
-
-    function publish(
-      updates: readonly LogicalCall[],
-      since: number | undefined,
+    function publish({
+      updates = [],
+      reports = [],
+      writes = [],
+      input,
+    }: {
+      updates?: readonly LogicalCall[];
+      reports?: readonly Dispatch.Update[];
+      writes?: readonly Write[];
       input?: {
+        since: number;
         inbox: string;
         receipt: Table<typeof Receipt.Type>;
         events: readonly unknown[];
-      },
-      reports?: readonly Dispatch.Update[],
-    ): Effect.Effect<string, PipelineEngine.EngineError> {
+      };
+    }): Effect.Effect<string, PipelineEngine.EngineError> {
       return Effect.gen(function* () {
         const commit = SecureRandom.uuidV4Unsafe();
-        const outgoing: [outbox: string, Delivery][] = [];
+        const history = copyHistory();
         const sources = new Map<string, readonly unknown[]>();
 
         for (const [source, table] of received) {
@@ -594,15 +531,99 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           sources.set(input.inbox, [...previous, ...input.events]);
         }
 
-        const pass = yield* evaluation(true, since, updates, reports);
+        const responses = Execution.record(history, reports);
+
+        // A worker can return calls from several input positions together.
+        // Attribute each new demand to the step that unlocked it, while
+        // committing the entire physical reply and its consequences once.
+        const groups = Map.groupBy(updates, (call) => call.since);
+
+        const deliveries = Map.groupBy(writes, ({ delivery }) => delivery.since);
+        const positions = new Set([...groups.keys(), ...deliveries.keys()]);
+
+        if (input) {
+          positions.add(input.since);
+        }
+
         const outputs = new Map<Table<unknown>, readonly unknown[]>();
+        const previous = new Map<string, readonly unknown[]>();
 
-        for (const item of queries) {
-          const rows = yield* pass.resolve(item.query, sources);
-          outputs.set(results.get(item.query)!, rows);
+        for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
+          // When a later input got here first, compare demand on both sides
+          // of this transition. The comparison is local to this snapshot.
+          const prior =
+            at !== undefined && at < position && !input
+              ? yield* evaluation(false, undefined, copyHistory(history))
+              : undefined;
 
-          if (pipeline.views.includes(item)) {
-            sources.set(item.id, rows);
+          const oldSources = new Map(sources);
+
+          for (const { outbox, delivery, report } of deliveries.get(at) ?? []) {
+            const rows = history.deliveries.get(outbox)!;
+            const next = report ? Outbox.record(history, outbox, delivery, report) : delivery;
+
+            history.deliveries.set(
+              outbox,
+              rows.map((row) => (row.deliveryId === next.deliveryId ? next : row)),
+            );
+          }
+
+          const group = groups.get(at) ?? [];
+          const ids = new Set(group.map((call) => call.logicalCallId));
+
+          const pass = yield* evaluation(
+            true,
+            at,
+            history,
+            group,
+            responses.filter((r) => ids.has(r.logicalCallId)),
+          );
+
+          const current = new Map(sources);
+
+          for (const item of queries) {
+            const existing = prior ? new Map<string, number>() : undefined;
+
+            if (prior) {
+              const oldRows = yield* prior.resolve(item.query, oldSources, existing);
+
+              if (pipeline.views.includes(item)) {
+                oldSources.set(item.id, oldRows);
+              }
+            }
+
+            const rows = yield* pass.resolve(item.query, current, existing);
+            const relation = results.get(item.query)!;
+            outputs.set(relation, rows);
+
+            if (pipeline.views.includes(item)) {
+              current.set(item.id, rows);
+              continue;
+            }
+
+            const before =
+              previous.get(item.id) ??
+              (yield* Effect.map(db.snapshot(relation), (snapshot) => snapshot.rows));
+
+            previous.set(item.id, rows);
+
+            const changes = yield* Effect.try({
+              try: () => difference(rows, before),
+              catch: error,
+            });
+
+            if (changes.length) {
+              history.deliveries.set(item.id, [
+                ...history.deliveries.get(item.id)!,
+                {
+                  deliveryId: SecureRandom.uuidV4Unsafe(),
+                  attempt: 0,
+                  since: at,
+                  changes,
+                  status: DeliveryStatus.cases.Queued.make({}),
+                },
+              ]);
+            }
           }
         }
 
@@ -611,43 +632,26 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
             const tx = yield* Transaction;
 
             // An input always advances the position.
-            if (input && since !== undefined) {
+            if (input) {
+              const { since } = input;
               yield* tx.replace(cursor, [since]);
               yield* tx.insert(input.receipt, { id: commit, since });
               yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
             }
 
-            const logical = Map.groupBy(pass.history.logical.values(), (call) => call.functionId);
-            const physical = Map.groupBy(pass.history.physical.values(), (call) => call.functionId);
+            const logical = Map.groupBy(history.logical.values(), (call) => call.functionId);
+            const physical = Map.groupBy(history.physical.values(), (call) => call.functionId);
 
             for (const table of recorded) {
               yield* tx.replace(table.logical, logical.get(table.id) ?? []);
               yield* tx.replace(table.physical, physical.get(table.id) ?? []);
             }
 
-            yield* tx.replace(edges, [...pass.history.dependencies.values()].flat());
+            yield* tx.replace(edges, [...history.dependencies.values()].flat());
 
-            for (const outbox of pipeline.outboxes) {
-              const relation = results.get(outbox.query)!;
-              const before = yield* tx.rows(relation);
-
-              const changes = yield* Effect.try({
-                try: () => difference(outputs.get(relation)!, before),
-                catch: error,
-              });
-
-              if (changes.length) {
-                const delivery: Delivery = {
-                  deliveryId: encode([commit, outbox.id]),
-                  logicalCallId: SecureRandom.uuidV4Unsafe(),
-                  attempt: 0,
-                  since,
-                  changes,
-                };
-
-                outgoing.push([outbox.id, delivery]);
-                yield* tx.insert(undelivered.get(outbox.id)!, delivery);
-              }
+            for (const table of destinations.values()) {
+              yield* tx.replace(table.rows, history.deliveries.get(table.id)!);
+              yield* tx.replace(table.physical, physical.get(table.id) ?? []);
             }
 
             for (const [relation, rows] of outputs) {
@@ -656,59 +660,37 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           }),
         );
 
-        committed = pass.history;
-
-        for (const [outbox, delivery] of outgoing) {
-          yield* enqueue(outbox, delivery);
-        }
+        committed = history;
 
         for (const call of updates) {
-          const owner = calls.get(call.logicalCallId);
-
-          if (owner && Status.guards.Suspended(call.status)) {
-            owner.dispatched = false;
+          if (Execution.settled(call) || Status.guards.Suspended(call.status)) {
+            active.delete(call.logicalCallId);
           }
         }
 
-        yield* start([...pass.queued.values()]);
-        settle(pass.settled);
+        wake();
+        yield* start();
 
         return commit;
       }).pipe(PipelineEngine.EngineError.refail);
     }
 
-    // Register children before completing their parents. The writer is
-    // the only place a call can acquire an owner, including on restart.
-    const start = Effect.fnUntraced(function* (batch: readonly LogicalCall[]) {
+    const start = Effect.fnUntraced(function* () {
       const history = committed;
 
-      const fresh = batch.filter((call) => {
-        let owner = calls.get(call.logicalCallId);
-
-        if (!owner) {
-          owner = { since: undefined, done: Deferred.makeUnsafe(), dispatched: false };
-          calls.set(call.logicalCallId, owner);
-        }
-
-        // A call's position never changes once it has one.
-        if (owner.since === undefined && call.since !== undefined) {
-          owner.since = call.since;
-          track(call.since);
-
-          if (owner.failure) {
-            abandon(call.since, owner.failure);
-          }
-        }
-
+      const fresh = [...history.logical.values()].filter((call) => {
         if (
-          owner.dispatched ||
-          owner.failure ||
-          (Status.guards.Suspended(call.status) && !Replay.ready(call, history))
+          active.has(call.logicalCallId) ||
+          blocked.has(call.logicalCallId) ||
+          !(
+            Status.guards.Queued(call.status) ||
+            (Status.guards.Suspended(call.status) && Replay.ready(call, history))
+          )
         ) {
           return false;
         }
 
-        owner.dispatched = true;
+        active.add(call.logicalCallId);
         return true;
       });
 
@@ -722,7 +704,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
                 Execution.transition(committed.logical.get(update.logicalCallId)!, update),
               );
 
-              yield* publish(updates, earliest(updates), undefined, reports);
+              yield* publish({ updates, reports });
             }),
           );
 
@@ -739,15 +721,15 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
                   const unfinished: LogicalCall[] = [];
 
                   for (const { logicalCallId } of group) {
-                    if (calls.has(logicalCallId)) {
-                      block(logicalCallId, cause);
+                    if (active.delete(logicalCallId)) {
+                      blocked.set(logicalCallId, cause);
                       const call = committed.logical.get(logicalCallId)!;
                       unfinished.push(Execution.transition(call, Execution.Event.DispatchFailed()));
                     }
                   }
 
                   if (unfinished.length) {
-                    yield* publish(unfinished, earliest(unfinished));
+                    yield* publish({ updates: unfinished });
                   }
                 }),
               ).pipe(Effect.orDie),
@@ -784,19 +766,146 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           }
         }
 
-        for (const [outbox, table] of undelivered) {
-          const { rows } = yield* db.snapshot(table);
+        const recovered: Write[] = [];
 
-          for (const delivery of rows) {
-            yield* enqueue(outbox, delivery);
+        for (const outbox of destinations.values()) {
+          const { rows } = yield* db.snapshot(outbox.rows);
+
+          committed.deliveries.set(outbox.id, rows);
+
+          for (const row of rows) {
+            const delivery = Outbox.resume(row, outbox.retry.maxAttempts);
+
+            if (delivery !== row) {
+              recovered.push({ outbox: outbox.id, delivery });
+            }
+          }
+
+          const physical = yield* db.snapshot(outbox.physical);
+
+          for (const call of physical.rows) {
+            committed.physical.set(
+              call.physicalCallId,
+              call.status === "running" ? { ...call, status: "indeterminate" } : call,
+            );
           }
         }
 
-        if (resume.length) {
-          yield* publish(resume, earliest(resume));
+        if (resume.length || recovered.length) {
+          yield* publish({ updates: resume, writes: recovered });
         }
       }),
     );
+
+    // One consumer per destination. The first unacknowledged record owns
+    // the next write even during backoff and after reopening storage.
+    for (const { id, retry } of destinations.values()) {
+      const rpc = yield* worker.lookup(id);
+
+      const run = Effect.gen(function* () {
+        while (true) {
+          const row = committed.deliveries.get(id)!.find(Outbox.unacknowledged);
+
+          if (!row) {
+            yield* Deferred.await(changed);
+            continue;
+          }
+
+          if (DeliveryStatus.guards.Failed(row.status)) {
+            return;
+          }
+
+          const { deliveryId, changes, attempt } = row;
+
+          const call = {
+            logicalCallId: deliveryId,
+            input: { deliveryId, changes },
+            attempt: attempt + 1,
+            wait: attempt > 0,
+          };
+
+          yield* worker
+            .execute(
+              rpc,
+              [call],
+              (reports) =>
+                withWriterLock(
+                  publish({
+                    writes: reports.map((report) => ({ outbox: id, delivery: row, report })),
+                  }),
+                ).pipe(Effect.asVoid),
+              retry,
+            )
+            .pipe(
+              Effect.onErrorIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.sync(() => {
+                    blocked.set(deliveryId, cause);
+                    wake();
+                  }),
+              ),
+            );
+        }
+      });
+
+      yield* Effect.forkIn(run, scope);
+    }
+
+    const awaitThrough = (position: number) =>
+      Effect.gen(function* () {
+        while (true) {
+          let pending = false;
+
+          for (const call of committed.logical.values()) {
+            if (call.since === undefined || call.since > position || Execution.settled(call)) {
+              continue;
+            }
+
+            const failure = blocked.get(call.logicalCallId);
+
+            if (failure) {
+              return yield* Effect.failCause(failure);
+            }
+
+            pending = true;
+          }
+
+          for (const [outbox, rows] of committed.deliveries) {
+            const head = rows.find(Outbox.unacknowledged);
+
+            if (
+              !head ||
+              !rows.some(
+                (row) =>
+                  row.since !== undefined && row.since <= position && Outbox.unacknowledged(row),
+              )
+            ) {
+              continue;
+            }
+
+            if (DeliveryStatus.guards.Failed(head.status)) {
+              return yield* error(
+                Undeliverable.make({ outbox, deliveryId: head.deliveryId, attempts: head.attempt }),
+              );
+            }
+
+            const failure = blocked.get(head.deliveryId);
+
+            if (failure) {
+              return yield* Effect.failCause(failure);
+            }
+
+            pending = true;
+          }
+
+          if (!pending) {
+            return;
+          }
+
+          yield* Deferred.await(changed);
+        }
+      });
 
     const send = Effect.fnUntraced(function* (
       inbox: string,
@@ -813,24 +922,12 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
       if (!accepted) {
         const since = position + 1;
-        const acceptedId = yield* publish([], since, { inbox, receipt: table, events });
+        const acceptedId = yield* publish({ input: { since, inbox, receipt: table, events } });
         position = since;
         accepted = { id: acceptedId, since };
       }
 
-      const waits = [...outstanding]
-        .filter(([at]) => at <= accepted.since)
-        .map(([, work]) =>
-          Outstanding.$match(work, {
-            Open: ({ done }) => Deferred.await(done),
-            Abandoned: ({ cause }) => Effect.failCause(cause),
-          }),
-        );
-
-      return {
-        id: accepted.id,
-        await: Effect.all(waits, { discard: true, concurrency: 1 }),
-      };
+      return { id: accepted.id, await: awaitThrough(accepted.since) };
     });
 
     return {

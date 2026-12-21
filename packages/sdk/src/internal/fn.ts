@@ -42,6 +42,19 @@ export type ExecutionOptions = {
   };
 };
 
+export function validateRetry(name: string, retry: NonNullable<ExecutionOptions["retry"]>) {
+  if (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1) {
+    throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
+  }
+
+  if (
+    retry.multiplier !== undefined &&
+    (!Number.isFinite(retry.multiplier) || retry.multiplier <= 0)
+  ) {
+    throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
+  }
+}
+
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
 export const Resources = Symbol.for("@tractorbeam/sdk/Fn/Resources");
 type Resources<I, Id extends string> = {
@@ -94,14 +107,39 @@ export type Status<Output, Error> = ReturnType<
   typeof status<Schema.Schema<Output>, Schema.Schema<Error>>
 >["Type"];
 
+const logicalCallId = Schema.String.check(Schema.isUUID(4));
+const physicalCallId = Schema.String.check(Schema.isUUID(4));
+
+export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
+  id: Id,
+  output: O,
+  error: E,
+) {
+  return {
+    kind: "table",
+    id,
+    schema: Schema.Struct({
+      physicalCallId,
+      status: Schema.Literals(["running", "completed", "indeterminate"]),
+      authorizedAt: Schema.DateTimeUtc,
+      completedAt: Schema.Option(Schema.DateTimeUtc),
+      calls: Schema.NonEmptyArray(
+        Schema.Struct({
+          logicalCallId,
+          attempt: Schema.Int,
+          result: Schema.Option(Schema.Result(output, error)),
+        }),
+      ),
+    }),
+  } as const;
+}
+
 function relations<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
   E extends Schema.Top,
 >(name: N, input: I, output: O, error: E) {
-  const logicalCallId = Schema.String.check(Schema.isUUID(4));
-  const physicalCallId = Schema.String.check(Schema.isUUID(4));
   return {
     logicalCalls: {
       kind: "table",
@@ -113,23 +151,7 @@ function relations<
         status: status(output, error),
       }),
     },
-    physicalCalls: {
-      kind: "table",
-      id: `@tractorbeam/sdk/Fn/${name}/physicalCalls`,
-      schema: Schema.Struct({
-        physicalCallId,
-        status: Schema.Literals(["running", "completed", "indeterminate"]),
-        authorizedAt: Schema.DateTimeUtc,
-        completedAt: Schema.Option(Schema.DateTimeUtc),
-        calls: Schema.NonEmptyArray(
-          Schema.Struct({
-            logicalCallId,
-            attempt: Schema.Int,
-            result: Schema.Option(Schema.Result(output, error)),
-          }),
-        ),
-      }),
-    },
+    physicalCalls: physicalCalls(`@tractorbeam/sdk/Fn/${name}/physicalCalls`, output, error),
     dependencies: {
       kind: "table",
       id: `@tractorbeam/sdk/Fn/${name}/dependencies`,
@@ -252,15 +274,8 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     // travel with the procedure so planning never constructs a customer layer.
     const { deterministic = false, batch, timeout, retry, [Resources]: resources } = handler;
 
-    if (retry && (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1)) {
-      throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
-    }
-
-    if (
-      retry?.multiplier !== undefined &&
-      (!Number.isFinite(retry.multiplier) || retry.multiplier <= 0)
-    ) {
-      throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
+    if (retry) {
+      validateRetry(name, retry);
     }
 
     const rpc = definition[Procedure.RpcId].annotate(Requirements, {

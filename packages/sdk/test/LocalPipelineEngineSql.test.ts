@@ -15,6 +15,7 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -417,13 +418,142 @@ for (const maxAttempts of [1, 2]) {
   );
 }
 
-it.effect("a failed outbox delivery survives engine replacement with the original identity", () => {
-  const replayed = Deferred.makeUnsafe<void>();
+it.effect("one resumed worker batch preserves each input's downstream delivery boundary", () => {
+  const started = Deferred.makeUnsafe<void>();
+  const writing = Deferred.makeUnsafe<void>();
+  const release = Deferred.makeUnsafe<void>();
+  const batches: (readonly string[])[] = [];
+  const written: string[] = [];
+
+  const classify = Fn.make("Classify", {
+    input: Schema.String,
+    output: Schema.String,
+    retry: { maxAttempts: 2 },
+    batch: { maxSize: 2, maxWait: 0 },
+    run: (ids) =>
+      Effect.gen(function* () {
+        batches.push(ids);
+
+        if (batches.length <= 2) {
+          if (batches.length === 2) {
+            yield* Deferred.succeed(started, undefined);
+          }
+
+          return yield* Effect.never;
+        }
+
+        return ids.map((id) => Result.succeed(id));
+      }),
+  });
+
+  const sink = Outbox.make("Sink", {
+    query: Query.from(Requests).select((r) => ({ id: classify.call(r.id) })),
+    to: ({ changes }) =>
+      Effect.gen(function* () {
+        for (const { row } of changes) {
+          if (row.id === b.id) {
+            yield* Deferred.succeed(writing, undefined);
+            yield* Deferred.await(release);
+          }
+
+          written.push(row.id);
+        }
+      }),
+  });
+
+  const pipeline = Pipeline.make("Mixed", {
+    inboxes: [Requests],
+    functions: [classify],
+    outboxes: [sink],
+  });
+
+  const Engine = LocalPipelineEngine.layerSql(pipeline);
+  return Effect.gen(function* () {
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.send(Requests, "one", [a]);
+      yield* service.send(Requests, "two", [b]);
+      yield* Deferred.await(started);
+    }).pipe(Effect.provide(Engine));
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      const first = yield* service.send(Requests, "one", []);
+      const second = yield* service.send(Requests, "two", []);
+      const waiting = yield* Effect.forkChild(second.await);
+      yield* Deferred.await(writing);
+      yield* first.await;
+      expect(batches[2]).toEqual([a.id, b.id]);
+      expect(written).toEqual([a.id]);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(release, undefined);
+      yield* second.await;
+      expect(written).toEqual([a.id, b.id]);
+    }).pipe(Effect.provide(Engine));
+  }).pipe(Effect.provide(Sql));
+});
+
+it.effect("an interrupted final write is indeterminate and cannot spend another attempt", () => {
+  const started = Deferred.makeUnsafe<void>();
+  let writes = 0;
+
+  const sink = Outbox.make("Sink", {
+    query: Query.from(Requests).select((r) => r),
+    retry: { maxAttempts: 1 },
+    to: () =>
+      Effect.gen(function* () {
+        writes++;
+        yield* Deferred.succeed(started, undefined);
+        return yield* Effect.never;
+      }),
+  });
+
+  const failed = View.make("Failed", {
+    query: Query.from(sink.deliveries)
+      .where((d) => eq(d.status._tag, "Failed"))
+      .select((d) => ({ id: d.deliveryId, error: d.status.error })),
+  });
+
+  const pipeline = Pipeline.make("Interrupted", {
+    inboxes: [Requests],
+    functions: [],
+    outboxes: [sink],
+    views: [failed],
+  });
+
+  const Engine = LocalPipelineEngine.layerSql(pipeline);
+
+  return Effect.gen(function* () {
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.send(Requests, "one", [a]);
+      yield* Deferred.await(started);
+    }).pipe(Effect.provide(Engine));
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      const first = yield* service.send(Requests, "one", []);
+      const failure = yield* Effect.flip(first.await);
+      const calls = yield* service.query(Query.from(sink.physicalCalls).select((r) => r));
+      const snapshot = yield* service.snapshot(failed);
+      expect(writes).toBe(1);
+      expect(calls).toMatchObject([{ status: "indeterminate" }]);
+      const id = calls[0]!.calls[0].logicalCallId;
+      expect(snapshot.rows).toEqual([{ id, error: "No acknowledgement before restart" }]);
+      expect(failure.cause).toMatchObject({ deliveryId: id, attempts: 1 });
+    }).pipe(Effect.provide(Engine));
+  }).pipe(Effect.provide(Sql));
+});
+
+it.effect("a retry survives restart ahead of later deliveries and retains its history", () => {
+  const started = Deferred.makeUnsafe<void>();
+  const release = Deferred.makeUnsafe<void>();
   const ids: string[] = [];
   const executions: Execution["Service"][] = [];
 
   const Send = Outbox.make("Send", {
     query: Query.from(Requests).select((r) => ({ id: r.id })),
+    retry: { maxAttempts: 2, initialDelay: "1 second" },
     to: (batch) =>
       Effect.gen(function* () {
         ids.push(batch.deliveryId);
@@ -431,10 +561,10 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
         executions.push(execution);
 
         if (ids.length === 1) {
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(release);
           return yield* Effect.fail("lost acknowledgement");
         }
-
-        yield* Deferred.succeed(replayed, undefined);
       }),
   });
 
@@ -444,37 +574,99 @@ it.effect("a failed outbox delivery survives engine replacement with the origina
     outboxes: [Send],
   });
 
-  const run = Effect.gen(function* () {
-    const engine = yield* pipeline;
+  const Engine = LocalPipelineEngine.layerSql(pipeline);
+  const deliveries = Query.from(Send.deliveries).select((r) => r);
+  const physical = Query.from(Send.physicalCalls).select((r) => r);
 
-    if (ids.length === 1) {
-      yield* Deferred.await(replayed);
-    }
+  const interrupt = Effect.gen(function* () {
+    const engine = yield* pipeline;
 
     const unreadable = yield* Effect.flip(
       engine.snapshot(View.make("Send", { query: Send.query })),
     );
 
     expect(unreadable._tag).toBe("EngineError");
-    const receipt = yield* engine.send(Requests, "one", [a]);
-    yield* receipt.await;
-    return receipt.id;
-  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline)));
+    const first = yield* engine.send(Requests, "one", [a]);
+    const waiting = yield* Effect.forkChild(first.await);
+    yield* Deferred.await(started);
+    const running = yield* engine.query(deliveries);
 
-  return Effect.gen(function* () {
-    yield* Effect.flip(run);
-    const accepted = yield* run;
-    const duplicate = yield* run;
-    expect(duplicate).toBe(accepted);
-    expect(ids).toHaveLength(2);
-    expect(ids[0]).toBe(ids[1]);
-    expect(executions.map((e) => e.attempts[0].attempt)).toEqual([1, 2]);
+    expect(running).toEqual([
+      {
+        deliveryId: ids[0],
+        changes: [{ _tag: "Insert", row: { id: a.id } }],
+        attempt: 1,
+        status: { _tag: "Running" },
+      },
+    ]);
 
-    expect(executions[0]!.attempts[0].logicalCallId).toEqual(
-      executions[1]!.attempts[0].logicalCallId,
+    const second = yield* engine.send(Requests, "two", [b]);
+    yield* Deferred.succeed(release, undefined);
+
+    const pending = yield* engine.query(deliveries).pipe(
+      Effect.repeat({
+        times: 100,
+        until: (rows) => rows.some((r) => r.status._tag === "Retrying"),
+      }),
     );
 
-    expect(executions[0]!.physicalCallId).not.toBe(executions[1]!.physicalCallId);
+    expect(pending.find((r) => r.deliveryId === ids[0])?.status).toEqual({
+      _tag: "Retrying",
+      error: "lost acknowledgement",
+    });
+
+    expect(waiting.pollUnsafe()).toBeUndefined();
+    expect(ids).toHaveLength(1);
+    const queued = pending.find((r) => r.status._tag === "Queued")!;
+    expect(queued.changes).toEqual([{ _tag: "Insert", row: { id: b.id } }]);
+    return { first: first.id, second: second.id, queued: queued.deliveryId };
+  }).pipe(Effect.provide(Engine));
+
+  return Effect.gen(function* () {
+    const accepted = yield* interrupt;
+
+    const resume = Effect.gen(function* () {
+      const engine = yield* pipeline;
+      const first = yield* engine.send(Requests, "one", []);
+      const second = yield* engine.send(Requests, "two", []);
+      expect([first.id, second.id]).toEqual([accepted.first, accepted.second]);
+      yield* TestClock.adjust("1 second");
+      yield* first.await;
+      yield* second.await;
+      expect(ids).toEqual([ids[0], ids[0], accepted.queued]);
+      const rows = yield* engine.query(deliveries);
+      expect(rows).toHaveLength(2);
+
+      for (const [deliveryId, id, attempt] of [
+        [ids[0], a.id, 2],
+        [accepted.queued, b.id, 1],
+      ] as const) {
+        expect(rows).toContainEqual({
+          deliveryId,
+          changes: [{ _tag: "Insert", row: { id } }],
+          attempt,
+          status: { _tag: "Succeeded" },
+        });
+      }
+
+      const calls = yield* engine.query(physical);
+      expect(calls).toHaveLength(3);
+      expect(new Set(executions.map((e) => e.physicalCallId)).size).toBe(3);
+
+      for (const [i, execution] of executions.entries()) {
+        const attempt = { logicalCallId: ids[i], attempt: i === 1 ? 2 : 1 };
+        expect(execution.attempts).toMatchObject([attempt]);
+        const call = calls.find((c) => c.physicalCallId === execution.physicalCallId)!;
+        expect(call).toMatchObject({ status: "completed", calls: [attempt] });
+
+        expect(call.calls[0].result).toEqual(
+          Option.some(i === 0 ? Result.fail("lost acknowledgement") : Result.succeed(undefined)),
+        );
+      }
+    }).pipe(Effect.provide(Engine));
+
+    yield* resume;
+    yield* resume;
   }).pipe(Effect.provide(Sql));
 });
 

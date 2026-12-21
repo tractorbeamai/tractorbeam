@@ -1,14 +1,12 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import * as Fn from "./internal/fn.ts";
+import type { LogicalOutbox } from "./internal/pipeline.ts";
 import * as Procedure from "./internal/procedure.ts";
-import type { PhysicalRpc } from "./internal/workerProtocol.ts";
 import { Change, type Fields, type Output, type Query } from "./Query.ts";
 
-// TODO: Commit the changes and their identity with the consumer checkpoint.
-// On a lost acknowledgment retry the same id. A destination must
-// deduplicate or transact that id with its write. Keyed mirrors also need ordering
-// or a version fence so an old retry cannot resurrect a deleted row.
+// A destination must deduplicate deliveryId or transact it with its write.
 export type Delivery<F extends Fields> = {
   readonly deliveryId: string;
   readonly changes: readonly Change<Schema.Struct.Type<F>>[];
@@ -24,15 +22,46 @@ export class OutboxError extends Schema.TaggedError<OutboxError>(
 
 // A delivery used up its attempts. Its outbox delivers nothing more, so every
 // receipt that waits on this or a later delivery to it fails with this error.
-// TODO: Expose undeliverable outboxes as a relation, as Fn exposes logicalCalls,
-// and let an operator resume one after fixing its destination.
 export class Undeliverable extends Schema.TaggedError<Undeliverable>(
   "@tractorbeam/sdk/Outbox/Undeliverable",
 )("Undeliverable", { outbox: Schema.String, deliveryId: Schema.String, attempts: Schema.Int }) {}
 
+export const Status = Schema.TaggedUnion({
+  Queued: {},
+  Running: {},
+  Retrying: { error: Schema.String },
+  Succeeded: {},
+  Failed: { error: Schema.String },
+});
+export type Status = typeof Status.Type;
+
+function relations<N extends string, P extends Fields>(name: N, query: Query<P>) {
+  const changes = query.schema.pipe(Change, Schema.Array);
+  return {
+    deliveries: {
+      kind: "table",
+      id: `@tractorbeam/sdk/Outbox/${name}/deliveries`,
+      schema: Schema.Struct({
+        deliveryId: Schema.String.check(Schema.isUUID(4)),
+        changes,
+        attempt: Schema.Int,
+        status: Status,
+      }),
+    },
+    physicalCalls: Fn.physicalCalls(
+      `@tractorbeam/sdk/Outbox/${name}/physicalCalls`,
+      Schema.Void,
+      Schema.String,
+    ),
+  } as const;
+}
+
 // The logical declaration and its physical procedure, without a writer.
-export interface Outbox<N extends string, P extends Fields, F extends Fields> {
-  readonly [Procedure.RpcId]: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;
+export interface Outbox<N extends string, P extends Fields, F extends Fields> extends ReturnType<
+  typeof relations<N, P>
+> {
+  readonly [Procedure.RpcId]: ReturnType<typeof Procedure.delivery<N, Delivery<P>, OutboxError>>;
+  readonly retry: LogicalOutbox["retry"];
   readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
   readonly schema: Schema.Struct<P> | Schema.Struct<F>;
@@ -50,38 +79,45 @@ export type Implementation<
 > = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>[typeof Procedure.RpcId], R>;
 
 // Any declaration or implementation a pipeline can list.
-export type Any = Procedure.Member<{
-  readonly id: string;
-  readonly query: Query<Fields>;
-}>;
+export type Any = Procedure.Member<LogicalOutbox>;
+
+type Options<P extends Fields, F extends Fields> = Output<P, F> &
+  Pick<Fn.ExecutionOptions, "retry">;
 
 function declare<N extends string, P extends Fields, F extends Fields>(
   name: N,
-  options: Output<P, F>,
+  options: Options<P, F>,
 ): Outbox<N, P, F> {
   const schema = options.schema ?? options.query.schema;
 
+  const retry = options.retry ?? {
+    maxAttempts: 10,
+    initialDelay: "1 second",
+    maxDelay: "5 minutes",
+  };
+
+  Fn.validateRetry(name, retry);
+
+  const tables = relations<N, P>(name, options.query);
+
   const input: Schema.Codec<Delivery<P>> = Schema.Struct({
     deliveryId: Schema.String,
-    changes: options.query.schema.pipe(Change, Schema.Array),
+    changes: tables.deliveries.schema.fields.changes,
   });
 
   const definition: Outbox<N, P, F> = {
     id: name,
-    [Procedure.RpcId]: Procedure.procedure(name, {
-      input,
-      output: Schema.Void,
-      error: OutboxError,
-    }),
+    retry,
+    ...tables,
+    [Procedure.RpcId]: Procedure.delivery(name, input, OutboxError),
     toLayer: (to) =>
-      Procedure.toLayer(definition, definition[Procedure.RpcId], {
-        run: (delivery: Delivery<P>) =>
-          to(delivery).pipe(
-            Effect.mapError((cause) =>
-              OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
-            ),
+      Procedure.writerLayer(definition, definition[Procedure.RpcId], (delivery) =>
+        to(delivery).pipe(
+          Effect.mapError((cause) =>
+            OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
           ),
-      }),
+        ),
+      ),
     schema,
     query: options.query,
     input,
@@ -100,16 +136,16 @@ export function make<
   R = never,
 >(
   name: N,
-  options: Output<P, F> & { to: Write<NoInfer<P>, E, R> },
+  options: Options<P, F> & { to: Write<NoInfer<P>, E, R> },
 ): Outbox<N, P, F> & { readonly Live: Implementation<N, P, F, R> };
 export function make<N extends string, P extends Fields, F extends Fields = P>(
   name: N,
-  options: Output<P, F> & { to?: never },
+  options: Options<P, F> & { to?: never },
 ): Outbox<N, P, F>;
 
 export function make<N extends string, P extends Fields, F extends Fields, E, R>(
   name: N,
-  options: Output<P, F> & { to?: Write<P, E, R> },
+  options: Options<P, F> & { to?: Write<P, E, R> },
 ) {
   const outbox = declare<N, P, F>(name, options);
   return options.to ? Object.assign(outbox, { Live: outbox.toLayer(options.to) }) : outbox;

@@ -12,6 +12,7 @@ import {
   gt,
 } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
@@ -25,6 +26,66 @@ const Requests = Inbox.make("Requests", {
 
 const a = { id: "a", text: "hello" };
 const b = { id: "b", text: "hello" };
+
+it.effect(
+  "an earlier input joins a shared call even when the later input requested it first",
+  () => {
+    const allowFirst = Deferred.makeUnsafe<void>();
+    const started = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    let calls = 0;
+
+    const read = Fn.make("Read", {
+      input: Requests.schema,
+      output: Schema.String,
+      run: (r) =>
+        r.id === a.id ? Effect.as(Deferred.await(allowFirst), r.text) : Effect.succeed(r.text),
+    });
+
+    const embed = Fn.make("Embed", {
+      input: Schema.String,
+      output: Schema.String,
+      run: (text) =>
+        Effect.gen(function* () {
+          calls++;
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(release);
+          return text;
+        }),
+    });
+
+    const texts = View.make("Texts", {
+      query: Query.from(Requests).select((r) => ({ text: read.call(r) })),
+    });
+
+    const embeddings = View.make("Embeddings", {
+      query: Query.from(texts).select((r) => ({ value: embed.call(r.text) })),
+    });
+
+    const pipeline = Pipeline.make("Shared", {
+      inboxes: [Requests],
+      functions: [read, embed],
+      views: [texts, embeddings],
+      outboxes: [],
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      const first = yield* service.send(Requests, "first", [a]);
+      yield* service.send(Requests, "second", [b]);
+      yield* Deferred.await(started);
+      yield* Deferred.succeed(allowFirst, undefined);
+      yield* service.snapshot(texts).pipe(Effect.repeat({ until: (s) => s.rows.length === 2 }));
+      const wait = yield* Effect.forkChild(first.await, { startImmediately: true });
+      expect(wait.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(release, undefined);
+      yield* first.await;
+      const snapshot = yield* service.snapshot(embeddings);
+      expect(snapshot.rows).toHaveLength(2);
+      expect(calls).toBe(1);
+    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  },
+);
 
 const Events = Inbox.make("Events", {
   schema: Schema.Struct({
