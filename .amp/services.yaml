@@ -1,0 +1,10 @@
+# The Cloudflare example under `alchemy dev`: the Worker and its Durable
+# Object run locally in workerd, and Workers AI and Alchemy's state are remote.
+# Needs CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN from the project.
+services:
+  cloudflare-triage:
+    command: pnpm exec alchemy dev --no-input
+    cwd: examples/cloudflare
+    port: 1337
+    portal:
+      title: Cloudflare triage example
