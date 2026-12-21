@@ -116,13 +116,15 @@ SELECT d.* FROM deliveries d
 WHERE NOT EXISTS (SELECT 1 FROM receipts r WHERE r.id = d.id);
 
 CREATE VIEW ready_deliveries AS
-SELECT d.* FROM outstanding d
+SELECT d.* FROM outstanding d CROSS JOIN clock
 WHERE NOT EXISTS (SELECT 1 FROM outstanding prior
                   WHERE prior.lane = d.lane AND prior.seq < d.seq)
-  AND NOT EXISTS (SELECT 1 FROM delivery_claims c WHERE c.id = d.id);
+  AND NOT EXISTS (SELECT 1 FROM delivery_claims c WHERE c.id = d.id)
+  AND d.attempt < d.max_attempts
+  AND (d.retry_at IS NULL OR d.retry_at <= clock.now);
 ```
 
-This example uses one ordered lane per partition, with unique sequence numbers per lane. `TopK(1)` per lane can select the head. Exclude claimed or delayed heads **after** selecting the oldest outstanding obligation. Otherwise a retry lets later changes overtake it. An unordered connector can omit the head selection. Never split a multi-key transaction into independent lanes unless the connector allows it.
+This example uses one ordered lane per partition, with unique sequence numbers per lane. `TopK(1)` per lane can select the head. Exclude claimed, delayed or exhausted heads **after** selecting the oldest outstanding obligation. Otherwise later changes can overtake a write the destination hasn't acknowledged. An exhausted head stays outstanding and fails input receipts covering its position. An unordered connector can omit the head selection. Never split a multi-key transaction into independent lanes unless the connector allows it.
 
 ## Feedback crosses a commit
 

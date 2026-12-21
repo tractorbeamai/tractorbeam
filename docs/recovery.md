@@ -44,13 +44,15 @@ Suppose a review queue accepts an item, but the worker never receives confirmati
 
 Store the ID and apply the changes in one destination transaction. If you save the ID first and crash before adding the item, you could skip it on retry. If you add the item first and crash before saving the ID, you could add it twice. With both writes in one transaction, you can safely acknowledge a previously recorded ID without applying its changes again.
 
-If `receipt.await` fails, the delivery may still be pending. Send the same batch with its original ID to wait again. This doesn't reset the delivery's retry budget. After ten failed attempts the outbox stops, even across restarts. Inspect [the blocking delivery](reference/outbox.md#failed-deliveries). There is no API to skip or resume it.
+Keep waiting on `receipt.await` while the outbox retries automatically. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Failed` means the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
+
+In that case, receipts covering the failed delivery fail with `Outbox.Undeliverable` as the cause. Use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
 
 ## Exercise an interruption
 
 Before connecting a real destination, try losing a reply in a test. Have your destination record the delivery ID and apply the change, then report a failure on that first attempt. Let the next attempt succeed.
 
-Check both sides. Your handler should see the same delivery ID twice, and the destination should show the change only once. If you see two writes, check that the destination saves the ID and the change together. See [Outbox](reference/outbox.md#handle-a-lost-acknowledgement) for the transaction pattern.
+The original `receipt.await` should succeed. Check both sides: your handler should see the same delivery ID twice, and the destination should show the change only once. If you see two writes, check that the destination saves the ID and the change together. See [Outbox](reference/outbox.md#handle-a-lost-acknowledgement) for the transaction pattern.
 
 ## Check your deployment
 

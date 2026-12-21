@@ -61,19 +61,72 @@ Suppose a database commits a review item, then the connection drops before your 
 
 Two distinct deliveries can change the same review item. Deduplicating on the item's ID would discard the later removal. If a [disconnected worker](worker.md#when-a-worker-disconnects) finishes a write late, an older update could overwrite a newer one. When your destination tracks revisions, reject older revisions there too.
 
+## Configure retries
+
+If the destination is temporarily unavailable, `receipt.await` keeps waiting while Tractorbeam retries the write. You don't need to send the input again. By default, each delivery gets **10 attempts including the first**. The delay before the first retry is one second. Each subsequent delay doubles up to five minutes. Time spent in the handler is separate from these delays.
+
+To give a destination two retries, after two and four seconds respectively, set `retry` on the outbox:
+
+```ts
+const Audit = Outbox.make("Audit", {
+  query: totals,
+  retry: { maxAttempts: 3, initialDelay: "2 seconds" },
+});
+```
+
+A custom policy replaces the default. It takes the same options as [function retries](fn.md#implementation-options), with a separate budget for each delivery:
+
+| Option | Meaning when you supply `retry` |
+| --- | --- |
+| `maxAttempts` | Required positive safe integer. Set it to `1` to disable retries. |
+| `initialDelay` | Delay before the first retry. Defaults to **zero**, so `{ maxAttempts: 3 }` retries immediately. |
+| `multiplier` | Positive finite factor applied to each successive delay. Defaults to `2`. |
+| `maxDelay` | Upper bound on each delay. Defaults to no cap. |
+
+Both delays accept Effect `Duration.Input` values. SQLite preserves the attempt count and resumes pending deliveries with attempts left when you reopen the pipeline.
+
+## Inspect deliveries
+
+If the [dashboard](../../examples/failures/Failures.ts) is behind, check whether the latest totals are waiting for an earlier write. Start with one row per delivery:
+
+```ts
+const deliveries = Query.from(Metrics.deliveries).select((d) => d);
+```
+
+Inside `program`, run `yield* analytics.query(deliveries)` without waiting for the receipt first. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
+
+| Tag | What it means |
+| --- | --- |
+| `Queued` | The delivery is waiting its turn. Check for an earlier delivery to this outbox. |
+| `Running` | A write is in progress. |
+| `Retrying` | The last attempt failed. `status.error` describes the failure as a string. Tractorbeam will retry automatically. |
+| `Succeeded` | Tractorbeam recorded the acknowledgement. |
+| `Failed` | The delivery exhausted its attempts. `status.error` describes the last failure as a string. |
+
+To see individual attempts, including failures before a success, query `Metrics.physicalCalls`:
+
+```ts
+const attempts = Query.from(Metrics.physicalCalls)
+  .unnest((p) => ({ call: p.calls }))
+  .select((p) => ({
+    deliveryId: p.call.logicalCallId,
+    physicalCallId: p.physicalCallId,
+    attempt: p.call.attempt,
+    result: p.call.result,
+  }));
+```
+
+The rows follow the [function history format](fn.md#see-what-happened-to-each-input). Each retry has a new `physicalCallId` and the same `logicalCallId`, equal to `deliveryId`. A reported failure carries a string error. If the second attempt succeeds, you'll see two physical calls but only one delivery, with `attempt: 2` and status `Succeeded`.
+
 ## Failed deliveries
 
-A failed `receipt.await` doesn't necessarily mean the outbox has stopped. A single failed delivery attempt can fail the wait with `EngineError` while the engine continues trying to deliver the same changes with the same ID.
-
-- **To wait again**, resend the original inbox batch with the same batch ID. Repeating the failed wait itself returns the same error.
-- **To estimate how long retries can take**, allow for **10 attempts including the first**, independent of `Fn.retry`. Delays start at one second and double with a five-minute cap. The delays don't include time spent in your handler.
-- **After a restart**, SQLite resumes pending deliveries without new input. It saves the count before each attempt but doesn't preserve a running backoff timer.
-
-To distinguish a stopped outbox from a single failed attempt, inspect `EngineError.cause`:
+Only when a delivery exhausts its attempts does it fail `receipt.await`. This affects every receipt covering the input that produced the delivery, including receipts for later inputs. Inspect `EngineError.cause` to identify the delivery:
 
 ```ts
 const stoppedOutbox = (error: { cause: unknown }) =>
   Schema.is(Outbox.Undeliverable)(error.cause) ? error.cause : undefined;
 ```
 
-When the budget runs out, the engine logs an error and stops sending to that outbox. Later deliveries stay pending behind the failed one. Fresh waits covering the blocked input or any later input fail with `Outbox.Undeliverable` as the cause. Its `outbox`, `deliveryId` and `attempts` identify the blocking delivery. Reopening SQLite preserves the stop. There is no API to list, skip or resume failed deliveries.
+`Outbox.Undeliverable` gives you the `outbox`, `deliveryId` and `attempts`. Look up that ID in the delivery history and check the destination's records: the write may have succeeded even if every acknowledgement was lost.
+
+Later deliveries to that outbox stay queued behind the failed one, even after reopening SQLite. Other outboxes can continue. There is no API to skip or resume a failed delivery.

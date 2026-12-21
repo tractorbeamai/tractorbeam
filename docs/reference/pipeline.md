@@ -7,7 +7,7 @@ The engine can accept a failure before the classifier has answered. Which [progr
 | Question | What to check |
 | --- | --- |
 | Did the engine accept the input? | `send` returns a receipt after the input commits. |
-| Has processing caught up? | `receipt.await` waits through this batch, including deliveries. A delivery error can fail the wait after the input commits. |
+| Has processing caught up? | `receipt.await` waits through this batch, including automatic delivery retries. |
 | Did every call succeed? | Inspect [function outcomes](fn.md#inspect-missing-results). A successful wait can include failed calls. |
 
 ## Declare a pipeline
@@ -32,7 +32,7 @@ const Analytics = Pipeline.make("Analytics", {
 
 List every declaration, including functions used only in one-off queries or nested calls. If the pipeline won't start, check where it failed:
 
-- **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and function history tables must have unique names within the second. A duplicate in either set throws an error.
+- **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and history tables for functions and outboxes must have unique names within the second. A duplicate in either set throws an error.
 - **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. If the worker lacks an implementation for a function or outbox, registration fails with a defect even if no query uses it yet.
 
 The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
@@ -89,7 +89,9 @@ analytics.send(inbox, batchId, rows): Effect<Receipt, EngineError>
 
 `yield* receipt.await` waits for outstanding work through this batch, including downstream calls and deliveries. If you send A and then B, A can finish while B is running. B waits for both. Keep the layer open to send continuously without awaiting each receipt.
 
-A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls. A [delivery failure](outbox.md#when-deliveries-happen) can fail the wait without rolling back the input. Resend the same batch ID to get a fresh wait.
+A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls.
+
+If a delivery from A needs another attempt, both receipts keep waiting through automatic retries. If it [exhausts its attempts](outbox.md#failed-deliveries), both waits fail with `EngineError` whose `cause` is `Outbox.Undeliverable`. Neither input rolls back. A failed delivery from B doesn't affect A's receipt.
 
 ### query
 
@@ -167,6 +169,6 @@ Net changes can cancel out: a row inserted and removed between two frames does n
 
 | Error | Raised when |
 | --- | --- |
-| `EngineError` | A row fails its inbox schema, a query reads an unknown input, an outbox delivery fails, or storage fails. `cause` holds the detail. |
+| `EngineError` | A row fails its inbox schema, a query reads an unknown input, an outbox delivery exhausts its attempts, or storage fails. `cause` holds the detail. |
 | `SchemaError` | A result does not decode with the query's schema. |
 | `InvalidCursor` | `subscribe` receives a cursor the engine cannot resume from. |

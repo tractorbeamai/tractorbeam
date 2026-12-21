@@ -50,7 +50,7 @@ const Customers = Inbox.make("Customers", {
 
 ## Build a query
 
-Start with `Query.from` and the rows you want to read. You can use an inbox, a [view](view.md), a finished query or a function's [execution history](fn.md#inspect-missing-results).
+Start with `Query.from` and the rows you want to read. You can use an inbox, a [view](view.md), a finished query, [function history](fn.md#inspect-missing-results) or [outbox history](outbox.md#inspect-deliveries).
 
 For example, to find orders over 100, first decide which rows to keep with `where`. Then choose the columns to return with `select`:
 

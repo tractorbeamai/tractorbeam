@@ -91,4 +91,4 @@ Supervise `Worker.run` so you can restart it if a connection error ends the loop
 
 An attempt counts even if the worker never reports a result. If the [function's retry policy](engines.md#function-attempts) allows another attempt, your code may run again. For example, if a function creates a record in another system, give that system a stable identifier so it can recognize a repeated request.
 
-A missing outbox acknowledgement uses the [delivery budget](outbox.md#when-deliveries-happen). The next attempt keeps the same `deliveryId`.
+An outbox handler runs the write without suspending for child functions. If a write needs a model result, request it in the outbox's query. A missing acknowledgement counts against the [outbox's retry budget](outbox.md#configure-retries). The next attempt keeps the same `deliveryId`.

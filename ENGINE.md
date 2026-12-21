@@ -36,6 +36,8 @@ Each query describes its operations through `from`, `steps` and `select`. `query
 
 `send` acknowledges a committed input. A snapshot with pending calls is valid even if inference takes twenty minutes. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. `receipt.await` waits for outstanding work through that input, including downstream calls and deliveries it unlocks. Later sends cannot extend the receipt's input range.
 
+Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Earlier receipts are unaffected.
+
 Building a query does no work. Registering a view or outbox requests continuous maintenance, even without a subscriber. Running `pipeline.query(plan)` captures finite inbox inputs and waits for rows. `{ wait: false }` starts the same work and returns a handle. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
 
 ## What every engine owes a pipeline
@@ -95,7 +97,9 @@ For push execution, acquire `yield* WorkerHttp.toHttpEffect(Analytics)` for an E
 
 ## Query results preserve occurrences
 
-Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a view to promise continuous maintenance and passive reads by name. The engine decides what to store. An outbox may share a view's storage but never publishes a readable name.
+Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a view to promise continuous maintenance and passive reads by name. The engine decides what to store. An outbox may share a view's storage but doesn't publish its query result as a view.
+
+`Query.from(outbox.deliveries)` exposes the current state of each delivery. `Query.from(outbox.physicalCalls)` exposes individual write attempts keyed back to the delivery by `logicalCallId = deliveryId`. A worker executes a write without suspension. The engine retries in commit order under the outbox's policy. An exhausted delivery remains at the head of that outbox and blocks later writes to it.
 
 `over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition. The window orders the calculation, not the output rows.
 
