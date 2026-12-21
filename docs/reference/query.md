@@ -20,6 +20,7 @@ The operator examples below use orders and customers so you can try joins, total
 import {
   Inbox,
   Query,
+  arrayAgg,
   asc,
   avg,
   count,
@@ -191,7 +192,7 @@ type Spend = typeof spend.schema.Type;
 //   readonly total: number | null; readonly largest: number | null }
 ```
 
-To summarize all orders together, use `aggregate` alone. This always returns one row. With no orders, `orders` and `customers` are both zero, but `average` is `null` because there's no amount to average. The same empty-input rule applies to other counts and non-count metrics.
+To summarize all orders together, use `aggregate` alone. This always returns one row. With no orders, `orders` and `customers` are both zero, but `average` is `null` because there's no amount to average.
 
 ```ts
 const overall = Query.from(Orders).aggregate((o) => ({
@@ -200,6 +201,18 @@ const overall = Query.from(Orders).aggregate((o) => ({
   average: avg(o.amount),
 }));
 ```
+
+When a function needs all of a customer's orders together, use `arrayAgg` to collect the rows into one typed array per customer:
+
+```ts
+const histories = Query.from(Orders)
+  .groupBy((o) => ({ customerId: o.customerId }))
+  .aggregate((o) => ({ orders: arrayAgg(o) }));
+```
+
+`arrayAgg(o)` collects the input row from `Query.from`, while `arrayAgg(o.amount)` collects one field. To collect a different shape, `select` it first and start a query from that result. You can pass the array to a function or use `unnest` to recover its elements with their original schema.
+
+Equal groups produce the same array order regardless of arrival order, so they can share a function call. Treat that order as opaque. Sort inside the function if you need a business order. A change to the group can require a new call with the entire array. [Product reviews](../product-reviews.md) filters potential matches before collecting them.
 
 ### Joins
 
@@ -253,7 +266,7 @@ const running = Query.from(Orders).select((o) => ({
 
 If one customer spends 30 and then 20, the two orders have `spent` values of 30 and 50 respectively. The window orders the calculation, not the output.
 
-Call `.over` on `count`, `sum`, `min`, `max` or `avg` to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition.
+Call `.over` on any aggregate to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. A windowed `arrayAgg` follows this explicit order. With `distinct`, it keeps the first occurrence of each value.
 
 ### Outputs
 
@@ -287,10 +300,13 @@ Import these from `@tractorbeam/sdk`. This is the complete set.
 | `add`, `sub`, `mul`, `div`          | Arithmetic on numbers.                                 |
 | `greatest(a, b)`                    | The larger number.                                     |
 | `ceil(a)`                           | Rounds up.                                             |
+| `cosineSimilarity(a, b)`            | Cosine of the angle between two numeric vectors.       |
 | `coalesce(a, fallback)`             | A nullable number, with a numeric fallback for `null`. |
 | `when(test, yes).otherwise(no)`     | Chooses between two numbers. `no` can also be `null`.  |
 
 The second argument of a comparison or arithmetic operator can be a literal or an expression. A [Fn](fn.md) call is also an expression.
+
+`cosineSimilarity` takes two array expressions. Both vectors must have the same length, finite components and nonzero magnitude. Invalid vectors fail evaluation. Parallel vectors score 1, perpendicular vectors score 0 and opposite vectors score −1, subject to floating-point rounding. Use `gt(cosineSimilarity(a.vector, b.vector), 0.88)` in a join to keep pairs above a threshold.
 
 ## Aggregates
 
@@ -301,6 +317,7 @@ Decide what you want to count. If one customer places several orders, `count()` 
 | `count()` | Number of rows. |
 | `count(column)` | Number of non-null values. |
 | `count(distinct(column))` | Number of distinct non-null values. |
+| `arrayAgg(value)` | Array including duplicates and nulls, or `[]` for no input. `arrayAgg(distinct(value))` keeps one copy of each value, including `null`. |
 | `sum`, `min`, `max`, `avg` | Number, or `null` when there is no value. Each also accepts `distinct(column)`. |
 
 ## Changes

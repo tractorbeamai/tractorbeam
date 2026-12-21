@@ -46,6 +46,27 @@ const Pairs = {
 
 const noCalls = () => expect.fail("A filter cannot dispatch work");
 
+it("cosine similarity handles extreme scales and rejects undefined directions", () => {
+  const vector = Schema.Array(Schema.Finite);
+
+  const input = {
+    kind: "table",
+    id: "Vectors",
+    schema: Schema.Struct({ x: vector, y: vector }),
+  } as const;
+
+  const query = Query.from(input).select((r) => ({ score: Query.cosineSimilarity(r.x, r.y) }));
+
+  const score = (x: number[], y: number[]) =>
+    evaluate(query, new Map([[input.id, [{ x, y }]]]), noCalls);
+
+  expect(score([1e300, 0], [3e-300, 4e-300])).toEqual([{ score: 0.6 }]);
+  expect(score([1, 2], [-2, 1])).toEqual([{ score: 0 }]);
+  expect(() => score([1], [1, 0])).toThrow(/equal length/u);
+  expect(() => score([0], [1])).toThrow(/nonzero/u);
+  expect(() => score([], [])).toThrow(/nonzero/u);
+});
+
 it.prop(
   "narrowing follows the selected column through generated query chains",
   [operations],

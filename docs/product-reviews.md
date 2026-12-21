@@ -31,14 +31,18 @@ The [pipeline](../examples/product-reviews/ProductReviews.ts) counts each review
 
 ## Resolve new names without rereading old reviews
 
-`ReadReview` returns a list of opinions. Each has a free-form label, a sentiment and a quote. The `Opinions` view uses `unnest` to turn each opinion into a row. `Vocabulary` groups rows by label and skips labels already in the `Themes` inbox before asking for embeddings.
+`ReadReview` returns a list of opinions. Each has a free-form label, a sentiment and a quote. The `Opinions` view uses `unnest` to turn each opinion into a row. `Vocabulary` counts distinct reviews per label. Only the label goes to `Embed`, so a new review can change a count without requiring a new embedding.
 
 In one run, the first batch produced 296 labels. The second added 167, for **463 embedding inputs across 2,099 annotated opinions**. The demo prints each merge. For example, `image quality` and `photo quality` joined `picture quality`.
 
-Within a batch, the resolver considers the most frequently reviewed labels first. A label joins the closest existing theme if their cosine similarity exceeds 0.88. Otherwise it names a new theme. Earlier assignments stay fixed, so arrival order matters. Inspect the merges before trusting them: similar wording can describe different features, and the first spelling can stick even if it's a typo.
+The pipeline joins `Vocabulary` to itself and keeps pairs whose `cosineSimilarity` exceeds 0.88. Each label matches itself, so even an isolated label can start a theme. `arrayAgg` collects the matching names, scores and review counts into one input for `ResolveThemes`. The resolver considers frequent labels first, breaking ties alphabetically. Each label joins the closest qualifying representative or names a new theme. `unnest` turns its answer into the `Themes` view.
+
+New reviews can change which name wins. The pipeline can replace earlier assignments without rereading old reviews, and the final names depend on the full vocabulary rather than batch boundaries. Inspect the merges before trusting them: related features such as a headset and its jack can still mean different things.
+
+The local engine compares every pair of labels. For 463 labels that's 214,369 comparisons per full evaluation. The threshold limits how much reaches the resolver. A change to any match or count can rerun resolution over the whole set, including intermediate results as embeddings arrive.
 
 ## Discover themes in unannotated reviews
 
-The [Amazon reader](../examples/product-reviews/Amazon.ts) supplies the authors' labels in place of a language model. For raw reviews, send `{ id, product, text }` rows with unique review IDs, use `Worker.make(ReadReview, Local)` instead of `Worker.make(Annotated, Local)` and provide your `LanguageModel` layer to the engine. The prompt asks for attributes in the reviewer's own words. It sends only the text, so identical reviews share an extraction. Check generated quotes against the source and [inspect failed calls](trace-mining.md#account-for-the-missing-trace) before interpreting missing results.
+The [Amazon reader](../examples/product-reviews/Amazon.ts) supplies the authors' labels in place of a language model. For raw reviews, send `{ id, product, text }` rows with unique review IDs, use `Worker.make(ReadReview, Local, ResolveThemes)` and provide your `LanguageModel` layer to the engine. The prompt asks for attributes in the reviewer's own words. It sends only the text, so identical reviews share an extraction. Check generated quotes against the source and [inspect failed calls](trace-mining.md#account-for-the-missing-trace) before interpreting missing results.
 
 This example draws on [Jungle Scout's review sentiment analysis](https://www.junglescout.com/ai-use-cases/) and [DocETL's product review pipeline](https://github.com/ucbepic/docetl/blob/main/docs/examples/mining-product-reviews.md). Embedding comparisons replace pairwise language model calls, and the report uses counts and source sentences rather than a generated summary.

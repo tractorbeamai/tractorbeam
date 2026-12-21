@@ -1,4 +1,20 @@
-import { Ai, and, count, distinct, eq, gt, Inbox, Pipeline, Query, View } from "@tractorbeam/sdk";
+import {
+  Ai,
+  and,
+  arrayAgg,
+  cosineSimilarity,
+  count,
+  distinct,
+  eq,
+  Fn,
+  gt,
+  Inbox,
+  Pipeline,
+  Query,
+  View,
+} from "@tractorbeam/sdk";
+import * as Effect from "effect/Effect";
+import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 
 export const Reviews = Inbox.make("Reviews", {
@@ -42,14 +58,62 @@ const labels = Query.from(Opinions)
   .groupBy((o) => ({ label: o.label }))
   .aggregate((o) => ({ reviews: count(distinct(o.id)) }));
 
-export const Themes = Inbox.make("Themes", {
-  schema: Schema.Struct({ label: Schema.String, theme: Schema.String }),
+const Vocabulary = View.make("Vocabulary", {
+  query: Query.from(labels)
+    .extend((l) => ({ vector: Embed.call(l.label) }))
+    .select((l) => l),
 });
 
-export const Vocabulary = Query.from(labels)
-  .antiJoin(Themes, (l, t) => eq(l.label, t.label))
-  .extend((l) => ({ vector: Embed.call(l.label) }))
-  .select((l) => l);
+// Self matches keep labels that have no neighbors in the vocabulary.
+const matches = Query.from(Vocabulary)
+  .join(Vocabulary, (a, b) => gt(cosineSimilarity(a.vector, b.vector), 0.88))
+  .select(({ left, right }) => ({
+    label: left.label,
+    reviews: left.reviews,
+    candidate: right.label,
+    similarity: cosineSimilarity(left.vector, right.vector),
+  }));
+
+const graph = Query.from(matches).aggregate((m) => ({ matches: arrayAgg(m) }));
+
+export const ResolveThemes = Fn.make("ResolveThemes", {
+  input: graph.schema.fields.matches,
+  output: Schema.Array(Schema.Struct({ label: Schema.String, theme: Schema.String })),
+  deterministic: true,
+  run: (edges) =>
+    Effect.sync(() => {
+      // Choose frequent names first. Only match representatives, so a chain of
+      // similar labels can't merge two unrelated endpoints.
+      const ranked = edges.toSorted(
+        (a, b) =>
+          b.reviews - a.reviews ||
+          Order.String(a.label, b.label) ||
+          b.similarity - a.similarity ||
+          Order.String(a.candidate, b.candidate),
+      );
+
+      const representatives = new Set<string>();
+      const mappings = [];
+
+      for (const [label, neighbors] of Map.groupBy(ranked, (m) => m.label)) {
+        const match = neighbors.find((m) => representatives.has(m.candidate));
+
+        if (!match) {
+          representatives.add(label);
+        }
+
+        mappings.push({ label, theme: match?.candidate ?? label });
+      }
+
+      return mappings;
+    }),
+});
+
+export const Themes = View.make("Themes", {
+  query: Query.from(graph)
+    .unnest((g) => ({ mapping: ResolveThemes.call(g.matches) }))
+    .select((r) => r.mapping),
+});
 
 const resolved = Query.from(Opinions)
   .join(Themes, (o, t) => eq(o.label, t.label))
@@ -86,11 +150,11 @@ export const Evidence = Query.from(resolved)
 
 export const Sentiment = Query.from(Evidence)
   .groupBy((o) => ({ product: o.product, theme: o.theme, sentiment: o.sentiment }))
-  .aggregate((o) => ({ reviews: count(distinct(o.id)) }));
+  .aggregate((o) => ({ reviews: count(distinct(o.id)), evidence: arrayAgg(o) }));
 
 export const ProductReviews = Pipeline.make("ProductReviews", {
-  inboxes: [Reviews, Themes],
-  functions: [ReadReview, Embed],
-  views: [Opinions],
+  inboxes: [Reviews],
+  functions: [ReadReview, Embed, ResolveThemes],
+  views: [Opinions, Vocabulary, Themes],
   outboxes: [],
 });
