@@ -11,8 +11,8 @@ import * as Fiber from "effect/Fiber";
 import * as Predicate from "effect/Predicate";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
+import type * as RpcClientError from "effect/rpc/RpcClientError";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
-import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 
 import { Event } from "./execution.ts";
@@ -200,10 +200,16 @@ export function from<R extends Rpc.Any>(
 }
 
 // RpcTest skips wire codecs, so validate both sides of the erased boundary.
-export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGroup.RpcGroup<R>) {
+export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(
+  rpcs: RpcGroup.RpcGroup<R>,
+  typed: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
+) {
   const scheduler = yield* Scheduler;
-  const typed = yield* RpcTest.makeClient(rpcs, { flatten: true });
-  const client = typed as unknown as RpcClient.RpcClient.Flat<PhysicalRpc>;
+
+  const client = typed as unknown as RpcClient.RpcClient.Flat<
+    PhysicalRpc,
+    RpcClientError.RpcClientError
+  >;
 
   return from(
     rpcs,
@@ -232,6 +238,17 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
 
         const call = client(rpc._tag, input).pipe(
           Effect.flatMap(Schema.decodeEffect(rpc.successSchema)),
+          Effect.filterOrFail(
+            (replies) => replies.length === calls.length,
+            () => Rejected.make({ reason: "WrongResultCount" }),
+          ),
+          // A disconnected worker may have executed the call. Only the engine
+          // can authorize another attempt. Protocol errors must surface instead.
+          Effect.catchTag("RpcClientError", (error) =>
+            Predicate.isTagged(error.reason, "HttpError") && error.reason.kind === "TransportError"
+              ? Effect.undefined
+              : Effect.fail(error),
+          ),
         );
 
         // The handler can interrupt itself. Await its exit in the owning fiber

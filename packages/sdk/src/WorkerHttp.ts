@@ -9,10 +9,14 @@ import * as RpcServer from "effect/rpc/RpcServer";
 
 import * as Worker from "./internal/worker.ts";
 
+// Push physical calls to a worker using the host's HTTP client.
+export const layerProtocol = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
+  RpcClient.layerProtocolHttp(options).pipe(Layer.provide(RpcSerialization.layerJson));
+
+// Poll an engine for assignments from an outbound-only worker.
 export const layer = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
   Worker.Client.layer.pipe(
-    Layer.provide(RpcClient.layerProtocolHttp(options)),
-    Layer.provide(RpcSerialization.layerJson),
+    Layer.provide(layerProtocol(options)),
     Layer.provide(FetchHttpClient.layer),
   );
 
@@ -26,8 +30,8 @@ const serve = Effect.fnUntraced(function* <R extends Rpc.Any, E, Services>(
   return yield* RpcServer.toHttpEffect(worker[Worker.Rpcs]).pipe(Effect.provideContext(services));
 });
 
-// Mount behind the host's authentication boundary. The forwarding slot owns
-// the grant; this endpoint only executes the worker's physical procedures.
+// Mount behind the host's authentication boundary. Only the engine or a
+// forwarding slot should be able to invoke the worker's procedures.
 export function toHttpEffect<S extends Worker.Source>(source: S) {
   return serve(Worker.from(source));
 }

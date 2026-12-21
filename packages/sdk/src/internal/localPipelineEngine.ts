@@ -6,6 +6,8 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -39,6 +41,12 @@ export const layerMemory = withStorage(memory);
 export const layerSql = withStorage(SqlStorage.layer);
 
 function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
+  function local<Id, Err, Services>(
+    pipeline: Worker.Implemented & {
+      layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
+    },
+    protocol: Layer.Layer<RpcClient.Protocol, Err, Services>,
+  ): Layer.Layer<Id, E | PipelineEngine.EngineError | Err, R | Services>;
   function local<P extends Worker.Implemented, Id>(
     pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
@@ -54,13 +62,23 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
 
   function local<S extends Worker.Source, Id, Err, Services>(
     source: S & (Worker.AnyWorker<Err, Services> | { layer: Layer.Layer<Id, Err, Services> }),
+    protocol?: Layer.Layer<RpcClient.Protocol, Err, Services>,
   ) {
     const worker = Worker.from(source);
+    const rpcs = worker[Worker.Rpcs];
+
+    const client = protocol
+      ? RpcClient.make(rpcs, { flatten: true })
+      : RpcTest.makeClient(rpcs, { flatten: true });
 
     const Engine = Layer.effect(
       PipelineEngine.PipelineEngine,
-      Effect.flatMap(Dispatch.make(worker[Worker.Rpcs]), make),
-    ).pipe(Layer.provide(worker[Worker.Handlers]), Layer.provide(storage));
+      Effect.gen(function* () {
+        const invoke = yield* client;
+        const dispatch = yield* Dispatch.make(rpcs, invoke);
+        return yield* make(dispatch);
+      }),
+    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], storage]));
 
     return Worker.Rpcs in source ? Engine : source.layer.pipe(Layer.provide(Engine));
   }

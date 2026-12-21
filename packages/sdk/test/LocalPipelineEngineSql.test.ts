@@ -10,10 +10,12 @@ import {
   Query,
   View,
   Worker,
+  WorkerHttp,
   eq,
 } from "@tractorbeam/sdk";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -32,6 +34,72 @@ const Requests = Inbox.make("Requests", {
 
 const a = { id: "a", text: "hello" };
 const b = { id: "b", text: "hello" };
+
+it.effect("a lost HTTP reply spends one attempt and the remote answer survives reopening", () =>
+  Effect.gen(function* () {
+    const attempts: Execution["Service"][] = [];
+
+    const size = Fn.make("Size", {
+      input: Schema.String,
+      output: Schema.Int,
+      retry: { maxAttempts: 2 },
+      run: (text) =>
+        Effect.gen(function* () {
+          const execution = yield* Execution;
+          attempts.push(execution);
+          return text.length;
+        }),
+    });
+
+    const sizes = View.make("Sizes", {
+      query: Query.from(Requests).select((row) => ({ size: size.call(row.text) })),
+    });
+
+    const pipeline = Pipeline.make("Remote", {
+      inboxes: [Requests],
+      functions: [size],
+      views: [sizes],
+      outboxes: [],
+    });
+
+    const serve = yield* WorkerHttp.toWebHandler(pipeline);
+    const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" });
+
+    const Engine = LocalPipelineEngine.layerSql(pipeline, Protocol).pipe(
+      Layer.provide(FetchHttpClient.layer),
+    );
+
+    let sent = 0;
+
+    const insert = (row: typeof a) =>
+      Effect.gen(function* () {
+        const service = yield* pipeline;
+        yield* service.evaluate(Requests.insert([row]), { id: row.id });
+        const snapshot = yield* service.snapshot(sizes);
+        return snapshot.rows;
+      }).pipe(
+        Effect.provide(Engine),
+        Effect.provideService(FetchHttpClient.Fetch, (url, init) =>
+          serve(new Request(url, init)).then((response) => {
+            if (++sent === 1) {
+              throw new Error("Lost reply");
+            }
+
+            return response;
+          }),
+        ),
+      );
+
+    const first = yield* insert(a);
+    const reopened = yield* insert(b);
+    expect(first).toEqual([{ size: 5 }]);
+    expect(reopened).toEqual([{ size: 5 }, { size: 5 }]);
+    expect(sent).toBe(2);
+    expect(attempts.map((execution) => execution.attempts[0].attempt)).toEqual([1, 2]);
+    expect(attempts[0]!.attempts[0].logicalCallId).toBe(attempts[1]!.attempts[0].logicalCallId);
+    expect(attempts[0]!.physicalCallId).not.toBe(attempts[1]!.physicalCallId);
+  }).pipe(Effect.provide(Sql)),
+);
 
 const Events = Inbox.make("Events", {
   schema: Schema.Struct({
