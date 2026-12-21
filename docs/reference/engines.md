@@ -40,7 +40,9 @@ The [function's timeout and retry policy](fn.md#implementation-options) applies 
 
 For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each invocation gets its own five-second timeout.
 
-Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input. Only a typed failure or a missing reply qualifies for a retry. A malformed batch reply is a processing error.
+Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input.
+
+If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the same SQLite pipeline. Tractorbeam automatically retries each unfinished call that has attempts left. You don't need to resend the inputs.
 
 After the last attempt, a typed failure is a recorded outcome. A missing reply leaves an `indeterminate` call: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
 

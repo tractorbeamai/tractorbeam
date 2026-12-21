@@ -26,9 +26,8 @@ export type RecordedCall = {
 };
 
 // queued → running → (suspended | retrying → running)* → settled. A suspension
-// ends a physical invocation but leaves its attempt open. A dispatch failure
-// abandons unfinished work, and a restart requeues it while its retry budget
-// lasts. Settled is terminal, and its last attempt decides the outcome.
+// ends a physical invocation but leaves its attempt open. Dispatch errors
+// leave work unfinished until restart checks the recorded attempt budget.
 const Status = Schema.Literals(["queued", "running", "suspended", "retrying", "settled"]);
 export type Status = typeof Status.Type;
 
@@ -105,6 +104,7 @@ export type Event = Data.TaggedEnum<{
   };
   // The engine records the children a suspended attempt asked for.
   Bound: { readonly childIds: readonly string[] };
+  DispatchFailed: {};
   Abandoned: {};
   Resumed: { readonly budget: number };
 }>;
@@ -149,6 +149,7 @@ export function transition(call: RecordedCall, event: Event): RecordedCall {
         { ...report, reply: { ...report.reply, calls } },
       ]);
     },
+    DispatchFailed: () => (call.status === "running" ? to("queued") : call),
     Abandoned: () => to("settled"),
     Resumed: ({ budget }) =>
       call.status === "suspended"

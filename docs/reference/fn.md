@@ -126,7 +126,9 @@ Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
 **Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
 
-The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. An exhausted typed failure yields `failed`; an exhausted unknown result yields `indeterminate`. Handler defects and protocol errors bypass the function retry policy.
+The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. An exhausted typed failure yields `failed`; an exhausted unknown result yields `indeterminate`.
+
+Handler defects and protocol errors stop the affected calls until you [reopen the SQLite pipeline](engines.md#storage-and-recovery). Restarting doesn't reset the attempt count.
 
 ## When to declare a function deterministic
 

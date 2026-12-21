@@ -15,6 +15,7 @@ import {
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -138,9 +139,9 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
   }).pipe(Effect.provide(Sql));
 });
 
-for (const interrupted of ["parent", "child"]) {
+for (const interrupted of ["parent", "child", "rejected child"]) {
   it.effect(
-    `reopening a nested call reuses its first result and backs off only the interrupted ${interrupted}`,
+    `reopening a nested call reuses its first result and backs off only the unfinished call: ${interrupted}`,
     () =>
       Effect.gen(function* () {
         const started = yield* Deferred.make<void>();
@@ -171,7 +172,17 @@ for (const interrupted of ["parent", "child"]) {
           input: Schema.String,
           output: Schema.String,
           retry,
-          run: pause,
+          batch: { maxSize: 2, maxWait: 0 },
+          run: Effect.fn("Last")(function* ([text]) {
+            if (interrupted === "rejected child" && !attempts.length) {
+              const execution = yield* Execution;
+              attempts.push(execution.attempts[0].attempt);
+              return [Result.succeed(text), Result.succeed(text)];
+            }
+
+            const value = yield* pause(text);
+            return [Result.succeed(value)];
+          }),
         });
 
         const parent = Fn.make("Parent", {
@@ -204,8 +215,21 @@ for (const interrupted of ["parent", "child"]) {
 
         const id = yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.send(Requests, "one", [a]);
-          yield* Deferred.await(started);
+          const receipt = yield* service.send(Requests, "one", [a]);
+
+          if (interrupted === "rejected child") {
+            const failure = yield* Effect.flip(receipt.await);
+
+            const queryFailure = yield* Effect.flip(
+              service.query(Query.from(results).select((r) => r)),
+            );
+
+            expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
+            expect(queryFailure).toEqual(failure);
+          } else {
+            yield* Deferred.await(started);
+          }
+
           const rows = yield* service.query(calls);
           expect(rows[0]!.status).toBe(interrupted === "parent" ? "running" : "suspended");
           return rows[0]!.id;
@@ -230,6 +254,71 @@ for (const interrupted of ["parent", "child"]) {
 }
 
 for (const maxAttempts of [1, 2]) {
+  it.effect(`reopening a rejected batch respects its ${maxAttempts}-attempt budget`, () =>
+    Effect.gen(function* () {
+      const resumed = yield* Deferred.make<void>();
+      const executions: Execution["Service"][] = [];
+
+      const score = Fn.make("Score", {
+        input: Schema.String,
+        output: Schema.Int,
+        batch: { maxSize: 2, maxWait: 0 },
+        retry: { maxAttempts },
+        run: (texts) =>
+          Effect.gen(function* () {
+            const execution = yield* Execution;
+            executions.push(execution);
+
+            if (executions.length === 1) {
+              return [Result.succeed(99)];
+            }
+
+            yield* Deferred.succeed(resumed, undefined);
+            return texts.map((text) => Result.succeed(text.length));
+          }),
+      });
+
+      const query = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
+      const scores = View.make("Scores", { query });
+
+      const pipeline = Pipeline.make("RejectedBatch", {
+        inboxes: [Requests],
+        functions: [score],
+        views: [scores],
+        outboxes: [],
+      });
+
+      const Engine = LocalPipelineEngine.layerSql(pipeline);
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const receipt = yield* service.send(Requests, "one", [a, { ...b, text: "hi" }]);
+        const failure = yield* Effect.flip(receipt.await);
+        expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
+
+        expect(executions).toHaveLength(1);
+      }).pipe(Effect.provide(Engine));
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+
+        if (maxAttempts === 2) {
+          yield* Deferred.await(resumed);
+        }
+
+        const rows = yield* service.query(Query.from(scores).select((r) => r));
+        expect(rows).toEqual(maxAttempts === 2 ? [{ size: 5 }, { size: 2 }] : []);
+        expect(executions).toHaveLength(maxAttempts);
+
+        if (maxAttempts === 2) {
+          expect(executions[1]!.attempts).toEqual(
+            executions[0]!.attempts.map((c) => ({ ...c, attempt: 2 })),
+          );
+        }
+      }).pipe(Effect.provide(Engine));
+    }).pipe(Effect.provide(Sql)),
+  );
+
   it.effect(
     `reopening a running call respects its ${maxAttempts}-attempt budget without new input`,
     () =>

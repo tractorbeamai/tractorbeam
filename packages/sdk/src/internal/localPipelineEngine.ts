@@ -212,6 +212,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       {
         since: number | undefined;
         dispatched: boolean;
+        failure?: Cause.Cause<PipelineEngine.EngineError>;
         done: Deferred.Deferred<void, PipelineEngine.EngineError>;
       }
     >();
@@ -280,6 +281,14 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         Deferred.doneUnsafe(work.done, Effect.failCause(cause));
       }
     };
+
+    // A dispatch error stops these calls for this engine's lifetime only.
+    function block(id: string, cause: Cause.Cause<PipelineEngine.EngineError>) {
+      const owner = calls.get(id)!;
+      owner.failure = cause;
+      abandon(owner.since, cause);
+      Deferred.doneUnsafe(owner.done, Effect.failCause(cause));
+    }
 
     // The table owns delivery. A scoped FIFO per destination keeps an
     // unavailable sink from delaying inference or another destination.
@@ -391,7 +400,8 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           }
         }
 
-        // An indeterminate child has no typed answer to give its parent.
+        // An indeterminate child settles its parents. A dispatch error only
+        // blocks them until restart, preserving their suspended attempts.
         let changed: boolean;
 
         do {
@@ -399,6 +409,13 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
           for (const call of queued.values()) {
             const indeterminate = Execution.dependencies(call).some(({ childLogicalCallId }) => {
+              const cause = calls.get(childLogicalCallId)?.failure;
+
+              if (cause && !calls.get(call.logicalCallId)?.failure) {
+                block(call.logicalCallId, cause);
+                changed = true;
+              }
+
               const child = history.get(childLogicalCallId)!;
               return child.status === "settled" && !Execution.result(child);
             });
@@ -518,10 +535,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       return { await: Fiber.join(fiber) };
     });
 
-    function settle(
-      batch: readonly RecordedCall[],
-      failure?: Cause.Cause<PipelineEngine.EngineError>,
-    ) {
+    function settle(batch: readonly RecordedCall[]) {
       for (const call of batch) {
         const owner = calls.get(call.logicalCallId);
 
@@ -530,12 +544,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         }
 
         calls.delete(call.logicalCallId);
-
-        if (failure) {
-          notifyFailure(owner.since, failure);
-        }
-
-        Deferred.doneUnsafe(owner.done, failure ? Effect.failCause(failure) : Effect.void);
+        Deferred.doneUnsafe(owner.done, Effect.void);
         finish(owner.since);
       }
     }
@@ -548,7 +557,6 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         receipt: Table<typeof Receipt.Type>;
         events: readonly unknown[];
       },
-      failure?: Cause.Cause<PipelineEngine.EngineError>,
     ): Effect.Effect<string, PipelineEngine.EngineError> {
       return Effect.gen(function* () {
         const commit = SecureRandom.uuidV4Unsafe();
@@ -644,7 +652,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         }
 
         yield* start([...pass.queued.values()]);
-        settle(pass.settled, failure);
+        settle(pass.settled);
 
         return commit;
       }).pipe(PipelineEngine.EngineError.refail);
@@ -667,9 +675,17 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         if (owner.since === undefined && call.since !== undefined) {
           owner.since = call.since;
           track(call.since);
+
+          if (owner.failure) {
+            abandon(call.since, owner.failure);
+          }
         }
 
-        if (owner.dispatched || (call.status === "suspended" && !Replay.ready(call, history))) {
+        if (
+          owner.dispatched ||
+          owner.failure ||
+          (call.status === "suspended" && !Replay.ready(call, history))
+        ) {
           return false;
         }
 
@@ -705,19 +721,18 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
             (cause) =>
               withWriterLock(
                 Effect.gen(function* () {
-                  const abandoned = group
-                    .filter(({ logicalCallId }) => calls.has(logicalCallId))
-                    .map(({ logicalCallId }) =>
-                      Execution.transition(
-                        committed.get(logicalCallId)!,
-                        Execution.Event.Abandoned(),
-                      ),
-                    );
+                  const unfinished: RecordedCall[] = [];
 
-                  if (abandoned.length) {
-                    yield* publish(abandoned, earliest(abandoned), undefined, cause).pipe(
-                      Effect.onError(() => Effect.sync(() => settle(abandoned, cause))),
-                    );
+                  for (const { logicalCallId } of group) {
+                    if (calls.has(logicalCallId)) {
+                      block(logicalCallId, cause);
+                      const call = committed.get(logicalCallId)!;
+                      unfinished.push(Execution.transition(call, Execution.Event.DispatchFailed()));
+                    }
+                  }
+
+                  if (unfinished.length) {
+                    yield* publish(unfinished, earliest(unfinished));
                   }
                 }),
               ).pipe(Effect.orDie),

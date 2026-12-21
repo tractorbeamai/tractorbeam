@@ -322,7 +322,9 @@ it.effect("a malformed batch reply fails processing without retrying the handler
       Query.from(score.logicalCalls).select((c) => ({ status: c.status })),
     );
 
-    expect(history).toEqual([{ status: "indeterminate" }, { status: "indeterminate" }]);
+    expect(history).toEqual([{ status: "queued" }, { status: "queued" }]);
+    const queryFailure = yield* Effect.flip(service.query(query));
+    expect(queryFailure).toEqual(failure);
     expect(calls).toBe(1);
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 });
