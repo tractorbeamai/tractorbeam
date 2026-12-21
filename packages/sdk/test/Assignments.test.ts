@@ -62,11 +62,8 @@ it.effect.prop(
         outboxes: [],
       });
 
-      const queue = yield* Admission.make(Worker.make(echo));
-
-      const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
-
       yield* Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(Admission.Control);
         const service = yield* pipeline;
 
         const evaluation = yield* service.evaluate(jobs.insert([{ id: value }]), {
@@ -113,7 +110,11 @@ it.effect.prop(
             calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
           },
         ]);
-      }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(layerAssignments(queue.dispatch)))));
+      }).pipe(
+        Effect.provide(
+          pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(echo)))),
+        ),
+      );
     }),
 );
 
@@ -143,8 +144,8 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
     });
 
     const hosted = Worker.make(parent, child);
-    const queue = yield* Admission.make(hosted);
-    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
+    const host = yield* Layer.build(layerAssignments(hosted));
+    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provideContext(host));
     yield* Worker.run(hosted).pipe(Effect.provideService(Client, client), Effect.forkChild);
 
     yield* Effect.gen(function* () {
@@ -163,7 +164,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       expect(rows).toEqual([{ id: 5 }]);
       expect(attempts).toEqual(Array(3).fill({ attempt: 1 }));
-    }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(layerAssignments(queue.dispatch)))));
+    }).pipe(Effect.provide(pipeline.layer), Effect.provideContext(host));
   }),
 );
 
@@ -340,9 +341,31 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
       run: (items) => Effect.succeed(items.map(Result.succeed)),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(fn));
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const wave = yield* queue.run("Lookup", ["a", "b", "c"]).pipe(Effect.forkChild);
+    const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ key: Schema.String }) });
+
+    const pipeline = Pipeline.make("Retry", {
+      inboxes: [jobs],
+      functions: [fn],
+      outboxes: [],
+      views: [
+        View.make("Values", {
+          query: Query.from(jobs).select((row) => ({ value: fn.call(row.key) })),
+        }),
+      ],
+    });
+
+    const host = yield* Layer.build(
+      pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(fn)))),
+    );
+
+    const service = yield* pipeline.pipe(Effect.provideContext(host));
+    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provideContext(host));
+
+    const done = yield* service.evaluate(jobs.insert(["a", "b", "c"].map((key) => ({ key }))), {
+      id: "one",
+      wait: false,
+    });
+
     const first = yield* engine.Acquire();
     const encode = Schema.encodeEffect(exitCodec(fn[RpcId]));
     const initial = [Result.succeed("ok"), Result.fail("busy"), Result.succeed("done")];
@@ -363,12 +386,16 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     const exit = yield* encode(Exit.succeed([Result.fail("still busy")]));
     yield* engine.Complete({ token: second.token, exit });
 
-    const results = yield* Fiber.join(wave);
+    yield* done;
+
+    const results = yield* service.evaluate(
+      Query.from(fn.logicalCalls).select((row) => ({ input: row.input, status: row.status })),
+    );
 
     expect(results).toEqual([
-      Result.succeed("ok"),
-      Result.fail("still busy"),
-      Result.succeed("done"),
+      { input: "a", status: { _tag: "Succeeded", value: "ok" } },
+      { input: "b", status: { _tag: "Failed", error: "still busy" } },
+      { input: "c", status: { _tag: "Succeeded", value: "done" } },
     ]);
   }),
 );
@@ -585,11 +612,12 @@ it.effect(
       const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
       yield* TestClock.adjust(100);
       expect(waiting.pollUnsafe()).toBeUndefined();
-      const renewal = yield* Effect.result(engine.Renew(first));
-      expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
+      yield* engine.Renew(first);
       const reply = Exit.succeed([Result.succeed(3)]);
       const exit = yield* Schema.encodeEffect(exitCodec(single[RpcId]))(reply);
       yield* engine.Complete({ token: first.token, exit });
+      const renewal = yield* Effect.result(engine.Renew(first));
+      expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
       const next = yield* Fiber.join(waiting);
       expect(next.payload).toMatchObject({ inputs: [{ tokens: 2 }] });
       yield* Fiber.interrupt(replacement);

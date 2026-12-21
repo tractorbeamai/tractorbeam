@@ -5,6 +5,7 @@ import * as Equal from "effect/Equal";
 import type * as Schema from "effect/Schema";
 
 import * as Journal from "./assignmentStorage.ts";
+import type { Storage } from "./storage.ts";
 import { StaleAssignment } from "./workerProtocol.ts";
 
 export const renewAfterMs = 10_000;
@@ -17,26 +18,36 @@ type Authority = Data.TaggedEnum<{
 }>;
 const Authority = Data.taggedEnum<Authority>();
 
-export function issue(
-  pipeline: string,
-  physicalCallId: string,
-  grant: number,
-  at: number,
-  timeout: number,
-): Journal.Lease {
-  return {
-    token: SecureRandom.uuidV4Unsafe(),
-    pipeline,
-    physicalCallId,
-    grant,
-    expires: at + Math.min(lifetime, timeout),
-    limit: Number.isFinite(timeout) ? at + timeout : null,
-  };
-}
+export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
+  const saved = yield* Journal.load(db);
+  const open = new Map(saved.leases.map((lease) => [lease.token, lease]));
+  const receipts = new Map(saved.receipts.map(({ token, exit }) => [token, exit]));
+  const nextGrant = saved.leases.reduce((next, lease) => Math.max(next, lease.grant + 1), 0);
 
-export function make() {
-  const open = new Map<string, Journal.Lease>();
-  const receipts = new Map<string, Schema.Json>();
+  function issue(
+    pipeline: string,
+    physicalCallId: string,
+    grant: number,
+    at: number,
+    timeout: number,
+  ) {
+    const lease: Journal.Lease = {
+      token: SecureRandom.uuidV4Unsafe(),
+      pipeline,
+      physicalCallId,
+      grant,
+      expires: at + Math.min(lifetime, timeout),
+      limit: Number.isFinite(timeout) ? at + timeout : null,
+    };
+
+    return {
+      token: lease.token,
+      write: Journal.update([...open.values(), lease]),
+      install: Effect.sync(() => {
+        open.set(lease.token, lease);
+      }),
+    };
+  }
 
   function lookup(token: string, now: number): Authority {
     const exit = receipts.get(token);
@@ -68,7 +79,6 @@ export function make() {
     const { lease } = authority;
     const renewed = { ...lease, expires: Math.min(now + lifetime, lease.limit ?? Infinity) };
     return {
-      lease: renewed,
       write: Journal.update(open.values().map((l) => (l.token === token ? renewed : l))),
       install: Effect.sync(() => {
         open.set(token, renewed);
@@ -92,5 +102,14 @@ export function make() {
     };
   }
 
-  return { open, receipts, report, renew, close };
-}
+  const outstanding = (pipeline: string, id: string) =>
+    open.values().some((lease) => lease.pipeline === pipeline && lease.physicalCallId === id);
+
+  const active = () => open.values().map((lease) => lease.physicalCallId);
+  const expired = (now: number) => open.values().filter((lease) => lease.expires <= now);
+
+  const nextExpiry = () =>
+    open.values().reduce((at, lease) => Math.min(at, lease.expires), Infinity);
+
+  return { nextGrant, issue, report, renew, close, outstanding, active, expired, nextExpiry };
+});

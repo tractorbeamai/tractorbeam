@@ -1,7 +1,6 @@
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
-import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -11,27 +10,14 @@ import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as Schema from "effect/Schema";
 
+import { type Attempt, Outcome } from "./execution.ts";
 import { Requirements } from "./fn.ts";
 import { EngineError } from "./pipelineEngine.ts";
-import { type PhysicalRpc, type Procedure, Rejected, type Results } from "./workerProtocol.ts";
+import { type PhysicalRpc, Rejected } from "./workerProtocol.ts";
 
 export const concurrency = 16;
-export type Outcome = Data.TaggedEnum<{
-  Replied: { readonly replies: Rpc.Success<Procedure> };
-  Unknown: {};
-  Rejected: { readonly cause: Cause.Cause<EngineError> };
-}>;
-export const Outcome = Data.taggedEnum<Outcome>();
 
-export type Call = {
-  logicalCallId: string;
-  input: unknown;
-  attempt: number;
-  wait: boolean;
-  results?: typeof Results.Type;
-};
-
-export function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Call>) {
+export function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Attempt>) {
   const results = calls.find((call) => call.results !== undefined)?.results;
 
   if (results && calls.length !== 1) {

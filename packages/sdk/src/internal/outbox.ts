@@ -3,7 +3,6 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { OutboxError, Status } from "../Outbox.ts";
-import * as Dispatch from "./dispatch.ts";
 import * as Execution from "./execution.ts";
 import { Change, type Fields, type Query } from "./query.ts";
 
@@ -46,7 +45,25 @@ export function resume(row: Delivery, budget: number): Delivery {
   });
 }
 
-export const ready = Status.isAnyOf(["Queued", "Retrying"]);
+const ready = Status.isAnyOf(["Queued", "Retrying"]);
+
+export function next(
+  row: Delivery | undefined,
+  retry: Execution.Retry,
+): Execution.Attempt | undefined {
+  if (!row || !ready(row.status) || row.attempt >= retry.maxAttempts) {
+    return;
+  }
+
+  const { deliveryId, changes } = row;
+  const attempt = row.attempt + 1;
+  return {
+    logicalCallId: deliveryId,
+    input: { deliveryId, changes },
+    attempt,
+    delay: Execution.delay(retry, attempt),
+  };
+}
 
 export function start(row: Delivery): Delivery {
   if (!ready(row.status)) {
@@ -61,7 +78,7 @@ export function start(row: Delivery): Delivery {
 export function settle(
   row: Delivery,
   physical: Execution.Running,
-  outcome: Dispatch.Outcome,
+  outcome: Execution.Outcome,
   at: number,
   budget: number,
 ): { delivery: Delivery; physical: Execution.PhysicalCall } {
@@ -69,7 +86,7 @@ export function settle(
     throw new Error(`Cannot settle delivery ${row.deliveryId}`);
   }
 
-  const reply = Dispatch.Outcome.$is("Replied")(outcome) ? outcome.replies[0] : undefined;
+  const reply = Execution.Outcome.$is("Replied")(outcome) ? outcome.replies[0] : undefined;
 
   if (reply?._tag === "Success") {
     return {
@@ -83,12 +100,12 @@ export function settle(
   const error = reply === undefined ? "No acknowledgement" : Inspectable.toStringUnknown(cause);
 
   const status =
-    Dispatch.Outcome.$is("Rejected")(outcome) || row.attempt < budget
+    Execution.Outcome.$is("Rejected")(outcome) || row.attempt < budget
       ? Status.cases.Retrying
       : Status.cases.Failed;
 
   const diagnostic =
-    reply === undefined ? outcome : Dispatch.Outcome.Replied({ replies: [Result.fail(error)] });
+    reply === undefined ? outcome : Execution.Outcome.Replied({ replies: [Result.fail(error)] });
 
   return {
     delivery: { ...row, status: status.make({ error }) },

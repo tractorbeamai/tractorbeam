@@ -7,7 +7,6 @@ import * as Match from "effect/Match";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Dispatch from "../src/internal/dispatch.ts";
 import * as Execution from "../src/internal/execution.ts";
 import * as Fn from "../src/internal/fn.ts";
 import * as Replay from "../src/internal/replay.ts";
@@ -86,7 +85,14 @@ it.effect.prop(
             attempt++;
           }
 
-          const next = yield* Replay.prepare(call, functions, history);
+          const pending = Execution.next(
+            call,
+            { maxAttempts: budget, initialDelay: 100 },
+            history,
+          )!;
+
+          expect(pending.delay).toBe(replay ? 0 : [0, 100, 200][attempt - 1]);
+          const next = yield* Replay.prepare(pending, functions, history);
           expect(next.attempt).toBe(attempt);
           expect(attempt).toBeLessThanOrEqual(budget);
           const physicalCallId = `p${step}`;
@@ -109,8 +115,8 @@ it.effect.prop(
 
           const outcome =
             reply === undefined
-              ? Dispatch.Outcome.Unknown()
-              : Dispatch.Outcome.Replied({ replies: [reply] });
+              ? Execution.Outcome.Unknown()
+              : Execution.Outcome.Replied({ replies: [reply] });
 
           const finished = Execution.finish(running, outcome, step + 1);
           history.physical.set(physicalCallId, finished);
@@ -125,7 +131,7 @@ it.effect.prop(
 
             history.logical.set(child.logicalCallId, child);
             yield* Replay.bind(call, physicalCallId, reply, functions, history, () => child);
-            expect(Replay.ready(call, history)).toBe(true);
+            expect(Execution.next(call, { maxAttempts: budget }, history)).toBeDefined();
 
             expect(history.physical.get(physicalCallId)!.calls[0].reply).toEqual(
               Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
@@ -189,13 +195,18 @@ it.effect("a shared physical call retries only the input with budget left", () =
     while (Arr.isArrayNonEmpty(pending)) {
       const items = yield* Effect.forEach(
         pending,
-        (call) => Replay.prepare(call, functions, history),
+        (call) =>
+          Replay.prepare(
+            Execution.next(call, { maxAttempts: budget }, history)!,
+            functions,
+            history,
+          ),
         { concurrency: 1 },
       );
 
       const running = Execution.running(Job.id, `p${++batch}`, batch, items);
       const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
-      const finished = Execution.finish(running, Dispatch.Outcome.Replied({ replies }), batch + 1);
+      const finished = Execution.finish(running, Execution.Outcome.Replied({ replies }), batch + 1);
       history.physical.set(finished.physicalCallId, finished);
       pending = [];
 

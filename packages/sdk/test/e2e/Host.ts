@@ -12,12 +12,9 @@ import { AgentAnalytics, run, worker } from "./Analytics.ts";
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
   return Effect.scoped(
     Effect.gen(function* () {
-      const queue = yield* Admission.make(worker);
-
       const services = yield* Layer.build(
         Layer.mergeAll(
-          queue.layer,
-          AgentAnalytics.layer.pipe(Layer.provide(layerAssignments(queue.dispatch))),
+          AgentAnalytics.layer.pipe(Layer.provideMerge(layerAssignments(worker))),
           RpcSerialization.layerJson,
           NodeHttpServer.layerTest,
         ),

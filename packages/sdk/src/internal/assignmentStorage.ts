@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { table, Transaction, type DatabaseError, type Storage } from "./storage.ts";
+import { table, Transaction, type Storage } from "./storage.ts";
 
 const leases = table(
   "assignments/leases",
@@ -21,7 +21,6 @@ const receipts = table(
 );
 
 export type Lease = typeof leases.schema.Type;
-export type Write = Effect.Effect<void, DatabaseError, Transaction>;
 
 export const charges = (key: string, demand: Schema.Schema<unknown>) =>
   table(

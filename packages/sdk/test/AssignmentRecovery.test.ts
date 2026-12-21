@@ -17,6 +17,7 @@ import * as Admission from "../src/internal/admission.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as SqlStorage from "../src/internal/sqlStorage.ts";
+import { Storage } from "../src/internal/storage.ts";
 import { exitCodec, Rejected, StaleAssignment } from "../src/internal/workerProtocol.ts";
 
 const quota = Resource.make("Quota");
@@ -46,18 +47,44 @@ const encode = Schema.encodeEffect(exitCodec(echo.Live[RpcId]));
 const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
-const open = Effect.gen(function* () {
-  const queue = yield* Admission.make(Worker.make(echo));
+const connect = (storage: typeof SqlStorage.layer) =>
+  Effect.gen(function* () {
+    const Engine = pipeline.layer.pipe(
+      Layer.provideMerge(layerAssignments(Worker.make(echo), storage)),
+    );
 
-  const Engine = pipeline.layer.pipe(
-    Layer.provide(layerAssignments(queue.dispatch, SqlStorage.layer)),
-  );
+    const services = yield* Layer.build(Engine);
+    const service = Context.get(services, pipeline);
 
-  const services = yield* Layer.build(Engine);
-  const service = Context.get(services, pipeline);
-  const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
-  return { service, client, locked: queue.dispatch.locked };
-}).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(1, 80_000))));
+    const client = yield* RpcTest.makeClient(Admission.Control).pipe(
+      Effect.provideContext(services),
+    );
+
+    return { service, client };
+  }).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(1, 80_000))));
+
+const open = connect(SqlStorage.layer);
+
+it.effect("interrupting an inbox waiter leaves the worker free to renew and publish", () =>
+  Effect.gen(function* () {
+    const { service, client } = yield* open;
+
+    const waiter = yield* service
+      .evaluate(jobs.insert([{ id: 7 }]), { id: "one" })
+      .pipe(Effect.forkChild);
+
+    const grant = yield* client.Acquire();
+    yield* Fiber.interrupt(waiter);
+    yield* TestClock.adjust(10_000);
+    yield* client.Renew(grant);
+    yield* TestClock.adjust(20_000);
+    yield* client.Complete({ token: grant.token, exit: yield* reply(7) });
+    const snapshot = yield* service.snapshot(results);
+    expect(snapshot.rows).toEqual([{ id: 7 }]);
+    const stale = yield* Effect.flip(client.Renew(grant));
+    expect(stale).toEqual(StaleAssignment.make());
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
 
 const acquire = Effect.gen(function* () {
   const { service, client } = yield* open;
@@ -79,12 +106,9 @@ it.effect("a changed demand schema cannot silently reset stored charges", () =>
       run: ({ tokens }) => Effect.succeed(tokens),
     });
 
-    const queue = yield* Admission.make(Worker.make(consume)).pipe(
-      Effect.provide(changed.layer(Resource.maxConcurrency(1))),
-    );
-
-    const error = yield* layerAssignments(queue.dispatch, SqlStorage.layer).pipe(
+    const error = yield* layerAssignments(Worker.make(consume), SqlStorage.layer).pipe(
       Layer.build,
+      Effect.provide(changed.layer(Resource.maxConcurrency(1))),
       Effect.flip,
     );
 
@@ -159,12 +183,12 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
       outboxes: [],
     });
 
-    const queue = yield* Admission.make(Worker.make(echo)).pipe(
+    const host = yield* layerAssignments(Worker.make(echo), SqlStorage.layer).pipe(
+      Layer.build,
       Effect.provide(quota.layer(Resource.maxConcurrency(1))),
     );
 
-    const host = yield* Layer.build(layerAssignments(queue.dispatch, SqlStorage.layer));
-    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
+    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provideContext(host));
     const services = yield* Layer.build(other.layer).pipe(Effect.provideContext(host));
     const service = Context.get(services, other);
     const done = yield* service.evaluate(jobs.insert([{ id: 8 }]), { id: "one", wait: false });
@@ -239,15 +263,39 @@ it.effect(
 it.effect("a report waiting for the writer loses authority at the exact lease deadline", () =>
   Effect.gen(function* () {
     const { token } = yield* acquire;
-    const { service, client, locked } = yield* open;
-    yield* TestClock.adjust(19_999);
     const release = yield* Deferred.make<void>();
+    const writing = yield* Deferred.make<void>();
+
+    const Paused = Layer.effect(
+      Storage,
+      Effect.map(Storage, (db) =>
+        Storage.of({
+          ...db,
+          commit: (body) =>
+            Deferred.succeed(writing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(db.commit(body)),
+            ),
+        }),
+      ),
+    ).pipe(Layer.provide(SqlStorage.layer));
+
+    const { service, client } = yield* connect(Paused);
+    yield* TestClock.adjust(19_999);
     const report = { token, exit: yield* reply(7) };
-    const writer = yield* locked(Deferred.await(release)).pipe(Effect.forkChild);
+
+    const writer = yield* service
+      .evaluate(jobs.insert([]), { id: "two", wait: false })
+      .pipe(Effect.forkChild);
+
+    yield* Deferred.await(writing);
     const reporting = yield* client.Complete(report).pipe(Effect.flip, Effect.forkChild);
+    yield* TestClock.adjust(0);
+    const beforeDeadline = reporting.pollUnsafe();
     yield* TestClock.adjust(1);
     yield* Deferred.succeed(release, undefined);
-    yield* Fiber.join(writer);
+    expect(beforeDeadline).toBeUndefined();
+    yield* Fiber.join(writer).pipe(Effect.asVoid);
     const error = yield* Fiber.join(reporting);
     expect(error).toEqual(StaleAssignment.make());
     yield* TestClock.adjust(0);

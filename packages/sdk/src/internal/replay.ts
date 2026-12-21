@@ -4,11 +4,10 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import type * as Dispatch from "./dispatch.ts";
 import {
+  type Attempt,
   type History,
   type LogicalCall,
-  nextAttempt,
   type PhysicalCall,
   settled,
   Status,
@@ -73,33 +72,14 @@ export const bind = Effect.fnUntraced(function* (
   history.dependencies.set(parent.logicalCallId, edges);
 });
 
-// Earlier results are replayed but must not wake the parent again.
-export function ready(parent: LogicalCall, history: History) {
-  const edges = history.dependencies.get(parent.logicalCallId)!;
-  const latest = edges.at(-1)!.physicalCallId;
-  return edges.some(
-    ({ physicalCallId, childLogicalCallId }) =>
-      physicalCallId === latest && settled(history.logical.get(childLogicalCallId)!),
-  );
-}
-
 export const prepare = Effect.fnUntraced(function* (
-  parent: LogicalCall,
+  call: Attempt,
   functions: ReadonlyMap<string, Fn.Logical>,
   history: History,
 ) {
-  const replay = Status.guards.Suspended(parent.status);
-
-  const call: Dispatch.Call = {
-    logicalCallId: parent.logicalCallId,
-    input: parent.input,
-    attempt: nextAttempt(parent),
-    wait: !replay && parent.attempt > 0,
-  };
-
   const results = MutableHashMap.empty<typeof Call.Type, (typeof Results.Type)[number]>();
 
-  for (const { request, childLogicalCallId } of history.dependencies.get(parent.logicalCallId) ??
+  for (const { request, childLogicalCallId } of history.dependencies.get(call.logicalCallId) ??
     []) {
     const { status } = history.logical.get(childLogicalCallId)!;
 

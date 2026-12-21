@@ -14,6 +14,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as Journal from "./assignmentStorage.ts";
 import * as Dispatch from "./dispatch.ts";
+import type { Change, Writer } from "./engineWriter.ts";
 import * as Execution from "./execution.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
@@ -21,7 +22,6 @@ import { EngineError } from "./pipelineEngine.ts";
 import { Resources } from "./procedure.ts";
 import * as Resource from "./resource.ts";
 import * as Scheduler from "./scheduler.ts";
-import type { Storage } from "./storage.ts";
 import { project } from "./value.ts";
 import { Rpcs, type Worker } from "./worker.ts";
 import {
@@ -34,18 +34,16 @@ import {
 
 export { Control };
 
-export type Change = { write: Journal.Write; install: Effect.Effect<void> };
 export type Pipeline = {
   running: (id: string) => Execution.Running | undefined;
-  eligible: (id: string, call: Dispatch.Call) => boolean;
+  eligible: (id: string, call: Execution.Attempt) => boolean;
   start: (physical: Execution.Running) => Effect.Effect<Change, EngineError>;
   settle: (
     physical: Execution.Running,
-    outcome: Dispatch.Outcome,
+    outcome: Execution.Outcome,
     at: number,
   ) => Effect.Effect<Change, EngineError>;
   block: (ids: readonly string[], cause: Cause.Cause<EngineError>) => void;
-  renewable?: () => boolean;
 };
 
 type Budget = {
@@ -58,7 +56,7 @@ type Pending = {
   entry: Scheduler.Computation;
   pipeline: string;
   rpc: Procedure;
-  call: Dispatch.Call;
+  call: Execution.Attempt;
   index: number;
   demands: ReadonlyMap<Budget, Resource.Demand>;
   parent: { traceId: string; spanId: string; sampled: boolean } | undefined;
@@ -99,10 +97,13 @@ export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/sdk/internal/assignments/Unschedulable",
 )("Unschedulable", { tag: Schema.String, index: Schema.Int }) {}
 
-export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends string>({
-  [Rpcs]: group,
-  [Resources]: resources,
-}: Pick<Worker<R, never, never, Id>, typeof Rpcs | typeof Resources>) {
+export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends string>(
+  writer: Writer,
+  {
+    [Rpcs]: group,
+    [Resources]: resources,
+  }: Pick<Worker<R, never, never, Id>, typeof Rpcs | typeof Resources>,
+) {
   const scheduler = yield* Scheduler.Scheduler;
 
   const requirements = new Map<
@@ -141,26 +142,14 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
       : Effect.die(`Missing implementation for function or outbox: ${tag}`);
   };
 
-  const writer = yield* Semaphore.make(1);
-
-  const locked = <A, E>(effect: Effect.Effect<A, E>) =>
-    effect.pipe(Effect.uninterruptible, writer.withPermits(1));
-
+  const { db, exclusive, stop } = writer;
   const pipelines = new Map<string, Pipeline>();
   const pending = new Map<number, Pending>();
-  const leases = Leases.make();
+  const leases = yield* Leases.make(db).pipe(EngineError.refail);
   const directIds = new Set<string>();
 
-  const occupancy = () =>
-    new Set([...directIds, ...leases.open.values().map((l) => l.physicalCallId)]);
-
-  const stopped = Deferred.makeUnsafe<never, EngineError>();
-
-  const stop = (cause: Cause.Cause<EngineError>) =>
-    Deferred.fail(stopped, EngineError.make({ cause }));
-
-  let db: Storage["Service"];
-  let next = 0;
+  const occupancy = () => new Set([...directIds, ...leases.active()]);
+  let next = leases.nextGrant;
   let changed = Deferred.makeUnsafe<void>();
 
   const wake = () => {
@@ -178,21 +167,14 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     }
   });
 
-  const commit = Effect.fnUntraced(function* (change: Change, journal?: Change) {
-    const write = journal ? Effect.andThen(journal.write, change.write) : change.write;
-    yield* db.commit(write).pipe(EngineError.refail);
-
-    if (journal) {
-      yield* journal.install;
-    }
-
-    yield* change.install;
+  const commit = Effect.fnUntraced(function* (...changes: readonly Change[]) {
+    yield* writer.commit(...changes);
     wake();
   });
 
   const settleLeased = Effect.fnUntraced(function* (
     lease: Journal.Lease,
-    outcome: Dispatch.Outcome,
+    outcome: Execution.Outcome,
     at: number,
     exit?: Schema.Json,
   ) {
@@ -209,64 +191,45 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     }
 
     const change = yield* pipeline.settle(physical, outcome, at);
-    yield* commit(change, close);
+    yield* commit(close, change);
   });
 
   const expire = Effect.fnUntraced(function* () {
     const now = yield* Clock.currentTimeMillis;
-    let deadline = Infinity;
 
-    for (const lease of leases.open.values()) {
-      if (lease.expires <= now) {
-        yield* settleLeased(lease, Dispatch.Outcome.Unknown(), lease.expires);
-      } else {
-        deadline = Math.min(deadline, lease.expires);
-      }
+    for (const lease of leases.expired(now)) {
+      yield* settleLeased(lease, Execution.Outcome.Unknown(), lease.expires);
     }
 
-    return deadline;
+    return leases.nextExpiry();
   });
 
-  const open = Effect.fnUntraced(function* (storage: Storage["Service"]) {
-    db = storage;
-    const saved = yield* Journal.load(db);
+  for (const budget of budgets.values()) {
+    const { rows } = yield* db.snapshot(budget.table).pipe(EngineError.refail);
+    budget.history = [...rows];
 
-    for (const lease of saved.leases) {
-      leases.open.set(lease.token, lease);
-      next = Math.max(next, lease.grant + 1);
+    for (const row of rows) {
+      next = Math.max(next, row.grant + 1);
     }
+  }
 
-    for (const receipt of saved.receipts) {
-      leases.receipts.set(receipt.token, receipt.exit);
+  yield* exclusive(expire());
+
+  yield* Effect.gen(function* () {
+    while (true) {
+      const revision = changed;
+      const deadline = yield* exclusive(expire());
+      yield* wait(revision, deadline);
     }
+  }).pipe(
+    Effect.onErrorIf((cause) => !Cause.hasInterruptsOnly(cause), stop),
+    Effect.forkScoped,
+  );
 
-    for (const budget of budgets.values()) {
-      const { rows } = yield* db.snapshot(budget.table);
-      budget.history = [...rows];
-
-      for (const row of rows) {
-        next = Math.max(next, row.grant + 1);
-      }
-    }
-
-    yield* locked(expire());
-
-    yield* Effect.gen(function* () {
-      while (true) {
-        const revision = changed;
-        const deadline = yield* locked(expire());
-        yield* wait(revision, deadline);
-      }
-    }).pipe(
-      Effect.onErrorIf((cause) => !Cause.hasInterruptsOnly(cause), stop),
-      Effect.forkScoped,
-    );
-  }, EngineError.refail);
-
-  const enqueue = Effect.fn("Admission.enqueue", { captureStackTrace: false })(function* (
+  const enqueueBatch = Effect.fn("Admission.enqueue", { captureStackTrace: false })(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly Dispatch.Call[],
+    calls: readonly Execution.Attempt[],
   ) {
     const { batch } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
@@ -320,27 +283,26 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     }
 
     wake();
-  });
+  }, exclusive);
+
+  const enqueue = (pipeline: string, rpc: Procedure, calls: readonly Execution.Attempt[]) =>
+    Effect.forEach(
+      Map.groupBy(calls, (call) => call.delay),
+      ([ms, batch]) => {
+        const work = enqueueBatch(pipeline, rpc, batch);
+        return ms > 0 ? Effect.delay(work, ms) : work;
+      },
+      { concurrency: Dispatch.concurrency, discard: true },
+    );
 
   const authorize = Effect.fnUntraced(function* (
     items: Arr.NonEmptyReadonlyArray<Pending>,
     physicalCallId: string,
     at: number,
-    direct: boolean,
+    grant: number,
+    placement: Change,
   ) {
     const { pipeline, rpc, demands } = items[0];
-    const grant = next++;
-    const { timeout } = Context.get(rpc.annotations, Requirements);
-
-    const lease = direct
-      ? undefined
-      : Leases.issue(
-          pipeline,
-          physicalCallId,
-          grant,
-          at,
-          Duration.toMillis(timeout ?? Duration.infinity),
-        );
 
     const charges = Array.from(demands, ([budget, { rows }]) => ({
       budget,
@@ -362,36 +324,28 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
     const change = yield* pipelines.get(pipeline)!.start(physical);
 
-    yield* commit(change, {
-      write: Effect.gen(function* () {
-        if (lease) {
-          yield* Journal.update([...leases.open.values(), lease]);
-        }
-
-        for (const charge of charges) {
-          for (const row of charge.rows) {
-            yield* charge.budget.table.insert(row);
+    yield* commit(
+      placement,
+      {
+        write: Effect.gen(function* () {
+          for (const charge of charges) {
+            for (const row of charge.rows) {
+              yield* charge.budget.table.insert(row);
+            }
           }
-        }
-      }),
-      install: Effect.sync(() => {
-        for (const { entry } of items) {
-          pending.delete(entry.id);
-        }
+        }),
+        install: Effect.sync(() => {
+          for (const { entry } of items) {
+            pending.delete(entry.id);
+          }
 
-        if (lease) {
-          leases.open.set(lease.token, lease);
-        } else {
-          directIds.add(physicalCallId);
-        }
-
-        for (const charge of charges) {
-          charge.budget.history.push(...charge.rows);
-        }
-      }),
-    });
-
-    return lease;
+          for (const charge of charges) {
+            charge.budget.history.push(...charge.rows);
+          }
+        }),
+      },
+      change,
+    );
   });
 
   function block(items: Arr.NonEmptyReadonlyArray<Pending>, cause: EngineError) {
@@ -408,7 +362,16 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
   }
 
   const acquire = Effect.fnUntraced(
-    function* (direct: boolean) {
+    function* <A>(
+      prepare: (
+        item: Pending,
+        id: string,
+        request: Effect.Success<ReturnType<typeof Dispatch.payload>>,
+      ) => Effect.Effect<
+        (grant: number, at: number) => { change: Change; value: A },
+        Schema.SchemaError
+      >,
+    ) {
       while (true) {
         const now = yield* Clock.currentTimeMillis;
         let deadline = Infinity;
@@ -440,7 +403,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
           if (selected) {
             const items = batch(selected);
-            const { pipeline, rpc, parent } = items[0];
+            const { pipeline, rpc } = items[0];
             const physicalCallId = SecureRandom.uuidV4Unsafe();
 
             const encoded = yield* Effect.result(
@@ -450,19 +413,11 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
                   Arr.map(items, (item) => item.call),
                 );
 
-                const input = direct
-                  ? yield* Schema.decodeEffect(rpc.payloadSchema)(request)
-                  : request;
-
-                const payload = direct
-                  ? null
-                  : yield* Schema.encodeEffect(Schema.toCodecJson(rpc.payloadSchema))(input);
-
-                return { input, payload };
+                return yield* prepare(items[0], physicalCallId, request);
               }),
             );
 
-            const granted = yield* locked(
+            const granted = yield* exclusive(
               Effect.gen(function* () {
                 const at = yield* Clock.currentTimeMillis;
 
@@ -501,21 +456,19 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
                   return null;
                 }
 
-                const result = yield* Effect.result(authorize(items, physicalCallId, at, direct));
+                const grant = next++;
+                const { change, value } = encoded.success(grant, at);
+
+                const result = yield* Effect.result(
+                  authorize(items, physicalCallId, at, grant, change),
+                );
 
                 if (Result.isFailure(result)) {
                   block(items, result.failure);
                   return;
                 }
 
-                return {
-                  ...encoded.success,
-                  rpc,
-                  parent,
-                  lease: result.success,
-                  physicalCallId,
-                  registered,
-                };
+                return value;
               }),
             );
 
@@ -535,26 +488,46 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     Effect.onErrorIf((cause: Cause.Cause<never>) => !Cause.hasInterruptsOnly(cause), stop),
   );
 
+  const acquireLease = acquire(({ rpc, pipeline, parent }, id, request) =>
+    Effect.map(
+      Schema.encodeEffect(Schema.toCodecJson(rpc.payloadSchema))(request),
+      (payload) => (grant, at) => {
+        const { timeout } = Context.get(rpc.annotations, Requirements);
+
+        const lease = leases.issue(
+          pipeline,
+          id,
+          grant,
+          at,
+          Duration.toMillis(timeout ?? Duration.infinity),
+        );
+
+        return {
+          change: lease,
+          value: {
+            token: lease.token,
+            renewAfterMs: Leases.renewAfterMs,
+            tag: rpc._tag,
+            payload,
+            ...(parent && { parent }),
+          },
+        };
+      },
+    ),
+  );
+
   const layer = Control.toLayer({
-    Acquire: () =>
-      Effect.map(acquire(false), ({ lease, rpc, payload, parent }) => ({
-        token: lease!.token,
-        renewAfterMs: Leases.renewAfterMs,
-        tag: rpc._tag,
-        payload,
-        ...(parent && { parent }),
-      })),
+    Acquire: () => acquireLease,
     Renew: Effect.fnUntraced(function* ({ token }) {
       const now = yield* Clock.currentTimeMillis;
       const renewal = leases.renew(token, now);
 
-      if (!renewal || pipelines.get(renewal.lease.pipeline)?.renewable?.() === false) {
+      if (!renewal) {
         return yield* StaleAssignment.make();
       }
 
-      yield* db.commit(renewal.write).pipe(Effect.orDie);
-      yield* renewal.install;
-    }, locked),
+      yield* writer.commit(renewal).pipe(Effect.orDie);
+    }, exclusive),
     Complete: Effect.fnUntraced(function* ({ token, exit }) {
       while (true) {
         const revision = changed;
@@ -587,12 +560,12 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
         }
 
         const outcome = Exit.isSuccess(reply)
-          ? Dispatch.Outcome.Replied({ replies: reply.value })
-          : Dispatch.Outcome.Rejected({
+          ? Execution.Outcome.Replied({ replies: reply.value })
+          : Execution.Outcome.Rejected({
               cause: Cause.map(reply.cause, (cause) => EngineError.make({ cause })),
             });
 
-        return yield* locked(
+        return yield* exclusive(
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             const current = yield* leases.report(token, exit, now);
@@ -608,27 +581,40 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
   const selector = yield* Semaphore.make(1);
 
+  const startDirect = acquire(({ pipeline, rpc }, physicalCallId, request) =>
+    Effect.map(Schema.decodeEffect(rpc.payloadSchema)(request), (input) => () => ({
+      change: {
+        write: Effect.void,
+        install: Effect.sync(() => {
+          directIds.add(physicalCallId);
+        }),
+      },
+      value: { registered: pipelines.get(pipeline)!, physicalCallId, rpc, input },
+    })),
+  ).pipe(selector.withPermits(1));
+
   const direct = (invoke: ReturnType<typeof Dispatch.make>) =>
     Effect.gen(function* () {
       while (true) {
-        const { registered, physicalCallId, rpc, input } = yield* acquire(true).pipe(
-          selector.withPermits(1),
-        );
+        const { registered, physicalCallId, rpc, input } = yield* startDirect;
 
         const outcome = yield* invoke(rpc, input);
 
-        yield* locked(
+        yield* exclusive(
           Effect.gen(function* () {
             const physical = registered.running(physicalCallId)!;
             const now = yield* Clock.currentTimeMillis;
             const change = yield* registered.settle(physical, outcome, now);
 
-            yield* commit(change, {
-              write: Effect.void,
-              install: Effect.sync(() => {
-                directIds.delete(physicalCallId);
-              }),
-            });
+            yield* commit(
+              {
+                write: Effect.void,
+                install: Effect.sync(() => {
+                  directIds.delete(physicalCallId);
+                }),
+              },
+              change,
+            );
           }),
         ).pipe(Effect.onErrorIf((cause) => !Cause.hasInterruptsOnly(cause), stop));
       }
@@ -639,31 +625,5 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     wake();
   }
 
-  function withdraw(name: string) {
-    for (const [id, item] of pending) {
-      if (item.pipeline === name) {
-        pending.delete(id);
-      }
-    }
-
-    wake();
-  }
-
-  const leased = (name: string, id: string) =>
-    leases.open.values().some((l) => l.pipeline === name && l.physicalCallId === id);
-
-  const dispatch = {
-    lookup,
-    open,
-    locked,
-    register,
-    withdraw,
-    leased,
-    enqueue,
-    direct,
-    stopped: Deferred.await(stopped),
-  };
-
-  return { layer, dispatch };
+  return { layer, lookup, register, leased: leases.outstanding, enqueue, direct };
 });
-export type Admission = Effect.Success<ReturnType<typeof make>>["dispatch"];

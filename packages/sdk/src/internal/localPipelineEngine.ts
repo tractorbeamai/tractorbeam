@@ -14,6 +14,7 @@ import * as Stream from "effect/Stream";
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import * as Admission from "./admission.ts";
 import * as Dispatch from "./dispatch.ts";
+import * as EngineWriter from "./engineWriter.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
 import { type LogicalCall, Status } from "./execution.ts";
@@ -80,9 +81,8 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
       PipelineEngine.PipelineEngine,
       Effect.gen(function* () {
         const invoke = yield* client;
-        const { dispatch } = yield* Admission.make(worker);
-        const engine = yield* make(dispatch);
-        const slot = dispatch.direct(Dispatch.make(invoke));
+        const { admission, engine } = yield* make(worker);
+        const slot = admission.direct(Dispatch.make(invoke));
 
         yield* Effect.forEach(
           Effect.replicate(slot, Dispatch.concurrency),
@@ -101,21 +101,29 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
 }
 
 /** @internal */
-export const layerAssignments = <E = never, R = never>(
-  dispatch: Admission.Admission,
+export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, R = never>(
+  source: S,
   storage: Layer.Layer<Storage, E, R> = memory,
-) => Layer.effect(PipelineEngine.PipelineEngine, make(dispatch)).pipe(Layer.provide(storage));
+) =>
+  make(source).pipe(
+    Effect.map(({ engine, admission }) =>
+      Layer.merge(admission.layer, Layer.succeed(PipelineEngine.PipelineEngine, engine)),
+    ),
+    Layer.unwrap,
+    Layer.provide(storage),
+  );
 
-const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
+const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(source: S) {
   const db = yield* Storage;
-  yield* worker.open(db);
+  const writer = yield* EngineWriter.make(db);
+  const admission = yield* Admission.make(writer, Worker.from(source));
   const scope = yield* Effect.scope;
 
   const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
     const procedures = new Map<string, Procedure>();
 
     for (const procedure of [...pipeline.functions, ...pipeline.outboxes]) {
-      const rpc = yield* worker.lookup(procedure.id);
+      const rpc = yield* admission.lookup(procedure.id);
       procedures.set(procedure.id, rpc);
     }
 
@@ -222,10 +230,8 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
     // A view and an outbox can share stored rows. Only the view names a readable result.
     const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
-    // Waiting for the permit is interruptible; publishing a commit and
-    // registering the work it exposes must finish together.
     const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
-      work.pipe(worker.locked, PipelineEngine.EngineError.refail);
+      work.pipe(writer.exclusive, PipelineEngine.EngineError.refail);
 
     // A receipt fences an input prefix. Descendants inherit the position of
     // the work that unlocked them, even when newer inputs have arrived.
@@ -497,7 +503,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
           const evaluated = yield* withWriterLock(evaluateStep(steps[index]!));
 
           if (evaluated.waiting) {
-            yield* Effect.raceFirst(Deferred.await(evaluated.waiting), worker.stopped);
+            yield* Effect.raceFirst(Deferred.await(evaluated.waiting), writer.stopped);
           } else if (index === ancestors.length) {
             return evaluated.rows;
           } else {
@@ -528,7 +534,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
         receipt: Table<typeof Receipt.Type>;
         events: readonly unknown[];
       };
-    }): Effect.Effect<Admission.Change & { commit: string }, PipelineEngine.EngineError> {
+    }): Effect.Effect<EngineWriter.Change & { commit: string }, PipelineEngine.EngineError> {
       return Effect.gen(function* () {
         const commit = SecureRandom.uuidV4Unsafe();
         const history = copyHistory();
@@ -705,10 +711,9 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
     }
 
     const publish = Effect.fnUntraced(function* (changes: Parameters<typeof prepare>[0]) {
-      const { write, install, commit } = yield* prepare(changes);
-      yield* db.commit(write).pipe(PipelineEngine.EngineError.refail);
-      yield* install;
-      return commit;
+      const change = yield* prepare(changes);
+      yield* writer.commit(change);
+      return change.commit;
     });
 
     function block(ids: readonly string[], cause: Cause.Cause<PipelineEngine.EngineError>) {
@@ -734,11 +739,19 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
 
     const head = (id: string) => committed.deliveries.get(id)!.find(Outbox.unacknowledged);
 
-    const ready = (call: LogicalCall) =>
-      !blocked.has(call.logicalCallId) &&
-      (Status.guards.Queued(call.status) ||
-        Status.guards.Retrying(call.status) ||
-        (Status.guards.Suspended(call.status) && Replay.ready(call, committed)));
+    function next(id: string, logicalCallId: string) {
+      if (blocked.has(logicalCallId)) {
+        return;
+      }
+
+      if (destinations.has(id)) {
+        const row = head(id);
+        return row?.deliveryId === logicalCallId ? Outbox.next(row, retry(id)) : undefined;
+      }
+
+      const call = committed.logical.get(logicalCallId);
+      return call?.functionId === id ? Execution.next(call, retry(id), committed) : undefined;
+    }
 
     const registration: Admission.Pipeline = {
       running(id) {
@@ -746,24 +759,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
         return physical?.status === "running" ? physical : undefined;
       },
       eligible(id, { logicalCallId, attempt }) {
-        if (destinations.has(id)) {
-          const row = head(id);
-          return (
-            row?.deliveryId === logicalCallId &&
-            !blocked.has(logicalCallId) &&
-            Outbox.ready(row.status) &&
-            row.attempt + 1 === attempt &&
-            attempt <= retry(id).maxAttempts
-          );
-        }
-
-        const call = committed.logical.get(logicalCallId);
-        return (
-          call?.functionId === id &&
-          ready(call) &&
-          Execution.nextAttempt(call) === attempt &&
-          (Status.guards.Suspended(call.status) || attempt <= retry(id).maxAttempts)
-        );
+        return next(id, logicalCallId)?.attempt === attempt;
       },
       start(physical) {
         const id = physical.functionId;
@@ -781,7 +777,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
       settle(running, outcome, at) {
         const id = running.functionId;
         const budget = retry(id).maxAttempts;
-        const rejection = Dispatch.Outcome.$is("Rejected")(outcome) ? outcome.cause : undefined;
+        const rejection = Execution.Outcome.$is("Rejected")(outcome) ? outcome.cause : undefined;
 
         if (destinations.has(id)) {
           const { physical, delivery } = Outbox.settle(head(id)!, running, outcome, at, budget);
@@ -803,28 +799,19 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
     function enqueue(
       id: string,
       ids: readonly string[],
-      calls: Effect.Effect<readonly Dispatch.Call[], Schema.SchemaError>,
+      calls: Effect.Effect<readonly Execution.Attempt[], Schema.SchemaError>,
     ) {
       for (const key of ids) {
         preparing.add(key);
       }
 
       return calls.pipe(
-        Effect.flatMap((inputs) =>
-          Effect.forEach(
-            Map.groupBy(inputs, Execution.delay(retry(id))),
-            ([ms, batch]) => {
-              const work = worker.locked(worker.enqueue(pipeline.name, procedures.get(id)!, batch));
-              return ms > 0 ? Effect.delay(work, ms) : work;
-            },
-            { concurrency: Dispatch.concurrency, discard: true },
-          ),
-        ),
+        Effect.flatMap((inputs) => admission.enqueue(pipeline.name, procedures.get(id)!, inputs)),
         PipelineEngine.EngineError.refail,
         Effect.onErrorIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
-            worker.locked(
+            writer.exclusive(
               Effect.sync(() =>
                 block(
                   ids.filter((key) => preparing.has(key)),
@@ -840,11 +827,17 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
     const schedule = Effect.fnUntraced(function* () {
       const history = committed;
 
-      const fresh = [...history.logical.values()].filter(
-        (call) => !preparing.has(call.logicalCallId) && ready(call),
-      );
+      const fresh = history.logical
+        .values()
+        .filter((call) => !preparing.has(call.logicalCallId) && !Execution.settled(call));
 
-      for (const [id, group] of Map.groupBy(fresh, (c) => c.functionId)) {
+      for (const [id, rows] of Map.groupBy(fresh, (call) => call.functionId)) {
+        const group = rows.flatMap((call) => next(id, call.logicalCallId) ?? []);
+
+        if (!group.length) {
+          continue;
+        }
+
         const ids = group.map((c) => c.logicalCallId);
 
         const calls = Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
@@ -857,29 +850,15 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
       for (const id of destinations.keys()) {
         const row = head(id);
 
-        if (
-          !row ||
-          !Outbox.ready(row.status) ||
-          preparing.has(row.deliveryId) ||
-          blocked.has(row.deliveryId)
-        ) {
+        if (!row || preparing.has(row.deliveryId)) {
           continue;
         }
 
-        const { deliveryId, changes, attempt } = row;
+        const attempt = next(id, row.deliveryId);
 
-        yield* enqueue(
-          id,
-          [deliveryId],
-          Effect.succeed([
-            {
-              logicalCallId: deliveryId,
-              input: { deliveryId, changes },
-              attempt: attempt + 1,
-              wait: attempt > 0,
-            },
-          ]),
-        );
+        if (attempt) {
+          yield* enqueue(id, [row.deliveryId], Effect.succeed([attempt]));
+        }
       }
     });
 
@@ -890,7 +869,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
 
         function restore(call: Execution.PhysicalCall) {
           if (call.status === "running") {
-            if (worker.leased(pipeline.name, call.physicalCallId)) {
+            if (admission.leased(pipeline.name, call.physicalCallId)) {
               for (const member of call.calls) {
                 leased.add(member.logicalCallId);
               }
@@ -954,7 +933,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
           yield* schedule();
         }
 
-        worker.register(pipeline.name, registration);
+        admission.register(pipeline.name, registration);
       }),
     );
 
@@ -1033,7 +1012,7 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
         accepted = { id: acceptedId, since };
       }
 
-      return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), worker.stopped), {
+      return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), writer.stopped), {
         id: accepted.id,
       });
     });
@@ -1061,5 +1040,5 @@ const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
     } satisfies Pipeline.Encoded;
   });
 
-  return PipelineEngine.makeUnsafe({ register });
+  return { engine: PipelineEngine.makeUnsafe({ register }), admission };
 });

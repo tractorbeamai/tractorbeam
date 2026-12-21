@@ -1,4 +1,6 @@
 import * as Arr from "effect/Array";
+import type * as Cause from "effect/Cause";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
@@ -6,9 +8,26 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Dispatch from "./dispatch.ts";
 import * as Fn from "./fn.ts";
-import { Call, Suspended } from "./workerProtocol.ts";
+import type { EngineError } from "./pipelineEngine.ts";
+import { Call, type Results, Suspended } from "./workerProtocol.ts";
+
+export type Attempt = {
+  logicalCallId: string;
+  input: unknown;
+  attempt: number;
+  delay: number;
+  results?: typeof Results.Type;
+};
+
+export type Outcome = Data.TaggedEnum<{
+  Replied: {
+    readonly replies: readonly (Result.Result<unknown, unknown> | typeof Suspended.Type)[];
+  };
+  Unknown: {};
+  Rejected: { readonly cause: Cause.Cause<EngineError> };
+}>;
+export const Outcome = Data.taggedEnum<Outcome>();
 
 export function LogicalCall(fn: Fn.Logical) {
   return Schema.Struct({
@@ -63,7 +82,7 @@ export function running(
   functionId: string,
   physicalCallId: string,
   authorizedAt: number,
-  calls: Arr.NonEmptyReadonlyArray<Dispatch.Call>,
+  calls: Arr.NonEmptyReadonlyArray<Attempt>,
 ): Running {
   return {
     functionId,
@@ -79,10 +98,10 @@ export function running(
   };
 }
 
-export function finish(physical: Running, outcome: Dispatch.Outcome, at: number): PhysicalCall {
+export function finish(physical: Running, outcome: Outcome, at: number): PhysicalCall {
   const unknown = (): PhysicalCall => ({ ...physical, status: "indeterminate" });
 
-  return Dispatch.Outcome.$match(outcome, {
+  return Outcome.$match(outcome, {
     Unknown: unknown,
     Rejected: unknown,
     Replied: ({ replies }): PhysicalCall => ({
@@ -117,34 +136,70 @@ export function settled({ status }: LogicalCall) {
   return terminal(status);
 }
 
-export const delay =
-  (policy: NonNullable<Fn.ExecutionOptions["retry"]>) =>
-  ({ wait, attempt }: Dispatch.Call) =>
-    wait && attempt > 1
-      ? Math.min(
-          Duration.toMillis(policy.maxDelay ?? Duration.infinity),
-          Duration.toMillis(policy.initialDelay ?? 0) * (policy.multiplier ?? 2) ** (attempt - 2),
-        )
-      : 0;
+export type Retry = NonNullable<Fn.ExecutionOptions["retry"]>;
+export const delay = (policy: Retry, attempt: number) =>
+  attempt > 1
+    ? Math.min(
+        Duration.toMillis(policy.maxDelay ?? Duration.infinity),
+        Duration.toMillis(policy.initialDelay ?? 0) * (policy.multiplier ?? 2) ** (attempt - 2),
+      )
+    : 0;
 
-export function nextAttempt(call: LogicalCall) {
-  const invalid = (): never => {
-    throw new Error(`Cannot start ${call.status._tag}`);
-  };
-
+function ordinal(call: LogicalCall) {
+  const advance = () => call.attempt + 1;
+  const idle = () => undefined;
   return Status.match(call.status, {
-    Queued: () => call.attempt + 1,
-    Retrying: () => call.attempt + 1,
+    Queued: advance,
+    Retrying: advance,
     Suspended: () => call.attempt,
-    Running: invalid,
-    Succeeded: invalid,
-    Failed: invalid,
-    Indeterminate: invalid,
+    Running: idle,
+    Succeeded: idle,
+    Failed: idle,
+    Indeterminate: idle,
   });
 }
 
+export function next(call: LogicalCall, retry: Retry, history: History): Attempt | undefined {
+  const attempt = ordinal(call);
+
+  if (attempt === undefined) {
+    return;
+  }
+
+  const { logicalCallId, input } = call;
+
+  if (Status.guards.Suspended(call.status)) {
+    // Earlier results are replayed but must not wake the parent again.
+    const edges = history.dependencies.get(logicalCallId)!;
+    const latest = edges.at(-1)!.physicalCallId;
+
+    if (
+      !edges.some(
+        ({ physicalCallId, childLogicalCallId }) =>
+          physicalCallId === latest && settled(history.logical.get(childLogicalCallId)!),
+      )
+    ) {
+      return;
+    }
+
+    return { logicalCallId, input, attempt, delay: 0 };
+  }
+
+  if (attempt > retry.maxAttempts) {
+    return;
+  }
+
+  return { logicalCallId, input, attempt, delay: delay(retry, attempt) };
+}
+
 export function start(call: LogicalCall): LogicalCall {
-  return { ...call, attempt: nextAttempt(call), status: Status.cases.Running.make({}) };
+  const attempt = ordinal(call);
+
+  if (attempt === undefined) {
+    throw new Error(`Cannot start ${call.status._tag}`);
+  }
+
+  return { ...call, attempt, status: Status.cases.Running.make({}) };
 }
 
 export function settle(

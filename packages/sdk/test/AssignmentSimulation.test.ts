@@ -379,11 +379,7 @@ it.effect.prop(
             } else if (kind === 2) {
               const at = yield* now;
               const result = yield* Effect.result(engine.Renew({ token: grant.token }));
-              const wave = owner.get(grant.payload.inputs[0]!.id)!;
-
-              // A finished wave, including one failed by a rejected batch, withdraws its other grants.
-              const ok =
-                grant.settled === undefined && !wave.fiber.pollUnsafe() && at < grant.expires;
+              const ok = grant.settled === undefined && at < grant.expires;
 
               if (Result.isSuccess(result) !== ok) {
                 fail(`Renew at ${at} returned ${Result.isSuccess(result) ? "ok" : "stale"}`);
