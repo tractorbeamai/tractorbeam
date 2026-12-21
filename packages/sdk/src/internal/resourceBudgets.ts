@@ -1,11 +1,25 @@
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
-import * as Journal from "./assignmentStorage.ts";
-import type { Change } from "./engineWriter.ts";
+import type { Change } from "./localPipelineEngine.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import * as Resource from "./resource.ts";
-import type { Storage } from "./storage.ts";
+import { table, type Storage } from "./storage.ts";
+
+const chargeTable = (key: string, demand: Schema.Schema<unknown>) =>
+  table(
+    `assignments/charges/${key}`,
+    Schema.Struct({
+      pipeline: Schema.String,
+      executionId: Schema.String,
+      grant: Schema.Int,
+      at: Schema.Finite,
+      demand,
+    }).pipe(Schema.encodeKeys({ executionId: "physicalCallId" })),
+  );
+
+export type Charge = ReturnType<typeof chargeTable>["schema"]["Type"];
 
 export type Demand = {
   pipeline: string;
@@ -15,14 +29,14 @@ export type Demand = {
 
 type Budget = {
   tables: Resource.Requirement<never>["tables"];
-  table: ReturnType<typeof Journal.charges>;
-  history: Journal.Charge[];
+  table: ReturnType<typeof chargeTable>;
+  history: Charge[];
 };
 
 // A selection sees a single revision, even when a custom selector suspends.
 function snapshot(
   budgets: Iterable<Budget>,
-  active: (row: Journal.Charge) => boolean,
+  active: (row: Charge) => boolean,
   pending: readonly Demand[],
 ) {
   const readers = new Map<Budget, ReturnType<typeof Resource.snapshot>>();
@@ -54,7 +68,7 @@ function snapshot(
 export const make = Effect.fnUntraced(function* <Id extends string>(
   db: Storage["Service"],
   resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
-  active: (row: Journal.Charge) => boolean,
+  active: (row: Charge) => boolean,
 ) {
   let next = 0;
 
@@ -73,7 +87,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
       let budget = budgets.get(key);
 
       if (!budget) {
-        budget = { tables, history: [], table: Journal.charges(key, schema) };
+        budget = { tables, history: [], table: chargeTable(key, schema) };
         budgets.set(key, budget);
       }
 

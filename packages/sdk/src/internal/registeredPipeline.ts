@@ -1,5 +1,4 @@
 import * as Cause from "effect/Cause";
-import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -10,22 +9,37 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
-import * as EngineWriter from "./engineWriter.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
 import * as Fn from "./fn.ts";
 import * as Invocation from "./invocation.ts";
 import { Status } from "./invocation.ts";
+import type { Change } from "./localPipelineEngine.ts";
 import * as Outbox from "./outbox.ts";
 import type { Delivery } from "./outbox.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import { Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
-import type * as Scheduling from "./scheduling.ts";
-import { type Table, Transaction } from "./storage.ts";
+import { type Table, Transaction, type Storage } from "./storage.ts";
 import { encode } from "./value.ts";
-import type { Procedure } from "./workerProtocol.ts";
+
+type Engine = {
+  db: Storage["Service"];
+  scope: Scope.Scope;
+  exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
+  commit: (change: Change) => Effect.Effect<void, PipelineEngine.EngineError>;
+  stopped: Effect.Effect<never, PipelineEngine.EngineError>;
+  retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
+  outstanding: (executionId: string) => boolean;
+  schedule: (
+    id: string,
+    calls: readonly Invocation.Attempt[],
+    prepare?: (call: Invocation.Attempt) => Effect.Effect<Invocation.Attempt, Schema.SchemaError>,
+  ) => Effect.Effect<void>;
+  block: (id: string, cause: Cause.Cause<PipelineEngine.EngineError>) => void;
+  failure: (id: string) => Cause.Cause<PipelineEngine.EngineError> | undefined;
+};
 
 type History = Invocation.History & { deliveries: Map<string, readonly Delivery[]> };
 
@@ -35,23 +49,9 @@ const Receipt = Schema.Struct({ id: Schema.String, since: Schema.Int });
 const planId = ({ [Plan]: { from, steps, select } }: Query<Fields>) =>
   encode([from, steps, select]);
 
-export const make = Effect.fnUntraced(function* (
-  pipeline: Pipeline.LogicalPlan,
-  {
-    scope,
-    writer,
-    scheduling,
-    procedures,
-    outstanding,
-  }: {
-    scope: Scope.Scope;
-    writer: EngineWriter.Writer;
-    scheduling: ReturnType<typeof Scheduling.make>;
-    procedures: ReadonlyMap<string, Procedure>;
-    outstanding: (pipeline: string, executionId: string) => boolean;
-  },
-) {
-  const { db } = writer;
+export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan, engine: Engine) {
+  const { db } = engine;
+
   // TODO: Check plan compatibility and migrate retained state on upgrades.
   // Deployment revisions must not reset receipts or pending deliveries.
   const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
@@ -156,7 +156,7 @@ export const make = Effect.fnUntraced(function* (
   const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
   const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
-    work.pipe(writer.exclusive, PipelineEngine.EngineError.refail);
+    work.pipe(engine.exclusive, PipelineEngine.EngineError.refail);
 
   // A receipt fences an input prefix. Descendants inherit the position of
   // the work that unlocked them, even when newer inputs have arrived.
@@ -412,7 +412,7 @@ export const make = Effect.fnUntraced(function* (
       }
 
       for (const id of pass.queued.keys()) {
-        const failure = scheduling.failure(id);
+        const failure = engine.failure(id);
 
         if (failure) {
           return yield* Effect.failCause(failure);
@@ -427,7 +427,7 @@ export const make = Effect.fnUntraced(function* (
         const evaluated = yield* withWriterLock(evaluateStep(steps[index]!));
 
         if (evaluated.waiting) {
-          yield* Effect.raceFirst(Deferred.await(evaluated.waiting), writer.stopped);
+          yield* Effect.raceFirst(Deferred.await(evaluated.waiting), engine.stopped);
         } else if (index === ancestors.length) {
           return evaluated.rows;
         } else {
@@ -436,7 +436,7 @@ export const make = Effect.fnUntraced(function* (
       }
     });
 
-    return yield* Effect.forkIn(run, scope);
+    return yield* Effect.forkIn(run, engine.scope);
   });
 
   type Write = { outbox: string; delivery: Delivery };
@@ -458,7 +458,7 @@ export const make = Effect.fnUntraced(function* (
       receipt: Table<typeof Receipt.Type>;
       events: readonly unknown[];
     };
-  }): Effect.Effect<EngineWriter.Change & { commit: string }, PipelineEngine.EngineError> {
+  }): Effect.Effect<Change & { commit: string }, PipelineEngine.EngineError> {
     return Effect.gen(function* () {
       const commit = SecureRandom.uuidV4Unsafe();
       const history = copyHistory();
@@ -602,12 +602,6 @@ export const make = Effect.fnUntraced(function* (
       const install = Effect.gen(function* () {
         committed = history;
 
-        if (execution?.status === "running") {
-          for (const { invocationId } of execution.invocations) {
-            scheduling.remove(invocationId);
-          }
-        }
-
         if (execution && rejection) {
           block(
             execution.invocations.map((c) => c.invocationId),
@@ -619,10 +613,10 @@ export const make = Effect.fnUntraced(function* (
         for (const parent of updates) {
           if (Status.guards.Suspended(parent.status)) {
             const edges = history.dependencies.get(parent.invocationId)!;
-            const failed = edges.find((edge) => scheduling.failure(edge.childInvocationId));
+            const failed = edges.find((edge) => engine.failure(edge.childInvocationId));
 
             if (failed) {
-              block([parent.invocationId], scheduling.failure(failed.childInvocationId)!);
+              block([parent.invocationId], engine.failure(failed.childInvocationId)!);
             }
           }
         }
@@ -637,7 +631,7 @@ export const make = Effect.fnUntraced(function* (
 
   const publish = Effect.fnUntraced(function* (changes: Parameters<typeof prepare>[0]) {
     const change = yield* prepare(changes);
-    yield* writer.commit(change);
+    yield* engine.commit(change);
     return change.commit;
   });
 
@@ -645,7 +639,7 @@ export const make = Effect.fnUntraced(function* (
     const affected = new Set(ids);
 
     for (const id of affected) {
-      scheduling.block(id, cause);
+      engine.block(id, cause);
 
       for (const [parent, dependencies] of committed.dependencies) {
         if (dependencies.some((edge) => edge.childInvocationId === id)) {
@@ -657,14 +651,12 @@ export const make = Effect.fnUntraced(function* (
     wake();
   }
 
-  const retry = (id: string) =>
-    destinations.get(id)?.retry ??
-    Context.get(procedures.get(id)!.annotations, Fn.Requirements).retry;
+  const retry = (id: string) => destinations.get(id)?.retry ?? engine.retry(id);
 
   const head = (id: string) => committed.deliveries.get(id)!.find(Outbox.unacknowledged);
 
   function next(id: string, invocationId: string) {
-    if (scheduling.failure(invocationId)) {
+    if (engine.failure(invocationId)) {
       return;
     }
 
@@ -741,68 +733,24 @@ export const make = Effect.fnUntraced(function* (
     block,
   };
 
-  function enqueue(
-    id: string,
-    ids: readonly string[],
-    calls: Effect.Effect<readonly Invocation.Attempt[], Schema.SchemaError>,
-  ) {
-    for (const key of ids) {
-      scheduling.prepare(key);
-    }
-
-    return calls.pipe(
-      Effect.flatMap((inputs) => scheduling.enqueue(pipeline.name, procedures.get(id)!, inputs)),
-      PipelineEngine.EngineError.refail,
-      Effect.onErrorIf(
-        (cause) => !Cause.hasInterruptsOnly(cause),
-        (cause) =>
-          writer.exclusive(
-            Effect.sync(() =>
-              block(
-                ids.filter((key) => scheduling.has(key)),
-                cause,
-              ),
-            ),
-          ),
-      ),
-      Effect.forkIn(scope),
-    );
-  }
-
   const schedule = Effect.fnUntraced(function* () {
     const history = committed;
 
-    const fresh = history.invocations
-      .values()
-      .filter((call) => !scheduling.has(call.invocationId) && !Invocation.settled(call));
+    const fresh = history.invocations.values().filter((call) => !Invocation.settled(call));
 
     for (const [id, rows] of Map.groupBy(fresh, (call) => call.functionId)) {
       const group = rows.flatMap((call) => next(id, call.invocationId) ?? []);
 
-      if (!group.length) {
-        continue;
-      }
-
-      const ids = group.map((c) => c.invocationId);
-
-      const calls = Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
-        concurrency: 1,
-      });
-
-      yield* enqueue(id, ids, calls);
+      yield* engine.schedule(id, group, (call) => Replay.prepare(call, functions, history));
     }
 
     for (const id of destinations.keys()) {
       const row = head(id);
 
-      if (!row || scheduling.has(row.deliveryId)) {
-        continue;
-      }
-
-      const attempt = next(id, row.deliveryId);
+      const attempt = row && next(id, row.deliveryId);
 
       if (attempt) {
-        yield* enqueue(id, [row.deliveryId], Effect.succeed([attempt]));
+        yield* engine.schedule(id, [attempt]);
       }
     }
   });
@@ -812,7 +760,7 @@ export const make = Effect.fnUntraced(function* (
 
   function restore(call: Execution.Execution) {
     if (call.status === "running") {
-      if (outstanding(pipeline.name, call.executionId)) {
+      if (engine.outstanding(call.executionId)) {
         for (const member of call.invocations) {
           leased.add(member.invocationId);
         }
@@ -886,7 +834,7 @@ export const make = Effect.fnUntraced(function* (
             continue;
           }
 
-          const failure = scheduling.failure(call.invocationId);
+          const failure = engine.failure(call.invocationId);
 
           if (failure) {
             return yield* Effect.failCause(failure);
@@ -914,7 +862,7 @@ export const make = Effect.fnUntraced(function* (
             );
           }
 
-          const failure = scheduling.failure(head.deliveryId);
+          const failure = engine.failure(head.deliveryId);
 
           if (failure) {
             return yield* Effect.failCause(failure);
@@ -947,7 +895,7 @@ export const make = Effect.fnUntraced(function* (
       accepted = { id: acceptedId, since };
     }
 
-    return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), writer.stopped), {
+    return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), engine.stopped), {
       id: accepted.id,
     });
   });
