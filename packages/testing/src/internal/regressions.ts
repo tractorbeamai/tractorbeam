@@ -8,6 +8,8 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 
+import { track } from "./sometimes.ts";
+
 type Vitest = typeof EffectVitest;
 type Prop = Vitest["it"]["prop"];
 type Arbitraries = EffectVitest.Vitest.Arbitraries;
@@ -20,6 +22,7 @@ type Options = number | { readonly timeout?: number } | undefined;
 
 const fuzzing = process.env["FUZZ"] === "1";
 const runs = Number(process.env["FUZZ_RUNS"] ?? 1000);
+const seconds = Number(process.env["FUZZ_SECONDS"] ?? Infinity);
 const seed = process.env["FUZZ_SEED"] ?? String(crypto.getRandomValues(new Uint32Array(1))[0]);
 
 /**
@@ -30,6 +33,11 @@ const seed = process.env["FUZZ_SEED"] ?? String(crypto.getRandomValues(new Uint3
  * recorded for it in the test file's `.regressions.json` runs as its own test.
  * With `FUZZ=1`, each property becomes a `fuzz: <name>` test that checks
  * `FUZZ_RUNS` inputs from `FUZZ_SEED` and records the shrunk input of a failure.
+ * `FUZZ_SECONDS` stops a property early, between rounds of 1000 inputs, so
+ * slow properties can't starve later ones of a nightly job's time.
+ *
+ * Both modes fail a property's test when a `sometimes` assertion never held
+ * in its runs, as sometimes.ts describes.
  */
 export function withRegressions(vitest: Vitest): Vitest {
   const prop = (stock: Prop) =>
@@ -39,19 +47,22 @@ export function withRegressions(vitest: Vitest): Vitest {
         ".regressions.json",
       );
 
+      const checked = track(name, body, true);
+
       if (fuzzing) {
-        vitest.it.effect(`fuzz: ${name}`, () => fuzz(file, name, arbitraries, body));
+        vitest.it.effect(`fuzz: ${name}`, () => fuzz(file, name, arbitraries, checked));
         return;
       }
 
-      stock(name, arbitraries, body as never, options as never);
+      stock(name, arbitraries, checked as never, options as never);
       const timeout = typeof options === "number" ? options : options?.timeout;
+      const replayed = track(name, body, false);
 
       for (const [index, input] of (read(file)[name] ?? []).entries()) {
         vitest.it.effect(
           `${name} (regression ${index + 1})`,
           (ctx) =>
-            Effect.flatMap(holds(body, decode(input), ctx), (ok) =>
+            Effect.flatMap(holds(replayed, decode(input), ctx), (ok) =>
               ok ? Effect.void : Effect.die(new Error("The property returned false.")),
             ),
           timeout,
@@ -78,26 +89,36 @@ export function withRegressions(vitest: Vitest): Vitest {
 
 function fuzz(file: string, name: string, arbitraries: Arbitraries, body: Body) {
   return Effect.gen(function* () {
-    const result = yield* Arbitrary.checkEffect(
-      arbitrary(arbitraries),
-      // A thrown assertion or failed Effect falsifies the input, as in `it.prop`.
-      (values) =>
-        holds(body, values, undefined).pipe(
-          Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), Effect.fail),
-        ),
-      { runs, seed },
-    );
+    const deadline = wallClock() + seconds * 1000;
 
-    if (Predicate.isTagged(result, "Falsified")) {
-      record(file, name, encode(result.shrunkInput));
-    }
+    for (let round = 0; round * 1000 < runs && wallClock() < deadline; round++) {
+      const result = yield* Arbitrary.checkEffect(
+        arbitrary(arbitraries),
+        // A thrown assertion or failed Effect falsifies the input, as in `it.prop`.
+        (values) =>
+          holds(body, values, undefined).pipe(
+            Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), Effect.fail),
+          ),
+        { runs: Math.min(1000, runs - round * 1000), seed: `${seed}:${round}` },
+      );
 
-    const failure = Arbitrary.formatCheckFailure(result);
+      if (Predicate.isTagged(result, "Falsified")) {
+        record(file, name, encode(result.shrunkInput));
+      }
 
-    if (failure !== undefined) {
-      return yield* Effect.die(new Error(`${failure}\nSeed: ${seed}\nRecorded in ${file}`));
+      const failure = Arbitrary.formatCheckFailure(result);
+
+      if (failure !== undefined) {
+        return yield* Effect.die(new Error(`${failure}\nSeed: ${seed}\nRecorded in ${file}`));
+      }
     }
   });
+}
+
+// Properties run under `it.effect`'s TestClock and move it forward, so a time
+// budget reads the wall clock instead.
+function wallClock() {
+  return performance.now();
 }
 
 // Each argument is a Schema or an Arbitrary, as `it.prop` takes them.

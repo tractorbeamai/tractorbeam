@@ -14,6 +14,11 @@ on:
       runs:
         description: Generated inputs per property
         default: "50000"
+      seconds:
+        # One test file runs its properties in sequence, and the largest
+        # holds about two dozen. Their total must fit the job's timeout.
+        description: Seconds per property before it stops early
+        default: "90"
       seed:
         description: Seed, or blank for a random one
         default: ""
@@ -72,6 +77,7 @@ jobs:
         continue-on-error: true
         env:
           FUZZ_RUNS: ${{ inputs.runs || '50000' }}
+          FUZZ_SECONDS: ${{ inputs.seconds || '90' }}
           FUZZ_SEED: ${{ inputs.seed }}
         run: pnpm run fuzz 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
 
