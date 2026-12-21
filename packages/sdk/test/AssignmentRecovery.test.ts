@@ -13,12 +13,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Admission from "../src/internal/admission.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as SqlStorage from "../src/internal/sqlStorage.ts";
 import { Storage } from "../src/internal/storage.ts";
-import { exitCodec, Rejected, StaleAssignment } from "../src/internal/workerProtocol.ts";
+import { Control, exitCodec, Rejected, StaleAssignment } from "../src/internal/workerProtocol.ts";
 
 const quota = Resource.make("Quota");
 const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
@@ -56,9 +55,7 @@ const connect = (storage: typeof SqlStorage.layer) =>
     const services = yield* Layer.build(Engine);
     const service = Context.get(services, pipeline);
 
-    const client = yield* RpcTest.makeClient(Admission.Control).pipe(
-      Effect.provideContext(services),
-    );
+    const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(services));
 
     return { service, client };
   }).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(1, 80_000))));
@@ -188,7 +185,7 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
       Effect.provide(quota.layer(Resource.maxConcurrency(1))),
     );
 
-    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provideContext(host));
+    const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
     const services = yield* Layer.build(other.layer).pipe(Effect.provideContext(host));
     const service = Context.get(services, other);
     const done = yield* service.evaluate(jobs.insert([{ id: 8 }]), { id: "one", wait: false });

@@ -5,8 +5,8 @@ import * as Layer from "effect/Layer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
-import * as Admission from "../../src/internal/admission.ts";
 import { layerAssignments } from "../../src/internal/localPipelineEngine.ts";
+import { Control } from "../../src/internal/workerProtocol.ts";
 import { AgentAnalytics, run, worker } from "./Analytics.ts";
 
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
@@ -21,7 +21,7 @@ export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R
       );
 
       return yield* Effect.gen(function* () {
-        const http = yield* RpcServer.toHttpEffect(Admission.Control);
+        const http = yield* RpcServer.toHttpEffect(Control);
         const server = yield* HttpServer.HttpServer;
         yield* server.serve(http);
         const url = `${HttpServer.formatAddress(server.address)}/rpc`;

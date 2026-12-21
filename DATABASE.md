@@ -57,7 +57,7 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine-test/src/PipelineEngineTest.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/connect-github/src/GitHub.ts#L79) orders notifications by receipt offset, independently of worker completion order or provider revision.
 
-6. **Safe feedback.** Let committed starts, results and receipts affect subsequent scheduling decisions. An [execution](packages/sdk/src/internal/admission.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
+6. **Safe feedback.** Let committed starts, results and receipts affect subsequent scheduling decisions. An [execution](packages/sdk/src/internal/execution.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
 
 7. **Isolation and authorization.** Scope reads, claims, writes and result reuse to authorized pipeline and connection identities. Check access at execution as well as plan construction. Two [named connections](packages/sdk/src/Connection.ts) can share a client type without sharing inbox bytes or cached responses. The [worker layer](packages/sdk/src/internal/worker.ts) checks dependencies at compile time; it cannot authorize a runtime request.
 
@@ -77,7 +77,7 @@ For example, with one slot left, two independently evaluated batches can both be
 
 ### Lowering a parameterized policy
 
-Treat one execution's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. Only admission writes a grant.
+Treat one execution's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. The engine writes a grant only when it starts an execution.
 
 DataFusion 55 binds [scalar placeholders](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#method.with_param_values) to values. A [table scan](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#variant.TableScan) gives the lowerer a named, typed input independent of batch length. TODO: lower that scan to a local input port. Compare evaluating one candidate at a time with batching alternatives under a private grouping key. Isolate each candidate's aggregates and windows, including global aggregates over empty filtered inputs. Never partition shared history by the grouping key.
 

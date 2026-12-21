@@ -25,7 +25,7 @@ Function invocations and outbox deliveries share a [lifecycle](packages/sdk/src/
 
 ### Follow one input through the interpreter
 
-1. **Commit.** The [writer](packages/sdk/src/internal/localPipelineEngine.ts) assigns the input a position. Invocations and deliveries inherit the position of the transition that exposed them. A duplicate input keeps its original stored receipt and position. With `wait: false`, the insert returns an evaluation after commit.
+1. **Commit.** The [registered pipeline](packages/sdk/src/internal/registeredPipeline.ts) assigns the input a position under the engine’s [writer lock](packages/sdk/src/internal/engineWriter.ts). Invocations and deliveries inherit the position of the transition that exposed them. A duplicate input keeps its original stored receipt and position. With `wait: false`, the insert returns an evaluation after commit.
 2. **Run.** The engine admits ready invocations and the first unacknowledged delivery from each outbox. A slow destination holds up later deliveries to that destination, while other destinations and workers continue. A mixed batch can retry its failed inputs without repeating its successes.
 3. **Publish.** Each reply goes back through the same writer. It commits the outcome together with downstream work so the wait for an insert cannot finish between stages. For both the default wait and `yield* evaluation`, the engine checks committed invocations and deliveries through the receipt's position without maintaining separate work counters. A retrying delivery keeps the wait open. An exhausted delivery fails the wait with `Outbox.Undeliverable` as the cause. Finite queries join pending invocations by invocation ID. A private invocation has no input position until an installed query needs it.
 4. **Reopen.** SQLite loads unfinished invocations and unacknowledged deliveries on registration. It reuses durable answers and resumes invocations with attempts left under the same invocation IDs. Delivery retries keep the same ID and payload. Destinations must deduplicate because a successful write can lose its acknowledgment. An exhausted delivery still blocks the rest of its outbox after a restart.
@@ -42,11 +42,11 @@ The [E2E runner](packages/sdk/test/e2e/Analytics.ts) feeds webhook deliveries in
 | `pnpm --filter @tractorbeam/sdk customer` | A separate Node process runs [Slot.ts](packages/sdk/test/e2e/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
 | `pnpm --filter @tractorbeam/sdk managed` | The [host](packages/sdk/test/e2e/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
 
-Both HTTP examples share one [admission service](packages/sdk/src/internal/admission.ts) between the pipeline engine and the control RPC server. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier.
+In both HTTP examples, [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) handles worker requests to acquire work, renew leases and report results. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier.
 
 ## Placement stays in the engine
 
-The [scheduler](packages/sdk/src/internal/scheduler.ts) selects a batch from transient queue entries in `scheduling.ts`. Assigning that work starts an execution. The engine reserves capacity and records the ordered mapping to invocations before dispatch. A transport retry keeps the execution ID. A new execution gets a fresh ID. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
+The [scheduler](packages/sdk/src/internal/scheduler.ts) proposes a batch from [pending invocations](packages/sdk/src/internal/scheduling.ts). The engine rechecks eligibility and [resource budgets](packages/sdk/src/internal/resourceBudgets.ts) under the writer lock. It reserves capacity and records the ordered mapping to invocations before dispatch. A transport retry keeps the execution ID. A new execution gets a fresh ID. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
 
 ### A worker can only acquire work that fits the shared budget
 
