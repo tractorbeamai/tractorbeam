@@ -50,7 +50,7 @@ The engine forms a physical batch, reserves capacity and records the ordered map
 
 ### A worker can only acquire work that fits the shared budget
 
-The [in-memory assignment queue](packages/sdk/src/internal/assignments.ts) shares the [example quota](packages/sdk/test/scheduling.ts) across functions and worker slots in one queue. Both local engines start 16 scoped slots when any implementation declares `resources`. Otherwise they dispatch directly. SQLite persists pipeline state, but quota history lasts only for the lifetime of the engine layer.
+The [assignment scheduler](packages/sdk/src/internal/assignments.ts) shares the [example quota](packages/sdk/test/scheduling.ts) across pipelines. The engine owns one writer and 16 direct slots. A free slot requests a batch, commits its start and charges together, then invokes the local handler or HTTP endpoint outside the writer. Outbound workers request batches through the same scheduler.
 
 ```ts
 import { Worker } from "@tractorbeam/sdk";
@@ -80,7 +80,7 @@ Supply `resource.layer(...policies)` to the local engine and register all partic
 
 The queue projects and validates demand for every input in a wave before it publishes any jobs. It checks capacity again at grant time and charges only the inputs it dispatches.
 
-### The in-memory prototype queries the engine's accounting rows
+### Policies query the engine's accounting rows
 
 Each policy builds a query over five inputs. `candidate` contains the proposed batch and `clock` holds one observation of `now`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
 
@@ -107,7 +107,7 @@ For outside-TI, supply time as data. A policy emits `readyAt` as an absolute tim
 
 Each grant occupies a slot and charges usage. Resuming after a reported suspension continues the same attempt. A worker renews every 10 seconds. The grant expires after 30 seconds without renewal or at the execution deadline, whichever comes first. Expiry leaves the result unknown. Even a graceful shutdown can follow an external side effect, so the engine never refunds an authorization. A retry requires remaining budget, fresh admission, a new physical ID and a new token. Repeating an identical completion report is free. An invalid count or codec returns `InvalidCompletion` without settling the claim. Withdrawal stops renewals. An active slot stays reserved until completion or expiry.
 
-This experiment keeps all usage and receipts in process memory. It provides neither crash recovery nor exactly-once external effects. A custom eligibility policy can leave work queued indefinitely. Live batch windows and worker placement remain open questions.
+On open, the engine loads [charges, outbound leases and completion receipts](packages/sdk/src/internal/assignmentStorage.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds demand or guarantees exactly-once external effects.
 
 ### One assignment carries the right to report one physical call
 
@@ -115,9 +115,9 @@ This experiment keeps all usage and receipts in process memory. It provides neit
 
 The token identifies the current grant. The [physical call ID](packages/sdk/src/Execution.ts) identifies the invocation. Effect RPC owns request IDs and headers for each hop. A transport retry preserves the physical ID. Only the engine can authorize another invocation with a new physical ID, including a retry of an outbox write. The engine should capture the parent span (`traceId`, `spanId` and `sampled`) at dispatch and send it as `parent`. The worker restores that parent around invocation so the handler follows the originating trace even when a different connection polls for work.
 
-The slot repeats one Effect, like Effect's `PersistedQueue.take` with a handler. It never buffers claims. While the invocation runs, `Renew({ token })` extends the claim. Losing renewal interrupts the local wait. A remote request may still finish, so the engine must check ownership again on `Complete`. A stale assignment frees the slot to acquire another. Transport errors surface to the caller. Shutdown stops renewal and leaves recovery to engine expiry.
+The slot holds one claim at a time. While the invocation runs, `Renew({ token })` extends the claim. The worker makes up to three attempts to renew or report a result after a transport failure, using the same token. Losing renewal interrupts the local wait. A remote request may still finish, so the engine checks ownership again on `Complete`. A stale assignment frees the slot to acquire another. Shutdown stops renewal and leaves recovery to engine expiry.
 
-Both paths use a flat Effect RPC client. The outbound worker uses `RpcTest.makeClient` to connect to its local handlers without wire serialization. A hosted forwarder uses `RpcClient.make` with the endpoint’s HTTP transport. Configure a tracer on the receiving HTTP server: Effect skips inbound trace extraction with its default no-export tracer. The [tests](packages/sdk/test/WorkerRpc.test.ts) exercise both paths against in-process peers. With in-process workers, `LocalPipelineEngine` invokes procedures directly through RPC without distributed claims.
+In-process and outbound workers use `RpcTest.makeClient` to connect to their handlers without wire serialization. For direct HTTP push, the engine uses `RpcClient.make` with the endpoint’s HTTP transport. Configure a tracer on the receiving HTTP server: Effect skips inbound trace extraction with its default no-export tracer. The [tests](packages/sdk/test/WorkerRpc.test.ts) exercise both paths against in-process peers.
 
 `Complete({ token, exit })` carries a JSON exit. The engine resolves the claim and decodes with `Rpc.exitSchema` from the original procedure. A successful RPC exit carries one `Result` per input in order. A single-input function can instead report `Suspended` with its child requests. A batch handler or outbox writer cannot suspend, even with one input. A declared failure of the whole handler produces a failure for each input. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
 
@@ -125,4 +125,4 @@ Both paths use a flat Effect RPC client. The outbound worker uses `RpcTest.makeC
 
 Reopening the SQLite pipeline automatically resumes unfinished work under the retry policy of the registered implementation. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left and no usable reply becomes `Indeterminate`.
 
-[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) preserves committed sibling outcomes. The [in-memory queue](packages/sdk/src/internal/assignments.ts) withdraws the entire submission on rejection because it cannot retain sibling results. It removes queued work and stops renewing or redelivering sibling claims. Active slots stay reserved until completion or expiry because withdrawal cannot stop a remote handler.
+[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) commits each physical reply independently. A rejected batch cannot discard a sibling's committed result or consume another execution attempt before restart.

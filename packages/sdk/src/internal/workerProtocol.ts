@@ -1,11 +1,15 @@
 import type * as Arr from "effect/Array";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as Predicate from "effect/Predicate";
 import type * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
-import type * as RpcClientError from "effect/rpc/RpcClientError";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
@@ -81,7 +85,7 @@ const Token = Schema.NonEmptyString;
 
 // Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
 // creates its own request ID and headers. An assignment always needs a reply.
-// TODO: Authenticate the deployment and fence renewal and completion in storage.
+// TODO: Authenticate the worker before granting access to inputs.
 export const Control = RpcGroup.make(
   Rpc.make("Acquire", {
     success: Schema.Struct({
@@ -112,7 +116,6 @@ export type Client = RpcClient.RpcClient<
 
 // One slot long-polls only when free. Renewal loss interrupts execution; finishing
 // execution stops renewal before reporting so a late renewal cannot race the ack.
-// TODO: Retry uncertain reports with the same token, never by re-running the handler.
 export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false })(function* <
   R extends Procedure,
 >(
@@ -136,7 +139,36 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
     RpcClientError.RpcClientError
   >;
 
-  const renew = engine.Renew({ token }).pipe(Effect.delay(renewAfterMs), Effect.forever);
+  // Three attempts plus backoff fit within the two renewal intervals left
+  // after the first heartbeat. Only the token-bound RPCs are safe to replay.
+  const send = (
+    request: Effect.Effect<
+      void,
+      StaleAssignment | InvalidCompletion | RpcClientError.RpcClientError
+    >,
+  ) =>
+    request.pipe(
+      Effect.timeoutOrElse({
+        duration: renewAfterMs / 2,
+        orElse: () =>
+          RpcClientError.RpcClientError.make({
+            reason: HttpClientError.HttpClientErrorSchema.make({
+              kind: "TransportError",
+              cause: new Cause.TimeoutError(),
+            }),
+          }),
+      }),
+      Effect.retry({
+        times: 2,
+        schedule: Schedule.exponential(renewAfterMs / 10),
+        while: (error) =>
+          Predicate.isTagged(error, "RpcClientError") &&
+          Predicate.isTagged(error.reason, "HttpError") &&
+          (error.reason.kind === "TransportError" || error.reason.kind === "DecodeError"),
+      }),
+    );
+
+  const renew = send(engine.Renew({ token })).pipe(Effect.delay(renewAfterMs), Effect.forever);
 
   // Only report a procedure reply. Effect.exit would also capture transport
   // errors, local interruption and defects that may contain sensitive details.
@@ -150,5 +182,6 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
     Effect.raceFirst(renew),
   );
 
-  yield* engine.Complete({ token, exit: yield* Schema.encodeEffect(exitCodec(rpc))(exit) });
+  const encoded = yield* Schema.encodeEffect(exitCodec(rpc))(exit);
+  yield* send(engine.Complete({ token, exit: encoded }));
 });

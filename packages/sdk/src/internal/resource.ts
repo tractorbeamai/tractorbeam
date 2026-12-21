@@ -32,6 +32,7 @@ export type Demand = {
 
 export type Requirement<I, Id = string> = {
   readonly key: string;
+  readonly schema: Schema.Schema<unknown>;
   readonly fields: Readonly<Record<string, string>>;
   readonly tables: Tables;
   readonly prepare: Effect.Effect<
@@ -66,6 +67,7 @@ export function make<N extends string, F extends Fields = {}>(
   function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
     return {
       key,
+      schema: Schema.toType(schema).annotate({ parseOptions: { onExcessProperty: "error" } }),
       fields,
       tables,
       prepare: Effect.gen(function* () {

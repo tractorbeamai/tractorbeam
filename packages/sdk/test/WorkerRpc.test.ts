@@ -219,6 +219,125 @@ it.effect(
   },
 );
 
+it.effect("lost renewal and completion replies replay only the original control requests", () =>
+  Effect.gen(function* () {
+    const renewals: string[] = [];
+    const reports: unknown[] = [];
+    const runs: string[] = [];
+    const release = yield* Deferred.make<void>();
+
+    const worker = Worker.make(
+      EmbedTrace.toLayer((text) =>
+        Effect.gen(function* () {
+          runs.push(text);
+          yield* Deferred.await(release);
+          return [text.length];
+        }),
+      ),
+    );
+
+    const protocol = WorkerProtocol.Control;
+
+    const engine = protocol.toLayer({
+      Acquire: () =>
+        Effect.succeed({
+          tag: "EmbedTrace",
+          token: "claim",
+          renewAfterMs: 1000,
+          payload: { ...assignmentIds(), inputs: ["test"] as const },
+        }),
+      Renew: ({ token }) => Effect.sync(() => void renewals.push(token)),
+      Complete: (report) => Effect.sync(() => void reports.push(report)),
+    });
+
+    const http = yield* RpcServer.toHttpEffect(protocol).pipe(
+      Effect.provide(Layer.merge(engine, RpcSerialization.layerJson)),
+    );
+
+    const serve = HttpEffect.toWebHandler(http);
+
+    const client = yield* RpcClient.make(protocol).pipe(
+      Effect.provide(
+        WorkerHttp.layerProtocol({ url: "https://engine.example/rpc" }).pipe(
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) =>
+        serve(new Request(url, init)).then((response) => {
+          if (renewals.length === 1) {
+            throw new Error("connection reset");
+          }
+
+          if (reports.length === 1) {
+            return new Response(
+              new ReadableStream({ start: (c) => c.error(new Error("lost body")) }),
+            );
+          }
+
+          return response;
+        }),
+      ),
+    );
+
+    const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true }).pipe(
+      Effect.provide(worker[Handlers]),
+    );
+
+    const slot = yield* Effect.forkChild(WorkerProtocol.take(client, worker[Rpcs], invoke));
+    yield* TestClock.adjust(1500);
+    yield* Deferred.succeed(release, undefined);
+    yield* TestClock.adjust(5000);
+    yield* Fiber.join(slot);
+    expect(runs).toEqual(["test"]);
+    expect(renewals).toEqual(["claim", "claim"]);
+    expect(reports).toEqual([{ token: "claim", exit: expect.anything() }, reports[0]]);
+  }),
+);
+
+it.effect.each([
+  { reply: Effect.never, error: "RpcClientError", requests: 3 },
+  { reply: WorkerProtocol.InvalidCompletion.make(), error: "InvalidCompletion", requests: 1 },
+  { reply: WorkerProtocol.StaleAssignment.make(), error: "StaleAssignment", requests: 1 },
+])("completion returns $error after $requests request(s)", ({ reply, error, requests }) =>
+  Effect.gen(function* () {
+    const worker = Worker.make(EmbeddingsLive);
+    const protocol = WorkerProtocol.Control;
+    let attempts = 0;
+
+    const engine = yield* RpcTest.makeClient(protocol).pipe(
+      Effect.provide(
+        protocol.toLayer({
+          Acquire: () =>
+            Effect.succeed({
+              tag: "EmbedTrace",
+              token: "claim",
+              renewAfterMs: 1000,
+              payload: { ...assignmentIds(), inputs: ["test"] as const },
+            }),
+          Renew: () => Effect.die("unexpected renewal"),
+          Complete: () => {
+            attempts++;
+            return reply;
+          },
+        }),
+      ),
+    );
+
+    const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true }).pipe(
+      Effect.provide(worker[Handlers]),
+    );
+
+    const slot = yield* WorkerProtocol.take(engine, worker[Rpcs], invoke).pipe(
+      Effect.flip,
+      Effect.forkChild,
+    );
+
+    yield* TestClock.adjust(3000);
+    expect(slot.pollUnsafe()).toMatchObject({ _tag: "Success", value: { _tag: error } });
+    expect(attempts).toBe(requests);
+  }),
+);
+
 it.effect("a handler defect stays out of the completion RPC", () => {
   const worker = Worker.make(EmbedTrace.toLayer(() => Effect.die("private diagnostic")));
   const protocol = WorkerProtocol.Control;

@@ -8,6 +8,7 @@ import {
   Outbox,
   Pipeline,
   Query,
+  Resource,
   View,
   Worker,
   WorkerHttp,
@@ -327,6 +328,119 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
     expect(analyses).toBe(1);
   }).pipe(Effect.provide(Sql));
 });
+
+for (const transport of ["local", "HTTP"]) {
+  const quota = Resource.make("Quota");
+
+  it.effect(
+    `${transport}: reopening frees the interrupted call's slot but preserves the shared request window`,
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const executions: Execution["Service"][] = [];
+
+        const analyze = Fn.make("Analyze", {
+          input: Schema.String,
+          output: Schema.String,
+          resources: [quota],
+          retry: { maxAttempts: 2 },
+          run: Effect.fn("Analyze")(function* (text: string) {
+            const execution = yield* Execution;
+            executions.push(execution);
+
+            if (executions.length === 1) {
+              yield* Deferred.succeed(started, undefined);
+              return yield* Effect.never;
+            }
+
+            return text;
+          }),
+        });
+
+        const results = View.make("Results", {
+          query: Query.from(Requests).select((r) => ({ text: analyze.call(r.text) })),
+        });
+
+        const deploy = (name: string) =>
+          Pipeline.make(name, {
+            inboxes: [Requests],
+            functions: [analyze],
+            views: [results],
+            outboxes: [],
+          });
+
+        const pipeline = deploy("Interrupted");
+        const other = deploy("Other");
+        const serve = transport === "HTTP" ? yield* WorkerHttp.toWebHandler(pipeline) : undefined;
+        let sent = 0;
+
+        const engine = (target: typeof pipeline) =>
+          serve
+            ? LocalPipelineEngine.layerSql(target, Protocol).pipe(
+                Layer.provide(
+                  Layer.succeed(FetchHttpClient.Fetch, (url, init) => {
+                    sent++;
+                    return serve(new Request(url, init));
+                  }),
+                ),
+              )
+            : LocalPipelineEngine.layerSql(target);
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+
+          yield* service
+            .evaluate(Requests.insert([a]), { id: "one", wait: false })
+            .pipe(Effect.asVoid);
+
+          yield* Deferred.await(started);
+        }).pipe(Effect.provide(engine(pipeline)));
+
+        // The second pipeline can take the only slot and spend the remaining request.
+        yield* TestClock.adjust(100);
+
+        yield* Effect.gen(function* () {
+          const service = yield* other;
+          yield* service.evaluate(Requests.insert([b]), { id: "two" });
+          expect(executions).toHaveLength(2);
+        }).pipe(Effect.provide(engine(other)));
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const done = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
+          yield* TestClock.adjust(899);
+          const physical = Query.from(analyze.physicalCalls).select((r) => r);
+          const first = executions[0]!;
+
+          const history = yield* service.evaluate(physical);
+
+          expect(history).toMatchObject([
+            { physicalCallId: first.physicalCallId, status: "indeterminate" },
+          ]);
+
+          expect(executions).toHaveLength(2);
+
+          yield* TestClock.adjust(1);
+          yield* done;
+          expect(executions).toHaveLength(3);
+          const retry = executions[2]!;
+
+          expect(retry.attempts[0]).toMatchObject({
+            logicalCallId: first.attempts[0].logicalCallId,
+            attempt: 2,
+          });
+
+          expect(retry.physicalCallId).not.toBe(first.physicalCallId);
+          expect(sent).toBe(transport === "HTTP" ? 3 : 0);
+        }).pipe(Effect.provide(engine(pipeline)));
+      }).pipe(
+        Effect.provide([
+          Sql,
+          quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(2, 1000)),
+        ]),
+      ),
+  );
+}
 
 for (const [transport, interrupted] of [
   ["local", "parent"],

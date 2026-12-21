@@ -9,11 +9,11 @@ import * as Predicate from "effect/Predicate";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import * as Assignments from "./assignments.ts";
+import type * as Journal from "./assignmentStorage.ts";
 import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
@@ -23,7 +23,6 @@ import * as Outbox from "./outbox.ts";
 import type { Delivery } from "./outbox.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
-import { Resources } from "./procedure.ts";
 import { Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
 import * as SqlStorage from "./sqlStorage.ts";
@@ -44,12 +43,16 @@ export const layerMemory = withStorage(memory);
 export const layerSql = withStorage(SqlStorage.layer);
 
 function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
-  function local<Id, Err, Services>(
-    pipeline: Worker.Implemented & {
+  function local<P extends Worker.Implemented, Id, Err, Services>(
+    pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
     },
     protocol: Layer.Layer<RpcClient.Protocol, Err, Services>,
-  ): Layer.Layer<Id, E | PipelineEngine.EngineError | Err, R | Services>;
+  ): Layer.Layer<
+    Id,
+    E | PipelineEngine.EngineError | Err,
+    R | Services | Worker.From<P>["resources"]
+  >;
   function local<P extends Worker.Implemented, Id>(
     pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
@@ -57,7 +60,11 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
   ): Layer.Layer<Id, E | PipelineEngine.EngineError, R | Worker.LocalRequirements<P>>;
   function local<Err, Services, ResourceId extends string>(
     worker: Worker.AnyWorker<Err, Services, Procedure, ResourceId>,
-  ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err, R | Services | ResourceId>;
+  ): Layer.Layer<
+    PipelineEngine.PipelineEngine,
+    E | Err | PipelineEngine.EngineError,
+    R | Services | ResourceId
+  >;
 
   function local<S extends Worker.Source<Procedure>, Id, Err, Services>(
     source: S & (Worker.AnyWorker<Err, Services> | { layer: Layer.Layer<Id, Err, Services> }),
@@ -74,10 +81,17 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
       PipelineEngine.PipelineEngine,
       Effect.gen(function* () {
         const invoke = yield* client;
-        const dispatch = worker[Resources].values().some((rs) => rs.length)
-          ? yield* localDispatch(worker)
-          : yield* Dispatch.make(rpcs, invoke);
-        return yield* make(dispatch);
+        const { dispatch } = yield* Assignments.makeMemory(worker);
+        const engine = yield* make(dispatch);
+        const slot = dispatch.direct(Dispatch.make(invoke));
+
+        yield* Effect.forEach(
+          Effect.replicate(slot, Dispatch.concurrency),
+          (run) => Effect.forkScoped(run),
+          { concurrency: 1, discard: true },
+        );
+
+        return engine;
       }),
     ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], storage]));
 
@@ -87,40 +101,15 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
   return local;
 }
 
-const localDispatch = Effect.fnUntraced(function* <R extends Procedure, E, S, Id extends string>(
-  worker: Worker.Worker<R, E, S, Id>,
-) {
-  const group = worker[Worker.Rpcs];
-
-  const queue = yield* Assignments.makeMemory(worker);
-  const control = yield* Layer.build(queue.layer);
-
-  const client = yield* RpcTest.makeClient(Assignments.Control).pipe(
-    Effect.provideContext(control),
-  );
-
-  const { run } = yield* Worker.slot(client, group);
-
-  const workers = yield* Effect.raceAllFirst(Effect.replicate(run, Dispatch.concurrency)).pipe(
-    Effect.forkScoped,
-  );
-
-  // A failed slot stops the pool. Fail pending and future submissions rather
-  // than waiting for a grant from a worker that can no longer acquire it.
-  const stopped = Fiber.join(workers).pipe(Effect.catchCause(error));
-  const { lookup, execute } = queue.dispatch;
-  return {
-    lookup,
-    execute: (...args: Parameters<typeof execute>) => Effect.raceFirst(execute(...args), stopped),
-  };
-});
-
 /** @internal */
-export const layerAssignments = (dispatch: ReturnType<typeof Dispatch.from>) =>
-  Layer.effect(PipelineEngine.PipelineEngine, make(dispatch)).pipe(Layer.provide(memory));
+export const layerAssignments = <E = never, R = never>(
+  dispatch: Assignments.DispatchQueue,
+  storage: Layer.Layer<Storage, E, R> = memory,
+) => Layer.effect(PipelineEngine.PipelineEngine, make(dispatch)).pipe(Layer.provide(storage));
 
-const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.from>) {
+const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
   const db = yield* Storage;
+  yield* worker.open(db);
   const scope = yield* Effect.scope;
 
   const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
@@ -233,10 +222,8 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
     // Waiting for the permit is interruptible; publishing a commit and
     // registering the work it exposes must finish together.
-    const writer = yield* Semaphore.make(1);
-
     const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
-      work.pipe(Effect.uninterruptible, writer.withPermits(1), PipelineEngine.EngineError.refail);
+      work.pipe(worker.locked, PipelineEngine.EngineError.refail);
 
     // A receipt fences an input prefix. Descendants inherit the position of
     // the work that unlocked them, even when newer inputs have arrived.
@@ -522,7 +509,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           const evaluated = yield* withWriterLock(evaluateStep(steps[index]!));
 
           if (evaluated.waiting) {
-            yield* Deferred.await(evaluated.waiting);
+            yield* Effect.raceFirst(Deferred.await(evaluated.waiting), worker.stopped);
           } else if (index === ancestors.length) {
             return evaluated.rows;
           } else {
@@ -540,11 +527,13 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       updates = [],
       reports = [],
       writes = [],
+      write = Effect.void,
       input,
     }: {
       updates?: readonly LogicalCall[];
       reports?: readonly Dispatch.Update[];
       writes?: readonly Write[];
+      write?: Journal.Write;
       input?: {
         since: number;
         inbox: string;
@@ -672,6 +661,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         yield* db.commit(
           Effect.gen(function* () {
             const tx = yield* Transaction;
+            yield* write;
 
             // An input always advances the position.
             if (input) {
@@ -705,7 +695,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         committed = history;
 
         for (const call of updates) {
-          if (Execution.settled(call) || Status.guards.Suspended(call.status)) {
+          if (!Status.guards.Running(call.status)) {
             active.delete(call.logicalCallId);
           }
         }
@@ -717,6 +707,49 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       }).pipe(PipelineEngine.EngineError.refail);
     }
 
+    const target = (rpc: Procedure) => {
+      const id = rpc._tag;
+      const destination = destinations.get(id);
+
+      const progress: Assignments.Progress = (reports, write, failure) => {
+        if (failure) {
+          for (const report of reports) {
+            blocked.set(report.logicalCallId, failure);
+          }
+        }
+
+        if (destination) {
+          const rows = committed.deliveries.get(id)!;
+          return publish({
+            write,
+            writes: reports.map((report) => ({
+              outbox: id,
+              delivery: rows.find((row) => row.deliveryId === report.logicalCallId)!,
+              report:
+                failure && Execution.Event.$is("Replied")(report)
+                  ? { ...report, retry: true }
+                  : report,
+            })),
+          }).pipe(Effect.asVoid);
+        }
+
+        const updates = reports.map((update) =>
+          Execution.transition(
+            committed.logical.get(update.logicalCallId)!,
+            failure ? Execution.Event.DispatchFailed() : update,
+          ),
+        );
+
+        return publish({ updates, reports, write }).pipe(Effect.asVoid);
+      };
+
+      return {
+        pipeline: pipeline.name,
+        progress,
+        policy: destination?.retry ?? Context.get(rpc.annotations, Fn.Requirements).retry,
+      };
+    };
+
     const start = Effect.fnUntraced(function* () {
       const history = committed;
 
@@ -726,6 +759,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           blocked.has(call.logicalCallId) ||
           !(
             Status.guards.Queued(call.status) ||
+            Status.guards.Retrying(call.status) ||
             (Status.guards.Suspended(call.status) && Replay.ready(call, history))
           )
         ) {
@@ -739,22 +773,11 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       for (const [id, group] of Map.groupBy(fresh, (c) => c.functionId)) {
         const rpc = yield* worker.lookup(id);
 
-        const progress: Dispatch.Progress = (reports) =>
-          withWriterLock(
-            Effect.gen(function* () {
-              const updates = reports.map((update) =>
-                Execution.transition(committed.logical.get(update.logicalCallId)!, update),
-              );
-
-              yield* publish({ updates, reports });
-            }),
-          );
-
         yield* Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
           concurrency: 1,
         }).pipe(
           PipelineEngine.EngineError.refail,
-          Effect.flatMap((batch) => worker.execute(rpc, batch, progress)),
+          Effect.flatMap((batch) => worker.execute(rpc, batch, target(rpc))),
           Effect.onErrorIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
@@ -784,6 +807,26 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
     yield* withWriterLock(
       Effect.gen(function* () {
         const resume: LogicalCall[] = [];
+        const leased = new Set<string>();
+
+        const restore = Effect.fnUntraced(function* (call: Execution.PhysicalCall) {
+          if (call.status !== "running") {
+            return false;
+          }
+
+          const rpc = yield* worker.lookup(call.functionId);
+
+          if (!worker.restore(call, target(rpc), rpc)) {
+            return false;
+          }
+
+          for (const member of call.calls) {
+            leased.add(member.logicalCallId);
+          }
+
+          return true;
+        });
+
         const dependencies = yield* db.snapshot(edges);
         committed.dependencies = Map.groupBy(dependencies.rows, (edge) => edge.parentLogicalCallId);
 
@@ -792,6 +835,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
           for (const call of physical.rows) {
             committed.physical.set(call.physicalCallId, call);
+            yield* restore(call);
           }
 
           const { rows } = yield* db.snapshot(table.logical);
@@ -799,7 +843,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           for (const call of rows) {
             committed.logical.set(call.logicalCallId, call);
 
-            if (!Execution.settled(call)) {
+            if (!Execution.settled(call) && !leased.has(call.logicalCallId)) {
               const rpc = yield* worker.lookup(call.functionId);
               const { retry } = Context.get(rpc.annotations, Fn.Requirements);
               const resumed = Execution.Event.Resumed({ budget: retry.maxAttempts });
@@ -814,22 +858,27 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           const { rows } = yield* db.snapshot(outbox.rows);
 
           committed.deliveries.set(outbox.id, rows);
+          const physical = yield* db.snapshot(outbox.physical);
+
+          for (const call of physical.rows) {
+            const live = yield* restore(call);
+
+            committed.physical.set(
+              call.physicalCallId,
+              call.status === "running" && !live ? { ...call, status: "indeterminate" } : call,
+            );
+          }
 
           for (const row of rows) {
+            if (leased.has(row.deliveryId)) {
+              continue;
+            }
+
             const delivery = Outbox.resume(row, outbox.retry.maxAttempts);
 
             if (delivery !== row) {
               recovered.push({ outbox: outbox.id, delivery });
             }
-          }
-
-          const physical = yield* db.snapshot(outbox.physical);
-
-          for (const call of physical.rows) {
-            committed.physical.set(
-              call.physicalCallId,
-              call.status === "running" ? { ...call, status: "indeterminate" } : call,
-            );
           }
         }
 
@@ -841,19 +890,19 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
     // One consumer per destination. The first unacknowledged record owns
     // the next write even during backoff and after reopening storage.
-    for (const { id, retry } of destinations.values()) {
+    for (const { id } of destinations.values()) {
       const rpc = yield* worker.lookup(id);
 
       const run = Effect.gen(function* () {
         while (true) {
           const row = committed.deliveries.get(id)!.find(Outbox.unacknowledged);
 
-          if (!row) {
+          if (!row || DeliveryStatus.guards.Running(row.status)) {
             yield* Deferred.await(changed);
             continue;
           }
 
-          if (DeliveryStatus.guards.Failed(row.status)) {
+          if (blocked.has(row.deliveryId) || DeliveryStatus.guards.Failed(row.status)) {
             return;
           }
 
@@ -866,28 +915,16 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
             wait: attempt > 0,
           };
 
-          yield* worker
-            .execute(
-              rpc,
-              [call],
-              (reports) =>
-                withWriterLock(
-                  publish({
-                    writes: reports.map((report) => ({ outbox: id, delivery: row, report })),
-                  }),
-                ).pipe(Effect.asVoid),
-              retry,
-            )
-            .pipe(
-              Effect.onErrorIf(
-                (cause) => !Cause.hasInterruptsOnly(cause),
-                (cause) =>
-                  Effect.sync(() => {
-                    blocked.set(deliveryId, cause);
-                    wake();
-                  }),
-              ),
-            );
+          yield* worker.execute(rpc, [call], target(rpc)).pipe(
+            Effect.onErrorIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.sync(() => {
+                  blocked.set(deliveryId, cause);
+                  wake();
+                }),
+            ),
+          );
         }
       });
 
@@ -969,7 +1006,9 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         accepted = { id: acceptedId, since };
       }
 
-      return Object.assign(awaitThrough(accepted.since), { id: accepted.id });
+      return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), worker.stopped), {
+        id: accepted.id,
+      });
     });
 
     return {

@@ -8,7 +8,7 @@ To choose [where to run a worker](../concepts/engines-and-workers.md), first che
 | --- | --- | --- |
 | Direct access to dependencies | [In the engine's process](#run-it-in-the-engines-process) | Supply the services your handlers use. |
 | Outbound connections only | [A separate process](#run-it-in-another-process) that polls for work | Authenticate access to the queue and restart the polling loop if it exits. |
-| A platform that starts code on request | [An HTTP handler](#serve-it-over-http) | Authenticate requests and run a forwarder to send assignments to the handler. |
+| A platform that starts code on request | [An HTTP handler](#serve-it-over-http) | Give the engine access to the handler and authenticate requests. |
 
 Neither the assignment host nor the HTTP handler authenticates callers. Protect both endpoints. Anyone who can request an assignment can receive its inputs.
 
@@ -56,7 +56,18 @@ To try this locally, run `pnpm --filter @tractorbeam/sdk customer` from the work
 
 ## Serve it over HTTP
 
-If your platform starts a handler only when a request arrives, expose the worker as an HTTP endpoint. You'll also need a [forwarder](../concepts/engines-and-workers.md#decide-who-can-open-a-connection) that can stay online to request work and call your endpoint. Starting the HTTP server alone won't send it work.
+Pass `WorkerHttp.layerProtocol` as the second argument to `layerMemory` or `layerSql`. The engine enforces resource limits and sends each batch directly to that endpoint. Supply the model where the worker runs.
+
+```ts
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+
+const protocol = WorkerHttp.layerProtocol({ url: "http://localhost:3000" });
+const Engine = LocalPipelineEngine.layerMemory(Analytics, protocol).pipe(
+  Layer.provide(FetchHttpClient.layer),
+);
+```
+
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) uses a service binding to reach a private Worker from a Durable Object.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 
@@ -79,13 +90,13 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-The SDK supplies the polling client and HTTP handler. The remote examples use an in-memory host built with private SDK modules. There is no public host constructor. Restarting that host loses batch IDs, recorded answers and outstanding assignments. See [storage and recovery](engines.md#storage-and-recovery) before choosing a deployment.
+The polling examples use an in-memory host built with private SDK modules. Restarting that host loses batch IDs, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
 
 ### When a worker disconnects
 
 If the connection drops while a function is running, Tractorbeam may have no way to tell whether the function finished. The original request may already have reached your provider. A timeout can't cancel a charge or undo a write.
 
-Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending calls can wait indefinitely, even when you set a function timeout.
+An outbound worker retries a lost renewal or completion acknowledgement with the same assignment token. Resending a result doesn't invoke the handler again. Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending calls can wait indefinitely, even when you set a function timeout.
 
 ### What the host retries
 

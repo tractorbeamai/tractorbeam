@@ -7,7 +7,7 @@ This document defines what a pipeline can observe on any engine that accepts its
 | Question | Authority |
 | --- | --- |
 | What must stay the same across engines? | [Portable guarantees](#what-every-engine-owes-a-pipeline) below. |
-| What survives a restart in this checkout? | [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md) can recover stored pipeline history. It loses outstanding assignments and quota history. |
+| What survives a restart in this checkout? | With persistent storage, [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md) recovers pipeline history, resource charges, live outbound leases and completion receipts. |
 | How should distributed execution and recovery work? | [Tractorbeam Database design](DATABASE.md): requirements for the production target. |
 
 ## A pipeline declares the work
@@ -107,7 +107,7 @@ For push execution, acquire `yield* WorkerHttp.toHttpEffect(Analytics)` for an E
 
 An embedding batch can spend the last available slot and the last tokens in a shared account. If the engine hands it to a worker and crashes before recording that decision, a replacement engine can spend both again. A saved inbox and a cache of completed answers cannot close that gap.
 
-The following is the contract for durable execution. It applies to in-process handlers, outbound workers and HTTP handlers, including functions without resource requirements. The [local engine](LOCAL_PIPELINE_ENGINE.md) currently keeps reservations and completion receipts in memory and records physical starts and replies separately from granting and acknowledging work.
+The engine commits each start before dispatch and each result before acknowledgement, including for functions without resource requirements. Only outbound workers can reconnect to report a result. On restart, their leases still occupy capacity until completion or expiry, even before the owning pipeline registers. In-process and direct HTTP calls lose their reply channel. The engine treats interrupted attempts as indeterminate and retains their charges.
 
 | Boundary | What the engine must commit | What a restart or a lost reply means |
 | --- | --- | --- |

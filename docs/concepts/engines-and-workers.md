@@ -26,11 +26,9 @@ The arrows show who opens each connection:
 >
 > **Outbound worker** → **Private model**
 
-On a platform that starts your code only when an HTTP request arrives, there's no long-running worker to ask for assignments. Run a **forwarder** in a process that can stay online. It asks the host for work, sends the input to your HTTP handler and reports the result on the handler's behalf.
+On a platform that starts your code only when an HTTP request arrives, give the engine the worker's endpoint. The engine sends each authorized batch directly to the handler.
 
-> **Forwarder** → **Assignment host**
->
-> **Forwarder** → **HTTP worker** → **Model**
+> **Engine** → **HTTP worker** → **Model**
 
 In both setups you control authentication and access to the model. Protect the assignment service as well as any worker endpoint. Neither provides authentication by default.
 

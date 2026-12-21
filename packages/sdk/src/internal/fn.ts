@@ -244,10 +244,10 @@ export interface ToLayer<
   ): Implementation<N, I, O, E, Exclude<R, Evaluation>, never, false>;
   <R, Id extends string = never>(
     implementation: Batched<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, R, Id, true>;
+  ): Implementation<N, I, O, E, R, NoInfer<Id>, true>;
   <R, Id extends string = never>(
     implementation: Single<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, Exclude<R, Evaluation>, Id, false>;
+  ): Implementation<N, I, O, E, Exclude<R, Evaluation>, NoInfer<Id>, false>;
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 

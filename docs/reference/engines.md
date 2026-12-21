@@ -6,7 +6,8 @@ The engine decides which calls can start, records their outcomes and makes those
 | --- | --- | --- |
 | Start each test with an empty pipeline | `LocalPipelineEngine.layerMemory` | Nothing. Closing the layer discards the data and recorded answers. |
 | Keep yesterday's results and resume unfinished work | `LocalPipelineEngine.layerSql` with a SQLite file | Reopen the same named pipeline in the same file to recover its history. |
-| Try handlers in another process | [Remote worker examples](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the example host loses them. |
+| Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history with persistent storage. |
+| Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the in-memory example host loses them. |
 
 ## Choose local storage
 
@@ -86,7 +87,8 @@ The [function's timeout and retry policy](fn.md#implementation-options) applies 
 | Deployment | What to allow for |
 | --- | --- |
 | In-process worker | The timeout includes checking the reply. Blocking JavaScript can prevent the worker from stopping promptly. |
-| Remote worker | The timeout includes network time to return the answer. A call can wait indefinitely for an available worker without using an attempt. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
+| HTTP handler | The timeout includes the round trip to the handler. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
+| Polling worker | A call can wait indefinitely for an available worker without using an attempt. Once it starts, the timeout includes network time to return the answer. |
 
 For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each invocation gets its own five-second timeout.
 
@@ -100,13 +102,13 @@ After the last attempt, a typed failure gives the call the `Failed` status. A mi
 
 When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, the engine has committed your input by the time you get the evaluation. A worker might still be classifying it, or a destination might still be waiting for an update. With persistent storage, reopen the same named pipeline to [resume after a crash](../recovery.md) without sending the data again.
 
-- Recorded answers remain available. A recorded attempt counts even if the worker never reported back. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
+- Recorded answers remain available. Interrupted in-process and direct HTTP calls count as attempts with unknown outcomes. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
 - If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.
 
-**Local quota history resets on restart**, even with persistent pipeline storage. If you spent the last token just before restarting, the engine starts with a full bucket while the provider may still count the earlier request. A crash can also interrupt recording between assigning work and saving the start, or between receiving a reply and saving the outcome. Don't rely on local limits to enforce a hard spending cap across restarts.
+**Persistent storage keeps quota history across pipelines.** If a backfill spends the last token before a restart, a live pipeline must wait for the bucket to refill even if you reopen it first. Each retry needs fresh capacity. The engine records the demand it authorized. Your provider may bill a different amount.
 
-Use one writer per pipeline and file. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
+Use one engine writer per store. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
 
 Start with a fresh SQLite file. The local engine doesn't migrate files from incompatible engine versions or check that new pipeline declarations match existing data. If you change to an incompatible schema, use a new file and account for the cost of [processing the history again](../models.md#estimate-a-backfill-before-you-run-it).

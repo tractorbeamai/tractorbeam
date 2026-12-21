@@ -158,7 +158,7 @@ A `snapshot` gives you the rows available at the moment you read it. Why are bot
 
 Each time you've run this program, you've watched it classify the same messages all over again. If the classifier were a paid model, each restart would cost you money.
 
-To keep the inbox, classifications and counts between runs, tell the local engine to use SQLite. Choose a fresh filename and use one writer per pipeline and file. You can leave the query and the rest of the program alone.
+To keep the inbox, classifications and counts between runs, tell the local engine to use SQLite. Choose a fresh filename and use one writer per file. You can leave the query and the rest of the program alone.
 
 ```diff
 +import { SqliteClient } from "@effect/sql-sqlite-node";

@@ -143,8 +143,8 @@ The SDK is private to this repository. Run examples from a checkout. The local e
 | Batch deduplication by ID and shared function calls by key | Last as long as you keep the pipeline's history |
 | `evaluate`, `snapshot` and `subscribe` | Supported by both local storage options |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
-| [Reopening a named pipeline](reference/engines.md#storage-and-recovery) | Requires persistent storage and one local writer per pipeline |
-| [Shared resource limits](reference/engines.md#share-a-quota-across-functions) | Functions in one engine share capacity. Local quota history resets on restart. |
+| [Reopening a named pipeline](reference/engines.md#storage-and-recovery) | Requires persistent storage and one local writer per store |
+| [Shared resource limits](reference/engines.md#share-a-quota-across-functions) | Pipelines in one engine share capacity. Persistent storage retains quota history across restarts. |
 | [Remote workers](reference/worker.md#current-limits) | Outbound and HTTP handlers are available. The example host runs in memory without authentication. |
 | `Fn` `timeout` and `retry` | Supported locally and remotely. [A timeout can't undo an external request.](reference/worker.md#current-limits) |
 | `batch.maxWait` | Required when declaring a batch, but workers can receive a partial batch immediately. The engine doesn't enforce the wait. |
