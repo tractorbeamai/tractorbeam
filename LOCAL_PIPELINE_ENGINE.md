@@ -15,22 +15,22 @@ With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analyti
 
 Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
-Physical batches run outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The [engine](packages/sdk/src/internal/execution.ts) decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted call with no reply stays `Indeterminate` with no typed outcome.
+Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted invocation with no reply stays `Indeterminate` with no typed outcome.
 
-The [query evaluator](packages/sdk/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
+The [query evaluator](packages/sdk/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.invocations`, `Fn.executions` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
-Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), call history, view rows and outbox changes. Unfinished calls in that history tell the engine what to resume.
+Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), execution history, view rows and outbox changes. Unfinished invocations in that history tell the engine what to resume.
 
-The [execution history](packages/sdk/src/internal/execution.ts) keeps current logical status separate from physical calls. Each physical call records its ordered inputs by logical ID and attempt number. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical IDs, so resolving a child never rewrites the parent's reply.
+Function invocations and outbox deliveries share a [lifecycle](packages/sdk/src/internal/invocation.ts). Their current status and retry budget belong to the logical work. Each [execution](packages/sdk/src/internal/execution.ts) records its ordered inputs by invocation ID and attempt number. For a delivery, the invocation ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child invocation IDs, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 
-1. **Commit.** The [writer](packages/sdk/src/internal/localPipelineEngine.ts) assigns the input a position. Calls and deliveries inherit the position of the transition that exposed them. A duplicate input keeps its original stored receipt and position. With `wait: false`, the insert returns an evaluation after commit.
-2. **Run.** The engine admits ready calls and the first unacknowledged delivery from each outbox. A slow destination holds up later deliveries to that destination, while other destinations and workers continue. A mixed batch can retry its failed inputs without repeating its successes.
-3. **Publish.** Each reply goes back through the same writer. It commits the outcome together with downstream work so the wait for an insert cannot finish between stages. For both the default wait and `yield* evaluation`, the engine checks committed calls and deliveries through the receipt's position without maintaining separate work counters. A retrying delivery keeps the wait open. An exhausted delivery fails the wait with `Outbox.Undeliverable` as the cause. Finite queries join pending calls by logical ID. A private call has no input position until an installed query needs it.
-4. **Reopen.** SQLite loads unfinished calls and unacknowledged deliveries on registration. It reuses durable answers and resumes calls with attempts left under the same logical IDs. Delivery retries keep the same ID and payload. Destinations must deduplicate because a successful write can lose its acknowledgment. An exhausted delivery still blocks the rest of its outbox after a restart.
+1. **Commit.** The [writer](packages/sdk/src/internal/localPipelineEngine.ts) assigns the input a position. Invocations and deliveries inherit the position of the transition that exposed them. A duplicate input keeps its original stored receipt and position. With `wait: false`, the insert returns an evaluation after commit.
+2. **Run.** The engine admits ready invocations and the first unacknowledged delivery from each outbox. A slow destination holds up later deliveries to that destination, while other destinations and workers continue. A mixed batch can retry its failed inputs without repeating its successes.
+3. **Publish.** Each reply goes back through the same writer. It commits the outcome together with downstream work so the wait for an insert cannot finish between stages. For both the default wait and `yield* evaluation`, the engine checks committed invocations and deliveries through the receipt's position without maintaining separate work counters. A retrying delivery keeps the wait open. An exhausted delivery fails the wait with `Outbox.Undeliverable` as the cause. Finite queries join pending invocations by invocation ID. A private invocation has no input position until an installed query needs it.
+4. **Reopen.** SQLite loads unfinished invocations and unacknowledged deliveries on registration. It reuses durable answers and resumes invocations with attempts left under the same invocation IDs. Delivery retries keep the same ID and payload. Destinations must deduplicate because a successful write can lose its acknowledgment. An exhausted delivery still blocks the rest of its outbox after a restart.
 
-Memory and SQLite keep every call in one queryable history, so finite queries, installed views and suspended parents all reuse the same result. The [recovery test](packages/sdk/test/LocalPipelineEngineSql.test.ts) reopens a named pipeline and removes one of two copies without repeating normalization or analysis.
+Memory and SQLite keep every invocation in one queryable history, so finite queries, installed views and suspended parents all reuse the same result. The [recovery test](packages/sdk/test/LocalPipelineEngineSql.test.ts) reopens a named pipeline and removes one of two copies without repeating normalization or analysis.
 
 ## Run one pipeline in three placements
 
@@ -46,7 +46,7 @@ Both HTTP examples share one [admission service](packages/sdk/src/internal/admis
 
 ## Placement stays in the engine
 
-Assigning work starts a physical call. The engine reserves capacity and records the ordered mapping to logical calls before dispatch. A transport retry keeps the physical ID. A new invocation gets a fresh ID. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
+The [scheduler](packages/sdk/src/internal/scheduler.ts) selects a batch from transient queue entries in `scheduling.ts`. Assigning that work starts an execution. The engine reserves capacity and records the ordered mapping to invocations before dispatch. A transport retry keeps the execution ID. A new execution gets a fresh ID. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
 
 ### A worker can only acquire work that fits the shared budget
 
@@ -77,7 +77,7 @@ The queue caches decisions independent of `candidate` and `clock` for one select
 
 ### The scheduler selects one batch per free slot
 
-`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`, which combines the resource decisions for a candidate. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs refer to one selection snapshot. Combine only distinct entries with equal batch keys, up to `maxSize`. The [HTTP test](packages/sdk/test/Assignments.test.ts) exercises the same contract as an in-process slot.
+`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate`, which combines the resource decisions for a candidate. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs refer to one selection snapshot. Combine only distinct entries with equal batch keys, up to `maxSize`. The [HTTP test](packages/sdk/test/Assignments.test.ts) exercises the same contract as an in-process slot.
 
 Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
 
@@ -85,15 +85,17 @@ Only the engine can admit work. Selection and encoding can suspend, so the write
 
 For outside-TI, supply time as data. A policy emits `readyAt` as an absolute timestamp. The latest bound for a candidate becomes its `recheckAt`. The engine waits for a queue change, lease expiry or the earliest future deadline across candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
 
-Each physical call occupies a slot and charges usage. Resuming after a reported suspension continues the same logical attempt with a new physical ID. Even a graceful shutdown can follow an external side effect, so the engine never refunds a start.
+Each execution occupies a slot and charges usage. Resuming after a reported suspension continues the same attempt with a new execution ID. Even a graceful shutdown can follow an external side effect, so the engine never refunds a start.
 
 On open, the engine loads [charges, outbound leases and completion receipts](packages/sdk/src/internal/assignmentStorage.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds demand or guarantees exactly-once external effects.
 
-### A lease gives an outbound worker the right to report one physical call
+### A lease gives an outbound worker the right to report one execution
 
 `Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/procedure.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
 
-The token identifies the current grant. The [physical call ID](packages/sdk/src/Execution.ts) identifies the invocation. Effect RPC owns request IDs and headers for each hop. A transport retry preserves the physical ID. Only the engine can authorize another invocation with a new physical ID, including a retry of an outbox write. The engine should capture the parent span (`traceId`, `spanId` and `sampled`) at dispatch and send it as `parent`. The worker restores that parent around invocation so the handler follows the originating trace even when a different connection polls for work.
+The [lease](packages/sdk/src/internal/leases.ts) gives the token holder authority to report the result. The [execution ID](packages/sdk/src/Execution.ts) identifies the authorized run, not the right to report it. Effect RPC owns request IDs and headers for each hop. Resending a report keeps the same token and execution ID. Retrying an outbox write starts a new execution for the same delivery.
+
+The engine should capture the parent span (`traceId`, `spanId` and `sampled`) at dispatch and send it as `parent`. The worker restores that parent around the handler so it follows the originating trace even when a different connection polls for work.
 
 Each outbound slot holds one lease. The worker sends `Renew({ token })` every 10 seconds. The lease expires after 30 seconds without renewal or at the execution deadline, whichever comes first. The worker makes up to three attempts to renew or report a result after a transport failure, using the same token. Losing renewal interrupts the local wait. The remote operation may still finish.
 
@@ -103,8 +105,8 @@ In-process and outbound workers use `RpcTest.makeClient` to connect to their han
 
 A successful RPC exit carries one `Result` per input in order. A single-input function can instead report `Suspended` with its child requests. A batch handler or outbox writer cannot suspend, even with one input. A declared failure of the whole handler produces a failure for each input. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
 
-`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and inserts with an engine error. The engine stops dispatching the affected calls for the rest of its lifetime. It preserves unfinished calls and suspended parents without recording a declared function failure.
+`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and inserts with an engine error. The engine stops dispatching the affected invocations for the rest of its lifetime. It preserves unfinished invocations and suspended parents without recording a declared function failure.
 
 Reopening the pipeline resumes unfinished work under the retry policy of the registered implementation. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left and no usable reply becomes `Indeterminate`.
 
-[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) commits each physical reply independently. A rejected batch cannot discard a sibling's committed result or consume another execution attempt before restart.
+[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) commits each physical reply independently. A rejected batch cannot discard a sibling's committed result or consume another attempt before restart.

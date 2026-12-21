@@ -52,7 +52,7 @@ export function validate(pending: ReadonlyMap<number, Computation>, { calls }: C
     new Set(calls).size !== calls.length ||
     calls.some((id) => !pending.has(id) || !compatible(first, pending.get(id)!))
   ) {
-    throw new Error("Invalid physical call");
+    throw new Error("Invalid execution");
   }
 }
 

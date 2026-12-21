@@ -35,6 +35,11 @@ import { Handlers, Rpcs } from "../src/internal/worker.ts";
 import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
+  executionId: SecureRandom.uuidV4Unsafe(),
+  attempts: Arr.makeBy(size, () => ({ invocationId: SecureRandom.uuidV4Unsafe(), attempt: 1 })),
+});
+
+const wireAssignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
   attempts: Arr.makeBy(size, () => ({ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 })),
 });
@@ -52,63 +57,60 @@ it("a worker exposes only its chosen procedures and rejects duplicate names", ()
   expect(() => Worker.make(AnalyzeTrace, AnalyzeTrace)).toThrow("unique");
 });
 
-it.effect(
-  "workers declare batching and determinism independently and scope each invocation",
-  () => {
-    const released: string[] = [];
+it.effect("workers declare batching and determinism independently and scope each execution", () => {
+  const released: string[] = [];
 
-    const size = Fn.make("Size", {
-      input: Schema.String,
-      output: Schema.Int,
-      run: (s) => Effect.succeed(s.length),
-    });
+  const size = Fn.make("Size", {
+    input: Schema.String,
+    output: Schema.Int,
+    run: (s) => Effect.succeed(s.length),
+  });
 
-    const batched = size.toLayer({
-      deterministic: true,
-      batch: { maxSize: 2, maxWait: "1 second" },
-      run: (inputs) =>
-        Effect.gen(function* () {
-          const { physicalCallId } = yield* Execution;
+  const batched = size.toLayer({
+    deterministic: true,
+    batch: { maxSize: 2, maxWait: "1 second" },
+    run: (inputs) =>
+      Effect.gen(function* () {
+        const { executionId } = yield* Execution;
 
-          yield* Effect.addFinalizer(() =>
-            Effect.sync(() => {
-              released.push(physicalCallId);
-            }),
-          );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            released.push(executionId);
+          }),
+        );
 
-          return inputs.map((s) => Result.succeed(s.length));
-        }),
-    });
+        return inputs.map((s) => Result.succeed(s.length));
+      }),
+  });
 
-    const one = Worker.make(size);
-    const many = Worker.make(batched);
+  const one = Worker.make(size);
+  const many = Worker.make(batched);
 
-    const singlePolicy = Context.get(one[Rpcs].requests.get("Size")!.annotations, Requirements);
-    const batchPolicy = Context.get(many[Rpcs].requests.get("Size")!.annotations, Requirements);
-    expect(singlePolicy.batch).toBeUndefined();
-    expect(singlePolicy.deterministic).toBe(false);
-    expect(batchPolicy.batch?.maxSize).toBe(2);
-    expect(batchPolicy.deterministic).toBe(true);
+  const singlePolicy = Context.get(one[Rpcs].requests.get("Size")!.annotations, Requirements);
+  const batchPolicy = Context.get(many[Rpcs].requests.get("Size")!.annotations, Requirements);
+  expect(singlePolicy.batch).toBeUndefined();
+  expect(singlePolicy.deterministic).toBe(false);
+  expect(batchPolicy.batch?.maxSize).toBe(2);
+  expect(batchPolicy.deterministic).toBe(true);
 
-    return Effect.gen(function* () {
-      const request = { ...assignmentIds(2), inputs: ["x", "four"] as const };
-      const single = yield* RpcTest.makeClient(one[Rpcs]).pipe(Effect.provide(one[Handlers]));
-      const batch = yield* RpcTest.makeClient(many[Rpcs]).pipe(Effect.provide(many[Handlers]));
-      const replay = { ...assignmentIds(), inputs: ["x"] as const, results: [] };
-      const replayed = yield* single.Size(replay);
-      expect(replayed).toEqual([Result.succeed(1)]);
-      expect(Schema.is(batched[RpcId].payloadSchema)(replay)).toBe(false);
-      const suspended = [{ _tag: "Suspended", calls: [{ functionId: "Child", input: "x" }] }];
-      expect(Schema.is(size.Live[RpcId].successSchema)(suspended)).toBe(true);
-      expect(Schema.is(batched[RpcId].successSchema)(suspended)).toBe(false);
-      const rejection = yield* Effect.flip(single.Size(request));
-      const result = yield* batch.Size(request);
-      expect(rejection).toMatchObject({ reason: "InvalidBatch" });
-      expect(result).toEqual([Result.succeed(1), Result.succeed(4)]);
-      expect(released).toEqual([request.physicalCallId]);
-    });
-  },
-);
+  return Effect.gen(function* () {
+    const request = { ...assignmentIds(2), inputs: ["x", "four"] as const };
+    const single = yield* RpcTest.makeClient(one[Rpcs]).pipe(Effect.provide(one[Handlers]));
+    const batch = yield* RpcTest.makeClient(many[Rpcs]).pipe(Effect.provide(many[Handlers]));
+    const replay = { ...assignmentIds(), inputs: ["x"] as const, results: [] };
+    const replayed = yield* single.Size(replay);
+    expect(replayed).toEqual([Result.succeed(1)]);
+    expect(Schema.is(batched[RpcId].payloadSchema)(replay)).toBe(false);
+    const suspended = [{ _tag: "Suspended", calls: [{ functionId: "Child", input: "x" }] }];
+    expect(Schema.is(size.Live[RpcId].successSchema)(suspended)).toBe(true);
+    expect(Schema.is(batched[RpcId].successSchema)(suspended)).toBe(false);
+    const rejection = yield* Effect.flip(single.Size(request));
+    const result = yield* batch.Size(request);
+    expect(rejection).toMatchObject({ reason: "InvalidBatch" });
+    expect(result).toEqual([Result.succeed(1), Result.succeed(4)]);
+    expect(released).toEqual([request.executionId]);
+  });
+});
 
 it.effect(
   "one outbound slot reports function failures separately from rejected batches over HTTP",
@@ -140,8 +142,8 @@ it.effect(
             },
           ),
         },
-        { tag: "AnalyzeTrace", payload: { ...assignmentIds(), inputs: ["x"] as const } },
-        { tag: "AnalyzeTrace", payload: { ...assignmentIds(2), inputs: ["x", "y"] as const } },
+        { tag: "AnalyzeTrace", payload: { ...wireAssignmentIds(), inputs: ["x"] as const } },
+        { tag: "AnalyzeTrace", payload: { ...wireAssignmentIds(2), inputs: ["x", "y"] as const } },
       ];
 
       const idle = yield* Deferred.make<void>();
@@ -244,7 +246,7 @@ it.effect("lost renewal and completion replies replay only the original control 
           tag: "EmbedTrace",
           token: "claim",
           renewAfterMs: 1000,
-          payload: { ...assignmentIds(), inputs: ["test"] as const },
+          payload: { ...wireAssignmentIds(), inputs: ["test"] as const },
         }),
       Renew: ({ token }) => Effect.sync(() => void renewals.push(token)),
       Complete: (report) => Effect.sync(() => void reports.push(report)),
@@ -312,7 +314,7 @@ it.effect.each([
               tag: "EmbedTrace",
               token: "claim",
               renewAfterMs: 1000,
-              payload: { ...assignmentIds(), inputs: ["test"] as const },
+              payload: { ...wireAssignmentIds(), inputs: ["test"] as const },
             }),
           Renew: () => Effect.die("unexpected renewal"),
           Complete: () => {
@@ -348,7 +350,7 @@ it.effect("a handler defect stays out of the completion RPC", () => {
         tag: "EmbedTrace",
         token: "claim",
         renewAfterMs: 100,
-        payload: { ...assignmentIds(), inputs: ["test"] as const },
+        payload: { ...wireAssignmentIds(), inputs: ["test"] as const },
       }),
     Renew: () => Effect.die("unexpected renewal"),
     Complete: () => Effect.die("unexpected report"),
@@ -401,7 +403,7 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
               tag: "EmbedTrace",
               token: "claim",
               renewAfterMs: 100,
-              payload: { ...assignmentIds(), inputs: ["test"] as const },
+              payload: { ...wireAssignmentIds(), inputs: ["test"] as const },
             }),
           Renew: ({ token }) =>
             Effect.gen(function* () {
@@ -604,7 +606,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
               parent: { traceId, spanId: "fedcba9876543210", sampled: true },
               renewAfterMs: 1000,
               tag: "EmbedTrace",
-              payload: { ...assignmentIds(2), inputs: ["hello", "x"] as const },
+              payload: { ...wireAssignmentIds(2), inputs: ["hello", "x"] as const },
             }),
           Renew: () => Effect.die("unexpected renewal"),
           Complete: (report) =>

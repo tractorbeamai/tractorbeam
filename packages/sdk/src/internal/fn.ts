@@ -108,10 +108,10 @@ export type Status<Output, Error> = ReturnType<
   typeof status<Schema.Schema<Output>, Schema.Schema<Error>>
 >["Type"];
 
-const logicalCallId = Schema.String.check(Schema.isUUID(4));
-const physicalCallId = Schema.String.check(Schema.isUUID(4));
+const invocationId = Schema.String.check(Schema.isUUID(4));
+const executionId = Schema.String.check(Schema.isUUID(4));
 
-export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
+export function executions<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
   id: Id,
   output: O,
   error: E,
@@ -120,13 +120,13 @@ export function physicalCalls<const Id extends string, O extends Schema.Top, E e
     kind: "table",
     id,
     schema: Schema.Struct({
-      physicalCallId,
+      executionId,
       status: Schema.Literals(["running", "completed", "indeterminate"]),
       authorizedAt: Schema.DateTimeUtc,
       completedAt: Schema.Option(Schema.DateTimeUtc),
-      calls: Schema.NonEmptyArray(
+      invocations: Schema.NonEmptyArray(
         Schema.Struct({
-          logicalCallId,
+          invocationId,
           attempt: Schema.Int,
           result: Schema.Option(Schema.Result(output, error)),
         }),
@@ -142,24 +142,24 @@ function relations<
   E extends Schema.Top,
 >(name: N, input: I, output: O, error: E) {
   return {
-    logicalCalls: {
+    invocations: {
       kind: "table",
-      id: `@tractorbeam/sdk/Fn/${name}/logicalCalls`,
+      id: `@tractorbeam/sdk/Fn/${name}/invocations`,
       schema: Schema.Struct({
-        logicalCallId,
+        invocationId,
         input,
         memoKey: MemoKey,
         status: status(output, error),
       }),
     },
-    physicalCalls: physicalCalls(`@tractorbeam/sdk/Fn/${name}/physicalCalls`, output, error),
+    executions: executions(`@tractorbeam/sdk/Fn/${name}/executions`, output, error),
     dependencies: {
       kind: "table",
       id: `@tractorbeam/sdk/Fn/${name}/dependencies`,
       schema: Schema.Struct({
-        parentLogicalCallId: logicalCallId,
-        physicalCallId,
-        childLogicalCallId: logicalCallId,
+        parentInvocationId: invocationId,
+        executionId,
+        childInvocationId: invocationId,
         functionId: Schema.String,
       }),
     },
@@ -182,8 +182,8 @@ interface Contract<
 
 export const Logical = Symbol.for("@tractorbeam/sdk/Fn/Logical");
 export interface Logical extends Contract {
-  readonly logicalCalls: { id: string; schema: Schema.Top };
-  readonly physicalCalls: { id: string; schema: Schema.Top };
+  readonly invocations: { id: string; schema: Schema.Top };
+  readonly executions: { id: string; schema: Schema.Top };
   readonly dependencies: { id: string; schema: Schema.Top };
 }
 

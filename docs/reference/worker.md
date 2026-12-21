@@ -96,7 +96,7 @@ The polling examples use an in-memory host built with private SDK modules. Resta
 
 If the connection drops while a function is running, Tractorbeam may have no way to tell whether the function finished. The original request may already have reached your provider. A timeout can't cancel a charge or undo a write.
 
-An outbound worker retries a lost renewal or completion acknowledgement with the same assignment token. Resending a result doesn't invoke the handler again. Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending calls can wait indefinitely, even when you set a function timeout.
+An outbound worker retries a lost renewal or completion acknowledgement with the same assignment token. Resending a result doesn't invoke the handler again. Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending invocations can wait indefinitely, even when you set a function timeout.
 
 ### What the host retries
 

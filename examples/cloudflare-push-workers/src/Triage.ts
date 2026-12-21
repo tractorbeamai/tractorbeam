@@ -26,7 +26,7 @@ export const Causes = View.make("Causes", {
 });
 
 // Messages missing from Causes because their classification failed.
-export const Unclassified = Query.from(Classify.logicalCalls)
+export const Unclassified = Query.from(Classify.invocations)
   .where((c) => eq(c.status._tag, "Failed"))
   .select((c) => ({ message: c.input, error: c.status.error }));
 

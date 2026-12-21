@@ -1,6 +1,8 @@
 # Programming model and engine contract
 
-Two traces with the same message can share one classification. If both match the query, the result contains **two rows**. Resending the same inbox batch adds **no rows**. A worker can still invoke the model twice if it loses the first reply. The contract distinguishes input occurrences, logical calls and physical work.
+Two traces with the same message can share one classification. If both match the query, the result contains **two rows**. Resending the same inbox batch adds **no rows**. If a worker loses the first reply and the engine retries, the classifier can run twice for that one question.
+
+A function **invocation** or an outbox **delivery** identifies the logical work. An **execution** is one physical run authorized by the engine. An **attempt** counts against the invocation's or delivery's retry budget. A retry starts another attempt. Replaying a suspended parent starts another execution but continues the same attempt.
 
 This document defines what a pipeline can observe on any engine that accepts its plan. Reject unsupported plans rather than silently changing their meaning. When engines disagree, use these rules to judge the result.
 
@@ -32,19 +34,19 @@ A deployment is a concrete engine and its storage. The `Resource.make` name iden
 
 `Pipeline.make` closes over the [logical plan](packages/sdk/src/internal/pipeline.ts) the engine receives at registration. A planner can inspect inboxes, function schemas and memo keys, execution relations, views and outboxes without building a worker. Each procedure name identifies one function or outbox. Each relation name identifies one inbox, view or generated execution relation. `Pipeline.make` rejects duplicates within either namespace.
 
-`Fn.Logical` describes a function without its worker implementation. The engine uses its error schema to reconstruct typed failures when reading call history.
+`Fn.Logical` describes a function without its worker implementation. The engine uses its error schema to reconstruct typed failures when reading execution history.
 
 Each query describes its operations through `from`, `steps` and `select`. `query.schema` describes one output row after projection and narrowing. `Schema.toRepresentation(Schema.toCodecIso(query.schema))` exposes structural fields and tags while keeping a number parsed from text numeric. Keep the codec to check narrowed cases and reconstruct native values. The [schema properties](packages/sdk/test/LogicalPlan.test.ts) exercise these guarantees.
 
 `Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation`, an Effect that waits for that execution each time you yield it. Only inserts require an `id` option and expose an evaluation ID.
 
-For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range.
+For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream invocations and deliveries it unlocks. Later inserts cannot extend the wait's input range.
 
-Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Waits for earlier batches are unaffected.
+Derive completion from committed invocations and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Waits for earlier batches are unaffected.
 
-Running `pipeline.evaluate(query)` captures finite inbox inputs and returns rows. With `wait: false` the query captures its inputs when started, not when awaited. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
+Running `pipeline.evaluate(query)` captures finite inbox inputs and returns rows. With `wait: false` the query captures its inputs when started, not when awaited. A finite query settles upstream invocations before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
 
-Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending calls is valid even if inference takes twenty minutes.
+Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending invocations is valid even if inference takes twenty minutes.
 
 ## What every engine owes a pipeline
 
@@ -55,7 +57,7 @@ The programming model describes relations. Incremental maintenance is an executi
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its cursor. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidCursor`.
 - **Delivery:** An outbox requests change batches. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
-Engines can choose different batch boundaries, polling intervals, storage layouts and commit protocols. Their execution histories can differ. A query over physical calls reports the work the engine authorized. Equal application inputs alone do not imply equal attempt counts, costs or intermediate snapshots.
+Engines can choose different batch boundaries, polling intervals, storage layouts and commit protocols. Their execution histories can differ. A query over executions reports the work the engine authorized. Equal application inputs alone do not imply equal attempt counts, costs or intermediate snapshots.
 
 CDC belongs to the connector. For example, [@tractorbeam/connect-github](packages/connect-github/src/GitHub.ts) selects the latest event **before** filtering deletes. Filtering first would resurrect the previous issue. A different connector might order by source revision instead of arrival offset. Neither requires an inbox mutation API.
 
@@ -75,7 +77,7 @@ const current = Query.from(Events)
 | --- | --- | --- |
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/internal/pipeline.ts), [Query](packages/sdk/src/internal/query.ts), [Fn](packages/sdk/src/internal/fn.ts), views, inboxes and outboxes |
 | Engine contract | Register a plan. Provide `Pipeline.Service` for `evaluate`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/internal/pipelineEngine.ts) and its [schema checks](packages/sdk/test/AnalyticsPipeline.test.ts) |
-| Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) orders views, [schedules](packages/sdk/src/internal/scheduler.ts) each wave of misses and [dispatches](packages/sdk/src/internal/dispatch.ts) through Effect RPC. |
+| Engine implementation | Pick a physical plan, discover demand, admit and dispatch work, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) orders views, [schedules](packages/sdk/src/internal/scheduler.ts) each wave of misses and [dispatches](packages/sdk/src/internal/dispatch.ts) through Effect RPC. |
 | Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine can store snapshots in [SQL](packages/sdk/src/internal/sqlStorage.ts). The [database design](DATABASE.md) uses incremental circuits and persistent traces. |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `evaluate`. Both can implement `PipelineEngine` without implementing a shared database API.
@@ -101,9 +103,9 @@ const Live = Layer.merge(ModelLive, WorkerHttp.layer({ url }));
 const slot = Worker.run(Analytics).pipe(Effect.provide(Live));
 ```
 
-For push execution, acquire `yield* WorkerHttp.toHttpEffect(Analytics)` for an Effect server or `yield* WorkerHttp.toWebHandler(Analytics)` for a Web Request handler. Keep the enclosing scope open while serving requests. The host must authenticate callers before forwarding requests. The endpoint executes physical calls; the forwarding slot owns renewal and completion.
+For push execution, acquire `yield* WorkerHttp.toHttpEffect(Analytics)` for an Effect server or `yield* WorkerHttp.toWebHandler(Analytics)` for a Web Request handler. Keep the enclosing scope open while serving requests. The host must authenticate callers before forwarding requests. The endpoint runs the handler; the forwarding slot owns renewal and completion.
 
-## Assignment is the engine's decision to authorize one physical call
+## Assignment is the engine's decision to authorize one execution
 
 An embedding batch can spend the last available slot and the last tokens in a shared account. If the engine hands it to a worker and crashes before recording that decision, a replacement engine can spend both again. A saved inbox and a cache of completed answers cannot close that gap.
 
@@ -111,22 +113,22 @@ The engine commits each start before dispatch and each result before acknowledge
 
 | Boundary | What the engine must commit | What a restart or a lost reply means |
 | --- | --- | --- |
-| Work becomes necessary | The logical call or delivery and its input, including any dependency that blocks it | Pending work can be derived again. It has spent no capacity. |
-| Before a worker can run | One physical call ID, ordered logical inputs and attempt numbers, authority to complete, expiry and all resource reservations together | The attempt counts. Recover the outstanding reservation before admitting competing work. Never infer that an unacknowledged assignment was unused. |
-| Before acknowledging a report | Validate current authority and input correspondence. Commit the reply, its effects on calls or deliveries, release of occupancy and a receipt together. | A repeat of the accepted report gets the same acknowledgement without executing again. A conflicting or superseded report cannot overwrite it. |
-| Authority expires without a report | Close the physical call without a known result and release occupancy once. Retain consumed demand. | Retry only with budget left, a new physical call and fresh admission. A late worker cannot change the result. |
+| Work becomes necessary | The invocation or delivery and its input, including any dependency that blocks it | Pending work can be derived again. It has spent no capacity. |
+| Before a worker can run | One execution ID, ordered logical inputs and attempt numbers, authority to complete, expiry and all resource reservations together | The attempt counts. Recover the outstanding reservation before admitting competing work. Never infer that an unacknowledged assignment was unused. |
+| Before acknowledging a report | Validate current authority and input correspondence. Commit the reply, its effects on invocations or deliveries, release of occupancy and a receipt together. | A repeat of the accepted report gets the same acknowledgement without executing again. A conflicting or superseded report cannot overwrite it. |
+| Authority expires without a report | Close the execution without a known result and release occupancy once. Retain consumed demand. | Retry only with budget left, a new execution and fresh admission. A late worker cannot change the result. |
 
-The scheduler proposes a batch. Only the engine can grant it, after rechecking that the work is still pending, the worker can run it and all resources allow it at the same observation. Never hold a storage transaction open across a worker invocation. A deployment can optimize local dispatch only if it preserves these boundaries.
+The scheduler proposes a batch. Only the engine can grant it, after rechecking that the work is still pending, the worker can run it and all resources allow it at the same observation. Never hold a storage transaction open across an execution. A deployment can optimize local dispatch only if it preserves these boundaries.
 
-Keep authority private. Applications should be able to answer three questions with ordinary queries: which work is waiting and why, which physical call spent capacity, and which result did the engine accept? Use the same physical call ID in resource history and execution history. Count a batch once for concurrency and once per input for demand. Neither number establishes what a provider billed.
+Keep authority private. Applications should be able to answer three questions with ordinary queries: which work is waiting and why, which execution spent capacity, and which result did the engine accept? Use the same execution ID in resource history and execution history. Count a batch once for concurrency and once per input for demand. Neither number establishes what a provider billed.
 
-Test the boundaries by interrupting the engine on both sides of each commit. Race two workers for the last slot, restart with a full slot and an empty token bucket, lose a completion acknowledgement, and submit a stale result after reassignment. Assert call history, capacity and observable results together. A successful replay of a suspended parent uses a new physical call within the same logical attempt. Retrying an outbox write preserves its delivery ID. Neither mechanism guarantees that an external side effect happened only once.
+Test the boundaries by interrupting the engine on both sides of each commit. Race two workers for the last slot, restart with a full slot and an empty token bucket, lose a completion acknowledgement, and submit a stale result after reassignment. Assert execution history, capacity and observable results together. A successful replay of a suspended parent uses a new execution within the same attempt. Retrying an outbox write preserves its delivery ID. Neither mechanism guarantees that an external side effect happened only once.
 
 ## Query results preserve occurrences
 
 Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a view to promise continuous maintenance and passive reads by name. The engine decides what to store. An outbox may share a view's storage but doesn't publish its query result as a view.
 
-`Query.from(outbox.deliveries)` exposes the current state of each delivery. `Query.from(outbox.physicalCalls)` exposes individual write attempts keyed back to the delivery by `logicalCallId = deliveryId`. A worker executes a write without suspension. The engine retries in commit order under the outbox's policy. An exhausted delivery remains at the head of that outbox and blocks later writes to it.
+`Query.from(outbox.deliveries)` exposes the current state of each delivery. `Query.from(outbox.executions)` exposes individual write attempts keyed back to the delivery by `invocationId = deliveryId`. A worker executes a write without suspension. The engine retries in commit order under the outbox's policy. An exhausted delivery remains at the head of that outbox and blocks later writes to it.
 
 `over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition. The window orders the calculation, not the output rows. Join predicates can reference window results projected by either input but cannot define windows.
 
@@ -142,17 +144,17 @@ Division by zero, non-finite results from `add`, `sub`, `mul` or `div`, and over
 
 Within an authorized pipeline, [Fn](packages/sdk/src/internal/fn.ts) prefixes the memo key with the function ID. The default key includes the whole input and, for curated functions, the function tag and static configuration. For example, a detector's template text and input paths participate in the key before a worker renders a transcript. An explicit `key` replaces this default: `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` makes every input interchangeable. These explicit choices allow reuse across prompt edits.
 
-Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a call or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code.
+Equal keys share one invocation, including work in flight. The scheduler can choose any representative input. Different functions never share an invocation or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code.
 
 Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engine sees both functions and waits for a successful render before requesting analysis. A worker can run arbitrary TypeScript in `Render`, and `Analyze` can key on the resulting string. A helper called inside a handler shares that handler's retry and recovery boundary.
 
 Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
 
-A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. Each row of `Fn.physicalCalls` lists the logical calls it served in `calls`, with an attempt number and optional result for each. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
+An `invocationId` stays stable across retries and replay. Each row of `Fn.executions` has a unique `executionId` and an ordered `invocations` array with `invocationId`, `attempt` and `result` for each input. A batch of three distinct keys followed by a retry of one key produces three invocations, two executions and four attempts.
 
-Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Keep each physical reply immutable across retries and replay. Record dependencies separately, linking a suspension's physical call and parent logical call to each child logical call.
+Replay can produce several rows for the same attempt. Count distinct `(invocationId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Keep each physical reply immutable across retries and replay. Record dependencies separately, linking a suspension's execution and parent invocation to each child invocation.
 
-`Fn.logicalCalls` exposes one current `status` per memo key. Its `_tag` is `Queued`, `Running`, `Suspended`, `Retrying`, `Indeterminate`, `Succeeded` or `Failed`. Only `Succeeded` carries a `value`; only `Failed` carries an `error`. A retryable failure remains visible in physical history while the logical call is `Retrying`. Exhausting the budget without a reply leaves the logical call `Indeterminate`. Reading `Fn.logicalCalls`, `Fn.physicalCalls` or `Fn.dependencies` creates no demand.
+`Fn.invocations` exposes one current `status` per memo key. Its `_tag` is `Queued`, `Running`, `Suspended`, `Retrying`, `Indeterminate`, `Succeeded` or `Failed`. Only `Succeeded` carries a `value`; only `Failed` carries an `error`. A retryable failure remains visible in execution history while the invocation is `Retrying`. Exhausting the budget without a reply leaves the invocation `Indeterminate`. Reading `Fn.invocations`, `Fn.executions` or `Fn.dependencies` creates no demand.
 
 Demand contains distinct keys across all uses of a function. Joining successes back to the original rows preserves duplicates. For one use with non-null string inputs, the relational model is:
 
@@ -173,17 +175,17 @@ FROM failed f JOIN outcomes o USING (k)
 WHERE o.status = 'success';
 ```
 
-`outcomes` contains at most one current terminal result per key. Both success and terminal failure suppress dispatch. `analyzed` projects only successes. Workers record attempts separately. A physical call may batch several computations, and a retry can regroup them.
+`outcomes` contains at most one current terminal result per key. Both success and terminal failure suppress dispatch. `analyzed` projects only successes. Workers record attempts separately. An execution may batch several computations, and a retry can regroup them.
 
 ### Determinism lets an engine reconstruct outcomes
 
-`deterministic` defaults to `false`. Preserve committed observations, including typed failures, because another read or model invocation may produce a different answer. Durability does not guarantee exactly one external invocation before commit.
+`deterministic` defaults to `false`. Preserve committed observations, including typed failures, because another read or model request may produce a different answer. Durability does not guarantee exactly one external request before commit.
 
 `deterministic: true` promises that every representative of a key produces the same value or typed failure under the fixed implementation. Repeating it must be safe. Decoding immutable bytes qualifies. Fetching current GitHub state, reading a clock or sending a notification does not. This promise comes from the author; TypeScript cannot verify it.
 
 ### Demand controls output multiplicity, not observation identity
 
-At weight 3 → 2, retract one output copy. At zero, the join removes all output. If demand returns for the same key, it joins the in-flight call or reuses its recorded outcome, including a typed failure. Otherwise, combining a deletion and reinsertion into one update could change which answer a query sees. A fresh observation needs a distinct key in the input data.
+At weight 3 → 2, retract one output copy. At zero, the join removes all output. If demand returns for the same key, it joins the in-flight invocation or reuses its recorded outcome, including a typed failure. Otherwise, combining a deletion and reinsertion into one update could change which answer a query sees. A fresh observation needs a distinct key in the input data.
 
 `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. Output length alone cannot establish independence.
 
@@ -191,11 +193,11 @@ At weight 3 → 2, retract one output copy. At zero, the join removes all output
 
 Use `Query` for work the engine should optimize before execution. A query can expose a filter, a join and a function call even when the engine cannot predict how many rows will reach the call. A function body stays opaque to the planner.
 
-Use ordinary TypeScript for control flow inside a function. For `if (invoice.confidence < 0.8)`, the worker decides whether to request a review once it has the invoice. The engine can share, batch and schedule the calls it sees at runtime. It cannot plan both branches or reliably price the whole computation in advance. We accept that tradeoff to keep one declarative language: don't add symbolic control flow to handlers or try to compile arbitrary TypeScript into `Query`.
+Use ordinary TypeScript for control flow inside a function. For `if (invoice.confidence < 0.8)`, the worker decides whether to request a review once it has the invoice. The engine can share, batch and schedule the invocations it sees at runtime. It cannot plan both branches or reliably price the whole computation in advance. We accept that tradeoff to keep one declarative language: don't add symbolic control flow to handlers or try to compile arbitrary TypeScript into `Query`.
 
 ### Call functions directly from replayable handlers
 
-Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. The handler needs no client or separate child list. Ordinary helpers run on the worker without creating logical calls. Batch handlers can serve as leaves; the engine can regroup their inputs between invocations.
+Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. The handler needs no client or separate child list. Ordinary helpers run on the worker without creating invocations. Batch handlers can serve as leaves; the engine can regroup their inputs between executions.
 
 ```ts
 const Extract = Fn.make("Extract", {
@@ -211,11 +213,11 @@ const Extract = Fn.make("Extract", {
 
 `Fn.all` lets each branch discover missing calls independently and returns results in input order. Ordinary concurrent `Effect.all` can interrupt siblings on the first suspension. The worker uses Effect's `Workflow.suspend` and `Workflow.intoResult` and releases its slot when it reports missing inputs. Tractorbeam owns the dependency graph. It doesn't implement `WorkflowEngine` or inherit parent interruption, durable clocks or deferreds.
 
-Each physical invocation returns an Effect `Result` per input or suspends with a list of child calls. The engine preserves the suspension reply and records each requested input and its child logical call ID in a separate dependency record. `Query.from(Extract.dependencies)` exposes the parent and child IDs, the physical call ID and the child function ID. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
+Each execution returns an Effect `Result` per input or suspends with a list of child calls. The engine preserves the suspension reply and records each requested input and its child invocation ID in a separate dependency record. `Query.from(Extract.dependencies)` exposes the `parentInvocationId`, `childInvocationId`, `executionId` and the child `functionId`. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
 
 The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
 
-`Query.from(Extract.physicalCalls).unnest((p) => ({ call: p.calls }))` shows the attempt number the engine authorized for each physical invocation. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
+`Query.from(Extract.executions).unnest((p) => ({ invocation: p.invocations }))` shows the attempt number the engine authorized for each execution. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
 
 The engine may restart the handler from the beginning as child results arrive. **Authors must keep the code between calls deterministic.** Given the same input and recorded child outcomes, the handler must request the same work and produce the same result. The SDK does not enforce this contract.
 
@@ -223,7 +225,7 @@ For example, passing `Date.now()` to a child on each replay can create a fresh m
 
 ## Check conformance at the pipeline boundary
 
-Run [PipelineEngineTest.suite](packages/engine-test/src/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/engine-test/src/internal/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and insert wait boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
+Run [PipelineEngineTest.suite](packages/engine-test/src/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/engine-test/src/internal/properties.ts) on every engine. They check observable results, including multiplicity, shared invocations, retries and insert wait boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
 
 For example, the shared suite appends a draft, a replacement, a late revision and a deletion. The event history contains four rows. The current relation ends empty. The replacement produces one removal and one insertion in the same delivery.
 

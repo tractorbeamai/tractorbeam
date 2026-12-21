@@ -68,13 +68,13 @@ Length.toLayer({
   run: (values) => Effect.succeed(values.map((value) => Result.succeed(value.text.length))),
 });
 
-type CallStatus = typeof AnalyzeTrace.logicalCalls.schema.Type.status;
-export const pending: CallStatus = { _tag: "Queued" };
-export const failed: CallStatus = { _tag: "Failed", error: { _tag: "InvalidTrace" } };
+type InvocationStatus = typeof AnalyzeTrace.invocations.schema.Type.status;
+export const pending: InvocationStatus = { _tag: "Queued" };
+export const failed: InvocationStatus = { _tag: "Failed", error: { _tag: "InvalidTrace" } };
 // @ts-expect-error Worker defects are not declared failures.
-export const defect: CallStatus = { _tag: "Failed", error: new Error() };
-// @ts-expect-error Successful calls must carry an output.
-export const missingOutput: CallStatus = { _tag: "Succeeded" };
+export const defect: InvocationStatus = { _tag: "Failed", error: new Error() };
+// @ts-expect-error Successful invocations must carry an output.
+export const missingOutput: InvocationStatus = { _tag: "Succeeded" };
 
 AnalyzeTrace.toLayer({
   // @ts-expect-error Determinism requires a boolean.
@@ -174,20 +174,65 @@ joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: 
 
 FailedTraces.select((t) => t).schema satisfies Schema.Schema<{ status: "failed" }>;
 
-const calls = Query.from(AnalyzeTrace.logicalCalls);
-// @ts-expect-error Only a successful call has a value.
-calls.select((c) => ({ value: c.status.value }));
-// @ts-expect-error Only a failed call has an error.
-calls.select((c) => ({ error: c.status.error }));
-const unknown = calls.where((c) => eq(c.status._tag, "Indeterminate"));
-// @ts-expect-error An unanswered call has no typed failure.
+AnalyzeTrace.invocations.id satisfies `${string}/invocations`;
+AnalyzeTrace.executions.id satisfies `${string}/executions`;
+Investigations.executions.id satisfies `${string}/executions`;
+Query.from(Investigations.deliveries).select((d) => ({ id: d.deliveryId }));
+// @ts-expect-error Outboxes track deliveries rather than function invocations.
+Query.from(Investigations.invocations);
+// @ts-expect-error Function history is exposed through invocations.
+Query.from(AnalyzeTrace.logicalCalls);
+// @ts-expect-error Function batches are exposed through executions.
+Query.from(AnalyzeTrace.physicalCalls);
+// @ts-expect-error Outbox batches are exposed through executions.
+Query.from(Investigations.physicalCalls);
+
+const executions = Query.from(AnalyzeTrace.executions);
+
+executions
+  .unnest((e) => ({ item: e.invocations }))
+  .select((e) => ({
+    executionId: e.executionId,
+    invocationId: e.item.invocationId,
+    attempt: e.item.attempt,
+  })).schema satisfies Schema.Schema<{
+  executionId: string;
+  invocationId: string;
+  attempt: number;
+}>;
+
+// @ts-expect-error Execution items are named invocations.
+executions.unnest((e) => ({ item: e.calls }));
+// @ts-expect-error The wire identifier is not a query column.
+executions.select((e) => ({ id: e.physicalCallId }));
+
+Query.from(Investigations.executions)
+  .unnest((e) => ({ item: e.invocations }))
+  .select((e) => ({ executionId: e.executionId, invocationId: e.item.invocationId }));
+
+Query.from(AnalyzeTrace.dependencies).select((d) => ({
+  parent: d.parentInvocationId,
+  child: d.childInvocationId,
+  executionId: d.executionId,
+}));
+
+const invocations = Query.from(AnalyzeTrace.invocations);
+invocations.select((i) => ({ id: i.invocationId })).schema satisfies Schema.Schema<{ id: string }>;
+// @ts-expect-error The wire identifier is not a query column.
+invocations.select((i) => ({ id: i.logicalCallId }));
+// @ts-expect-error Only a successful invocation has a value.
+invocations.select((c) => ({ value: c.status.value }));
+// @ts-expect-error Only a failed invocation has an error.
+invocations.select((c) => ({ error: c.status.error }));
+const unknown = invocations.where((c) => eq(c.status._tag, "Indeterminate"));
+// @ts-expect-error An unanswered invocation has no typed failure.
 unknown.select((c) => ({ error: c.status.error }));
-const failures = calls.where((c) => eq(c.status._tag, "Failed"));
+const failures = invocations.where((c) => eq(c.status._tag, "Failed"));
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
 const Parse = Fn.make("Parse", { input: Schema.String, output: Schema.Int, error: BadTrace });
 
-const rejected = Query.from(Parse.logicalCalls).where((c) => eq(c.status._tag, "Failed"));
+const rejected = Query.from(Parse.invocations).where((c) => eq(c.status._tag, "Failed"));
 
 rejected.select((c) => ({ detail: c.status.error.detail })).schema satisfies Schema.Schema<{
   detail: string;
@@ -213,7 +258,7 @@ failures.select((c) => ({ status: c.status })).schema satisfies Schema.Schema<{
 // @ts-expect-error The failed result has no success payload.
 failures.select((c) => ({ output: c.status.value }));
 
-calls
+invocations
   .pipe((q) => q.where((c) => eq(c.status._tag, "Succeeded")))
   .select((c) => ({ category: c.status.value.category })).schema satisfies Schema.Schema<{
   category: string;

@@ -113,10 +113,10 @@ type Sent = typeof sent.schema.Type;
 // { readonly tag: "Sent"; readonly recipient: string }
 ```
 
-In [function history](fn.md#inspect-missing-results), only a failed call has an error to read. Filter by the status tag before selecting the error:
+In [function history](fn.md#inspect-missing-results), only a failed invocation has an error to read. Filter by the status tag before selecting the error:
 
 ```ts
-const failures = Query.from(AnalyzeTrace.logicalCalls)
+const failures = Query.from(AnalyzeTrace.invocations)
   .where((c) => eq(c.status._tag, "Failed"))
   .select((c) => ({ error: c.status.error }));
 ```
@@ -209,7 +209,7 @@ const histories = Query.from(Orders)
 
 `arrayAgg(o)` collects the input row from `Query.from`, while `arrayAgg(o.amount)` collects one field. To collect a different shape, `select` it first and start a query from that result. You can pass the array to a function or use `unnest` to recover its elements with their original schema.
 
-Equal groups produce the same array order regardless of arrival order, so they can share a function call. Treat that order as opaque. Sort inside the function if you need a business order. A change to the group can require a new call with the entire array. [Product reviews](../product-reviews.md) filters potential matches before collecting them.
+Equal groups produce the same array order regardless of arrival order, so they can share a function invocation. Treat that order as opaque. Sort inside the function if you need a business order. A change to the group can require a new invocation with the entire array. [Product reviews](../product-reviews.md) filters potential matches before collecting them.
 
 ### Joins
 

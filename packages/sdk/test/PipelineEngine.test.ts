@@ -51,7 +51,7 @@ it.prop(
       Pipeline.make("Conflict", { ...members, inboxes: [], views: [view, view] }),
     ).toThrow("Duplicate relation");
 
-    for (const table of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
+    for (const table of [fn.invocations, fn.executions, fn.dependencies]) {
       const shadow = Inbox.make(table.id, { schema });
 
       expect(() => Pipeline.make("Conflict", { ...members, inboxes: [shadow] })).toThrow(

@@ -26,7 +26,7 @@ export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
 
   function issue(
     pipeline: string,
-    physicalCallId: string,
+    executionId: string,
     grant: number,
     at: number,
     timeout: number,
@@ -34,7 +34,7 @@ export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
     const lease: Journal.Lease = {
       token: SecureRandom.uuidV4Unsafe(),
       pipeline,
-      physicalCallId,
+      executionId,
       grant,
       expires: at + Math.min(lifetime, timeout),
       limit: Number.isFinite(timeout) ? at + timeout : null,
@@ -103,13 +103,12 @@ export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
   }
 
   const outstanding = (pipeline: string, id: string) =>
-    open.values().some((lease) => lease.pipeline === pipeline && lease.physicalCallId === id);
+    open.values().some((lease) => lease.pipeline === pipeline && lease.executionId === id);
 
-  const active = () => open.values().map((lease) => lease.physicalCallId);
   const expired = (now: number) => open.values().filter((lease) => lease.expires <= now);
 
   const nextExpiry = () =>
     open.values().reduce((at, lease) => Math.min(at, lease.expires), Infinity);
 
-  return { nextGrant, issue, report, renew, close, outstanding, active, expired, nextExpiry };
+  return { nextGrant, issue, report, renew, close, outstanding, expired, nextExpiry };
 });

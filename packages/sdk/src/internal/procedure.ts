@@ -21,6 +21,14 @@ import {
   Suspended,
 } from "./workerProtocol.ts";
 
+function payload<I extends Schema.Top, R extends Schema.Top>(input: I, results: R) {
+  return Schema.Struct({
+    ...executionFields,
+    results,
+    inputs: input.pipe(Schema.toType, Schema.NonEmptyArray),
+  }).pipe(Schema.encodeKeys({ executionId: "physicalCallId" }));
+}
+
 export function batch<const N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: {
@@ -30,11 +38,7 @@ export function batch<const N extends string, I extends Schema.Top, O, E>(
   },
 ) {
   return Rpc.make(name, {
-    payload: {
-      ...executionFields,
-      results: Schema.optionalKey(Schema.Never),
-      inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
-    },
+    payload: payload(fn.input, Schema.optionalKey(Schema.Never)),
     success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
     error: Rejected,
   });
@@ -46,7 +50,7 @@ export function procedure<N extends string, I extends Schema.Top, O, E>(
 ) {
   const rpc = batch(name, fn);
   return rpc
-    .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
+    .setPayload(payload(fn.input, Schema.optional(Results)))
     .setSuccess(Schema.Array(Schema.Union([rpc.successSchema.value, Suspended])));
 }
 
@@ -153,7 +157,7 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
     inputs.length < 1 ||
     inputs.length > limit ||
     execution.attempts.length !== inputs.length ||
-    new Set(execution.attempts.map(({ logicalCallId }) => logicalCallId)).size !== inputs.length
+    new Set(execution.attempts.map(({ invocationId }) => invocationId)).size !== inputs.length
   ) {
     return yield* Rejected.make({ reason: "InvalidBatch" });
   }
@@ -174,7 +178,7 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
     handler.batch
       ? handler.run(inputs)
       : Effect.map(
-          Evaluation.run(handler.run(inputs[0]), execution.physicalCallId, results),
+          Evaluation.run(handler.run(inputs[0]), execution.executionId, results),
           (value) => [value],
         );
 

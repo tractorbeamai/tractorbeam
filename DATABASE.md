@@ -12,12 +12,12 @@ This is the production design target for implementing the [engine contract](ENGI
 
 | Immutable facts | Derived relations |
 | --- | --- |
-| Inbox envelopes and call creation | Current demand and live calls |
-| Physical calls, ordered membership, grants, renewals and completions | Pending work, unexpired grants, occupancy and consumption |
-| Per-input replies and separate parent-to-child dependencies | Logical call status, answers by function key and parents ready for replay |
+| Inbox envelopes and invocation creation | Current demand and live invocations |
+| Executions, ordered membership, grants, renewals and completions | Pending work, unexpired grants, occupancy and consumption |
+| Per-input replies and separate parent-to-child dependencies | Invocation status, answers by function key and parents ready for replay |
 | Outbox obligations and delivery receipts | Outstanding deliveries |
 
-Completion frees a slot without refunding the grant. Removing the last input cannot retract a committed delivery or change a call's identity. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.
+Completion frees a slot without refunding the grant. Removing the last input cannot retract a committed delivery or change an invocation's identity. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.
 
 These are production requirements. LocalPipelineEngine replaces current state directly and does not implement a durable execution journal.
 
@@ -47,27 +47,27 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
-2. **Stable identities.** Allocate a UUIDv4 per logical call and another per physical invocation. Preserve logical IDs across retries, regrouping and gaps in demand. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's array positions](packages/sdk/src/internal/scheduler.ts#L12) cannot identify work across restarts.
+2. **Stable identities.** Allocate a UUIDv4 per invocation or delivery and another per execution. Preserve invocation and delivery IDs across retries, regrouping and gaps in demand. [GitHub's refresh input](packages/connect-github/src/GitHub.ts#L57) distinguishes edits to one issue by delivery ID. [The local scheduler's transient IDs](packages/sdk/src/internal/scheduler.ts#L9) cannot identify work across restarts.
 
 3. **Atomic work claims.** Recheck eligibility and reserve work and shared capacity together. Reject stale completions after reassignment. Two [concurrent selections](packages/sdk/test/Assignments.test.ts) can each observe the last [available slot](packages/sdk/src/internal/resource.ts). Only one may acquire it. A lease cannot prevent a stale worker from contacting a destination, so the adapter still needs destination-side deduplication or fencing.
 
-4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/internal/fn.ts#L68) independently of atomic publication. If one physical batch fails, let other valid claims renew and complete. Recovery must reuse completed durable calls without exposing partial query results or outbox changes. A [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
+4. **Durable execution records.** Persist terminal [function outcomes](packages/sdk/src/internal/fn.ts#L95) independently of atomic publication. If one execution fails, let other valid claims renew and complete. Recovery must reuse completed invocations without exposing partial query results or outbox changes. A [GitHub fetch](packages/connect-github/src/GitHub.ts#L62) can return different data on replay. Keep typed failures distinct from missing work.
 
    Retain attempts, outcomes, pending deliveries and receipts through recovery and deployment cutover. A lost acknowledgment leaves an uncertain delivery to retry under the same ID. Retracting the originating row cannot erase that obligation. Define retention against supported replay points before compacting history.
 
-5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine-test/src/PipelineEngineTest.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/connect-github/src/GitHub.ts#L73) orders notifications by receipt offset, independently of worker completion order or provider revision.
+5. **Logical time and progress.** Resume across restarts without gaps or double counting. A frame can span commits but must preserve duplicates and never expose half of [a committed update](packages/engine-test/src/PipelineEngineTest.ts). To preserve every event boundary, store each occurrence as a distinct row. [GitHub's latestBy](packages/connect-github/src/GitHub.ts#L79) orders notifications by receipt offset, independently of worker completion order or provider revision.
 
-6. **Safe feedback.** Let committed starts, results and receipts affect subsequent scheduling decisions. A [physical call](packages/sdk/src/internal/admission.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
+6. **Safe feedback.** Let committed starts, results and receipts affect subsequent scheduling decisions. An [execution](packages/sdk/src/internal/admission.ts) can consume the last slot. Retracting the selected row must not undo the reservation. Likewise a successful receipt can remove outstanding demand without deleting the receipt. Require a logical delay across execution feedback, even if ordinary queries reach a fixed point within one step.
 
 7. **Isolation and authorization.** Scope reads, claims, writes and result reuse to authorized pipeline and connection identities. Check access at execution as well as plan construction. Two [named connections](packages/sdk/src/Connection.ts) can share a client type without sharing inbox bytes or cached responses. The [worker layer](packages/sdk/src/internal/worker.ts) checks dependencies at compile time; it cannot authorize a runtime request.
 
 ## Resource policies as query plans
 
-Key reservations and accounting by deployment and resource name. Include the originating pipeline and physical call ID on each grant for attribution. Two pipelines racing for the last slot must contend on the same resource even when they write disjoint call histories. Authorize policy evaluation over the shared demand separately from application reads of another pipeline's data.
+Key reservations and accounting by deployment and resource name. Include the originating pipeline and execution ID on each grant for attribution. Two pipelines racing for the last slot must contend on the same resource even when they write disjoint call histories. Authorize policy evaluation over the shared demand separately from application reads of another pipeline's data.
 
-The deployment constructs each [resource policy](packages/sdk/src/internal/resourcePolicy.ts) once from symbolic inputs. A hosted engine receives the plan and never executes the customer's builder. The builder receives `{ candidate, pending, active, admitted, clock }` scoped to the resource. `candidate` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. Evaluating a policy must never dispatch a Fn or spend capacity.
+The deployment constructs each [resource policy](packages/sdk/src/internal/resourcePolicy.ts) once from symbolic inputs. A hosted engine receives the plan and never executes the customer's builder. The builder receives `{ candidate, pending, active, admitted, clock }` scoped to the resource. `candidate` projects the proposed execution to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. Evaluating a policy must never dispatch a Fn or spend capacity.
 
-### One policy answers one question about one physical call
+### One policy answers one question about one execution
 
 Return exactly one row with at least one [decision column](docs/reference/engines.md#share-a-quota-across-functions), even over empty history. Surface malformed results as configuration errors without issuing a grant.
 
@@ -77,9 +77,9 @@ For example, with one slot left, two independently evaluated batches can both be
 
 ### Lowering a parameterized policy
 
-Treat one physical call's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. Only admission writes a grant.
+Treat one execution's demands as a scoped relation with one row per logical input. Preserve duplicate values and include an explicit position when order matters. The plan can join this input with maintained accounting relations. Keep the input private to evaluation. Only admission writes a grant.
 
-DataFusion 55 binds [scalar placeholders](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#method.with_param_values) to values. A [table scan](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#variant.TableScan) gives the lowerer a named, typed input independent of batch length. TODO: lower that scan to a local input port. Compare evaluating one call at a time with batching alternatives under a private grouping key. Isolate each call's aggregates and windows, including global aggregates over empty filtered inputs. Never partition shared history by the grouping key.
+DataFusion 55 binds [scalar placeholders](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#method.with_param_values) to values. A [table scan](https://docs.rs/datafusion-expr/55.0.0/datafusion_expr/logical_plan/enum.LogicalPlan.html#variant.TableScan) gives the lowerer a named, typed input independent of batch length. TODO: lower that scan to a local input port. Compare evaluating one candidate at a time with batching alternatives under a private grouping key. Isolate each candidate's aggregates and windows, including global aggregates over empty filtered inputs. Never partition shared history by the grouping key.
 
 ## Assignment recovery and authorization
 
@@ -102,7 +102,7 @@ TODO: At the DataFusion boundary, lower `SchemaRepresentation` directly to Arrow
 
 ## An outbox records history before scheduling
 
-For [Investigations](examples/analytics/src/Analytics.ts#L88), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
+For [Investigations](examples/analytics/src/Analytics.ts#L92), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
 
 ```sql
 CREATE VIEW outstanding AS
@@ -126,7 +126,7 @@ The runtime selects a batch. In a short transaction it rechecks authorization, l
 
 ## Three operations at the database boundary
 
-`LocalPipelineEngine` maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [internal storage](packages/sdk/src/internal/storage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+`LocalPipelineEngine` maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's invocations and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [internal storage](packages/sdk/src/internal/storage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
 
 A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
 

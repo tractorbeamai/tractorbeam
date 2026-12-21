@@ -107,11 +107,11 @@ You get **three rows and two classifications**. Tractorbeam makes two separate d
 
 First, should it add the new session to the inbox? Yes. You gave this batch a new ID, `page-2`. If you had used `page-1` again, Tractorbeam would have treated the insert as a retry of the first batch and kept its original contents.
 
-Second, does the classifier need to run for both sessions that timed out? Look back at `Classify.call(f.message)`. The query passes only the message to the function. Sessions `a` and `c` have different IDs but the same message, so they can share an answer.
+Second, does the classifier need to run for both sessions that timed out? Look back at `Classify.call(f.message)`. The query passes only the message to the function. Sessions `a` and `c` have different IDs but the same message, so they share one **invocation**: the request to classify that message.
 
 > **Sessions a and c** → **One classification** → **Two timeout rows**
 
-Try changing the last message to `Gateway timed out`. You'll see a third call even though the reason is still `timeout`. Restore the original message before continuing.
+Try changing the last message to `Gateway timed out`. You'll see a third classification even though the reason is still `timeout`. Restore the original message before continuing.
 
 ## Keep the count current
 
@@ -143,7 +143,7 @@ Registering `Totals` in the pipeline's `views` tells Tractorbeam to maintain tho
 +  const { rows } = yield* analytics.snapshot(Totals);
 ```
 
-You should see the same two calls and these totals, in either order:
+You should see the same two classifications and these totals, in either order:
 
 ```text
 [

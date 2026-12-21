@@ -75,9 +75,9 @@ it.effect("two traces share one classification even after a duplicate insert", (
     expect(rows).toEqual([{ reason: "timeout", failures: 2 }]);
 
     const attempts = yield* analytics.evaluate(
-      Query.from(Classify.physicalCalls)
-        .unnest((p) => ({ call: p.calls }))
-        .select((p) => ({ attempt: p.call.attempt })),
+      Query.from(Classify.executions)
+        .unnest((p) => ({ invocation: p.invocations }))
+        .select((p) => ({ attempt: p.invocation.attempt })),
     );
     expect(attempts).toEqual([{ attempt: 1 }]);
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))),
@@ -92,18 +92,18 @@ pnpm --filter @tractorbeam/sdk exec vitest run test/Failures.test.ts
 
 The test should pass. The total of two rules out two mistakes: counting the retried page would give you three failures, and dropping the new trace because its message looked familiar would give you one.
 
-If the classifier processed the same message twice, the count would still be right. That's why the test also reads `Classify.physicalCalls`. Each physical call lists the logical calls it handled. `unnest` gives us one row per input in each batch, so the test would catch the extra work even if both inputs went to the worker together.
+If the classifier processed the same message twice, the count would still be right. That's why the test also reads `Classify.executions`. Each execution lists the invocations it handled. `unnest` gives us one row per input in each batch, so the test would catch the extra work even if both inputs went to the worker together.
 
 ## Check that different inputs stay separate
 
 Could the test also pass if the engine reused the first answer for _every_ message? To check, change only `b`'s message to `Gateway timed out` and run the test again. The stand-in still returns `timeout`, so the total stays at two. This time the last assertion should fail.
 
-For this version of the test, change the expected attempts to `[{ attempt: 1 }, { attempt: 1 }]`. Each distinct message starts its own first attempt. An attempt numbered `2` would mean the engine retried the same call, which isn't what happened here.
+For this version of the test, change the expected attempts to `[{ attempt: 1 }, { attempt: 1 }]`. Each distinct message starts its own first attempt. An attempt numbered `2` would mean the engine retried the same invocation, which isn't what happened here.
 
-This test uses one model input per invocation and no retries. If you add batching or child calls, [distinguish invocations from attempts](reference/fn.md#inspect-missing-results). To check actual provider usage, count inputs at the provider as in [trace mining](trace-mining.md#check-the-inference-cost).
+This test uses one model input per execution and no retries. If you add batching or child calls, [distinguish executions from attempts](reference/fn.md#inspect-missing-results). To check actual provider usage, count inputs at the provider as in [trace mining](trace-mining.md#check-the-inference-cost).
 
 ## Choose what to run for real
 
 The in-memory test tells you what happens when the same pipeline receives a page twice. To check that the engine recognizes the batch ID after a restart, run the test with [SQLite](getting-started.md#keep-state-in-sqlite) and reopen the same file between inserts.
 
-If you deploy workers over HTTP, run the same inputs through a real worker before you ship. Check that the worker can reach its dependencies and that the destination ends up with the same rows as in your local test. Compare the changes across deliveries rather than expecting them to arrive in the same groups. Two calls that finish together on your machine may finish seconds apart over the network.
+If you deploy workers over HTTP, run the same inputs through a real worker before you ship. Check that the worker can reach its dependencies and that the destination ends up with the same rows as in your local test. Compare the changes across deliveries rather than expecting them to arrive in the same groups. Two executions that finish together on your machine may finish seconds apart over the network.

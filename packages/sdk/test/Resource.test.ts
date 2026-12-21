@@ -21,7 +21,7 @@ const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
 
 for (const backend of ["memory", "sql"]) {
   for (const limit of [1, 2]) {
-    it.effect(`${backend} admits only ${limit} physical calls before a GPU slot is released`, () =>
+    it.effect(`${backend} admits only ${limit} executions before a GPU slot is released`, () =>
       Effect.gen(function* () {
         const release = yield* Deferred.make<void>();
 
@@ -58,7 +58,7 @@ for (const backend of ["memory", "sql"]) {
           yield* TestClock.adjust(0);
 
           const calls = yield* service.evaluate(
-            Query.from(render.physicalCalls).select((row) => ({ status: row.status })),
+            Query.from(render.executions).select((row) => ({ status: row.status })),
           );
 
           expect(calls).toEqual(Array(limit).fill({ status: "running" }));

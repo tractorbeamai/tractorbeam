@@ -8,7 +8,7 @@ The engine can accept a failure before the classifier has answered. Which [progr
 | --- | --- |
 | Did the engine accept the input? | Evaluate the insert with `wait: false` to return as soon as the input commits. |
 | Has processing caught up? | Evaluate the insert with the default `wait: true`, or run `yield* evaluation` if you chose `wait: false`. |
-| Did every call succeed? | Inspect [function outcomes](fn.md#inspect-missing-results). A successful wait can include failed calls. |
+| Did every invocation succeed? | Inspect [function outcomes](fn.md#inspect-missing-results). A successful wait can include failed invocations. |
 
 ## Declare a pipeline
 
@@ -76,7 +76,7 @@ const program = Effect.gen(function* () {
 
 | Statement | `wait: true` (default) | `wait: false` |
 | --- | --- | --- |
-| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls and deliveries. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
+| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream invocations and deliveries. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
 | `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation` returns the rows. |
 
 Only inserts require an `id` option, and only their evaluations expose `evaluation.id`.
@@ -106,7 +106,7 @@ Within one pipeline and inbox, the first valid submission of a batch ID wins.
 
 If you insert A and then B, A can finish while B is running. B waits for both. This boundary is the same whether you wait immediately or later with `yield* evaluation`.
 
-A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls.
+A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate invocations.
 
 If a delivery from A needs another attempt, both waits include automatic retries. If it [exhausts its attempts](outbox.md#failed-deliveries), both waits fail with `EngineError` whose `cause` is `Outbox.Undeliverable`. Neither input rolls back. A failed delivery from B doesn't affect the wait for A.
 
@@ -122,7 +122,7 @@ const evaluateTotals = Effect.gen(function* () {
 });
 ```
 
-For example, to investigate a spike, ask which traces timed out. The result rows stay private to this evaluation, but `Classify` can reuse recorded answers and run for messages it hasn't seen. Views and outboxes over execution history see those calls. Reading an inbox or view the pipeline doesn't list fails with `EngineError`.
+For example, to investigate a spike, ask which traces timed out. The result rows stay private to this evaluation, but `Classify` can reuse recorded answers and run for messages it hasn't seen. Views and outboxes over execution history see those invocations. Reading an inbox or view the pipeline doesn't list fails with `EngineError`.
 
 ```ts
 const timeouts = Effect.gen(function* () {

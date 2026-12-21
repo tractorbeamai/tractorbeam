@@ -8,11 +8,11 @@ const leases = table(
   Schema.Struct({
     token: Schema.String,
     pipeline: Schema.String,
-    physicalCallId: Schema.String,
+    executionId: Schema.String,
     grant: Schema.Int,
     expires: Schema.Finite,
     limit: Schema.NullOr(Schema.Finite),
-  }),
+  }).pipe(Schema.encodeKeys({ executionId: "physicalCallId" })),
 );
 
 const receipts = table(
@@ -27,11 +27,11 @@ export const charges = (key: string, demand: Schema.Schema<unknown>) =>
     `assignments/charges/${key}`,
     Schema.Struct({
       pipeline: Schema.String,
-      physicalCallId: Schema.String,
+      executionId: Schema.String,
       grant: Schema.Int,
       at: Schema.Finite,
       demand,
-    }),
+    }).pipe(Schema.encodeKeys({ executionId: "physicalCallId" })),
   );
 
 export type Charge = ReturnType<typeof charges>["schema"]["Type"];

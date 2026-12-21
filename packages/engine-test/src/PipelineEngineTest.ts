@@ -290,8 +290,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
         expect(slow[i + 1]!.at - slow[i]!.at).toBeGreaterThanOrEqual(delay);
       }
 
-      expect(new Set(slow.map((s) => s.execution.attempts[0].logicalCallId)).size).toBe(1);
-      expect(new Set(slow.map((s) => s.execution.physicalCallId)).size).toBe(4);
+      expect(new Set(slow.map((s) => s.execution.attempts[0].invocationId)).size).toBe(1);
+      expect(new Set(slow.map((s) => s.execution.executionId)).size).toBe(4);
       // The typed failure is a durable outcome, so a later read reuses it.
       yield* service.evaluate(query);
       expect(seen.filter((s) => s.text === "blocked")).toHaveLength(4);
@@ -344,8 +344,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
         const next = yield* service.evaluate(query);
         expect(first).toEqual([]);
         expect(next).toEqual([]);
-        const calls = yield* service.evaluate(Query.from(score.logicalCalls).select((c) => c));
-        const { Indeterminate } = score.logicalCalls.schema.fields.status.cases;
+        const calls = yield* service.evaluate(Query.from(score.invocations).select((c) => c));
+        const { Indeterminate } = score.invocations.schema.fields.status.cases;
         expect(calls.map((c) => c.status)).toEqual([Indeterminate.make({})]);
         expect(attempts).toEqual([1, 2]);
       }).pipe(Effect.provide(layer(pipeline)));
@@ -373,7 +373,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     });
 
     const failed = View.make("Failed", {
-      query: Query.from(score.logicalCalls)
+      query: Query.from(score.invocations)
         .where((c) => eq(c.status._tag, "Failed"))
         .select((c) => ({ key: c.memoKey, error: c.status.error })),
     });
@@ -416,32 +416,32 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { id: "d", error: "busy" },
       ]);
 
-      const physical = yield* service.evaluate(Query.from(score.physicalCalls).select((c) => c));
+      const executions = yield* service.evaluate(Query.from(score.executions).select((c) => c));
 
       const attempts = yield* service.evaluate(
-        Query.from(score.physicalCalls)
-          .unnest((p) => ({ call: p.calls }))
+        Query.from(score.executions)
+          .unnest((p) => ({ invocation: p.invocations }))
           .select((p) => ({
-            physicalCallId: p.physicalCallId,
-            logicalCallId: p.call.logicalCallId,
-            attempt: p.call.attempt,
-            result: p.call.result,
+            executionId: p.executionId,
+            invocationId: p.invocation.invocationId,
+            attempt: p.invocation.attempt,
+            result: p.invocation.result,
           })),
       );
 
-      expect(physical).toHaveLength(batches.length);
+      expect(executions).toHaveLength(batches.length);
 
-      const logical = yield* service.evaluate(Query.from(score.logicalCalls).select((c) => c));
-      const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
+      const invocations = yield* service.evaluate(Query.from(score.invocations).select((c) => c));
+      const inputs = new Map(invocations.map((c) => [c.invocationId, c.input]));
 
       expectRows(
-        physical.map((p) => p.calls.map((c) => inputs.get(c.logicalCallId)).sort()),
+        executions.map((p) => p.invocations.map((c) => inputs.get(c.invocationId)).sort()),
         batches.map((batch) => batch.toSorted()),
       );
 
       expectRows(
-        attempts.map(({ logicalCallId, attempt, result }) => ({
-          input: inputs.get(logicalCallId),
+        attempts.map(({ invocationId, attempt, result }) => ({
+          input: inputs.get(invocationId),
           attempt,
           result,
         })),
@@ -454,12 +454,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
         ],
       );
 
-      expect(new Set(attempts.map((c) => c.physicalCallId))).toEqual(
-        new Set(physical.map((c) => c.physicalCallId)),
+      expect(new Set(attempts.map((c) => c.executionId))).toEqual(
+        new Set(executions.map((c) => c.executionId)),
       );
 
-      // Three logical calls; the two "bad" rows share one key.
-      expect(new Set(attempts.map((c) => c.logicalCallId)).size).toBe(3);
+      // Three invocations; the two "bad" rows share one key.
+      expect(new Set(attempts.map((c) => c.invocationId)).size).toBe(3);
       expect(batches.flat().toSorted()).toEqual(["bad", "bad", "hello", "slow", "slow"]);
       expect(batches.every((batch) => batch.length <= 3)).toBe(true);
     }).pipe(Effect.provide(layer(pipeline)));
@@ -564,7 +564,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expectRows(result[0]!.unique, [x, y]);
 
       const calls = yield* service.evaluate(
-        Query.from(collect.logicalCalls).select((c) => ({ input: c.input })),
+        Query.from(collect.invocations).select((c) => ({ input: c.input })),
       );
 
       expect(calls).toHaveLength(1);
@@ -787,7 +787,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     const mirror = destination<{ text: string }>();
     const Mirror = Outbox.make("Mirror", { query: texts, to: mirror.to });
-    const history = Query.from(Cached.logicalCalls).select((r) => ({ status: r.status }));
+    const history = Query.from(Cached.invocations).select((r) => ({ status: r.status }));
 
     const History = View.make("History", { query: history });
 
@@ -808,7 +808,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const first = yield* service.evaluate(query);
       const installed = yield* service.snapshot(History);
       const observed = yield* service.evaluate(history);
-      const { Succeeded } = Cached.logicalCalls.schema.fields.status.cases;
+      const { Succeeded } = Cached.invocations.schema.fields.status.cases;
       expect(installed.rows).toEqual([{ status: Succeeded.make({ value: result.cached }) }]);
       expect(observed).toEqual(installed.rows);
       const second = yield* service.evaluate(query);
@@ -1069,7 +1069,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const again = yield* engine.snapshot(Scores);
       expect(again.rows).toEqual([{ id: "a", score: 1 }]);
-      const history = yield* engine.evaluate(Query.from(Score.logicalCalls).select((c) => c));
+      const history = yield* engine.evaluate(Query.from(Score.invocations).select((c) => c));
       expect(history).toHaveLength(1);
     }).pipe(Effect.provide(layer(pipeline)));
   });

@@ -48,8 +48,8 @@ function relations<N extends string, P extends Fields>(name: N, query: Query<P>)
         status: Status,
       }),
     },
-    physicalCalls: Fn.physicalCalls(
-      `@tractorbeam/sdk/Outbox/${name}/physicalCalls`,
+    executions: Fn.executions(
+      `@tractorbeam/sdk/Outbox/${name}/executions`,
       Schema.Void,
       Schema.String,
     ),

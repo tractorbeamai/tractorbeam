@@ -6,9 +6,9 @@ The **engine** keeps the data and decides which work to run. A **worker** runs y
 
 Suppose two functions share a model account with room for one more request. Both have work waiting. If each worker checks the limit independently, both can start and exceed it. Give the functions the [same resource](../reference/engines.md#share-a-quota-across-functions) so the engine decides which request can start.
 
-An **assignment** gives a worker permission to run one physical call. That call can contain several inputs. If the worker embeds ten documents together, it occupies one slot and spends the estimated tokens for all ten. When the worker reports the results, the slot becomes available. The tokens stay spent.
+An **assignment** gives a worker permission to run a handler once. That **execution** can serve several invocations in a batch. If the worker embeds ten documents together, it occupies one slot and spends the estimated tokens for all ten. When the worker reports the results, the slot becomes available. The tokens stay spent.
 
-If the worker loses its connection after sending the request, the model may still finish and bill you. Once the assignment expires, the engine rejects a late result. A [retry](replay-and-retry.md) needs fresh capacity. Check [physical calls](../reference/fn.md#inspect-missing-results) to see which inputs ran together and whether the engine recorded a reply.
+If the worker loses its connection after sending the request, the model may still finish and bill you. Once the assignment expires, the engine rejects a late result. A [retry](replay-and-retry.md) needs fresh capacity. Check [executions](../reference/fn.md#inspect-missing-results) to see which inputs ran together and whether the engine recorded a reply.
 
 ## Decide what must survive a restart
 

@@ -45,7 +45,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
     ]);
 
     const calls = yield* triage.evaluate(
-      Query.from(Triage.functions[1].logicalCalls)
+      Query.from(Triage.functions[1].invocations)
         .where((c) => eq(c.status._tag, "Succeeded"))
         .select((c) => ({ id: c.input.deliveryId, title: c.status.value.title })),
     );

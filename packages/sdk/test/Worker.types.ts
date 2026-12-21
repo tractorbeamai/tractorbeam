@@ -45,8 +45,8 @@ Effect.gen(function* () {
   const client = yield* RpcTest.makeClient(embeddings[Rpcs]);
 
   const attempt = {
-    physicalCallId: SecureRandom.uuidV4Unsafe(),
-    attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
+    executionId: SecureRandom.uuidV4Unsafe(),
+    attempts: [{ invocationId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
   } as const;
 
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
@@ -60,6 +60,6 @@ Effect.gen(function* () {
   client.AnalyzeTrace({ ...attempt, inputs: ["text"] });
   // @ts-expect-error Inputs retain the function's domain schema.
   client.EmbedTrace({ ...attempt, inputs: [42] });
-  // @ts-expect-error A physical invocation cannot be empty.
+  // @ts-expect-error An execution cannot be empty.
   client.EmbedTrace({ ...attempt, inputs: [] });
 });

@@ -3,8 +3,8 @@ import type * as Schema from "effect/Schema";
 
 import type { executionFields } from "./internal/workerProtocol.ts";
 
-// Logical IDs follow input order and survive regrouping. Each new invocation
-// gets a fresh physical ID, even when it retries the exact same batch.
+// Invocation IDs follow input order and survive regrouping. Each retry or
+// replay gets a fresh execution ID, even for the same batch.
 export class Execution extends Context.Service<
   Execution,
   Schema.Struct.Type<typeof executionFields>

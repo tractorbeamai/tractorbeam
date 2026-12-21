@@ -142,7 +142,7 @@ it.effect.prop(
       const admit = (grant: Grant) => {
         const { payload, at } = grant;
         const { inputs, attempts } = payload;
-        const logicalCallIds = attempts.map((item) => item.logicalCallId);
+        const invocationIds = attempts.map((item) => item.logicalCallId);
         const holders = live(at);
 
         if (holders.length >= limit) {
@@ -153,8 +153,8 @@ it.effect.prop(
           inputs.length < 1 ||
           inputs.length > 3 ||
           new Set(inputs.map((i) => i.group)).size !== 1 ||
-          logicalCallIds.length !== inputs.length ||
-          new Set(logicalCallIds).size !== inputs.length ||
+          invocationIds.length !== inputs.length ||
+          new Set(invocationIds).size !== inputs.length ||
           new Set(inputs.map((i) => owner.get(i.id))).size !== 1
         ) {
           fail(`Grant ${grant.token} is not one compatible batch from one wave`);
@@ -164,12 +164,12 @@ it.effect.prop(
           holders.flatMap((g) => g.payload.attempts.map((a) => a.logicalCallId)),
         );
 
-        if (logicalCallIds.some((id) => busy.has(id) || settled.has(id))) {
-          fail(`Grant ${grant.token} reassigns a logical call that is live or settled`);
+        if (invocationIds.some((id) => busy.has(id) || settled.has(id))) {
+          fail(`Grant ${grant.token} reassigns an invocation that is live or settled`);
         }
 
         if (grants.some((g) => g.payload.physicalCallId === payload.physicalCallId)) {
-          fail(`Reused physical call ${payload.physicalCallId}`);
+          fail(`Reused execution ${payload.physicalCallId}`);
         }
 
         for (const [i, input] of inputs.entries()) {

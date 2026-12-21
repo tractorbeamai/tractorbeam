@@ -45,7 +45,7 @@ Before you run a prompt over your data, check what each substitution sends to th
 
 If you clarify the detector's instructions, should it review all the old sessions again? By default, the next query that needs those answers asks again. If you want to keep earlier answers, choose an explicit key from the start.
 
-Within a function, calls with the same **memo key** share the running call or its stored outcome. By default, both the whole input and the prompt template must match. Changing the instruction or the fields you insert asks a new question. Changing an input field that the prompt omits also requests a new answer.
+Within a function, inputs with the same **memo key** share an invocation in progress or its stored outcome. By default, both the whole input and the prompt template must match. Changing the instruction or the fields you insert asks a new question. Changing an input field that the prompt omits also requests a new answer.
 
 An explicit `key` leaves the template out. For example, suppose a function takes `id` and `details` and you reopen the same pipeline with a changed instruction:
 
@@ -55,15 +55,15 @@ An explicit `key` leaves the template out. For example, suppose a function takes
 | `"input"` | Whole input              | Reuse the stored outcome        |
 | `["id"]`  | Only the top-level `id`  | Reuse even if `details` changed |
 
-Use a field list only if those fields identify interchangeable inputs. `key: []` shares one outcome across all inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, include the model version in the input and in any explicit field list.
+Use a field list only if those fields identify interchangeable inputs. `key: []` shares one outcome across all inputs. Changing the provider layer alone does not change the template. If a model change should trigger new invocations, include the model version in the input and in any explicit field list.
 
 ## Inspect a failed answer
 
-A missing answer is different from `detected: false`. A successful negative answer produces a row through `.call`. A failed call produces no row, so counting successful answers alone can understate how many sessions you tried to analyze.
+A missing answer is different from `detected: false`. A successful negative answer produces a row through `.call`. A failed invocation produces no row, so counting successful answers alone can understate how many sessions you tried to analyze.
 
-Read `logicalCalls` for the input and final outcome. To see whether an earlier try failed before the model returned a valid answer, [inspect the results in `physicalCalls`](fn.md#see-what-happened-to-each-input). Reading history doesn't request another inference.
+Read `invocations` for the input and final outcome. To see whether an earlier try failed before the model returned a valid answer, [inspect the results in `executions`](fn.md#see-what-happened-to-each-input). Reading history doesn't request another inference.
 
-`Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too.
+`Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, inputs with the same key share the stored failure too.
 
 ## Embed text for search
 

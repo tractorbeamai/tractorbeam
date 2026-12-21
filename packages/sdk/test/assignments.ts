@@ -12,6 +12,7 @@ import * as Admission from "../src/internal/admission.ts";
 import * as EngineWriter from "../src/internal/engineWriter.ts";
 import * as Execution from "../src/internal/execution.ts";
 import { Requirements } from "../src/internal/fn.ts";
+import * as Invocation from "../src/internal/invocation.ts";
 import { EngineError } from "../src/internal/pipelineEngine.ts";
 import type { Resources } from "../src/internal/procedure.ts";
 import { layerMemory, Storage } from "../src/internal/storage.ts";
@@ -40,19 +41,19 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
       const { retry } = Context.get(rpc.annotations, Requirements);
       const name = SecureRandom.uuidV4Unsafe();
 
-      const calls = inputs.map((input): Execution.LogicalCall => ({
+      const calls = inputs.map((input): Invocation.Invocation => ({
         input,
-        logicalCallId: SecureRandom.uuidV4Unsafe(),
+        invocationId: SecureRandom.uuidV4Unsafe(),
         functionId: tag,
         since: undefined,
         memoKey: name,
         attempt: 0,
-        status: Execution.queued,
+        status: Invocation.queued,
       }));
 
-      const history: Execution.History = {
-        logical: new Map(calls.map((call) => [call.logicalCallId, call])),
-        physical: new Map(),
+      const history: Invocation.History = {
+        invocations: new Map(calls.map((call) => [call.invocationId, call])),
+        executions: new Map(),
         dependencies: new Map(),
       };
 
@@ -67,31 +68,31 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
         Deferred.doneUnsafe(done, Effect.failCause(failure));
       };
 
-      const next = (id: string) => Execution.next(history.logical.get(id)!, retry, history);
+      const next = (id: string) => Invocation.next(history.invocations.get(id)!, retry, history);
 
       admission.register(name, {
         running: (id) => {
-          const call = history.physical.get(id);
+          const call = history.executions.get(id);
           return call?.status === "running" ? call : undefined;
         },
-        eligible: (_, call) => open && next(call.logicalCallId)?.attempt === call.attempt,
-        start: (physical) =>
+        eligible: (_, call) => open && next(call.invocationId)?.attempt === call.attempt,
+        start: (execution) =>
           Effect.succeed({
             write: Effect.void,
             install: Effect.sync(() => {
-              history.physical.set(physical.physicalCallId, physical);
+              history.executions.set(execution.executionId, execution);
 
-              for (const { logicalCallId: id } of physical.calls) {
-                history.logical.set(id, Execution.start(history.logical.get(id)!));
+              for (const { invocationId: id } of execution.invocations) {
+                history.invocations.set(id, Invocation.start(history.invocations.get(id)!));
               }
             }),
           }),
-        settle: (physical, outcome, at) =>
+        settle: (execution, outcome, at) =>
           Effect.succeed({
             write: Effect.void,
             install: Effect.sync(() => {
-              const finished = Execution.finish(physical, outcome, at);
-              history.physical.set(physical.physicalCallId, finished);
+              const finished = Execution.finish(execution, outcome, at);
+              history.executions.set(execution.executionId, finished);
 
               if (!open) {
                 return;
@@ -101,7 +102,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
                 return reject(outcome.cause);
               }
 
-              for (const { logicalCallId: id, reply } of finished.calls) {
+              for (const { invocationId: id, reply } of finished.invocations) {
                 if (reply?._tag === "Suspended") {
                   return EngineError.make({ cause: "Nested calls require a pipeline" }).pipe(
                     Cause.fail,
@@ -111,13 +112,13 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
 
                 replies.set(id, reply);
 
-                history.logical.set(
+                history.invocations.set(
                   id,
-                  Execution.settle(history.logical.get(id)!, reply, retry.maxAttempts),
+                  Invocation.settle(history.invocations.get(id)!, reply, retry.maxAttempts),
                 );
               }
 
-              remaining -= physical.calls.length;
+              remaining -= execution.invocations.length;
 
               if (remaining === 0) {
                 Deferred.doneUnsafe(done, Effect.void);
@@ -129,7 +130,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
 
       yield* Effect.gen(function* () {
         while (true) {
-          const round = calls.flatMap(({ logicalCallId }) => next(logicalCallId) ?? []);
+          const round = calls.flatMap(({ invocationId }) => next(invocationId) ?? []);
 
           if (!round.length) {
             break;
@@ -151,8 +152,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
 
       const results: Output<Rpc.ExtractTag<R, Tag>>[] = [];
 
-      for (const { logicalCallId } of calls) {
-        const reply = replies.get(logicalCallId);
+      for (const { invocationId } of calls) {
+        const reply = replies.get(invocationId);
 
         if (reply === undefined) {
           return yield* new Cause.TimeoutError(`${tag} execution indeterminate`);

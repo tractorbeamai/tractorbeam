@@ -139,7 +139,7 @@ it.effect(
   },
 );
 
-const logicalCallId = SecureRandom.uuidV4Unsafe();
+const invocationId = SecureRandom.uuidV4Unsafe();
 const firstId = SecureRandom.uuidV4Unsafe();
 const secondId = SecureRandom.uuidV4Unsafe();
 
@@ -149,27 +149,27 @@ it.effect("a worker runs attempts with fresh execution context without an engine
 
     const first = yield* client.AnalyzeTrace({
       inputs: ["input"],
-      physicalCallId: firstId,
-      attempts: [{ logicalCallId, attempt: 1 }],
+      executionId: firstId,
+      attempts: [{ invocationId, attempt: 1 }],
     });
 
     const second = yield* client.AnalyzeTrace({
       inputs: ["input"],
-      physicalCallId: secondId,
-      attempts: [{ logicalCallId, attempt: 2 }],
+      executionId: secondId,
+      attempts: [{ invocationId, attempt: 2 }],
     });
 
     expect(first).toEqual([Result.fail({ _tag: "RateLimited" })]);
 
     expect(second).toEqual([
-      Result.succeed({ category: `${logicalCallId}/${secondId}/2/input`, severity: 1 }),
+      Result.succeed({ category: `${invocationId}/${secondId}/2/input`, severity: 1 }),
     ]);
 
     const malformed = yield* Effect.flip(
       Schema.decodeUnknownEffect(AnalyzeTrace[RpcId].payloadSchema)({
         inputs: [42],
         physicalCallId: firstId,
-        attempts: [{ logicalCallId, attempt: 1 }],
+        attempts: [{ logicalCallId: invocationId, attempt: 1 }],
       }),
     );
 
@@ -183,7 +183,7 @@ it.effect("a worker runs attempts with fresh execution context without an engine
             const execution = yield* Execution;
             const item = execution.attempts[0];
             return yield* model.classify(
-              `${item.logicalCallId}/${execution.physicalCallId}/${item.attempt}/${text}`,
+              `${item.invocationId}/${execution.executionId}/${item.attempt}/${text}`,
             );
           }),
         ),
@@ -191,7 +191,7 @@ it.effect("a worker runs attempts with fresh execution context without an engine
     ),
     Effect.provideService(Model, {
       classify: (text) =>
-        text === `${logicalCallId}/${firstId}/1/input`
+        text === `${invocationId}/${firstId}/1/input`
           ? Effect.fail({ _tag: "RateLimited" as const })
           : Effect.succeed({ category: text, severity: 1 }),
     }),
@@ -216,8 +216,8 @@ it.effect("outbox dispatch preserves removals and the delivery identity", () =>
 
       yield* client.Investigations({
         inputs: [batch],
-        physicalCallId: SecureRandom.uuidV4Unsafe(),
-        attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 2 }],
+        executionId: SecureRandom.uuidV4Unsafe(),
+        attempts: [{ invocationId: SecureRandom.uuidV4Unsafe(), attempt: 2 }],
       });
     }).pipe(Effect.provide(worker[Handlers]));
 

@@ -17,11 +17,13 @@ import * as Dispatch from "./dispatch.ts";
 import type { Change, Writer } from "./engineWriter.ts";
 import * as Execution from "./execution.ts";
 import { Requirements } from "./fn.ts";
+import * as Invocation from "./invocation.ts";
 import * as Leases from "./leases.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { Resources } from "./procedure.ts";
 import * as Resource from "./resource.ts";
 import * as Scheduler from "./scheduler.ts";
+import * as Scheduling from "./scheduling.ts";
 import { project } from "./value.ts";
 import { Rpcs, type Worker } from "./worker.ts";
 import {
@@ -36,10 +38,10 @@ export { Control };
 
 export type Pipeline = {
   running: (id: string) => Execution.Running | undefined;
-  eligible: (id: string, call: Execution.Attempt) => boolean;
-  start: (physical: Execution.Running) => Effect.Effect<Change, EngineError>;
+  eligible: (id: string, call: Invocation.Attempt) => boolean;
+  start: (execution: Execution.Running) => Effect.Effect<Change, EngineError>;
   settle: (
-    physical: Execution.Running,
+    execution: Execution.Running,
     outcome: Execution.Outcome,
     at: number,
   ) => Effect.Effect<Change, EngineError>;
@@ -56,14 +58,18 @@ type Pending = {
   entry: Scheduler.Computation;
   pipeline: string;
   rpc: Procedure;
-  call: Execution.Attempt;
+  call: Invocation.Attempt;
   index: number;
   demands: ReadonlyMap<Budget, Resource.Demand>;
   parent: { traceId: string; spanId: string; sampled: boolean } | undefined;
 };
 
 // A selection sees a single revision, even when a custom selector suspends.
-function snapshot(budgets: Iterable<Budget>, active: Set<string>, pending: readonly Pending[]) {
+function snapshot(
+  budgets: Iterable<Budget>,
+  active: (row: Journal.Charge) => boolean,
+  pending: readonly Pending[],
+) {
   const readers = new Map<Budget, ReturnType<typeof Resource.snapshot>>();
 
   for (const budget of budgets) {
@@ -73,7 +79,7 @@ function snapshot(budgets: Iterable<Budget>, active: Set<string>, pending: reado
       .filter(({ demands }) => demands.has(budget))
       .map(({ demands, index }) => ({ demand: demands.get(budget)!.rows[index] }));
 
-    const occupied = admitted.filter((row) => active.has(row.physicalCallId));
+    const occupied = admitted.filter(active);
     readers.set(budget, Resource.snapshot(budget.tables, occupied, admitted, queued));
   }
 
@@ -144,11 +150,16 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
   const { db, exclusive, stop } = writer;
   const pipelines = new Map<string, Pipeline>();
-  const pending = new Map<number, Pending>();
+  const scheduling = Scheduling.make<Pending>();
   const leases = yield* Leases.make(db).pipe(EngineError.refail);
-  const directIds = new Set<string>();
 
-  const occupancy = () => new Set([...directIds, ...leases.active()]);
+  function active({ pipeline, executionId }: Journal.Charge) {
+    const registered = pipelines.get(pipeline);
+    return registered
+      ? registered.running(executionId) !== undefined
+      : leases.outstanding(pipeline, executionId);
+  }
+
   let next = leases.nextGrant;
   let changed = Deferred.makeUnsafe<void>();
 
@@ -179,10 +190,10 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     exit?: Schema.Json,
   ) {
     const pipeline = pipelines.get(lease.pipeline);
-    const physical = pipeline?.running(lease.physicalCallId);
+    const execution = pipeline?.running(lease.executionId);
     const close = leases.close(lease, exit);
 
-    if (!pipeline || !physical) {
+    if (!pipeline || !execution) {
       if (exit !== undefined) {
         return yield* Effect.die("Missing running call for a live report");
       }
@@ -190,7 +201,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
       return yield* commit(close);
     }
 
-    const change = yield* pipeline.settle(physical, outcome, at);
+    const change = yield* pipeline.settle(execution, outcome, at);
     yield* commit(close, change);
   });
 
@@ -229,7 +240,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
   const enqueueBatch = Effect.fn("Admission.enqueue", { captureStackTrace: false })(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly Execution.Attempt[],
+    calls: readonly Invocation.Attempt[],
   ) {
     const { batch } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
@@ -254,7 +265,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
     const now = yield* Clock.currentTimeMillis;
     const groupId = next;
-    const check = snapshot(budgets.values(), occupancy(), [...pending.values()]);
+    const check = snapshot(budgets.values(), active, [...scheduling.pending()]);
     const ready: Pending[] = [];
 
     for (const [index, call] of calls.entries()) {
@@ -279,13 +290,13 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     }
 
     for (const item of ready) {
-      pending.set(item.entry.id, item);
+      scheduling.enqueue(item.call.invocationId, item);
     }
 
     wake();
   }, exclusive);
 
-  const enqueue = (pipeline: string, rpc: Procedure, calls: readonly Execution.Attempt[]) =>
+  const enqueue = (pipeline: string, rpc: Procedure, calls: readonly Invocation.Attempt[]) =>
     Effect.forEach(
       Map.groupBy(calls, (call) => call.delay),
       ([ms, batch]) => {
@@ -297,10 +308,10 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
   const authorize = Effect.fnUntraced(function* (
     items: Arr.NonEmptyReadonlyArray<Pending>,
-    physicalCallId: string,
+    executionId: string,
     at: number,
     grant: number,
-    placement: Change,
+    placement: Change | undefined,
   ) {
     const { pipeline, rpc, demands } = items[0];
 
@@ -310,22 +321,22 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
         grant,
         at,
         pipeline,
-        physicalCallId,
+        executionId,
         demand: rows[index],
       })),
     }));
 
-    const physical = Execution.running(
+    const execution = Execution.running(
       rpc._tag,
-      physicalCallId,
+      executionId,
       at,
       Arr.map(items, (item) => item.call),
     );
 
-    const change = yield* pipelines.get(pipeline)!.start(physical);
+    const change = yield* pipelines.get(pipeline)!.start(execution);
 
     yield* commit(
-      placement,
+      ...(placement ? [placement] : []),
       {
         write: Effect.gen(function* () {
           for (const charge of charges) {
@@ -335,8 +346,8 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
           }
         }),
         install: Effect.sync(() => {
-          for (const { entry } of items) {
-            pending.delete(entry.id);
+          for (const { call } of items) {
+            scheduling.remove(call.invocationId);
           }
 
           for (const charge of charges) {
@@ -349,12 +360,12 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
   });
 
   function block(items: Arr.NonEmptyReadonlyArray<Pending>, cause: EngineError) {
-    for (const { entry } of items) {
-      pending.delete(entry.id);
+    for (const { call } of items) {
+      scheduling.remove(call.invocationId);
     }
 
     pipelines.get(items[0].pipeline)!.block(
-      items.map((item) => item.call.logicalCallId),
+      items.map((item) => item.call.invocationId),
       Cause.fail(cause),
     );
 
@@ -368,7 +379,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
         id: string,
         request: Effect.Success<ReturnType<typeof Dispatch.payload>>,
       ) => Effect.Effect<
-        (grant: number, at: number) => { change: Change; value: A },
+        (grant: number, at: number) => { change?: Change; value: A },
         Schema.SchemaError
       >,
     ) {
@@ -377,10 +388,11 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
         let deadline = Infinity;
         const revision = changed;
 
-        if (pending.size) {
-          const jobs = new Map(pending);
+        const jobs = new Map(Array.from(scheduling.pending(), (item) => [item.entry.id, item]));
+
+        if (jobs.size) {
           const entries = new Map(Array.from(jobs, ([id, item]) => [id, item.entry]));
-          const check = snapshot(budgets.values(), occupancy(), [...jobs.values()]);
+          const check = snapshot(budgets.values(), active, [...jobs.values()]);
 
           const batch = (candidate: Scheduler.Candidate) => {
             Scheduler.validate(entries, candidate);
@@ -404,16 +416,16 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
           if (selected) {
             const items = batch(selected);
             const { pipeline, rpc } = items[0];
-            const physicalCallId = SecureRandom.uuidV4Unsafe();
+            const executionId = SecureRandom.uuidV4Unsafe();
 
             const encoded = yield* Effect.result(
               Effect.gen(function* () {
                 const request = yield* Dispatch.payload(
-                  physicalCallId,
+                  executionId,
                   Arr.map(items, (item) => item.call),
                 );
 
-                return yield* prepare(items[0], physicalCallId, request);
+                return yield* prepare(items[0], executionId, request);
               }),
             );
 
@@ -423,7 +435,8 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
                 if (
                   revision !== changed &&
-                  (items[0].demands.size || items.some(({ entry }) => !pending.has(entry.id)))
+                  (items[0].demands.size ||
+                    items.some((item) => !scheduling.current(item.call.invocationId, item)))
                 ) {
                   return;
                 }
@@ -432,8 +445,8 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
                 const stale = items.filter(({ call }) => !registered.eligible(rpc._tag, call));
 
                 if (stale.length) {
-                  for (const { entry } of stale) {
-                    pending.delete(entry.id);
+                  for (const { call } of stale) {
+                    scheduling.remove(call.invocationId);
                   }
 
                   wake();
@@ -460,7 +473,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
                 const { change, value } = encoded.success(grant, at);
 
                 const result = yield* Effect.result(
-                  authorize(items, physicalCallId, at, grant, change),
+                  authorize(items, executionId, at, grant, change),
                 );
 
                 if (Result.isFailure(result)) {
@@ -538,14 +551,14 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
           return;
         }
 
-        const physical = pipelines.get(lease.pipeline)?.running(lease.physicalCallId);
+        const execution = pipelines.get(lease.pipeline)?.running(lease.executionId);
 
-        if (!physical) {
+        if (!execution) {
           yield* wait(revision, lease.expires);
           continue;
         }
 
-        const rpc = yield* lookup(physical.functionId);
+        const rpc = yield* lookup(execution.functionId);
 
         const reply = yield* Schema.decodeEffect(exitCodec(rpc))(exit).pipe(
           Effect.mapError((cause) => InvalidCompletion.make({ cause })),
@@ -555,7 +568,7 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
           if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
             return yield* InvalidCompletion.make();
           }
-        } else if (reply.value.length !== physical.calls.length) {
+        } else if (reply.value.length !== execution.invocations.length) {
           return yield* InvalidCompletion.make();
         }
 
@@ -581,40 +594,26 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
 
   const selector = yield* Semaphore.make(1);
 
-  const startDirect = acquire(({ pipeline, rpc }, physicalCallId, request) =>
-    Effect.map(Schema.decodeEffect(rpc.payloadSchema)(request), (input) => () => ({
-      change: {
-        write: Effect.void,
-        install: Effect.sync(() => {
-          directIds.add(physicalCallId);
-        }),
-      },
-      value: { registered: pipelines.get(pipeline)!, physicalCallId, rpc, input },
+  const startDirect = acquire(({ pipeline, rpc }, executionId, request) =>
+    Effect.map(Schema.decodeEffect(Schema.toType(rpc.payloadSchema))(request), (input) => () => ({
+      value: { registered: pipelines.get(pipeline)!, executionId, rpc, input },
     })),
   ).pipe(selector.withPermits(1));
 
   const direct = (invoke: ReturnType<typeof Dispatch.make>) =>
     Effect.gen(function* () {
       while (true) {
-        const { registered, physicalCallId, rpc, input } = yield* startDirect;
+        const { registered, executionId, rpc, input } = yield* startDirect;
 
         const outcome = yield* invoke(rpc, input);
 
         yield* exclusive(
           Effect.gen(function* () {
-            const physical = registered.running(physicalCallId)!;
+            const execution = registered.running(executionId)!;
             const now = yield* Clock.currentTimeMillis;
-            const change = yield* registered.settle(physical, outcome, now);
+            const change = yield* registered.settle(execution, outcome, now);
 
-            yield* commit(
-              {
-                write: Effect.void,
-                install: Effect.sync(() => {
-                  directIds.delete(physicalCallId);
-                }),
-              },
-              change,
-            );
+            yield* commit(change);
           }),
         ).pipe(Effect.onErrorIf((cause) => !Cause.hasInterruptsOnly(cause), stop));
       }
@@ -625,5 +624,5 @@ export const make = Effect.fnUntraced(function* <R extends Procedure, Id extends
     wake();
   }
 
-  return { layer, lookup, register, leased: leases.outstanding, enqueue, direct };
+  return { layer, lookup, register, leased: leases.outstanding, enqueue, direct, scheduling };
 });

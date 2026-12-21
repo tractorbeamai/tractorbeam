@@ -32,8 +32,8 @@ Try returning `Promise.reject(new Error("offline"))` for `Permission denied`. Th
 
 <!-- prettier-ignore -->
 ```ts
-  const calls = yield* analytics.evaluate(Query.from(Classify.logicalCalls).select((c) => c));
-  yield* Console.log(calls);
+  const invocations = yield* analytics.evaluate(Query.from(Classify.invocations).select((c) => c));
+  yield* Console.log(invocations);
 ```
 
 Look for `input: 'Permission denied'`. Its `status._tag` is `Failed`, and `status.error` tells you why. The dashboard counts only successful classifications, so its totals now cover two of the three traces. You can inspect the missing classification this way without calling the provider.
@@ -48,7 +48,7 @@ You might want to continue using the existing classifications and apply the new 
 
 Those choices can have very different costs.
 
-Tractorbeam identifies a call by its function and key. Changing the TypeScript implementation of a function doesn't automatically invalidate its previous answers. If you want a new version of your classifier to produce fresh answers, include the version in the function's input and key.
+Tractorbeam identifies an invocation by its function and key. Changing the TypeScript implementation of a function doesn't automatically invalidate its previous answers. If you want a new version of your classifier to produce fresh answers, include the version in the function's input and key.
 
 The example starts with empty memory on every run. With [persistent storage](reference/engines.md#choose-local-storage), recorded answers survive a restart. Here's how to predict which edits will cause more work:
 
@@ -65,4 +65,4 @@ For a versioned classifier, pass `{ message, version }` to the function and use 
 
 Start with the number of distinct messages you'll ask the new version to classify. In the original sample, before you edited `c`, the three traces needed just two answers. Reclassifying all three with a new version takes two first attempts. Adding another dashboard over the same version adds none. For a larger dataset, [measure provider inputs and retries](trace-mining.md#check-the-inference-cost) separately from billed tokens.
 
-Before you commit to the full backfill, try the change on a small sample with a local stand-in for your provider. Keep the pipeline's history between runs so you can see which answers it reuses. Count calls as well as checking the answers: the new classifier may return exactly the same labels even when it runs on every input. See [Ai](reference/ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer) for how prompt edits affect reuse.
+Before you commit to the full backfill, try the change on a small sample with a local stand-in for your provider. Keep the pipeline's history between runs so you can see which answers it reuses. Count provider inputs as well as checking the answers: the new classifier may return exactly the same labels even when it runs on every input. See [Ai](reference/ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer) for how prompt edits affect reuse.

@@ -10,14 +10,15 @@ import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as Schema from "effect/Schema";
 
-import { type Attempt, Outcome } from "./execution.ts";
+import { Outcome } from "./execution.ts";
 import { Requirements } from "./fn.ts";
+import type { Attempt } from "./invocation.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { type PhysicalRpc, Rejected } from "./workerProtocol.ts";
 
 export const concurrency = 16;
 
-export function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Attempt>) {
+export function payload(executionId: string, calls: Arr.NonEmptyReadonlyArray<Attempt>) {
   const results = calls.find((call) => call.results !== undefined)?.results;
 
   if (results && calls.length !== 1) {
@@ -25,8 +26,8 @@ export function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray
   }
 
   return Effect.succeed({
-    physicalCallId,
-    attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
+    executionId,
+    attempts: Arr.map(calls, ({ invocationId, attempt }) => ({ invocationId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
   });

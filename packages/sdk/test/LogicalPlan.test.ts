@@ -33,8 +33,8 @@ it("exposes the same logical contract with or without an implementation", () => 
         output: Parse.output,
         error: BadTrace,
         key: Parse.key,
-        logicalCalls: Parse.logicalCalls,
-        physicalCalls: Parse.physicalCalls,
+        invocations: Parse.invocations,
+        executions: Parse.executions,
         dependencies: Parse.dependencies,
       },
     ]);
@@ -105,7 +105,7 @@ it.effect.prop(
   { number: Arbitrary.schema(Schema.Int) },
   ({ number }) =>
     Effect.gen(function* () {
-      const codec = Parse.logicalCalls.schema.fields.status.pipe(
+      const codec = Parse.invocations.schema.fields.status.pipe(
         Schema.NullOr,
         Schema.toCodecIso,
         Schema.Array,
@@ -135,7 +135,7 @@ it.effect.prop(
   },
   ({ detail, depth }) =>
     Effect.gen(function* () {
-      let terminal = Query.from(Parse.logicalCalls)
+      let terminal = Query.from(Parse.invocations)
         .where((c) => eq(c.status._tag, "Failed"))
         .select((c) => ({ status: c.status }));
 
