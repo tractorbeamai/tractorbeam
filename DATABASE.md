@@ -63,6 +63,8 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 ## Resource policies as query plans
 
+Key reservations and accounting by deployment and resource name. Include the originating pipeline and physical call ID on each grant for attribution. Two pipelines racing for the last slot must contend on the same resource even when they write disjoint call histories. Authorize policy evaluation over the shared demand separately from application reads of another pipeline's data.
+
 The deployment constructs each [resource policy](packages/sdk/src/internal/resourcePolicy.ts) once from symbolic inputs. A hosted engine receives the plan and never executes the customer's builder. The builder receives `{ candidate, pending, active, admitted, clock }` scoped to the resource. `candidate` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. Evaluating a policy must never dispatch a Fn or spend capacity.
 
 ### One policy answers one question about one physical call

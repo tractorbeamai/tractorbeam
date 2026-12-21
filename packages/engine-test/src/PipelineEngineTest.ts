@@ -6,6 +6,7 @@ import {
   Outbox,
   Pipeline,
   Query,
+  Resource,
   View,
   Worker,
   asc,
@@ -909,6 +910,58 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const westRows = yield* west.evaluate(ids);
       expect(eastRows).toEqual([{ id: "a" }]);
       expect(westRows).toEqual([{ id: "b" }]);
+    }).pipe(Effect.provide(Live));
+  });
+
+  it.effect(`${name}: pipelines share a resource budget but never each other's answers`, () => {
+    const account = Resource.make("ModelAccount");
+    const other = Resource.make("OtherAccount");
+
+    const options = {
+      input: Schema.String,
+      output: Schema.Finite,
+      run: () => Clock.currentTimeMillis,
+    };
+
+    const classify = Fn.make("Classify", { ...options, resources: [account] });
+    const embed = Fn.make("Embed", { ...options, resources: [other] });
+    const members = { inboxes: [Requests], functions: [classify, embed], outboxes: [] };
+    const East = Pipeline.make("East", members);
+    const West = Pipeline.make("West", members);
+    const Staging = Pipeline.make("Staging", members);
+    const limit = Resource.maxRequests(1, "1 second");
+    const worker = Worker.make(classify, embed);
+
+    const Live = Layer.merge(
+      Layer.merge(East.layer, West.layer).pipe(Layer.provide(engine(worker))),
+      Staging.layer.pipe(Layer.provide(engine(worker))),
+    ).pipe(Layer.provide([account.layer(limit), other.layer(limit)]));
+
+    const query = Query.from(Requests).select((r) => ({ at: classify.call(r.text) }));
+
+    return Effect.gen(function* () {
+      const east = yield* East;
+      const west = yield* West;
+      const staging = yield* Staging;
+      yield* east.evaluate(Requests.insert([a]), { id: "one" });
+      yield* west.evaluate(Requests.insert([a]), { id: "one" });
+      yield* staging.evaluate(Requests.insert([a]), { id: "one" });
+      const start = yield* Clock.currentTimeMillis;
+      const first = yield* east.evaluate(query);
+      const waiting = yield* Effect.forkChild(west.evaluate(query));
+      const otherDeployment = yield* staging.evaluate(query);
+      const independent = Query.from(Requests).select((r) => ({ at: embed.call(r.text) }));
+      const otherResource = yield* west.evaluate(independent);
+      expect(first).toEqual([{ at: start }]);
+      expect(otherDeployment).toEqual(first);
+      expect(otherResource).toEqual(first);
+      yield* TestClock.adjust(999);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(1);
+      const second = yield* Fiber.join(waiting);
+      const reused = yield* east.evaluate(query);
+      expect(second).toEqual([{ at: start + 1000 }]);
+      expect(reused).toEqual(first);
     }).pipe(Effect.provide(Live));
   });
 

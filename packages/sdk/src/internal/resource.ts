@@ -48,7 +48,7 @@ export function make<N extends string, F extends Fields = {}>(
 ) {
   type D = Schema.Struct<F>["Type"];
   type Id = `Resource/${N}`;
-  const service = named<readonly Plan[]>()("Resource", name);
+  const service = named<{ tables: Tables; plans: readonly Plan[] }>()("Resource", name);
   const key = service.key;
   const schema = options?.demand ?? Schema.Struct({} as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
@@ -68,14 +68,22 @@ export function make<N extends string, F extends Fields = {}>(
       key,
       fields,
       tables,
-      prepare: Effect.map(service, (plans) => (inputs) => {
-        const rows = inputs.map((input) =>
-          Rec.map(fields, (field) =>
-            Predicate.hasProperty(input, field) ? input[field] : undefined,
-          ),
-        );
+      prepare: Effect.gen(function* () {
+        const binding = yield* service;
 
-        return Effect.map(decode(rows), (rows) => ({ rows, plans }));
+        if (binding.tables !== tables) {
+          return yield* Effect.die(`Conflicting resource declarations: ${key}`);
+        }
+
+        return (inputs: readonly unknown[]) => {
+          const rows = inputs.map((input) =>
+            Rec.map(fields, (field) =>
+              Predicate.hasProperty(input, field) ? input[field] : undefined,
+            ),
+          );
+
+          return Effect.map(decode(rows), (rows) => ({ rows, plans: binding.plans }));
+        };
       }),
     };
   }
@@ -104,7 +112,7 @@ export function make<N extends string, F extends Fields = {}>(
         };
       });
 
-    return Layer.succeed(service, plans);
+    return Layer.succeed(service, { tables, plans });
   }
 
   return {

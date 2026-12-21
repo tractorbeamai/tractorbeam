@@ -419,6 +419,18 @@ it.effect("one decoded estimate can supply two demand fields", () =>
   }),
 );
 
+it.effect("a same-name policy layer cannot silently replace the declared resource", () =>
+  Effect.gen(function* () {
+    const unrelated = Resource.make("Inference");
+    const setup = Assignments.makeMemory(Worker.make(EmbeddingsLive));
+    const exit = yield* Effect.exit(setup.pipe(Effect.provide(unrelated.layer())));
+
+    expect(Exit.isFailure(exit) && exit.cause.toString()).toContain(
+      "Conflicting resource declarations",
+    );
+  }),
+);
+
 it.effect("a shared budget requires a single resource declaration", () =>
   Effect.gen(function* () {
     const other = Fn.make("Other", {

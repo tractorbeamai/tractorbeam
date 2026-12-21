@@ -176,20 +176,18 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
     const checks = new Map<Budget, Effect.Success<Resource.Requirement<never>["prepare"]>>();
 
     for (const { key, tables, prepare } of declarations) {
+      const check = yield* prepare;
       let budget = budgets.get(key);
 
       if (!budget) {
         budget = { tables, history: [] };
         budgets.set(key, budget);
-      } else if (budget.tables !== tables) {
-        return yield* Effect.die(`Conflicting resource declarations: ${key}`);
       }
 
       if (checks.has(budget)) {
         return yield* Effect.die(`Duplicate resource requirement: ${key}`);
       }
 
-      const check = yield* prepare;
       checks.set(budget, check);
     }
 

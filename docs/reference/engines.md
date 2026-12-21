@@ -64,7 +64,20 @@ For a custom rule, `Resource.policy` builds a query over the proposed inputs (`c
 | `readyAt` | Wait until at least this absolute time in milliseconds, then check again. |
 | `score` | Prefer higher numbers among batches that can start. |
 
-One engine instance shares the limits across its functions. Separate instances don't coordinate. Check [what survives a restart](#storage-and-recovery) before relying on those limits across deployments.
+### Share capacity across pipelines
+
+Suppose a review backfill and a live trace classifier use the same model account. With eight slots, six requests from the backfill leave two for the classifier. The pipelines still keep separate inputs, answers and retry histories.
+
+A resource belongs to a deployment. Locally, one running engine is one deployment. Import the same `Inference` declaration in both implementations and provide one engine to both pipelines. For example, if `Extract` and `Classify` are their only handlers:
+
+```ts
+const Live = Layer.merge(ProductReviews.layer, TraceAnalytics.layer).pipe(
+  Layer.provide(LocalPipelineEngine.layerMemory(Worker.make(Extract, Classify))),
+  Layer.provide(InferenceLive),
+);
+```
+
+The name in `Resource.make("Inference", ...)` identifies the resource within the deployment. Declare it once. For two independent accounts, use different names even if both have the same limits. Building a separate engine for each pipeline gives each the full quota, even if you supply the same `InferenceLive` to both. Check [what survives a restart](#storage-and-recovery) before running a backfill.
 
 ## Function attempts
 
