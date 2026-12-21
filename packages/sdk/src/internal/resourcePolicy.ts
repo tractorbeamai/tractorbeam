@@ -5,19 +5,26 @@ import * as Q from "./query.ts";
 import type { Decision } from "./resource.ts";
 
 type Input<D extends Q.Fields> = { demand: Schema.Struct<D> };
-type Grant<D extends Q.Fields> = Input<D> & { grant: Schema.Int; at: Schema.Finite };
-type Table<F extends Q.Fields> = {
-  readonly kind: "table";
-  readonly id: string;
-  readonly schema: Schema.Struct<F>;
-};
-type Sources<D extends Q.Fields> = {
-  readonly candidate: Table<Input<D>>;
-  readonly clock: Table<{ now: Schema.Finite }>;
-  readonly pending: Table<Input<D>>;
-  readonly active: Table<Grant<D>>;
-  readonly admitted: Table<Grant<D>>;
-};
+
+export function relations<D extends Q.Fields>(key: string, demand: Schema.Struct<D>) {
+  const input = Schema.Struct({ demand });
+  const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand });
+
+  const table = <F extends Q.Fields>(name: string, schema: Schema.Struct<F>) => {
+    const id = `${key}/${name}`;
+    return { kind: "table", id, schema } as const;
+  };
+
+  return {
+    active: table("active", grant),
+    admitted: table("admitted", grant),
+    pending: table("pending", input),
+    candidate: table("candidate", input),
+    clock: table("clock", Schema.Struct({ now: Schema.Finite })),
+  } as const;
+}
+
+type Sources<D extends Q.Fields> = ReturnType<typeof relations<D>>;
 
 type Check<F extends Q.Fields> = keyof F extends never
   ? never
@@ -27,40 +34,21 @@ type Check<F extends Q.Fields> = keyof F extends never
 
 export const Build = Symbol.for("@tractorbeam/sdk/Resource/Build");
 export type Tables = Record<keyof Sources<{}>, { readonly id: string }>;
-export interface Policy<in D extends Q.Fields = {}> {
-  readonly [Build]: (fields: D, tables: Tables) => readonly Q.Query<Q.Fields>[];
-}
-
-function source<F extends Q.Fields>({ id }: { id: string }, schema: Schema.Struct<F>): Table<F> {
-  return { kind: "table", id, schema };
+export interface Policy<D extends Q.Fields = {}> {
+  readonly [Build]: (sources: Sources<D>) => readonly Q.Query<Q.Fields>[];
 }
 
 /** Build a single decision row once. The queue binds candidate and clock at admission. */
 export function policy<D extends Q.Fields = {}, F extends Q.Fields = Q.Fields>(
   build: (sources: Sources<D>) => Q.Query<F> & Q.Query<Check<NoInfer<F>>>,
 ): Policy<D> {
-  return {
-    [Build]: (fields, tables) => {
-      const demand = Schema.Struct(fields);
-      const input = Schema.Struct({ demand });
-      const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand });
-      return [
-        build({
-          active: source(tables.active, grant),
-          admitted: source(tables.admitted, grant),
-          pending: source(tables.pending, input),
-          candidate: source(tables.candidate, input),
-          clock: source(tables.clock, Schema.Struct({ now: Schema.Finite })),
-        }),
-      ];
-    },
-  };
+  return { [Build]: (sources) => [build(sources)] };
 }
 
 export function all<D extends Q.Fields = {}>(
   ...policies: readonly Policy<NoInfer<D>>[]
 ): Policy<D> {
-  return { [Build]: (fields, tables) => policies.flatMap((p) => p[Build](fields, tables)) };
+  return { [Build]: (sources) => policies.flatMap((p) => p[Build](sources)) };
 }
 
 function checkLimit(limit: number) {

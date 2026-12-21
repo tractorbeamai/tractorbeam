@@ -5,7 +5,14 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type * as Dispatch from "./dispatch.ts";
-import { type History, type LogicalCall, settled, Status } from "./execution.ts";
+import {
+  type History,
+  type LogicalCall,
+  nextAttempt,
+  type PhysicalCall,
+  settled,
+  Status,
+} from "./execution.ts";
 import type * as Fn from "./fn.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import type { Call, Results } from "./workerProtocol.ts";
@@ -13,18 +20,19 @@ import type { Call, Results } from "./workerProtocol.ts";
 // Preserve request order even when different inputs share a logical child.
 export const bind = Effect.fnUntraced(function* (
   parent: LogicalCall,
-  report: Dispatch.Report,
+  physicalCallId: string,
+  reply: PhysicalCall["calls"][number]["reply"],
   functions: ReadonlyMap<string, Fn.Logical>,
   history: History,
   demand: (functionId: string, input: unknown) => LogicalCall,
 ) {
-  if (!Predicate.isTagged(report.reply, "Suspended")) {
+  if (!Predicate.isTagged(reply, "Suspended")) {
     return;
   }
 
   const edges = [...(history.dependencies.get(parent.logicalCallId) ?? [])];
 
-  for (const request of report.reply.calls) {
+  for (const request of reply.calls) {
     const fn = functions.get(request.functionId);
 
     if (!fn) {
@@ -56,7 +64,7 @@ export const bind = Effect.fnUntraced(function* (
 
     edges.push({
       parentLogicalCallId: parent.logicalCallId,
-      physicalCallId: report.physicalCallId,
+      physicalCallId,
       childLogicalCallId: child.logicalCallId,
       request,
     });
@@ -85,7 +93,7 @@ export const prepare = Effect.fnUntraced(function* (
   const call: Dispatch.Call = {
     logicalCallId: parent.logicalCallId,
     input: parent.input,
-    attempt: replay ? parent.attempt : parent.attempt + 1,
+    attempt: nextAttempt(parent),
     wait: !replay && parent.attempt > 0,
   };
 

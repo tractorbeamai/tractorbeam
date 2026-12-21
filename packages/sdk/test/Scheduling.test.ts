@@ -6,12 +6,46 @@ import * as Schema from "effect/Schema";
 
 import * as Resource from "../src/internal/resource.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
+import { project } from "../src/internal/value.ts";
+
+const schedule = Effect.fnUntraced(function* (
+  scheduler: Scheduler.Policy,
+  inputs: readonly unknown[],
+  { maxSize, key }: { maxSize: number; key?: readonly string[] },
+) {
+  const pending = new Map(
+    inputs.map((input, id) => [id, { id, maxSize, batchKey: key ? project(input, key) : [] }]),
+  );
+
+  const batches: Scheduler.Candidate[] = [];
+
+  while (pending.size) {
+    const selected = yield* scheduler.select({
+      now: 0,
+      pending: Array.from(pending.values()),
+      evaluate: () => ({ status: "ready" }),
+    });
+
+    if (!selected) {
+      return yield* Effect.die("Closed wave cannot wait for new facts");
+    }
+
+    Scheduler.validate(pending, selected);
+    batches.push(selected);
+
+    for (const id of selected.calls) {
+      pending.delete(id);
+    }
+  }
+
+  return batches;
+});
 
 it.effect("the scheduler rejects invalid selections before dispatch", () =>
   Effect.gen(function* () {
     for (const calls of [[0, 0], [0, 1], [0, 2, 3], [4], []] as const) {
-      const run = Scheduler.schedule(
-        { select: () => Effect.succeed({ calls } as Scheduler.PhysicalCall) },
+      const run = schedule(
+        { select: () => Effect.succeed({ calls } as Scheduler.Candidate) },
         [2, 1, 4, 6].map((n) => ({ parity: n % 2 })),
         { maxSize: 2, key: ["parity"] },
       );
@@ -32,7 +66,7 @@ it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =
     ];
 
     const selected = yield* Scheduler.fifo.select({
-      pending: scores.map((_, id) => ({ id, wave: 0, maxSize: 1 })),
+      pending: scores.map((_, id) => ({ id, batchKey: [], maxSize: 1 })),
       now: 0,
       evaluate: ({ calls }) => ({ status: "ready", scores: scores[calls[0]]! }),
     });
@@ -67,7 +101,7 @@ it.effect.prop(
         }
       }
 
-      const batches = yield* Scheduler.schedule(
+      const batches = yield* schedule(
         Scheduler.fifo,
         keys.map((k) => ({ k })),
         { maxSize, ...(keyed && { key: ["k"] }) },

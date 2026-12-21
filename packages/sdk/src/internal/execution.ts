@@ -1,11 +1,12 @@
 import * as Arr from "effect/Array";
-import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import type * as Dispatch from "./dispatch.ts";
+import * as Dispatch from "./dispatch.ts";
 import * as Fn from "./fn.ts";
 import { Call, Suspended } from "./workerProtocol.ts";
 
@@ -29,23 +30,69 @@ export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
     Suspended,
   ]);
 
-  return Schema.Struct({
+  const fields = {
     functionId: Schema.String,
     physicalCallId: Schema.String,
     authorizedAt: Schema.Finite,
-    completedAt: Schema.UndefinedOr(Schema.Finite),
-    status: Schema.Literals(["running", "completed", "indeterminate"]),
-    calls: Schema.NonEmptyArray(
-      Schema.Struct({
-        logicalCallId: Schema.String,
-        attempt: Schema.Int,
-        reply: Schema.UndefinedOr(reply),
-      }),
-    ),
-  });
+  };
+
+  const member = { logicalCallId: Schema.String, attempt: Schema.Int };
+
+  const unfinished = {
+    ...fields,
+    completedAt: Schema.Undefined,
+    calls: Schema.NonEmptyArray(Schema.Struct({ ...member, reply: Schema.Undefined })),
+  };
+
+  return Schema.Union([
+    Schema.Struct({ ...unfinished, status: Schema.Literal("running") }),
+    Schema.Struct({ ...unfinished, status: Schema.Literal("indeterminate") }),
+    Schema.Struct({
+      ...fields,
+      status: Schema.Literal("completed"),
+      completedAt: Schema.Finite,
+      calls: Schema.NonEmptyArray(Schema.Struct({ ...member, reply })),
+    }),
+  ]).pipe(Schema.toTaggedUnion("status"));
 }
 
 export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
+export type Running = Extract<PhysicalCall, { status: "running" }>;
+
+export function running(
+  functionId: string,
+  physicalCallId: string,
+  authorizedAt: number,
+  calls: Arr.NonEmptyReadonlyArray<Dispatch.Call>,
+): Running {
+  return {
+    functionId,
+    physicalCallId,
+    authorizedAt,
+    completedAt: undefined,
+    status: "running",
+    calls: Arr.map(calls, ({ logicalCallId, attempt }) => ({
+      logicalCallId,
+      attempt,
+      reply: undefined,
+    })),
+  };
+}
+
+export function finish(physical: Running, outcome: Dispatch.Outcome, at: number): PhysicalCall {
+  const unknown = (): PhysicalCall => ({ ...physical, status: "indeterminate" });
+
+  return Dispatch.Outcome.$match(outcome, {
+    Unknown: unknown,
+    Rejected: unknown,
+    Replied: ({ replies }): PhysicalCall => ({
+      ...physical,
+      status: "completed",
+      completedAt: at,
+      calls: Arr.map(physical.calls, (call, index) => ({ ...call, reply: replies[index]! })),
+    }),
+  });
+}
 
 export const Dependency = Schema.Struct({
   parentLogicalCallId: Schema.String,
@@ -70,104 +117,85 @@ export function settled({ status }: LogicalCall) {
   return terminal(status);
 }
 
-export type Event = Data.TaggedEnum<{
-  Started: { readonly logicalCallId: string; readonly report: Dispatch.Started };
-  Replied: {
-    readonly logicalCallId: string;
-    readonly report: Dispatch.Report;
-    readonly retry: boolean;
+export const delay =
+  (policy: NonNullable<Fn.ExecutionOptions["retry"]>) =>
+  ({ wait, attempt }: Dispatch.Call) =>
+    wait && attempt > 1
+      ? Math.min(
+          Duration.toMillis(policy.maxDelay ?? Duration.infinity),
+          Duration.toMillis(policy.initialDelay ?? 0) * (policy.multiplier ?? 2) ** (attempt - 2),
+        )
+      : 0;
+
+export function nextAttempt(call: LogicalCall) {
+  const invalid = (): never => {
+    throw new Error(`Cannot start ${call.status._tag}`);
   };
-  DispatchFailed: {};
-  Abandoned: {};
-  Resumed: { readonly budget: number };
-}>;
 
-export const Event = Data.taggedEnum<Event>();
-
-export function transition(call: LogicalCall, event: Event): LogicalCall {
-  if (settled(call)) {
-    return call;
-  }
-
-  const to = (status: LogicalCall["status"], attempt = call.attempt): LogicalCall => ({
-    ...call,
-    status,
-    attempt,
-  });
-
-  return Event.$match(event, {
-    Started: ({ report }) => to(Status.cases.Running.make({}), report.attempt),
-    Replied: ({ report: { reply }, retry }) => {
-      if (retry) {
-        return to(Status.cases.Retrying.make({}));
-      }
-
-      switch (reply?._tag) {
-        case "Suspended":
-          return to(Status.cases.Suspended.make({}));
-        case "Success":
-          return to(Status.cases.Succeeded.make({ value: reply.success }));
-        case "Failure":
-          return to(Status.cases.Failed.make({ error: reply.failure }));
-        case undefined:
-          return to(indeterminate);
-      }
-    },
-    DispatchFailed: () => (Status.guards.Running(call.status) ? to(queued) : call),
-    Abandoned: () => to(indeterminate),
-    Resumed: ({ budget }) =>
-      Status.guards.Suspended(call.status)
-        ? call
-        : to(call.attempt < budget ? queued : indeterminate),
+  return Status.match(call.status, {
+    Queued: () => call.attempt + 1,
+    Retrying: () => call.attempt + 1,
+    Suspended: () => call.attempt,
+    Running: invalid,
+    Succeeded: invalid,
+    Failed: invalid,
+    Indeterminate: invalid,
   });
 }
 
-// A queue can return several batches together, in a different order from
-// authorization. Keep each physical call's original input order.
-export function record(history: History, reports: readonly Dispatch.Update[], outbox?: string) {
-  const starts = reports.filter(Event.$is("Started"));
-  const responses = reports.filter(Event.$is("Replied"));
+export function start(call: LogicalCall): LogicalCall {
+  return { ...call, attempt: nextAttempt(call), status: Status.cases.Running.make({}) };
+}
 
-  for (const group of Object.values(Arr.groupBy(starts, (r) => r.report.physicalCallId))) {
-    const first = group[0];
-    const { physicalCallId } = first.report;
-
-    history.physical.set(physicalCallId, {
-      functionId: outbox ?? history.logical.get(first.logicalCallId)!.functionId,
-      physicalCallId,
-      authorizedAt: first.report.startedAt,
-      completedAt: undefined,
-      status: "running",
-      calls: Arr.map(group, ({ logicalCallId, report }) => ({
-        logicalCallId,
-        attempt: report.attempt,
-        reply: undefined,
-      })),
-    });
+export function settle(
+  call: LogicalCall,
+  reply: PhysicalCall["calls"][number]["reply"],
+  budget: number,
+): LogicalCall {
+  if (!Status.guards.Running(call.status)) {
+    throw new Error(`Cannot settle ${call.status._tag}`);
   }
 
-  for (const group of Object.values(Arr.groupBy(responses, (r) => r.report.physicalCallId))) {
-    const { physicalCallId, completedAt } = group[0].report;
-    const physical = history.physical.get(physicalCallId)!;
-
-    const replies = new Map(
-      group.map(({ logicalCallId, report }) => [logicalCallId, report.reply]),
-    );
-
-    const completed = group.every(({ report }) => report.reply !== undefined);
-
-    history.physical.set(physicalCallId, {
-      ...physical,
-      status: completed ? "completed" : "indeterminate",
-      completedAt: completed ? completedAt : undefined,
-      calls: Arr.map(physical.calls, (item) => ({
-        ...item,
-        reply: replies.get(item.logicalCallId),
-      })),
-    });
+  if (call.attempt < budget && (!reply || Predicate.isTagged(reply, "Failure"))) {
+    return { ...call, status: Status.cases.Retrying.make({}) };
   }
 
-  return responses;
+  switch (reply?._tag) {
+    case "Suspended":
+      return { ...call, status: Status.cases.Suspended.make({}) };
+    case "Success":
+      return { ...call, status: Status.cases.Succeeded.make({ value: reply.success }) };
+    case "Failure":
+      return { ...call, status: Status.cases.Failed.make({ error: reply.failure }) };
+    case undefined:
+      return { ...call, status: indeterminate };
+  }
+}
+
+export function reject(call: LogicalCall): LogicalCall {
+  if (!Status.guards.Running(call.status)) {
+    throw new Error(`Cannot reject ${call.status._tag}`);
+  }
+
+  return { ...call, status: queued };
+}
+
+export function abandon(call: LogicalCall): LogicalCall {
+  return settled(call) ? call : { ...call, status: indeterminate };
+}
+
+export function recover(call: LogicalCall, budget: number): LogicalCall {
+  const restore = () => ({ ...call, status: call.attempt < budget ? queued : indeterminate });
+  const keep = () => call;
+  return Status.match(call.status, {
+    Queued: restore,
+    Retrying: restore,
+    Running: restore,
+    Suspended: keep,
+    Succeeded: keep,
+    Failed: keep,
+    Indeterminate: keep,
+  });
 }
 
 export function inspect(

@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 
 import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
-import * as Assignments from "../src/internal/assignments.ts";
+import * as Admission from "../src/internal/admission.ts";
 import { Handlers } from "../src/internal/worker.ts";
 import { Inference } from "./scheduling.ts";
 
@@ -61,6 +61,6 @@ const render = Fn.make("Render", {
 });
 
 const worker = Worker.from({ functions: [count, render], outboxes: [] });
-const queue = Assignments.makeMemory(Worker.from(worker));
+const queue = Admission.make(Worker.from(worker));
 true satisfies Types.Equals<Effect.Services<typeof queue>, "Resource/Inference" | "Resource/GPU">;
 true satisfies Types.Equals<Layer.Services<(typeof worker)[typeof Handlers]>, Model>;

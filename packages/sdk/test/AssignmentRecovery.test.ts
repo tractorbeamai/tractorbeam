@@ -2,6 +2,7 @@ import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { Fn, Inbox, Pipeline, Query, Resource, View, Worker } from "@tractorbeam/sdk";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -12,7 +13,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Assignments from "../src/internal/assignments.ts";
+import * as Admission from "../src/internal/admission.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as SqlStorage from "../src/internal/sqlStorage.ts";
@@ -46,7 +47,7 @@ const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
 const open = Effect.gen(function* () {
-  const queue = yield* Assignments.makeMemory(Worker.make(echo));
+  const queue = yield* Admission.make(Worker.make(echo));
 
   const Engine = pipeline.layer.pipe(
     Layer.provide(layerAssignments(queue.dispatch, SqlStorage.layer)),
@@ -54,8 +55,8 @@ const open = Effect.gen(function* () {
 
   const services = yield* Layer.build(Engine);
   const service = Context.get(services, pipeline);
-  const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-  return { service, client };
+  const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
+  return { service, client, locked: queue.dispatch.locked };
 }).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(1, 80_000))));
 
 const acquire = Effect.gen(function* () {
@@ -78,7 +79,7 @@ it.effect("a changed demand schema cannot silently reset stored charges", () =>
       run: ({ tokens }) => Effect.succeed(tokens),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(consume)).pipe(
+    const queue = yield* Admission.make(Worker.make(consume)).pipe(
       Effect.provide(changed.layer(Resource.maxConcurrency(1))),
     );
 
@@ -158,12 +159,12 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
       outboxes: [],
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(echo)).pipe(
+    const queue = yield* Admission.make(Worker.make(echo)).pipe(
       Effect.provide(quota.layer(Resource.maxConcurrency(1))),
     );
 
     const host = yield* Layer.build(layerAssignments(queue.dispatch, SqlStorage.layer));
-    const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
     const services = yield* Layer.build(other.layer).pipe(Effect.provideContext(host));
     const service = Context.get(services, other);
     const done = yield* service.evaluate(jobs.insert([{ id: 8 }]), { id: "one", wait: false });
@@ -233,6 +234,28 @@ it.effect(
 
       expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
+
+it.effect("a report waiting for the writer loses authority at the exact lease deadline", () =>
+  Effect.gen(function* () {
+    const { token } = yield* acquire;
+    const { service, client, locked } = yield* open;
+    yield* TestClock.adjust(19_999);
+    const release = yield* Deferred.make<void>();
+    const report = { token, exit: yield* reply(7) };
+    const writer = yield* locked(Deferred.await(release)).pipe(Effect.forkChild);
+    const reporting = yield* client.Complete(report).pipe(Effect.flip, Effect.forkChild);
+    yield* TestClock.adjust(1);
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(writer);
+    const error = yield* Fiber.join(reporting);
+    expect(error).toEqual(StaleAssignment.make());
+    yield* TestClock.adjust(0);
+    const history = yield* service.evaluate(physical);
+    expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
+    const snapshot = yield* service.snapshot(results);
+    expect(snapshot.rows).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
 it.effect("a lost worker's grant expires after restart without refunding its request", () =>

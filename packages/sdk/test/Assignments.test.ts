@@ -13,14 +13,16 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Assignments from "../src/internal/assignments.ts";
+import * as Admission from "../src/internal/admission.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
 import { Client } from "../src/internal/worker.ts";
 import { exitCodec, InvalidCompletion, StaleAssignment } from "../src/internal/workerProtocol.ts";
+import * as Assignments from "./assignments.ts";
 import {
   EmbeddingsLive,
   Inference,
@@ -35,7 +37,7 @@ import {
 
 const worker = Worker.make(EmbeddingsLive);
 const makeQueue = Assignments.makeMemory(worker);
-const required: Effect.Services<typeof makeQueue> = "Resource/Inference";
+const required: Exclude<Effect.Services<typeof makeQueue>, Scope.Scope> = "Resource/Inference";
 required satisfies "Resource/Inference";
 const row = (text: string) => ({ text, estimatedTokens: Math.ceil(text.length / 4) });
 
@@ -60,11 +62,9 @@ it.effect.prop(
         outboxes: [],
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(echo));
+      const queue = yield* Admission.make(Worker.make(echo));
 
-      const client = yield* RpcTest.makeClient(Assignments.Control).pipe(
-        Effect.provide(queue.layer),
-      );
+      const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
@@ -143,8 +143,8 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
     });
 
     const hosted = Worker.make(parent, child);
-    const queue = yield* Assignments.makeMemory(hosted);
-    const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const queue = yield* Admission.make(hosted);
+    const client = yield* RpcTest.makeClient(Admission.Control).pipe(Effect.provide(queue.layer));
     yield* Worker.run(hosted).pipe(Effect.provideService(Client, client), Effect.forkChild);
 
     yield* Effect.gen(function* () {

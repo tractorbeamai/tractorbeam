@@ -5,14 +5,14 @@ import * as Layer from "effect/Layer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
-import * as Assignments from "../../src/internal/assignments.ts";
+import * as Admission from "../../src/internal/admission.ts";
 import { layerAssignments } from "../../src/internal/localPipelineEngine.ts";
 import { AgentAnalytics, run, worker } from "./Analytics.ts";
 
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
   return Effect.scoped(
     Effect.gen(function* () {
-      const queue = yield* Assignments.makeMemory(worker);
+      const queue = yield* Admission.make(worker);
 
       const services = yield* Layer.build(
         Layer.mergeAll(
@@ -24,7 +24,7 @@ export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R
       );
 
       return yield* Effect.gen(function* () {
-        const http = yield* RpcServer.toHttpEffect(Assignments.Control);
+        const http = yield* RpcServer.toHttpEffect(Admission.Control);
         const server = yield* HttpServer.HttpServer;
         yield* server.serve(http);
         const url = `${HttpServer.formatAddress(server.address)}/rpc`;

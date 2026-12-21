@@ -12,8 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
-import * as Assignments from "./assignments.ts";
-import type * as Journal from "./assignmentStorage.ts";
+import * as Admission from "./admission.ts";
 import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
@@ -81,7 +80,7 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
       PipelineEngine.PipelineEngine,
       Effect.gen(function* () {
         const invoke = yield* client;
-        const { dispatch } = yield* Assignments.makeMemory(worker);
+        const { dispatch } = yield* Admission.make(worker);
         const engine = yield* make(dispatch);
         const slot = dispatch.direct(Dispatch.make(invoke));
 
@@ -103,18 +102,21 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
 
 /** @internal */
 export const layerAssignments = <E = never, R = never>(
-  dispatch: Assignments.DispatchQueue,
+  dispatch: Admission.Admission,
   storage: Layer.Layer<Storage, E, R> = memory,
 ) => Layer.effect(PipelineEngine.PipelineEngine, make(dispatch)).pipe(Layer.provide(storage));
 
-const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
+const make = Effect.fnUntraced(function* (worker: Admission.Admission) {
   const db = yield* Storage;
   yield* worker.open(db);
   const scope = yield* Effect.scope;
 
   const register = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
+    const procedures = new Map<string, Procedure>();
+
     for (const procedure of [...pipeline.functions, ...pipeline.outboxes]) {
-      yield* worker.lookup(procedure.id);
+      const rpc = yield* worker.lookup(procedure.id);
+      procedures.set(procedure.id, rpc);
     }
 
     // TODO: Check plan compatibility and migrate retained state on upgrades.
@@ -230,9 +232,8 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
     const stored = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
     let position = stored.rows[0] ?? 0;
 
-    // Dispatch ownership spans admission and backoff. Neither is a running
-    // physical call. A rejected dispatch blocks work only until restart.
-    const active = new Set<string>();
+    // Includes backoff and payload preparation. Running calls live in history.
+    const preparing = new Set<string>();
     const blocked = new Map<string, Cause.Cause<PipelineEngine.EngineError>>();
     let changed = Deferred.makeUnsafe<void>();
 
@@ -275,7 +276,7 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
       since: number | undefined,
       history: History = copyHistory(),
       updates: readonly LogicalCall[] = [],
-      reports: ReturnType<typeof Execution.record> = [],
+      physical?: Execution.PhysicalCall,
     ) {
       for (const call of updates) {
         history.logical.set(call.logicalCallId, call);
@@ -325,26 +326,20 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
       };
 
       if (continuous) {
-        for (const update of reports) {
-          yield* Replay.bind(
-            history.logical.get(update.logicalCallId)!,
-            update.report,
-            functions,
-            history,
-            demand,
-          );
-        }
+        if (physical?.status === "completed") {
+          for (const parent of updates) {
+            if (Status.guards.Suspended(parent.status)) {
+              const member = physical.calls.find((c) => c.logicalCallId === parent.logicalCallId)!;
 
-        // A restart or a dispatch error can end an invocation without a reply.
-        for (const [id, physical] of history.physical) {
-          if (
-            physical.status === "running" &&
-            functions.has(physical.functionId) &&
-            physical.calls.every(
-              (item) => !Status.guards.Running(history.logical.get(item.logicalCallId)!.status),
-            )
-          ) {
-            history.physical.set(id, { ...physical, status: "indeterminate" });
+              yield* Replay.bind(
+                parent,
+                physical.physicalCallId,
+                member.reply,
+                functions,
+                history,
+                demand,
+              );
+            }
           }
         }
 
@@ -364,19 +359,12 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
           for (const call of queued.values()) {
             const indeterminate = history.dependencies
               .get(call.logicalCallId)
-              ?.some(({ childLogicalCallId }) => {
-                const cause = blocked.get(childLogicalCallId);
-
-                if (cause && !blocked.has(call.logicalCallId)) {
-                  blocked.set(call.logicalCallId, cause);
-                  changed = true;
-                }
-
-                return Status.guards.Indeterminate(history.logical.get(childLogicalCallId)!.status);
-              });
+              ?.some(({ childLogicalCallId }) =>
+                Status.guards.Indeterminate(history.logical.get(childLogicalCallId)!.status),
+              );
 
             if (indeterminate) {
-              const abandoned = Execution.transition(call, Execution.Event.Abandoned());
+              const abandoned = Execution.abandon(call);
               history.logical.set(call.logicalCallId, abandoned);
               byKey.set(call.memoKey, abandoned);
               queued.delete(call.logicalCallId);
@@ -521,26 +509,26 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
       return yield* Effect.forkIn(run, scope);
     });
 
-    type Write = { outbox: string; delivery: Delivery; report?: Dispatch.Update };
+    type Write = { outbox: string; delivery: Delivery };
 
-    function publish({
+    function prepare({
       updates = [],
-      reports = [],
+      physical,
+      rejection,
       writes = [],
-      write = Effect.void,
       input,
     }: {
       updates?: readonly LogicalCall[];
-      reports?: readonly Dispatch.Update[];
+      physical?: Execution.PhysicalCall;
+      rejection?: Cause.Cause<PipelineEngine.EngineError> | undefined;
       writes?: readonly Write[];
-      write?: Journal.Write;
       input?: {
         since: number;
         inbox: string;
         receipt: Table<typeof Receipt.Type>;
         events: readonly unknown[];
       };
-    }): Effect.Effect<string, PipelineEngine.EngineError> {
+    }): Effect.Effect<Admission.Change & { commit: string }, PipelineEngine.EngineError> {
       return Effect.gen(function* () {
         const commit = SecureRandom.uuidV4Unsafe();
         const history = copyHistory();
@@ -562,7 +550,9 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
           sources.set(input.inbox, [...previous, ...input.events]);
         }
 
-        const responses = Execution.record(history, reports);
+        if (physical) {
+          history.physical.set(physical.physicalCallId, physical);
+        }
 
         // A worker can return calls from several input positions together.
         // Attribute each new demand to the step that unlocked it, while
@@ -589,26 +579,16 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
 
           const oldSources = new Map(sources);
 
-          for (const { outbox, delivery, report } of deliveries.get(at) ?? []) {
+          for (const { outbox, delivery } of deliveries.get(at) ?? []) {
             const rows = history.deliveries.get(outbox)!;
-            const next = report ? Outbox.record(history, outbox, delivery, report) : delivery;
 
             history.deliveries.set(
               outbox,
-              rows.map((row) => (row.deliveryId === next.deliveryId ? next : row)),
+              rows.map((row) => (row.deliveryId === delivery.deliveryId ? delivery : row)),
             );
           }
 
-          const group = groups.get(at) ?? [];
-          const ids = new Set(group.map((call) => call.logicalCallId));
-
-          const pass = yield* evaluation(
-            true,
-            at,
-            history,
-            group,
-            responses.filter((r) => ids.has(r.logicalCallId)),
-          );
+          const pass = yield* evaluation(true, at, history, groups.get(at), physical);
 
           const current = new Map(sources);
 
@@ -658,148 +638,247 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
           }
         }
 
-        yield* db.commit(
-          Effect.gen(function* () {
-            const tx = yield* Transaction;
-            yield* write;
+        const write = Effect.gen(function* () {
+          const tx = yield* Transaction;
 
-            // An input always advances the position.
-            if (input) {
-              const { since } = input;
-              yield* tx.replace(cursor, [since]);
-              yield* tx.insert(input.receipt, { id: commit, since });
-              yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
-            }
-
-            const logical = Map.groupBy(history.logical.values(), (call) => call.functionId);
-            const physical = Map.groupBy(history.physical.values(), (call) => call.functionId);
-
-            for (const table of recorded) {
-              yield* tx.replace(table.logical, logical.get(table.id) ?? []);
-              yield* tx.replace(table.physical, physical.get(table.id) ?? []);
-            }
-
-            yield* tx.replace(edges, [...history.dependencies.values()].flat());
-
-            for (const table of destinations.values()) {
-              yield* tx.replace(table.rows, history.deliveries.get(table.id)!);
-              yield* tx.replace(table.physical, physical.get(table.id) ?? []);
-            }
-
-            for (const [relation, rows] of outputs) {
-              yield* tx.replace(relation, rows);
-            }
-          }),
-        );
-
-        committed = history;
-
-        for (const call of updates) {
-          if (!Status.guards.Running(call.status)) {
-            active.delete(call.logicalCallId);
+          // An input always advances the position.
+          if (input) {
+            const { since } = input;
+            yield* tx.replace(cursor, [since]);
+            yield* tx.insert(input.receipt, { id: commit, since });
+            yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
           }
-        }
 
-        wake();
-        yield* start();
+          const logical = Map.groupBy(history.logical.values(), (call) => call.functionId);
+          const physical = Map.groupBy(history.physical.values(), (call) => call.functionId);
 
-        return commit;
+          for (const table of recorded) {
+            yield* tx.replace(table.logical, logical.get(table.id) ?? []);
+            yield* tx.replace(table.physical, physical.get(table.id) ?? []);
+          }
+
+          yield* tx.replace(edges, [...history.dependencies.values()].flat());
+
+          for (const table of destinations.values()) {
+            yield* tx.replace(table.rows, history.deliveries.get(table.id)!);
+            yield* tx.replace(table.physical, physical.get(table.id) ?? []);
+          }
+
+          for (const [relation, rows] of outputs) {
+            yield* tx.replace(relation, rows);
+          }
+        });
+
+        const install = Effect.gen(function* () {
+          committed = history;
+
+          if (physical) {
+            const ids = physical.calls.map((c) => c.logicalCallId);
+
+            for (const id of ids) {
+              preparing.delete(id);
+            }
+
+            if (rejection) {
+              block(ids, rejection);
+            }
+          }
+
+          // A later parent can request a shared child that already failed dispatch.
+          for (const parent of updates) {
+            if (Status.guards.Suspended(parent.status)) {
+              const edges = history.dependencies.get(parent.logicalCallId)!;
+              const failed = edges.find((edge) => blocked.has(edge.childLogicalCallId));
+
+              if (failed) {
+                block([parent.logicalCallId], blocked.get(failed.childLogicalCallId)!);
+              }
+            }
+          }
+
+          wake();
+          yield* schedule();
+        });
+
+        return { commit, write, install };
       }).pipe(PipelineEngine.EngineError.refail);
     }
 
-    const target = (rpc: Procedure) => {
-      const id = rpc._tag;
-      const destination = destinations.get(id);
+    const publish = Effect.fnUntraced(function* (changes: Parameters<typeof prepare>[0]) {
+      const { write, install, commit } = yield* prepare(changes);
+      yield* db.commit(write).pipe(PipelineEngine.EngineError.refail);
+      yield* install;
+      return commit;
+    });
 
-      const progress: Assignments.Progress = (reports, write, failure) => {
-        if (failure) {
-          for (const report of reports) {
-            blocked.set(report.logicalCallId, failure);
+    function block(ids: readonly string[], cause: Cause.Cause<PipelineEngine.EngineError>) {
+      const affected = new Set(ids);
+
+      for (const id of affected) {
+        preparing.delete(id);
+        blocked.set(id, cause);
+
+        for (const [parent, dependencies] of committed.dependencies) {
+          if (dependencies.some((edge) => edge.childLogicalCallId === id)) {
+            affected.add(parent);
           }
         }
+      }
 
-        if (destination) {
-          const rows = committed.deliveries.get(id)!;
-          return publish({
-            write,
-            writes: reports.map((report) => ({
-              outbox: id,
-              delivery: rows.find((row) => row.deliveryId === report.logicalCallId)!,
-              report:
-                failure && Execution.Event.$is("Replied")(report)
-                  ? { ...report, retry: true }
-                  : report,
-            })),
-          }).pipe(Effect.asVoid);
+      wake();
+    }
+
+    const retry = (id: string) =>
+      destinations.get(id)?.retry ??
+      Context.get(procedures.get(id)!.annotations, Fn.Requirements).retry;
+
+    const head = (id: string) => committed.deliveries.get(id)!.find(Outbox.unacknowledged);
+
+    const ready = (call: LogicalCall) =>
+      !blocked.has(call.logicalCallId) &&
+      (Status.guards.Queued(call.status) ||
+        Status.guards.Retrying(call.status) ||
+        (Status.guards.Suspended(call.status) && Replay.ready(call, committed)));
+
+    const registration: Admission.Pipeline = {
+      running(id) {
+        const physical = committed.physical.get(id);
+        return physical?.status === "running" ? physical : undefined;
+      },
+      eligible(id, { logicalCallId, attempt }) {
+        if (destinations.has(id)) {
+          const row = head(id);
+          return (
+            row?.deliveryId === logicalCallId &&
+            !blocked.has(logicalCallId) &&
+            Outbox.ready(row.status) &&
+            row.attempt + 1 === attempt &&
+            attempt <= retry(id).maxAttempts
+          );
         }
 
-        const updates = reports.map((update) =>
-          Execution.transition(
-            committed.logical.get(update.logicalCallId)!,
-            failure ? Execution.Event.DispatchFailed() : update,
-          ),
+        const call = committed.logical.get(logicalCallId);
+        return (
+          call?.functionId === id &&
+          ready(call) &&
+          Execution.nextAttempt(call) === attempt &&
+          (Status.guards.Suspended(call.status) || attempt <= retry(id).maxAttempts)
+        );
+      },
+      start(physical) {
+        const id = physical.functionId;
+
+        if (destinations.has(id)) {
+          return prepare({ physical, writes: [{ outbox: id, delivery: Outbox.start(head(id)!) }] });
+        }
+
+        const updates = physical.calls.map(({ logicalCallId }) =>
+          Execution.start(committed.logical.get(logicalCallId)!),
         );
 
-        return publish({ updates, reports, write }).pipe(Effect.asVoid);
-      };
+        return prepare({ physical, updates });
+      },
+      settle(running, outcome, at) {
+        const id = running.functionId;
+        const budget = retry(id).maxAttempts;
+        const rejection = Dispatch.Outcome.$is("Rejected")(outcome) ? outcome.cause : undefined;
 
-      return {
-        pipeline: pipeline.name,
-        progress,
-        policy: destination?.retry ?? Context.get(rpc.annotations, Fn.Requirements).retry,
-      };
-    };
-
-    const start = Effect.fnUntraced(function* () {
-      const history = committed;
-
-      const fresh = [...history.logical.values()].filter((call) => {
-        if (
-          active.has(call.logicalCallId) ||
-          blocked.has(call.logicalCallId) ||
-          !(
-            Status.guards.Queued(call.status) ||
-            Status.guards.Retrying(call.status) ||
-            (Status.guards.Suspended(call.status) && Replay.ready(call, history))
-          )
-        ) {
-          return false;
+        if (destinations.has(id)) {
+          const { physical, delivery } = Outbox.settle(head(id)!, running, outcome, at, budget);
+          return prepare({ physical, rejection, writes: [{ outbox: id, delivery }] });
         }
 
-        active.add(call.logicalCallId);
-        return true;
-      });
+        const physical = Execution.finish(running, outcome, at);
+
+        const updates = physical.calls.map(({ logicalCallId, reply }) => {
+          const call = committed.logical.get(logicalCallId)!;
+          return rejection ? Execution.reject(call) : Execution.settle(call, reply, budget);
+        });
+
+        return prepare({ physical, updates, rejection });
+      },
+      block,
+    };
+
+    function enqueue(
+      id: string,
+      ids: readonly string[],
+      calls: Effect.Effect<readonly Dispatch.Call[], Schema.SchemaError>,
+    ) {
+      for (const key of ids) {
+        preparing.add(key);
+      }
+
+      return calls.pipe(
+        Effect.flatMap((inputs) =>
+          Effect.forEach(
+            Map.groupBy(inputs, Execution.delay(retry(id))),
+            ([ms, batch]) => {
+              const work = worker.locked(worker.enqueue(pipeline.name, procedures.get(id)!, batch));
+              return ms > 0 ? Effect.delay(work, ms) : work;
+            },
+            { concurrency: Dispatch.concurrency, discard: true },
+          ),
+        ),
+        PipelineEngine.EngineError.refail,
+        Effect.onErrorIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            worker.locked(
+              Effect.sync(() =>
+                block(
+                  ids.filter((key) => preparing.has(key)),
+                  cause,
+                ),
+              ),
+            ),
+        ),
+        Effect.forkIn(scope),
+      );
+    }
+
+    const schedule = Effect.fnUntraced(function* () {
+      const history = committed;
+
+      const fresh = [...history.logical.values()].filter(
+        (call) => !preparing.has(call.logicalCallId) && ready(call),
+      );
 
       for (const [id, group] of Map.groupBy(fresh, (c) => c.functionId)) {
-        const rpc = yield* worker.lookup(id);
+        const ids = group.map((c) => c.logicalCallId);
 
-        yield* Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
+        const calls = Effect.forEach(group, (call) => Replay.prepare(call, functions, history), {
           concurrency: 1,
-        }).pipe(
-          PipelineEngine.EngineError.refail,
-          Effect.flatMap((batch) => worker.execute(rpc, batch, target(rpc))),
-          Effect.onErrorIf(
-            (cause) => !Cause.hasInterruptsOnly(cause),
-            (cause) =>
-              withWriterLock(
-                Effect.gen(function* () {
-                  const unfinished: LogicalCall[] = [];
+        });
 
-                  for (const { logicalCallId } of group) {
-                    if (active.delete(logicalCallId)) {
-                      blocked.set(logicalCallId, cause);
-                      const call = committed.logical.get(logicalCallId)!;
-                      unfinished.push(Execution.transition(call, Execution.Event.DispatchFailed()));
-                    }
-                  }
+        yield* enqueue(id, ids, calls);
+      }
 
-                  if (unfinished.length) {
-                    yield* publish({ updates: unfinished });
-                  }
-                }),
-              ).pipe(Effect.orDie),
-          ),
-          Effect.forkIn(scope),
+      for (const id of destinations.keys()) {
+        const row = head(id);
+
+        if (
+          !row ||
+          !Outbox.ready(row.status) ||
+          preparing.has(row.deliveryId) ||
+          blocked.has(row.deliveryId)
+        ) {
+          continue;
+        }
+
+        const { deliveryId, changes, attempt } = row;
+
+        yield* enqueue(
+          id,
+          [deliveryId],
+          Effect.succeed([
+            {
+              logicalCallId: deliveryId,
+              input: { deliveryId, changes },
+              attempt: attempt + 1,
+              wait: attempt > 0,
+            },
+          ]),
         );
       }
     });
@@ -809,23 +888,19 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
         const resume: LogicalCall[] = [];
         const leased = new Set<string>();
 
-        const restore = Effect.fnUntraced(function* (call: Execution.PhysicalCall) {
-          if (call.status !== "running") {
-            return false;
+        function restore(call: Execution.PhysicalCall) {
+          if (call.status === "running") {
+            if (worker.leased(pipeline.name, call.physicalCallId)) {
+              for (const member of call.calls) {
+                leased.add(member.logicalCallId);
+              }
+            } else {
+              call = { ...call, status: "indeterminate" };
+            }
           }
 
-          const rpc = yield* worker.lookup(call.functionId);
-
-          if (!worker.restore(call, target(rpc), rpc)) {
-            return false;
-          }
-
-          for (const member of call.calls) {
-            leased.add(member.logicalCallId);
-          }
-
-          return true;
-        });
+          committed.physical.set(call.physicalCallId, call);
+        }
 
         const dependencies = yield* db.snapshot(edges);
         committed.dependencies = Map.groupBy(dependencies.rows, (edge) => edge.parentLogicalCallId);
@@ -834,8 +909,7 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
           const physical = yield* db.snapshot(table.physical);
 
           for (const call of physical.rows) {
-            committed.physical.set(call.physicalCallId, call);
-            yield* restore(call);
+            restore(call);
           }
 
           const { rows } = yield* db.snapshot(table.logical);
@@ -844,10 +918,7 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
             committed.logical.set(call.logicalCallId, call);
 
             if (!Execution.settled(call) && !leased.has(call.logicalCallId)) {
-              const rpc = yield* worker.lookup(call.functionId);
-              const { retry } = Context.get(rpc.annotations, Fn.Requirements);
-              const resumed = Execution.Event.Resumed({ budget: retry.maxAttempts });
-              resume.push(Execution.transition(call, resumed));
+              resume.push(Execution.recover(call, retry(call.functionId).maxAttempts));
             }
           }
         }
@@ -861,12 +932,7 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
           const physical = yield* db.snapshot(outbox.physical);
 
           for (const call of physical.rows) {
-            const live = yield* restore(call);
-
-            committed.physical.set(
-              call.physicalCallId,
-              call.status === "running" && !live ? { ...call, status: "indeterminate" } : call,
-            );
+            restore(call);
           }
 
           for (const row of rows) {
@@ -884,52 +950,13 @@ const make = Effect.fnUntraced(function* (worker: Assignments.DispatchQueue) {
 
         if (resume.length || recovered.length) {
           yield* publish({ updates: resume, writes: recovered });
+        } else {
+          yield* schedule();
         }
+
+        worker.register(pipeline.name, registration);
       }),
     );
-
-    // One consumer per destination. The first unacknowledged record owns
-    // the next write even during backoff and after reopening storage.
-    for (const { id } of destinations.values()) {
-      const rpc = yield* worker.lookup(id);
-
-      const run = Effect.gen(function* () {
-        while (true) {
-          const row = committed.deliveries.get(id)!.find(Outbox.unacknowledged);
-
-          if (!row || DeliveryStatus.guards.Running(row.status)) {
-            yield* Deferred.await(changed);
-            continue;
-          }
-
-          if (blocked.has(row.deliveryId) || DeliveryStatus.guards.Failed(row.status)) {
-            return;
-          }
-
-          const { deliveryId, changes, attempt } = row;
-
-          const call = {
-            logicalCallId: deliveryId,
-            input: { deliveryId, changes },
-            attempt: attempt + 1,
-            wait: attempt > 0,
-          };
-
-          yield* worker.execute(rpc, [call], target(rpc)).pipe(
-            Effect.onErrorIf(
-              (cause) => !Cause.hasInterruptsOnly(cause),
-              (cause) =>
-                Effect.sync(() => {
-                  blocked.set(deliveryId, cause);
-                  wake();
-                }),
-            ),
-          );
-        }
-      });
-
-      yield* Effect.forkIn(run, scope);
-    }
 
     const awaitThrough = (position: number) =>
       Effect.gen(function* () {

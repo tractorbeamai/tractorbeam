@@ -11,9 +11,9 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Assignments from "../src/internal/assignments.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import { exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
+import * as Assignments from "./assignments.ts";
 import { Inference } from "./scheduling.ts";
 
 const Item = Schema.Struct({ id: Schema.Int, tokens: Schema.Finite, group: Schema.String });

@@ -3,7 +3,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { OutboxError, Status } from "../Outbox.ts";
-import type * as Dispatch from "./dispatch.ts";
+import * as Dispatch from "./dispatch.ts";
 import * as Execution from "./execution.ts";
 import { Change, type Fields, type Query } from "./query.ts";
 
@@ -30,58 +30,68 @@ export function unacknowledged(row: Delivery) {
 }
 
 export function resume(row: Delivery, budget: number): Delivery {
-  if (
-    !Status.guards.Running(row.status) &&
-    !(Status.guards.Retrying(row.status) && row.attempt >= budget)
-  ) {
-    return row;
+  const keep = () => row;
+  const status = row.attempt < budget ? Status.cases.Retrying : Status.cases.Failed;
+
+  return Status.match(row.status, {
+    Queued: keep,
+    Running: () => ({
+      ...row,
+      status: status.make({ error: "No acknowledgement before restart" }),
+    }),
+    Retrying: ({ error }) =>
+      row.attempt < budget ? row : { ...row, status: Status.cases.Failed.make({ error }) },
+    Succeeded: keep,
+    Failed: keep,
+  });
+}
+
+export const ready = Status.isAnyOf(["Queued", "Retrying"]);
+
+export function start(row: Delivery): Delivery {
+  if (!ready(row.status)) {
+    throw new Error(`Cannot start ${row.status._tag} delivery`);
   }
 
-  const error = Status.guards.Retrying(row.status)
-    ? row.status.error
-    : "No acknowledgement before restart";
-
-  const status = row.attempt < budget ? Status.cases.Retrying : Status.cases.Failed;
-  return { ...row, status: status.make({ error }) };
+  return { ...row, attempt: row.attempt + 1, status: Status.cases.Running.make({}) };
 }
 
 // A writer's error can contain arbitrary application objects. Store a diagnostic
 // on both the delivery and its physical call, never the live exception.
-export function record(
-  history: Execution.History,
-  outbox: string,
+export function settle(
   row: Delivery,
-  update: Dispatch.Update,
-): Delivery {
-  const attempt = update.report.attempt;
-
-  if (Execution.Event.$is("Started")(update)) {
-    Execution.record(history, [update], outbox);
-    return { ...row, attempt, status: Status.cases.Running.make({}) };
+  physical: Execution.Running,
+  outcome: Dispatch.Outcome,
+  at: number,
+  budget: number,
+): { delivery: Delivery; physical: Execution.PhysicalCall } {
+  if (!Status.guards.Running(row.status) || physical.calls[0].logicalCallId !== row.deliveryId) {
+    throw new Error(`Cannot settle delivery ${row.deliveryId}`);
   }
 
-  const { reply } = update.report;
+  const reply = Dispatch.Outcome.$is("Replied")(outcome) ? outcome.replies[0] : undefined;
 
   if (reply?._tag === "Success") {
-    Execution.record(history, [update], outbox);
-    return { ...row, attempt, status: Status.cases.Succeeded.make({}) };
+    return {
+      delivery: { ...row, status: Status.cases.Succeeded.make({}) },
+      physical: Execution.finish(physical, outcome, at),
+    };
   }
 
   const failure = reply?._tag === "Failure" ? reply.failure : undefined;
   const cause = Schema.is(OutboxError)(failure) ? failure.cause : failure;
   const error = reply === undefined ? "No acknowledgement" : Inspectable.toStringUnknown(cause);
 
-  Execution.record(
-    history,
-    [
-      {
-        ...update,
-        report: { ...update.report, reply: reply === undefined ? undefined : Result.fail(error) },
-      },
-    ],
-    outbox,
-  );
+  const status =
+    Dispatch.Outcome.$is("Rejected")(outcome) || row.attempt < budget
+      ? Status.cases.Retrying
+      : Status.cases.Failed;
 
-  const status = update.retry ? Status.cases.Retrying : Status.cases.Failed;
-  return { ...row, attempt, status: status.make({ error }) };
+  const diagnostic =
+    reply === undefined ? outcome : Dispatch.Outcome.Replied({ replies: [Result.fail(error)] });
+
+  return {
+    delivery: { ...row, status: status.make({ error }) },
+    physical: Execution.finish(physical, diagnostic, at),
+  };
 }
