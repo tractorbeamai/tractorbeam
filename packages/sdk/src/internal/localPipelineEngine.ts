@@ -44,7 +44,11 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
     pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
     },
-  ): Layer.Layer<Id, E | PipelineEngine.EngineError, R | Layer.Services<Worker.Dependencies<P>>>;
+  ): Layer.Layer<
+    Id,
+    E | PipelineEngine.EngineError,
+    R | Layer.Services<Worker.From<P>["handlers"]>
+  >;
   function local<Err, Services>(
     worker: Worker.AnyWorker<Err, Services>,
   ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err, R | Services>;

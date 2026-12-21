@@ -1,12 +1,13 @@
 import type * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
-import * as Effect from "effect/Effect";
+import type * as Effect from "effect/Effect";
 import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { type Evaluation, invoke } from "./evaluation.ts";
 import * as Procedure from "./procedure.ts";
+import { Resources } from "./procedure.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
 import type { PhysicalRpc } from "./workerProtocol.ts";
@@ -56,7 +57,7 @@ export function validateRetry(name: string, retry: NonNullable<ExecutionOptions[
 }
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
-export const Resources = Symbol.for("@tractorbeam/sdk/Fn/Resources");
+export { Resources };
 type Resources<I, Id extends string> = {
   readonly [Resources]?: readonly Requirement<NoInfer<I>, Id>[];
 };
@@ -206,15 +207,7 @@ export type Implementation<
   O extends Schema.Top,
   E extends Schema.Top,
   R,
-> = Bound<N, I, O, E, R, string>;
-
-type Bound<
-  N extends string,
-  I extends Schema.Top,
-  O extends Schema.Top,
-  E extends Schema.Top,
-  R,
-  Id extends string,
+  Id extends string = string,
 > = Procedure.Implementation<Fn<N, I, O, E>, PhysicalRpc<N, I, O["Type"], E["Type"]>, R, Id>;
 
 export interface ToLayer<
@@ -225,13 +218,13 @@ export interface ToLayer<
 > {
   <R>(
     implementation: Run<I["Type"], O["Type"], E["Type"], R>,
-  ): Bound<N, I, O, E, Exclude<R, Evaluation>, never>;
+  ): Implementation<N, I, O, E, Exclude<R, Evaluation>, never>;
   <R, Id extends string = never>(
     implementation: Batched<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Bound<N, I, O, E, R, Id>;
+  ): Implementation<N, I, O, E, R, Id>;
   <R, Id extends string = never>(
     implementation: Single<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Bound<N, I, O, E, Exclude<R, Evaluation>, Id>;
+  ): Implementation<N, I, O, E, Exclude<R, Evaluation>, Id>;
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
@@ -273,10 +266,10 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
 
   function toLayer<R>(
     implementation: Run<I, O["Type"], E, R>,
-  ): Bound<N, S, O, Schema.Schema<E>, Exclude<R, Evaluation>, never>;
+  ): Implementation<N, S, O, Schema.Schema<E>, Exclude<R, Evaluation>, never>;
   function toLayer<R, Id extends string>(
     implementation: Single<I, O["Type"], E, R, Id> | Batched<I, O["Type"], E, R, Id>,
-  ): Bound<N, S, O, Schema.Schema<E>, R, Id>;
+  ): Implementation<N, S, O, Schema.Schema<E>, R, Id>;
 
   function toLayer<R>(implementation: Run<I, O["Type"], E, R> | Handler<I, O["Type"], E, R>) {
     const handler = typeof implementation === "function" ? { run: implementation } : implementation;
@@ -299,12 +292,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       ...(retry && { retry }),
     });
 
-    return Procedure.toLayer(
-      definition,
-      rpc,
-      handler,
-      Effect.forEach(resources ?? [], (resource) => resource.setup, { concurrency: 1 }),
-    );
+    return Procedure.toLayer(definition, rpc, handler, resources ?? []);
   }
 
   return definition;
@@ -320,7 +308,7 @@ export function make<
 >(
   name: N,
   options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
-): Fn<N, I, O, E> & { readonly Live: Bound<N, I, O, E, R, Id> };
+): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R, Id> };
 export function make<
   N extends string,
   I extends Schema.Top,
@@ -332,7 +320,7 @@ export function make<
   name: N,
   options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
 ): Fn<N, I, O, E> & {
-  readonly Live: Bound<N, I, O, E, Exclude<R, Evaluation>, Id>;
+  readonly Live: Implementation<N, I, O, E, Exclude<R, Evaluation>, Id>;
 };
 export function make<
   N extends string,

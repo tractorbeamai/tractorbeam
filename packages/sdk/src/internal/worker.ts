@@ -6,21 +6,17 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 
-import { RpcId, Setup, type AnyImplementation } from "./procedure.ts";
-import type { Binding } from "./resource.ts";
+import { RpcId, Resources, type AnyImplementation } from "./procedure.ts";
+import type { Requirement } from "./resource.ts";
 import * as WorkerProtocol from "./workerProtocol.ts";
 
 export const Rpcs = Symbol.for("@tractorbeam/sdk/Worker/Rpcs");
 export const Handlers = Symbol.for("@tractorbeam/sdk/Worker/Handlers");
 
-type Policies<Id> = Effect.Effect<ReadonlyMap<string, readonly Binding[]>, never, Id>;
-
-type Built = { [Rpcs]: RpcGroup.Any; [Handlers]: Layer.Any; [Setup]: Policies<unknown> };
-
 export type Worker<R extends Rpc.Any, E, Services, Id = unknown> = {
   readonly [Rpcs]: RpcGroup.RpcGroup<R>;
   readonly [Handlers]: Layer.Layer<Rpc.ToHandler<R>, E, Services>;
-  readonly [Setup]: Policies<Id>;
+  readonly [Resources]: ReadonlyMap<string, readonly Requirement<never, Id>[]>;
 };
 
 export type Implementation<R extends Rpc.Any = Rpc.Any> =
@@ -33,32 +29,25 @@ export type Implemented<R extends Rpc.Any = WorkerProtocol.Procedure> = {
   readonly outboxes: readonly Implementation<R>[];
 };
 
-export type AnyWorker<E, Services, R extends Rpc.Any = WorkerProtocol.Procedure> = {
+export type AnyWorker<E, Services, R extends Rpc.Any = WorkerProtocol.Procedure, Id = unknown> = {
   readonly [Rpcs]: RpcGroup.Any & { readonly requests: ReadonlyMap<string, R> };
   readonly [Handlers]: Layer.Layer<never, E, Services>;
-  readonly [Setup]: Policies<unknown>;
+  readonly [Resources]: Worker<R, E, Services, Id>[typeof Resources];
 };
 
 export type Source<R extends Rpc.Any = Rpc.Any> = Implemented<R> | AnyWorker<unknown, unknown, R>;
 
-type Procedures<S extends Source> =
+export type From<S extends Source> =
   S extends Implemented<Rpc.Any>
-    ? Live<S["functions" | "outboxes"][number]>[typeof RpcId]
-    : S extends { [Rpcs]: { readonly requests: ReadonlyMap<string, infer R extends Rpc.Any> } }
-      ? R
-      : never;
-export type Dependencies<S extends Source> =
-  S extends Implemented<Rpc.Any>
-    ? Live<S["functions" | "outboxes"][number]>
-    : S extends { [Handlers]: infer L extends Layer.Any }
-      ? L
-      : never;
-
-type ResourceServices<S extends Source> =
-  S extends Implemented<Rpc.Any>
-    ? Effect.Services<Live<S["functions" | "outboxes"][number]>[typeof Setup]>
-    : S extends { readonly [Setup]: Policies<infer Id> }
-      ? Id
+    ? {
+        rpc: Live<S["functions" | "outboxes"][number]>[typeof RpcId];
+        handlers: Live<S["functions" | "outboxes"][number]>;
+        resources: Effect.Services<
+          Live<S["functions" | "outboxes"][number]>[typeof Resources][number]["prepare"]
+        >;
+      }
+    : S extends AnyWorker<infer E, infer Services, infer R, infer Id>
+      ? { rpc: R; handlers: Layer.Layer<never, E, Services>; resources: Id }
       : never;
 
 export function make<const T extends readonly Implementation[]>(
@@ -67,10 +56,12 @@ export function make<const T extends readonly Implementation[]>(
   Live<T[number]>[typeof RpcId],
   never,
   Layer.Services<Live<T[number]>>,
-  Effect.Services<Live<T[number]>[typeof Setup]>
+  Effect.Services<Live<T[number]>[typeof Resources][number]["prepare"]>
 >;
 
-export function make(...implementations: readonly Implementation[]): Built {
+export function make(
+  ...implementations: readonly Implementation[]
+): AnyWorker<unknown, unknown, Rpc.Any> {
   const layers = implementations.map((i) => ("Live" in i ? i.Live : i));
   const rpcs = RpcGroup.make(...layers.map((layer) => layer[RpcId]));
 
@@ -78,14 +69,10 @@ export function make(...implementations: readonly Implementation[]): Built {
     throw new Error("Functions and outboxes must have unique names");
   }
 
-  const bindings = layers.map(({ [RpcId]: rpc, [Setup]: setup }) =>
-    Effect.map(setup, (resources) => [rpc._tag, resources] as const),
-  );
-
   return {
     [Rpcs]: rpcs,
     [Handlers]: Layer.mergeAll(Layer.empty, ...layers),
-    [Setup]: Effect.map(Effect.all(bindings, { concurrency: 1 }), (entries) => new Map(entries)),
+    [Resources]: new Map(layers.map((layer) => [layer[RpcId]._tag, layer[Resources]])),
   };
 }
 
@@ -120,12 +107,12 @@ export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
 export function from<S extends Source>(
   source: S,
 ): Worker<
-  Procedures<S>,
-  Layer.Error<Dependencies<S>>,
-  Layer.Services<Dependencies<S>>,
-  ResourceServices<S>
+  From<S>["rpc"],
+  Layer.Error<From<S>["handlers"]>,
+  Layer.Services<From<S>["handlers"]>,
+  From<S>["resources"]
 >;
 
-export function from(source: Source): Built {
+export function from(source: Source): AnyWorker<unknown, unknown, Rpc.Any> {
   return Rpcs in source ? source : make(...source.functions, ...source.outboxes);
 }

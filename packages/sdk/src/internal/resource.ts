@@ -33,24 +33,23 @@ export type Evaluation =
 // deferred work for rechecking, not grant permission. Distinguish impossible demands.
 export type Policy<D> = (state: State<D>) => Evaluation;
 
-export type Prepared = {
-  readonly demands: readonly unknown[];
+export type Demand = {
+  readonly rows: readonly unknown[];
   readonly check: (
     indices: Arr.NonEmptyReadonlyArray<number>,
     state: Omit<State<never>, "demands">,
   ) => Evaluation;
 };
 
-export type Binding = {
-  readonly key: string;
-  readonly tables: Record<"active" | "admitted" | "pending", { readonly id: string }>;
-  readonly prepare: (inputs: readonly unknown[]) => Effect.Effect<Prepared, Schema.SchemaError>;
-};
-
-export type Requirement<I, Id extends string = string> = {
+export type Requirement<I, Id = string> = {
   readonly key: string;
   readonly fields: Readonly<Record<string, string>>;
-  readonly setup: Effect.Effect<Binding, never, Id>;
+  readonly tables: Record<"active" | "admitted" | "pending", { readonly id: string }>;
+  readonly prepare: Effect.Effect<
+    (inputs: readonly unknown[]) => Effect.Effect<Demand, Schema.SchemaError>,
+    never,
+    Id
+  >;
   readonly accepts?: (input: I) => void;
 };
 
@@ -85,23 +84,20 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
     return {
       key,
       fields,
-      setup: Effect.map(service, (policy) => ({
-        key,
-        tables,
-        prepare(inputs) {
-          const rows = inputs.map((input) =>
-            Rec.map(fields, (field) =>
-              Predicate.hasProperty(input, field) ? input[field] : undefined,
-            ),
-          );
+      tables,
+      prepare: Effect.map(service, (policy) => (inputs) => {
+        const rows = inputs.map((input) =>
+          Rec.map(fields, (field) =>
+            Predicate.hasProperty(input, field) ? input[field] : undefined,
+          ),
+        );
 
-          return Effect.map(decode(rows), (demands) => ({
-            demands,
-            check: (indices, state) =>
-              policy({ ...state, demands: Arr.map(indices, (index) => demands[index]!) }),
-          }));
-        },
-      })),
+        return Effect.map(decode(rows), (demands) => ({
+          rows: demands,
+          check: (indices, state) =>
+            policy({ ...state, demands: Arr.map(indices, (index) => demands[index]!) }),
+        }));
+      }),
     };
   }
 
