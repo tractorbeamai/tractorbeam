@@ -46,7 +46,7 @@
 - [x] [P0] Create the [flagship agent analytics example](examples/trace-mining/TraceMining.ts) to show how continuous queries share expensive inference.
 - [x] [P0] Add typed array expansion and deterministic top-k queries to rank recurring failures as traces arrive.
 - [x] [P0] Enforce local retries and timeouts so transient failures have a bounded recovery path.
-- [x] [P0] Expose `Option<Result<Success, Error>>` and call status to distinguish typed failures, unknown outcomes and successful results.
+- [x] [P0] Expose a tagged logical call status to distinguish typed failures, unknown outcomes and successful results.
 - [x] [P0] Project failed inputs and errors from engine records so users can inspect missing rows without maintaining a dead-letter queue.
 - [x] [P0] Return one `Result` per batch input so users can distinguish individual failures from a failed request or malformed reply.
 - [x] [P0] Track retries per logical call so regrouping failed inputs preserves their budgets and skips successful siblings.

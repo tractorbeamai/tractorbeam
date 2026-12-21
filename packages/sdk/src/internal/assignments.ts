@@ -48,12 +48,11 @@ type Budget = {
 };
 type Wave = {
   rpc: Procedure;
-  attempt: number;
   timeoutMs: number;
   parent: { traceId: string; spanId: string; sampled: boolean } | undefined;
   phase: Phase;
   remaining: number;
-  starts: { ids: readonly string[]; report: Dispatch.Started }[];
+  starts: Parameters<Dispatch.OnStart>[];
   results: Dispatch.Report[];
 };
 // A wave leaves Open when a worker rejects it or its submitter stops waiting.
@@ -205,7 +204,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     for (const [i, item] of items.entries()) {
       owner.results[item.index] = {
         physicalCallId,
-        attempt: owner.attempt,
+        attempt: item.attempt,
         startedAt,
         completedAt,
         reply: results?.[i],
@@ -292,7 +291,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
           const encoded = yield* Effect.result(
             Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))(
-              Dispatch.payload(physicalCallId, items, owner.attempt),
+              Dispatch.payload(physicalCallId, items),
             ),
           );
 
@@ -321,10 +320,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
             const grant = next++;
 
-            owner.starts.push({
-              ids: items.map((item) => item.logicalCallId),
-              report: { physicalCallId, startedAt: at, attempt: owner.attempt },
-            });
+            owner.starts.push([items, physicalCallId, at]);
 
             active.set(token, {
               grant,
@@ -430,7 +426,6 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
   const submit = Effect.fn("Assignments.submit", { captureStackTrace: false })(function* (
     rpc: Procedure,
     calls: readonly Dispatch.Call[],
-    attempt: number,
     started?: Dispatch.OnStart,
   ) {
     const { batch, resources, timeout } = Context.get(rpc.annotations, Requirements);
@@ -448,7 +443,6 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
     const owner: Wave = {
       rpc,
-      attempt,
       timeoutMs: Duration.toMillis(timeout ?? Duration.infinity),
       parent,
       phase: Phase.Open(),
@@ -501,8 +495,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         // Publish in the submitting engine's fiber. A grant and a reply can
         // arrive before it wakes, so consume starts before checking completion.
         if (started && owner.starts.length) {
-          for (const { ids, report } of owner.starts.splice(0)) {
-            yield* started(ids, report);
+          for (const start of owner.starts.splice(0)) {
+            yield* started(...start);
           }
 
           continue;
@@ -543,7 +537,13 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     inputs: readonly Input<Rpc.ExtractTag<R, NoInfer<Tag>>>[],
   ) =>
     Effect.gen(function* () {
-      const calls = inputs.map((input) => ({ input, logicalCallId: SecureRandom.uuidV4Unsafe() }));
+      const calls = inputs.map((input) => ({
+        input,
+        logicalCallId: SecureRandom.uuidV4Unsafe(),
+        attempt: 1,
+        wait: false,
+      }));
+
       const reports = yield* Dispatch.retry(group.requests.get(tag)!, calls, submit);
 
       const results: Output<Rpc.ExtractTag<R, Tag>>[] = [];
@@ -563,11 +563,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       return results;
     });
 
-  const dispatch = Dispatch.from(
-    group,
-    (rpc, calls, attempt, started) => submit(rpc, calls, attempt, started).pipe(EngineError.refail),
-    // Admit the whole wave together. Only Acquire knows the available capacity.
-    (_, inputs) => Effect.succeed([{ calls: inputs.map((_, i) => i) }]),
+  const dispatch = Dispatch.from(group, (rpc, calls, started) =>
+    submit(rpc, calls, started).pipe(EngineError.refail),
   );
 
   return { layer, run, engine: LocalPipelineEngine.layerAssignments(dispatch) };

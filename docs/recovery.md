@@ -32,11 +32,11 @@ Reopen the same named pipeline with the same SQLite file and one writer. The eng
 | Last recorded state | What happens next |
 | --- | --- |
 | The engine saved the classifier's answer | The same input can reuse it. |
-| The worker started but never reported | The attempt counts. If budget remains, the engine waits the full backoff and retries. Otherwise the call is `indeterminate`. |
+| The worker started but never reported | The attempt counts. If budget remains, the engine waits the full backoff and retries. Otherwise the call is `Indeterminate`. |
 | A parent waited for a child | The parent can [replay within the same attempt](functions.md#replay-and-retry) with recorded child answers. |
 | A declared failure exhausted its attempts | The failure stays recorded. Asking the same question again doesn't reset the budget. |
 
-By default a function gets one attempt. If the worker lost contact during that attempt, you may see `indeterminate` as soon as you reopen the pipeline. That means Tractorbeam doesn't know the outcome. The provider might have finished or charged you, so check its records before repeating an external action.
+By default a function gets one attempt. If the worker lost contact during that attempt, you may see `Indeterminate` as soon as you reopen the pipeline. That means Tractorbeam doesn't know the outcome. The provider might have finished or charged you, so check its records before repeating an external action.
 
 ## When a delivery goes unacknowledged
 

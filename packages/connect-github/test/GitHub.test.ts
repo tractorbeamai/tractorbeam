@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
+import { eq, LocalPipelineEngine, Query } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -46,10 +46,18 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
     ]);
 
     const calls = yield* triage.query(
-      Query.from(Triage.functions[1].logicalCalls).select((c) => ({ id: c.input.deliveryId })),
+      Query.from(Triage.functions[1].logicalCalls)
+        .where((c) => eq(c.status._tag, "Succeeded"))
+        .select((c) => ({ id: c.input.deliveryId, title: c.status.value.title })),
     );
 
-    expect(calls).toEqual(expect.arrayContaining([{ id: "first" }, { id: "edit" }]));
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        { id: "first", title: "Opened" },
+        { id: "edit", title: "Edited" },
+      ]),
+    );
+
     expect(reads).toEqual(["I_7", "I_7"]);
   }).pipe(
     Effect.provide(Layer.merge(Triage.inboxes[0].Live, LocalPipelineEngine.layerMemory(Triage))),

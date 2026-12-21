@@ -44,17 +44,17 @@ Suppose two inputs in a batch succeed and the third returns a typed failure. The
 
 If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the same SQLite pipeline. Tractorbeam automatically retries each unfinished call that has attempts left. You don't need to resend the inputs.
 
-After the last attempt, a typed failure is a recorded outcome. A missing reply leaves an `indeterminate` call: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
+After the last attempt, a typed failure gives the call the `Failed` status. A missing reply leaves the call `Indeterminate`: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
 
 ## Storage and recovery
 
 When `send` returns a receipt, SQLite has saved your input. A worker might still be classifying it, or a destination might still be waiting for an update. Reopen the same pipeline against the same file to [resume after a crash](../recovery.md) without sending the data again.
 
-- Recorded answers remain available. A call that started but never reported counts as an attempt. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `indeterminate`.
+- Recorded answers remain available. A call that started but never reported counts as an attempt. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
 - If you need to wait for a batch again, send it with the original batch ID to get a new receipt handle. This won't append another copy.
 
 Use one writer per pipeline and file. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
 
-Tractorbeam doesn't automatically check or migrate stored data when you change a pipeline's declarations. If a new schema is incompatible with existing data, start with fresh storage and account for the cost of [processing the history again](../models.md#estimate-a-backfill-before-you-run-it).
+Start with a fresh SQLite file. The local engine doesn't migrate files from incompatible engine versions or check that new pipeline declarations match existing data. If you change to an incompatible schema, use a new file and account for the cost of [processing the history again](../models.md#estimate-a-backfill-before-you-run-it).

@@ -8,7 +8,6 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -16,7 +15,7 @@ import * as Stream from "effect/Stream";
 import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
-import type { RecordedCall } from "./execution.ts";
+import { type LogicalCall, Status } from "./execution.ts";
 import * as Fn from "./fn.ts";
 import * as Outbox from "./outbox.ts";
 import type { Delivery } from "./outbox.ts";
@@ -30,7 +29,7 @@ import { encode } from "./value.ts";
 import * as Worker from "./worker.ts";
 import { project } from "./workerProtocol.ts";
 
-function earliest(calls: readonly RecordedCall[]) {
+function earliest(calls: readonly LogicalCall[]) {
   let first: number | undefined;
 
   for (const { since } of calls) {
@@ -130,15 +129,13 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       ]),
     );
 
-    const recorded = new Map(
-      pipeline.functions.map((fn): [string, Table<RecordedCall>] => [
-        fn.id,
-        {
-          id: name("history", fn.id),
-          schema: Execution.RecordedCall(fn),
-        },
-      ]),
-    );
+    const recorded = pipeline.functions.map((fn) => ({
+      id: fn.id,
+      logical: { id: name("history", fn.id), schema: Execution.LogicalCall(fn) },
+      physical: { id: name("physicalCalls", fn.id), schema: Execution.PhysicalCall(fn) },
+    }));
+
+    const edges = { id: name("dependencies"), schema: Execution.Dependency };
 
     const undelivered = new Map(
       pipeline.outboxes.map(({ id, query }): [string, Table<Delivery>] => [
@@ -333,69 +330,86 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       return encode([functionId, fn.key && fn.key !== "input" ? project(arg, fn.key) : arg]);
     }
 
-    let committed = new Map<string, RecordedCall>();
+    let committed: Execution.History = {
+      logical: new Map(),
+      physical: new Map(),
+      dependencies: new Map(),
+    };
 
     const evaluation = Effect.fnUntraced(function* (
       continuous: boolean,
       since: number | undefined,
-      updates: readonly RecordedCall[] = [],
+      updates: readonly LogicalCall[] = [],
+      reports: readonly Dispatch.Update[] = [],
     ) {
-      const history = new Map(committed);
+      const history: Execution.History = {
+        logical: new Map(committed.logical),
+        physical: new Map(committed.physical),
+        dependencies: new Map(committed.dependencies),
+      };
 
       for (const call of updates) {
-        history.set(call.logicalCallId, call);
+        history.logical.set(call.logicalCallId, call);
       }
 
-      const byKey = new Map(Array.from(history.values(), (call) => [call.key, call]));
-      const queued = new Map<string, RecordedCall>();
+      const byKey = new Map(Array.from(history.logical.values(), (call) => [call.memoKey, call]));
+      const queued = new Map<string, LogicalCall>();
 
       const demand = (functionId: string, input: unknown) => {
         const key = memoKey(functionId, input);
         const previous = byKey.get(key);
 
-        if (previous?.status === "settled") {
+        if (previous && Execution.settled(previous)) {
           return previous;
         }
 
         // A private call joins a receipt when an installed query demands it,
         // even if a suspended parent already depends on it.
-        const call: RecordedCall = previous
+        const call: LogicalCall = previous
           ? { ...previous, since: previous.since ?? since }
           : {
               functionId,
               input,
-              key,
+              memoKey: key,
               since,
               logicalCallId: SecureRandom.uuidV4Unsafe(),
-              attempts: [],
-              status: "queued",
+              attempt: 0,
+              status: Execution.queued,
             };
 
         byKey.set(key, call);
-        history.set(call.logicalCallId, call);
+        history.logical.set(call.logicalCallId, call);
         queued.set(call.logicalCallId, call);
         return call;
       };
 
-      const settled = updates.filter((call) => call.status === "settled");
+      const settled = updates.filter(Execution.settled);
 
       if (continuous) {
-        for (const { logicalCallId } of updates) {
-          const call = history.get(logicalCallId)!;
+        for (const update of Execution.record(history, reports)) {
+          yield* Replay.bind(
+            history.logical.get(update.logicalCallId)!,
+            update.report,
+            functions,
+            history,
+            demand,
+          );
+        }
 
-          if (call.status === "suspended") {
-            const childIds = yield* Replay.bind(call, functions, history, demand);
-
-            if (childIds) {
-              const bound = Execution.transition(call, Execution.Event.Bound({ childIds }));
-              history.set(logicalCallId, bound);
-              byKey.set(call.key, bound);
-            }
+        // A restart or a dispatch error can end an invocation without a reply.
+        for (const [id, physical] of history.physical) {
+          if (
+            physical.status === "running" &&
+            physical.calls.every(
+              (item) => !Status.guards.Running(history.logical.get(item.logicalCallId)!.status),
+            )
+          ) {
+            history.physical.set(id, { ...physical, status: "indeterminate" });
           }
         }
 
-        for (const call of history.values()) {
-          if (call.status === "suspended" || call.status === "queued") {
+        for (const call of history.logical.values()) {
+          if (Status.guards.Suspended(call.status) || Status.guards.Queued(call.status)) {
             queued.set(call.logicalCallId, call);
           }
         }
@@ -408,22 +422,23 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           changed = false;
 
           for (const call of queued.values()) {
-            const indeterminate = Execution.dependencies(call).some(({ childLogicalCallId }) => {
-              const cause = calls.get(childLogicalCallId)?.failure;
+            const indeterminate = history.dependencies
+              .get(call.logicalCallId)
+              ?.some(({ childLogicalCallId }) => {
+                const cause = calls.get(childLogicalCallId)?.failure;
 
-              if (cause && !calls.get(call.logicalCallId)?.failure) {
-                block(call.logicalCallId, cause);
-                changed = true;
-              }
+                if (cause && !calls.get(call.logicalCallId)?.failure) {
+                  block(call.logicalCallId, cause);
+                  changed = true;
+                }
 
-              const child = history.get(childLogicalCallId)!;
-              return child.status === "settled" && !Execution.result(child);
-            });
+                return Status.guards.Indeterminate(history.logical.get(childLogicalCallId)!.status);
+              });
 
             if (indeterminate) {
               const abandoned = Execution.transition(call, Execution.Event.Abandoned());
-              history.set(call.logicalCallId, abandoned);
-              byKey.set(call.key, abandoned);
+              history.logical.set(call.logicalCallId, abandoned);
+              byKey.set(call.memoKey, abandoned);
               queued.delete(call.logicalCallId);
               settled.push(abandoned);
               changed = true;
@@ -440,14 +455,13 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           const fn = callTables.get(id);
 
           if (fn !== undefined && !sources.has(id)) {
-            Execution.inspect(fn, history.values(), sources);
+            Execution.inspect(fn, history, sources);
           }
         }
 
         const lookup = (functionId: string, input: unknown) => {
-          const call = demand(functionId, input);
-          const result = Execution.result(call);
-          return result && Result.isSuccess(result) ? result.success : pending;
+          const { status } = demand(functionId, input);
+          return Status.guards.Succeeded(status) ? status.value : pending;
         };
 
         return yield* Effect.try({
@@ -535,7 +549,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
       return { await: Fiber.join(fiber) };
     });
 
-    function settle(batch: readonly RecordedCall[]) {
+    function settle(batch: readonly LogicalCall[]) {
       for (const call of batch) {
         const owner = calls.get(call.logicalCallId);
 
@@ -550,13 +564,14 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
     }
 
     function publish(
-      updates: readonly RecordedCall[],
+      updates: readonly LogicalCall[],
       since: number | undefined,
       input?: {
         inbox: string;
         receipt: Table<typeof Receipt.Type>;
         events: readonly unknown[];
       },
+      reports?: readonly Dispatch.Update[],
     ): Effect.Effect<string, PipelineEngine.EngineError> {
       return Effect.gen(function* () {
         const commit = SecureRandom.uuidV4Unsafe();
@@ -579,7 +594,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           sources.set(input.inbox, [...previous, ...input.events]);
         }
 
-        const pass = yield* evaluation(true, since, updates);
+        const pass = yield* evaluation(true, since, updates, reports);
         const outputs = new Map<Table<unknown>, readonly unknown[]>();
 
         for (const item of queries) {
@@ -602,11 +617,15 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
               yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
             }
 
-            const history = Map.groupBy(pass.history.values(), (call) => call.functionId);
+            const logical = Map.groupBy(pass.history.logical.values(), (call) => call.functionId);
+            const physical = Map.groupBy(pass.history.physical.values(), (call) => call.functionId);
 
-            for (const [id, table] of recorded) {
-              yield* tx.replace(table, history.get(id) ?? []);
+            for (const table of recorded) {
+              yield* tx.replace(table.logical, logical.get(table.id) ?? []);
+              yield* tx.replace(table.physical, physical.get(table.id) ?? []);
             }
+
+            yield* tx.replace(edges, [...pass.history.dependencies.values()].flat());
 
             for (const outbox of pipeline.outboxes) {
               const relation = results.get(outbox.query)!;
@@ -646,7 +665,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         for (const call of updates) {
           const owner = calls.get(call.logicalCallId);
 
-          if (owner && call.status === "suspended") {
+          if (owner && Status.guards.Suspended(call.status)) {
             owner.dispatched = false;
           }
         }
@@ -660,7 +679,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
     // Register children before completing their parents. The writer is
     // the only place a call can acquire an owner, including on restart.
-    const start = Effect.fnUntraced(function* (batch: readonly RecordedCall[]) {
+    const start = Effect.fnUntraced(function* (batch: readonly LogicalCall[]) {
       const history = committed;
 
       const fresh = batch.filter((call) => {
@@ -684,7 +703,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         if (
           owner.dispatched ||
           owner.failure ||
-          (call.status === "suspended" && !Replay.ready(call, history))
+          (Status.guards.Suspended(call.status) && !Replay.ready(call, history))
         ) {
           return false;
         }
@@ -693,19 +712,17 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         return true;
       });
 
-      for (const [, group] of Map.groupBy(fresh, (c) =>
-        encode([c.functionId, c.since, c.attempts.at(-1)?.attempt, c.status]),
-      )) {
-        const rpc = yield* worker.lookup(group[0]!.functionId);
+      for (const [id, group] of Map.groupBy(fresh, (c) => c.functionId)) {
+        const rpc = yield* worker.lookup(id);
 
         const progress: Dispatch.Progress = (reports) =>
           withWriterLock(
             Effect.gen(function* () {
               const updates = reports.map((update) =>
-                Execution.transition(committed.get(update.logicalCallId)!, update),
+                Execution.transition(committed.logical.get(update.logicalCallId)!, update),
               );
 
-              yield* publish(updates, earliest(updates));
+              yield* publish(updates, earliest(updates), undefined, reports);
             }),
           );
 
@@ -713,20 +730,18 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
           concurrency: 1,
         }).pipe(
           PipelineEngine.EngineError.refail,
-          Effect.flatMap((batch) =>
-            worker.execute(rpc, batch, group[0]!.attempts.at(-1), progress),
-          ),
+          Effect.flatMap((batch) => worker.execute(rpc, batch, progress)),
           Effect.onErrorIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
               withWriterLock(
                 Effect.gen(function* () {
-                  const unfinished: RecordedCall[] = [];
+                  const unfinished: LogicalCall[] = [];
 
                   for (const { logicalCallId } of group) {
                     if (calls.has(logicalCallId)) {
                       block(logicalCallId, cause);
-                      const call = committed.get(logicalCallId)!;
+                      const call = committed.logical.get(logicalCallId)!;
                       unfinished.push(Execution.transition(call, Execution.Event.DispatchFailed()));
                     }
                   }
@@ -744,15 +759,23 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
 
     yield* withWriterLock(
       Effect.gen(function* () {
-        const resume: RecordedCall[] = [];
+        const resume: LogicalCall[] = [];
+        const dependencies = yield* db.snapshot(edges);
+        committed.dependencies = Map.groupBy(dependencies.rows, (edge) => edge.parentLogicalCallId);
 
-        for (const table of recorded.values()) {
-          const { rows } = yield* db.snapshot(table);
+        for (const table of recorded) {
+          const physical = yield* db.snapshot(table.physical);
+
+          for (const call of physical.rows) {
+            committed.physical.set(call.physicalCallId, call);
+          }
+
+          const { rows } = yield* db.snapshot(table.logical);
 
           for (const call of rows) {
-            committed.set(call.logicalCallId, call);
+            committed.logical.set(call.logicalCallId, call);
 
-            if (call.status !== "settled") {
+            if (!Execution.settled(call)) {
               const rpc = yield* worker.lookup(call.functionId);
               const { retry } = Context.get(rpc.annotations, Fn.Requirements);
               const resumed = Execution.Event.Resumed({ budget: retry?.maxAttempts ?? 1 });

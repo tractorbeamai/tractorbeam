@@ -8,8 +8,6 @@ import {
   eq,
   gt,
   Inbox,
-  isFailure,
-  isSome,
   or,
   Outbox,
   Pipeline,
@@ -144,17 +142,19 @@ export const Suspicious = View.make("Suspicious", {
 });
 
 // Count traces, including those sharing one inference. Reading history never calls the model.
-const extractions = ExtractFailures.logicalCalls;
+const extractions = Query.from(ExtractFailures.logicalCalls).select((c) => ({
+  memoKey: c.memoKey,
+  status: c.status._tag,
+}));
 
 export const ExtractionCoverage = Query.from(Candidates)
   .leftJoin(extractions, (t, c) => eq(ExtractFailures.memoKey(t.messages), c.memoKey))
   .groupBy(({ right }) => ({ status: right.status }))
   .aggregate(() => ({ traces: count() }));
 
-export const FailedExtractions = Query.from(extractions)
-  .where((c) => isSome(c.outcome))
-  .where((c) => isFailure(c.outcome.value))
-  .select((c) => ({ input: c.input, error: c.outcome.value.failure }));
+export const FailedExtractions = Query.from(ExtractFailures.logicalCalls)
+  .where((c) => eq(c.status._tag, "Failed"))
+  .select((c) => ({ input: c.input, error: c.status.error }));
 
 export const Failures = View.make("Failures", {
   query: Query.from(Suspicious)

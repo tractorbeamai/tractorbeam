@@ -2,108 +2,81 @@ import * as Arr from "effect/Array";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type * as Dispatch from "./dispatch.ts";
-import type * as Fn from "./fn.ts";
-import { Call } from "./workerProtocol.ts";
+import * as Fn from "./fn.ts";
+import { Call, Suspended } from "./workerProtocol.ts";
 
-// TODO: Explore effect/workflow's WorkflowEngine for nested calls. Workers already
-// suspend with Workflow.suspend, and replay sends a parent its children's results
-// the way WorkflowEngine replays Activity results, with DurableDeferred-style
-// wake-ups. Calls here share outcomes across parents by memo key and batch
-// across logical calls, which one workflow execution does not model.
-export type RecordedCall = {
-  functionId: string;
-  input: unknown;
-  key: string;
-  since: number | undefined;
-  logicalCallId: string;
-  attempts: readonly (Dispatch.Started | Dispatch.Report)[];
-  status: Status;
-};
-
-// queued → running → (suspended | retrying → running)* → settled. A suspension
-// ends a physical invocation but leaves its attempt open. Dispatch errors
-// leave work unfinished until restart checks the recorded attempt budget.
-const Status = Schema.Literals(["queued", "running", "suspended", "retrying", "settled"]);
-export type Status = typeof Status.Type;
-
-// The worker supplies requests. The engine binds their IDs before publication.
-const Suspended = Schema.TaggedStruct("Suspended", {
-  calls: Schema.NonEmptyArray(
-    Schema.Struct({
-      ...Call.fields,
-      childLogicalCallId: Schema.optionalKey(Schema.String),
-    }),
-  ),
-});
-
-export function* dependencies(call: RecordedCall) {
-  for (const { physicalCallId, reply } of call.attempts) {
-    if (Predicate.isTagged(reply, "Suspended")) {
-      const suspension: typeof Suspended.Type = reply;
-
-      for (const request of suspension.calls) {
-        if (request.childLogicalCallId !== undefined) {
-          yield { ...request, physicalCallId, childLogicalCallId: request.childLogicalCallId };
-        }
-      }
-    }
-  }
+export function LogicalCall(fn: Fn.Logical) {
+  return Schema.Struct({
+    functionId: Schema.String,
+    input: Schema.toType(fn.input),
+    memoKey: Schema.String,
+    since: Schema.UndefinedOr(Schema.Int),
+    logicalCallId: Schema.String,
+    attempt: Schema.Int,
+    status: Fn.status(Schema.toType(fn.output), Schema.toType(fn.error)),
+  });
 }
 
-const Started = Schema.Struct({
-  physicalCallId: Schema.String,
-  attempt: Schema.Int,
-  startedAt: Schema.Finite,
-});
+export type LogicalCall = ReturnType<typeof LogicalCall>["Type"];
 
-// Stored calls of one function. Its schemas type the input and the outcome.
-export function RecordedCall(fn: Fn.Logical): Schema.Schema<RecordedCall> {
-  const Reply = Schema.Union([
+export function PhysicalCall(fn: Fn.Logical) {
+  const reply = Schema.Union([
     Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error)),
     Suspended,
   ]);
 
-  const Report = Schema.Struct({
-    ...Started.fields,
-    completedAt: Schema.Finite,
-    reply: Schema.UndefinedOr(Reply),
-  });
-
   return Schema.Struct({
     functionId: Schema.String,
-    input: Schema.toType(fn.input),
-    key: Schema.String,
-    since: Schema.UndefinedOr(Schema.Int),
-    logicalCallId: Schema.String,
-    // A started attempt has no completion time, so it never decodes as a reply.
-    attempts: Schema.Array(Schema.Union([Report, Started])),
-    status: Status,
+    physicalCallId: Schema.String,
+    authorizedAt: Schema.Finite,
+    completedAt: Schema.UndefinedOr(Schema.Finite),
+    status: Schema.Literals(["running", "completed", "indeterminate"]),
+    calls: Schema.NonEmptyArray(
+      Schema.Struct({
+        logicalCallId: Schema.String,
+        attempt: Schema.Int,
+        reply: Schema.UndefinedOr(reply),
+      }),
+    ),
   });
 }
 
-export function result(call: RecordedCall) {
-  const reply = call.attempts.at(-1)?.reply;
-  return call.status === "settled" && reply?._tag !== "Suspended" ? reply : undefined;
+export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
+
+export const Dependency = Schema.Struct({
+  parentLogicalCallId: Schema.String,
+  physicalCallId: Schema.String,
+  childLogicalCallId: Schema.String,
+  request: Call,
+});
+export type Dependency = typeof Dependency.Type;
+
+export type History = {
+  logical: Map<string, LogicalCall>;
+  physical: Map<string, PhysicalCall>;
+  dependencies: Map<string, readonly Dependency[]>;
+};
+
+export const Status = Fn.status(Schema.Unknown, Schema.Unknown);
+export const queued = Status.cases.Queued.make({});
+const indeterminate = Status.cases.Indeterminate.make({});
+const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
+
+export function settled({ status }: LogicalCall) {
+  return terminal(status);
 }
 
-// The dispatcher owns the retry policy, so a reply says whether another attempt follows.
 export type Event = Data.TaggedEnum<{
-  Started: {
-    readonly logicalCallId: string;
-    readonly report: Dispatch.Started;
-  };
+  Started: { readonly logicalCallId: string; readonly report: Dispatch.Started };
   Replied: {
     readonly logicalCallId: string;
     readonly report: Dispatch.Report;
     readonly retry: boolean;
   };
-  // The engine records the children a suspended attempt asked for.
-  Bound: { readonly childIds: readonly string[] };
   DispatchFailed: {};
   Abandoned: {};
   Resumed: { readonly budget: number };
@@ -111,120 +84,132 @@ export type Event = Data.TaggedEnum<{
 
 export const Event = Data.taggedEnum<Event>();
 
-// A start and a reply describe the same attempt. Retry numbers are one-based.
-export function transition(call: RecordedCall, event: Event): RecordedCall {
-  if (call.status === "settled") {
+export function transition(call: LogicalCall, event: Event): LogicalCall {
+  if (settled(call)) {
     return call;
   }
 
-  const to = (status: Status, attempts = call.attempts): RecordedCall => ({
+  const to = (status: LogicalCall["status"], attempt = call.attempt): LogicalCall => ({
     ...call,
     status,
-    attempts,
+    attempt,
   });
 
   return Event.$match(event, {
-    Started: ({ report }) => to("running", [...call.attempts, report]),
-    Replied: ({ report, retry }) => {
-      const status = retry ? "retrying" : "settled";
-      return to(report.reply?._tag === "Suspended" ? "suspended" : status, [
-        ...call.attempts.slice(0, -1),
-        report,
-      ]);
-    },
-    Bound: ({ childIds }) => {
-      const report = call.attempts.at(-1);
-
-      if (report?.completedAt === undefined || !Predicate.isTagged(report.reply, "Suspended")) {
-        return call;
+    Started: ({ report }) => to(Status.cases.Running.make({}), report.attempt),
+    Replied: ({ report: { reply }, retry }) => {
+      if (retry) {
+        return to(Status.cases.Retrying.make({}));
       }
 
-      const calls = Arr.map(report.reply.calls, (request, i) => ({
-        ...request,
-        childLogicalCallId: childIds[i]!,
-      }));
-
-      return to("suspended", [
-        ...call.attempts.slice(0, -1),
-        { ...report, reply: { ...report.reply, calls } },
-      ]);
+      switch (reply?._tag) {
+        case "Suspended":
+          return to(Status.cases.Suspended.make({}));
+        case "Success":
+          return to(Status.cases.Succeeded.make({ value: reply.success }));
+        case "Failure":
+          return to(Status.cases.Failed.make({ error: reply.failure }));
+        case undefined:
+          return to(indeterminate);
+      }
     },
-    DispatchFailed: () => (call.status === "running" ? to("queued") : call),
-    Abandoned: () => to("settled"),
+    DispatchFailed: () => (Status.guards.Running(call.status) ? to(queued) : call),
+    Abandoned: () => to(indeterminate),
     Resumed: ({ budget }) =>
-      call.status === "suspended"
+      Status.guards.Suspended(call.status)
         ? call
-        : to((call.attempts.at(-1)?.attempt ?? 0) < budget ? "queued" : "settled"),
+        : to(call.attempt < budget ? queued : indeterminate),
   });
 }
 
-// Several logical calls can share one physical invocation. Project the
-// public relations together so they agree on running and uncertain attempts.
+// A queue can return several batches together, in a different order from
+// authorization. Keep each physical call's original input order.
+export function record(history: History, reports: readonly Dispatch.Update[]) {
+  const starts = reports.filter(Event.$is("Started"));
+  const responses = reports.filter(Event.$is("Replied"));
+
+  for (const group of Object.values(Arr.groupBy(starts, (r) => r.report.physicalCallId))) {
+    const first = group[0];
+    const { physicalCallId } = first.report;
+
+    history.physical.set(physicalCallId, {
+      functionId: history.logical.get(first.logicalCallId)!.functionId,
+      physicalCallId,
+      authorizedAt: first.report.startedAt,
+      completedAt: undefined,
+      status: "running",
+      calls: Arr.map(group, ({ logicalCallId, report }) => ({
+        logicalCallId,
+        attempt: report.attempt,
+        reply: undefined,
+      })),
+    });
+  }
+
+  for (const group of Object.values(Arr.groupBy(responses, (r) => r.report.physicalCallId))) {
+    const { physicalCallId, completedAt } = group[0].report;
+    const physical = history.physical.get(physicalCallId)!;
+
+    const replies = new Map(
+      group.map(({ logicalCallId, report }) => [logicalCallId, report.reply]),
+    );
+
+    const completed = group.every(({ report }) => report.reply !== undefined);
+
+    history.physical.set(physicalCallId, {
+      ...physical,
+      status: completed ? "completed" : "indeterminate",
+      completedAt: completed ? completedAt : undefined,
+      calls: Arr.map(physical.calls, (item) => ({
+        ...item,
+        reply: replies.get(item.logicalCallId),
+      })),
+    });
+  }
+
+  return responses;
+}
+
 export function inspect(
   fn: Fn.Logical,
-  history: Iterable<RecordedCall>,
+  history: History,
   sources: Map<string, readonly unknown[]>,
 ) {
   const logical = [];
-  const physical = [];
-  const callsByPhysicalId = new Map<string, unknown[]>();
   const edges = [];
 
-  for (const call of history) {
+  for (const { functionId, logicalCallId, input, memoKey, status } of history.logical.values()) {
+    if (functionId !== fn.id) {
+      continue;
+    }
+
+    logical.push({ logicalCallId, input, memoKey, status });
+
+    for (const { request, ...edge } of history.dependencies.get(logicalCallId) ?? []) {
+      edges.push({ ...edge, functionId: request.functionId });
+    }
+  }
+
+  const physical = [];
+
+  for (const call of history.physical.values()) {
     if (call.functionId !== fn.id) {
       continue;
     }
 
-    let outcome = Option.none<Result.Result<unknown, unknown>>();
-
-    for (const { physicalCallId, childLogicalCallId, functionId } of dependencies(call)) {
-      edges.push({
-        parentLogicalCallId: call.logicalCallId,
-        physicalCallId,
-        childLogicalCallId,
-        functionId,
-      });
-    }
-
-    for (const [i, report] of call.attempts.entries()) {
-      const { physicalCallId, reply, attempt } = report;
-
-      outcome = Result.isResult(reply) ? Option.some(reply) : Option.none();
-
-      const entry = { logicalCallId: call.logicalCallId, attempt, result: outcome };
-      const batch = callsByPhysicalId.get(physicalCallId);
-
-      if (batch) {
-        batch.push(entry);
-        continue;
-      }
-
-      const calls = [entry];
-      callsByPhysicalId.set(physicalCallId, calls);
-      const running = call.status === "running" && i === call.attempts.length - 1;
-      const settled = reply ? "completed" : "indeterminate";
-
-      physical.push({
-        physicalCallId,
-        calls,
-        status: running ? "running" : settled,
-        authorizedAt: DateTime.makeUnsafe(report.startedAt),
-        completedAt: reply ? Option.some(DateTime.makeUnsafe(report.completedAt)) : Option.none(),
-      });
-    }
-
-    logical.push({
-      logicalCallId: call.logicalCallId,
-      input: call.input,
-      memoKey: call.key,
-      outcome: call.status === "settled" ? outcome : Option.none(),
-      status:
-        call.status === "settled"
-          ? Option.match(outcome, {
-              onNone: () => "indeterminate",
-              onSome: (result) => (Result.isSuccess(result) ? "succeeded" : "failed"),
-            })
-          : call.status,
+    physical.push({
+      physicalCallId: call.physicalCallId,
+      status: call.status,
+      authorizedAt: DateTime.makeUnsafe(call.authorizedAt),
+      completedAt:
+        call.completedAt === undefined
+          ? Option.none()
+          : Option.some(DateTime.makeUnsafe(call.completedAt)),
+      calls: call.calls.map(({ logicalCallId, attempt, reply }) => ({
+        logicalCallId,
+        attempt,
+        result: Result.isResult(reply) ? Option.some(reply) : Option.none(),
+      })),
     });
   }
 

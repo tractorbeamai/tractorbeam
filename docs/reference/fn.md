@@ -14,7 +14,7 @@ Choose the input by asking **when would it be wrong to reuse this answer?** The 
 Here `Classify` accepts the message alone. An empty message produces a typed failure so you can distinguish a missing message from a valid message classified as `"other"`.
 
 ```ts
-import { Fn, Inbox, Query, isFailure, isSome } from "@tractorbeam/sdk";
+import { Fn, Inbox, Query, eq } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -108,7 +108,7 @@ export const ClassifyMany = Fn.make("ClassifyMany", {
 
 If your function needs a child result that isn't ready, it can suspend. When it runs again, `run` starts from the beginning with recorded answers available. This can happen several times within a single attempt, even if you disable retries. See [Replay and retry](../concepts/replay-and-retry.md) for an example.
 
-If the child exhausts its attempts without a known result, the parent becomes `indeterminate` too. Calling an unregistered child or creating a cycle of dependencies is an engine error.
+If the child exhausts its attempts without a known result, the parent becomes `Indeterminate` too. Calling an unregistered child or creating a cycle of dependencies is an engine error.
 
 Given the same input and recorded child outcomes, request the same work and return the same result. This rule applies even with `deterministic: false`. Avoid clocks, randomness, mutable state and direct I/O in replayable control flow. Keep external calls in leaves and make writes idempotent. Neither retries nor memoization guarantee exactly-once side effects.
 
@@ -126,7 +126,7 @@ Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
 **Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
 
-The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. An exhausted typed failure yields `failed`; an exhausted unknown result yields `indeterminate`.
+The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
 
 Handler defects and protocol errors stop the affected calls until you [reopen the SQLite pipeline](engines.md#storage-and-recovery). Restarting doesn't reset the attempt count.
 
@@ -159,18 +159,24 @@ An empty message won't appear in `reasons`. To see why, read the classifier's re
 
 ```ts
 export const failed = Query.from(Classify.logicalCalls)
-  .where((c) => isSome(c.outcome))
-  .where((c) => isFailure(c.outcome.value))
-  .select((c) => ({ message: c.input, error: c.outcome.value.failure }));
+  .where((c) => eq(c.status._tag, "Failed"))
+  .select((c) => ({ message: c.input, error: c.status.error }));
 ```
 
 You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. To see which calls ran together and what happened to each one, read `physicalCalls`.
 
 | Relation | Columns and meaning |
 | --- | --- |
-| `F.logicalCalls` | `logicalCallId`, representative `input`, `memoKey`, `status`, `outcome`. Only `succeeded` and `failed` have `Some(Result)`. `queued`, `running`, `suspended`, `retrying` and `indeterminate` have `None`. |
+| `F.logicalCalls` | `logicalCallId`, representative `input`, `memoKey` and `status`. One row per memo key. |
 | `F.physicalCalls` | `physicalCallId`, `calls`, `status` (`running`, `completed`, `indeterminate`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. |
 | `F.dependencies` | `parentLogicalCallId`, parent `physicalCallId`, `childLogicalCallId` and child `functionId` for requests recorded on suspension. Different requested inputs can share a child ID. |
+
+The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
+
+- `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished.
+- `Succeeded` carries the function's output in `status.value`, even when that value is `null`.
+- `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
+- `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.
 
 ### See what happened to each input
 

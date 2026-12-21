@@ -95,11 +95,9 @@ export const make = Effect.fnUntraced(function* (
       attempt++;
       yield* save(deliveryId, (row) => ({ ...row, attempt }));
 
-      const [report] = yield* worker.dispatch(
-        rpc,
-        [{ logicalCallId, input: { deliveryId, changes } }],
-        attempt,
-      );
+      const [report] = yield* worker.dispatch(rpc, [
+        { logicalCallId, input: { deliveryId, changes }, attempt, wait: false },
+      ]);
 
       if (!Result.isResult(report?.reply)) {
         return yield* EngineError.make({ cause: "Indeterminate outbox delivery" });

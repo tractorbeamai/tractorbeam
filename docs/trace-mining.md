@@ -70,7 +70,10 @@ An empty `failures` array would still produce a row: the model examined the tran
 Counting rows in `Suspicious` can't tell you which session is missing. Start one step earlier, with `Candidates`. A left join keeps each candidate even if there's no matching call yet. Use the function's memo key to look up the call for its messages:
 
 ```ts
-const extractions = ExtractFailures.logicalCalls;
+const extractions = Query.from(ExtractFailures.logicalCalls).select((c) => ({
+  memoKey: c.memoKey,
+  status: c.status._tag,
+}));
 
 export const ExtractionCoverage = Query.from(Candidates)
   .leftJoin(extractions, (t, c) => eq(ExtractFailures.memoKey(t.messages), c.memoKey))
@@ -78,7 +81,7 @@ export const ExtractionCoverage = Query.from(Candidates)
   .aggregate(() => ({ traces: count() }));
 ```
 
-Look for `Extraction coverage` in the output. Seven traces show `succeeded` and one shows `failed`. Because we started with transcripts, the totals count affected sessions even if several share one call. To see what failed, `FailedExtractions` reads the call's input and `InferenceFailed` error from the same history without asking the model to try again.
+Look for `Extraction coverage` in the output. Seven traces show `Succeeded` and one shows `Failed`. Grouping by the tag counts all successes together even when their findings differ. Because we started with transcripts, the totals count affected sessions even if several share one call. To see what failed, `FailedExtractions` reads the call's input and `InferenceFailed` error from the same history without asking the model to try again.
 
 ## Diagnose only serious findings
 

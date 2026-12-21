@@ -3,11 +3,8 @@ import {
   eq,
   Fn,
   gt,
-  isFailure,
   isNotNull,
   isNull,
-  isSome,
-  isSuccess,
   or,
   Pipeline,
   Query,
@@ -16,7 +13,6 @@ import {
 } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
@@ -62,12 +58,13 @@ Length.toLayer({
   run: (values) => Effect.succeed(values.map((value) => Result.succeed(value.text.length))),
 });
 
-export const pending: typeof AnalyzeTrace.outcome.Type = Option.none();
-export const failed: typeof AnalyzeTrace.outcome.Type = Option.some(
-  Result.fail({ _tag: "InvalidTrace" as const }),
-);
+type CallStatus = typeof AnalyzeTrace.logicalCalls.schema.Type.status;
+export const pending: CallStatus = { _tag: "Queued" };
+export const failed: CallStatus = { _tag: "Failed", error: { _tag: "InvalidTrace" } };
 // @ts-expect-error Worker defects are not declared failures.
-export const defect: typeof AnalyzeTrace.outcome.Type = Option.some(Result.fail(new Error()));
+export const defect: CallStatus = { _tag: "Failed", error: new Error() };
+// @ts-expect-error Successful calls must carry an output.
+export const missingOutput: CallStatus = { _tag: "Succeeded" };
 
 AnalyzeTrace.toLayer({
   // @ts-expect-error Determinism requires a boolean.
@@ -168,52 +165,47 @@ joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: 
 FailedTraces.select((t) => t).schema satisfies Schema.Schema<{ status: "failed" }>;
 
 const calls = Query.from(AnalyzeTrace.logicalCalls);
-// @ts-expect-error A pending call has no value.
-calls.where((c) => isFailure(c.outcome.value));
-// @ts-expect-error Test the Option before testing its Result.
-calls.where((c) => isFailure(c.outcome));
-const terminal = calls.where((c) => isSome(c.outcome));
-// @ts-expect-error A terminal call can succeed.
-terminal.select((c) => ({ error: c.outcome.value.failure }));
-const failures = terminal.where((c) => isFailure(c.outcome.value));
+// @ts-expect-error Only a successful call has a value.
+calls.select((c) => ({ value: c.status.value }));
+// @ts-expect-error Only a failed call has an error.
+calls.select((c) => ({ error: c.status.error }));
+const unknown = calls.where((c) => eq(c.status._tag, "Indeterminate"));
+// @ts-expect-error An unanswered call has no typed failure.
+unknown.select((c) => ({ error: c.status.error }));
+const failures = calls.where((c) => eq(c.status._tag, "Failed"));
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
 const Parse = Fn.make("Parse", { input: Schema.String, output: Schema.Int, error: BadTrace });
 
-const rejected = Query.from(Parse.logicalCalls)
-  .where((c) => isSome(c.outcome))
-  .where((c) => isFailure(c.outcome.value));
+const rejected = Query.from(Parse.logicalCalls).where((c) => eq(c.status._tag, "Failed"));
 
-rejected.select((c) => ({ detail: c.outcome.value.failure.detail }))
-  .schema satisfies Schema.Schema<{
+rejected.select((c) => ({ detail: c.status.error.detail })).schema satisfies Schema.Schema<{
   detail: string;
 }>;
 
 // @ts-expect-error The declared error has no status field.
-rejected.select((c) => ({ status: c.outcome.value.failure.status }));
+rejected.select((c) => ({ status: c.status.error.status }));
 
 rejected
-  .where((c) => eq(c.outcome.value.failure.detail, "missing"))
-  .select((c) => ({ error: c.outcome.value.failure })).schema satisfies Schema.Schema<{
+  .where((c) => eq(c.status.error.detail, "missing"))
+  .select((c) => ({ error: c.status.error })).schema satisfies Schema.Schema<{
   error: BadTrace & { detail: "missing" };
 }>;
 
-failures.select((c) => ({ error: c.outcome.value.failure })).schema satisfies Schema.Schema<{
+failures.select((c) => ({ error: c.status.error })).schema satisfies Schema.Schema<{
   error: typeof AnalyzeTrace.error.Type;
 }>;
 
-failures.select((c) => ({ outcome: c.outcome })).schema satisfies Schema.Schema<{
-  outcome: Option.Some<
-    Result.Failure<typeof AnalyzeTrace.output.Type, typeof AnalyzeTrace.error.Type>
-  >;
+failures.select((c) => ({ status: c.status })).schema satisfies Schema.Schema<{
+  status: { _tag: "Failed"; error: typeof AnalyzeTrace.error.Type };
 }>;
 
 // @ts-expect-error The failed result has no success payload.
-failures.select((c) => ({ output: c.outcome.value.success }));
+failures.select((c) => ({ output: c.status.value }));
 
-terminal
-  .pipe((q) => q.where((c) => isSuccess(c.outcome.value)))
-  .select((c) => ({ category: c.outcome.value.success.category })).schema satisfies Schema.Schema<{
+calls
+  .pipe((q) => q.where((c) => eq(c.status._tag, "Succeeded")))
+  .select((c) => ({ category: c.status.value.category })).schema satisfies Schema.Schema<{
   category: string;
 }>;
 

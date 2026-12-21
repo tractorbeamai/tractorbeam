@@ -542,7 +542,8 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
           yield* Deferred.await(started);
           const during = yield* service.snapshot(History);
-          expect(during.rows).toEqual([{ status: "running" }]);
+          const { Running, Succeeded } = slow.logicalCalls.schema.fields.status.cases;
+          expect(during.rows).toEqual([{ status: Running.make({}) }]);
           const unrelated = yield* service.send(source, "unrelated", []);
           yield* unrelated.await;
           const next = yield* service.send(live, "2", [{ value }]);
@@ -557,7 +558,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(multiset(rows)).toEqual(multiset(snapshot.rows));
           expect(calls).toBe(1);
           const after = yield* service.snapshot(History);
-          expect(after.rows).toEqual([{ status: "succeeded" }]);
+          expect(multiset(after.rows)).toEqual(multiset([{ status: Succeeded.make({ value }) }]));
         }).pipe(Effect.provide(engine(pipeline)));
       }),
   );
@@ -608,7 +609,9 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
             Query.from(fn.logicalCalls).select((r) => ({ status: r.status })),
           );
 
-          expect(calls).toEqual([{ status: budget === 1 ? "indeterminate" : "succeeded" }]);
+          const { Indeterminate, Succeeded } = fn.logicalCalls.schema.fields.status.cases;
+          const status = budget === 1 ? Indeterminate.make({}) : Succeeded.make({ value: 1 });
+          expect(calls).toEqual([{ status }]);
 
           const parents = yield* service.query(
             Query.from(parent.logicalCalls).select((r) => ({ status: r.status })),
@@ -644,7 +647,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
         const raw = Query.from(source).select((r) => r);
         const result = Query.from(source).select((r) => ({ value: slow.call(r.value) }));
-        const status = Query.from(slow.logicalCalls).select((c) => ({ status: c.status }));
+        const status = Query.from(slow.logicalCalls).select((c) => ({ status: c.status._tag }));
 
         const Raw = View.make("Raw", { query: raw });
         const Status = View.make("Status", { query: status });
@@ -664,7 +667,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const first = yield* service.send(source, "first", rows);
           yield* Deferred.await(started);
           const inFlight = yield* service.snapshot(Status);
-          expect(inFlight.rows).toEqual([{ status: "running" }]);
+          expect(inFlight.rows).toEqual([{ status: "Running" }]);
           const before = yield* service.snapshot(Results);
           expect(before.rows).toEqual([]);
           const evaluation = yield* service.query(raw, { wait: false });

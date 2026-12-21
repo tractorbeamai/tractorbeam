@@ -142,7 +142,7 @@ B has a different array of pages, so it needs a new `Extract` call. It reuses th
 
 Why didn't `Effect.catch` substitute `[unreadable]` the first time the reader reported `busy`? The parent sees a typed failure only after the child's retries run out. If C2 also reported `busy`, both positions would show `[unreadable]`.
 
-If a partial document would mislead your readers, declare an `error` schema on the parent and propagate the failure instead. A failed parent contributes no row. Inspect `Extract.logicalCalls` to distinguish failure from unfinished work. If the engine exhausts retries without a known result, the child and its waiting parent become `indeterminate`; there's no typed error to catch.
+If a partial document would mislead your readers, declare an `error` schema on the parent and propagate the failure instead. A failed parent contributes no row. Inspect `Extract.logicalCalls` to distinguish failure from unfinished work. If the engine exhausts retries without a known result, the child and its waiting parent become `Indeterminate`; there's no typed error to catch.
 
 Code before a child call can run again, even with retries disabled. Pass timestamps and random choices as inputs rather than generating them during replay. A fresh timestamp in a child key can cause the parent to request new work forever. Put model requests and other direct I/O in leaf functions. Even a leaf can repeat a write if the acknowledgment is lost. Use a stable idempotency key at the destination, or deliver query changes through an [outbox](reference/outbox.md) and deduplicate by delivery ID.
 

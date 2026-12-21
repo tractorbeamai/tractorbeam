@@ -78,17 +78,31 @@ export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema
 
 const MemoKey = Schema.String.pipe(Schema.brand("MemoKey"));
 
+export function status<O extends Schema.Top, E extends Schema.Top>(output: O, error: E) {
+  return Schema.TaggedUnion({
+    Queued: {},
+    Running: {},
+    Suspended: {},
+    Retrying: {},
+    Indeterminate: {},
+    Succeeded: { value: output },
+    Failed: { error },
+  });
+}
+
+export type Status<Output, Error> = ReturnType<
+  typeof status<Schema.Schema<Output>, Schema.Schema<Error>>
+>["Type"];
+
 function relations<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
   E extends Schema.Top,
 >(name: N, input: I, output: O, error: E) {
-  const outcome = Schema.Option(Schema.Result(output, error));
   const logicalCallId = Schema.String.check(Schema.isUUID(4));
   const physicalCallId = Schema.String.check(Schema.isUUID(4));
   return {
-    outcome,
     logicalCalls: {
       kind: "table",
       id: `@tractorbeam/sdk/Fn/${name}/logicalCalls`,
@@ -96,19 +110,7 @@ function relations<
         logicalCallId,
         input,
         memoKey: MemoKey,
-        // TODO: Merge status and outcome into one tagged column once Query can
-        // filter and narrow tagged unions. Today outcome is Some exactly when
-        // status is succeeded or failed.
-        status: Schema.Literals([
-          "queued",
-          "running",
-          "suspended",
-          "retrying",
-          "succeeded",
-          "failed",
-          "indeterminate",
-        ]),
-        outcome,
+        status: status(output, error),
       }),
     },
     physicalCalls: {
@@ -120,7 +122,11 @@ function relations<
         authorizedAt: Schema.DateTimeUtc,
         completedAt: Schema.Option(Schema.DateTimeUtc),
         calls: Schema.NonEmptyArray(
-          Schema.Struct({ logicalCallId, attempt: Schema.Int, result: outcome }),
+          Schema.Struct({
+            logicalCallId,
+            attempt: Schema.Int,
+            result: Schema.Option(Schema.Result(output, error)),
+          }),
         ),
       }),
     },

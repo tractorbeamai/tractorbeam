@@ -13,13 +13,15 @@ Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors acce
 
 With Node 26, run `pnpm install` and `pnpm demo` for an in-memory run. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/analytics/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
-Use a fresh SQLite file for incompatible plans. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
+Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
-Physical batches run outside the writer lock and SQL transactions. In-process and remote workers use the same procedures and [retry policy](packages/sdk/src/internal/dispatch.ts). An in-process worker takes a scheduled batch directly through Effect RPC. The assignment queue chooses batches at acquisition because only then does it know the available capacity. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted call with no reply stays `indeterminate` with no typed outcome.
+Physical batches run outside the writer lock and SQL transactions. In-process and remote workers use the same procedures and [retry policy](packages/sdk/src/internal/dispatch.ts). An in-process worker takes a scheduled batch directly through Effect RPC. The assignment queue chooses batches at acquisition because only then does it know the available capacity. A started attempt counts even if the worker never replies: the handler may have performed an external effect. An exhausted call with no reply stays `Indeterminate` with no typed outcome.
 
 The [query evaluator](packages/sdk/src/internal/evaluate.ts) records demand when it reaches a call and looks up its outcome. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
-Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), call history, view rows and outbox changes. Unfinished calls in that history tell the engine what to resume. Splitting execution storage would require coordinating those writes across stores. Keep that decision open until another engine needs it.
+Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), call history, view rows and outbox changes. Unfinished calls in that history tell the engine what to resume.
+
+The [execution history](packages/sdk/src/internal/execution.ts) keeps current logical status separate from physical calls. Each physical call records its ordered inputs by logical ID and attempt number. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical IDs, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 
@@ -127,6 +129,6 @@ Both paths use a flat Effect RPC client. The outbound worker uses `RpcTest.makeC
 
 `InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and receipts with an engine error. The engine stops dispatching the affected calls for the rest of its lifetime. It preserves unfinished calls and suspended parents without recording a declared function failure.
 
-Reopening the SQLite pipeline automatically resumes unfinished work. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left and no usable reply becomes `indeterminate`.
+Reopening the SQLite pipeline automatically resumes unfinished work. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left and no usable reply becomes `Indeterminate`.
 
 [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) preserves committed sibling outcomes. The [in-memory queue](packages/sdk/src/internal/assignments.ts) withdraws the entire submission on rejection because it cannot retain sibling results. It removes queued work and stops renewing or redelivering sibling claims. Active slots stay reserved until completion or expiry because withdrawal cannot stop a remote handler.

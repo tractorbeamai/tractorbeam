@@ -27,9 +27,7 @@ import {
   distinct,
   eq,
   gt,
-  isFailure,
   isNotNull,
-  isSome,
   max,
   mul,
   sum,
@@ -114,16 +112,15 @@ type Sent = typeof sent.schema.Type;
 // { readonly tag: "Sent"; readonly recipient: string }
 ```
 
-In [function history](fn.md#inspect-missing-results), a call might not have an outcome yet. Even when it does, only a failed result has an error to read. Test the `Option` with `isSome`, then the `Result` with `isFailure`:
+In [function history](fn.md#inspect-missing-results), only a failed call has an error to read. Filter by the status tag before selecting the error:
 
 ```ts
 const failures = Query.from(AnalyzeTrace.logicalCalls)
-  .where((c) => isSome(c.outcome))
-  .where((c) => isFailure(c.outcome.value))
-  .select((c) => ({ error: c.outcome.value.failure }));
+  .where((c) => eq(c.status._tag, "Failed"))
+  .select((c) => ({ error: c.status.error }));
 ```
 
-`isSuccess` exposes `.success` instead. Selecting the entire `outcome` keeps the native Effect value. See [Analytics](../../examples/analytics/Analytics.ts) for `AnalyzeTrace`.
+Filtering with `eq(c.status._tag, "Succeeded")` lets you select `c.status.value` instead. See [Analytics](../../examples/analytics/Analytics.ts) for `AnalyzeTrace`.
 
 Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. Use `extend` to name a computed value before testing it.
 

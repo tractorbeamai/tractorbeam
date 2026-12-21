@@ -36,7 +36,7 @@ Try returning `Promise.reject(new Error("offline"))` for `Permission denied`. Th
   yield* Console.log(calls);
 ```
 
-Look for `input: 'Permission denied'` with `status: 'failed'`. The dashboard counts only successful classifications, so its totals now cover two of the three traces. You can inspect the missing classification this way without calling the provider.
+Look for `input: 'Permission denied'`. Its `status._tag` is `Failed`, and `status.error` tells you why. The dashboard counts only successful classifications, so its totals now cover two of the three traces. You can inspect the missing classification this way without calling the provider.
 
 The demo makes one attempt. If your client can fail temporarily, [set a retry policy](reference/fn.md#implementation-options) before sending data. Running the query again can reuse the recorded failure.
 

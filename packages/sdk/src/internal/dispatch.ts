@@ -9,12 +9,10 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Predicate from "effect/Predicate";
-import * as Pull from "effect/Pull";
 import type * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import { Event } from "./execution.ts";
@@ -27,13 +25,8 @@ export type Started = {
   physicalCallId: string;
   attempt: number;
   startedAt: number;
-  completedAt?: undefined;
-  reply?: undefined;
 };
-export type Report = {
-  physicalCallId: string;
-  attempt: number;
-  startedAt: number;
+export type Report = Started & {
   completedAt: number;
   reply: Rpc.Success<PhysicalRpc>[number] | undefined;
 };
@@ -41,19 +34,17 @@ export type Report = {
 export type Call = {
   logicalCallId: string;
   input: unknown;
+  attempt: number;
+  wait: boolean;
   results?: typeof Results.Type;
 };
 
-export function payload(
-  physicalCallId: string,
-  calls: Arr.NonEmptyReadonlyArray<Call>,
-  attempt: number,
-) {
+export function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Call>) {
   // Only single-input handlers can request children.
   const results = calls.length === 1 ? calls[0].results : undefined;
   return {
     physicalCallId,
-    attempts: Arr.map(calls, ({ logicalCallId }) => ({ logicalCallId, attempt })),
+    attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
   };
@@ -63,40 +54,22 @@ export type Update = Data.TaggedEnum.Value<Event, "Started" | "Replied">;
 
 export type Progress = (updates: readonly Update[]) => Effect.Effect<void, EngineError>;
 
-export type OnStart = (ids: readonly string[], start: Started) => Effect.Effect<void, EngineError>;
+export type OnStart = (
+  calls: readonly Call[],
+  physicalCallId: string,
+  startedAt: number,
+) => Effect.Effect<void, EngineError>;
 
 type Dispatch<P, E> = (
   rpc: P,
   calls: readonly Call[],
-  attempt: number,
   started?: OnStart,
 ) => Effect.Effect<readonly Report[], E>;
 
-// The delay a schedule gives after this many attempts, replayed from the start
-// so a restart waits as long as an uninterrupted run would. Copied from
-// effect/persistence/PersistedQueue, which does not export it.
-const retryDelay = Effect.fnUntraced(function* (
-  schedule: Schedule.Schedule<Duration.Duration>,
-  attempts: number,
-) {
-  const step = yield* Schedule.toStep(schedule);
-  let now = 0;
-  let delay = Duration.zero;
-
-  for (let i = 0; i < attempts; i++) {
-    const result = yield* Pull.catchDone(step(now, i + 1), () => Effect.undefined);
-
-    // A finished schedule keeps its final delay.
-    if (result === undefined) {
-      break;
-    }
-
-    delay = result[1];
-    now += Duration.toMillis(delay);
-  }
-
-  return delay;
-});
+type Batches<P> = (
+  rpc: P,
+  inputs: readonly unknown[],
+) => Effect.Effect<readonly { calls: readonly number[] }[]>;
 
 // Keep final replies in input order even when retries regroup the failures.
 export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
@@ -104,80 +77,105 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
   calls: readonly Call[],
   dispatch: Dispatch<P, E>,
   progress?: Progress,
-  last?: Started | Report,
+  batches?: Batches<P>,
 ) {
-  const suspended = Predicate.isTagged(last?.reply, "Suspended");
-  let attempt = suspended ? last.attempt : (last?.attempt ?? 0) + 1;
   const policy = Context.get(rpc.annotations, Requirements).retry;
-  const cap = Duration.fromInputUnsafe(policy?.maxDelay ?? Duration.infinity);
-
-  const backoff = Schedule.exponential(policy?.initialDelay ?? 0, policy?.multiplier ?? 2).pipe(
-    Schedule.modifyDelay(({ duration }) => Effect.succeed(Duration.min(duration, cap))),
-  );
-
+  const initial = Duration.toMillis(policy?.initialDelay ?? 0);
+  const cap = Duration.toMillis(policy?.maxDelay ?? Duration.infinity);
   const results: Report[] = [];
+  type Pending = { call: Call; index: number };
 
-  let remaining = calls.map((call, index) => ({ call, index }));
+  // Schedule.exponential starts with the initial delay before attempt two.
+  // Group by duration, not ordinal: capped retries and fresh work may be ready together.
+  const delay = ({ call: { wait, attempt } }: Pending) =>
+    wait && attempt > 1 ? Math.min(cap, initial * (policy?.multiplier ?? 2) ** (attempt - 2)) : 0;
 
-  // Every attempt after the first waits out the backoff for the attempts before
-  // it, including the first one after a restart. Resuming a suspension does not.
-  let wait = last !== undefined && !suspended;
+  const started: OnStart | undefined =
+    progress &&
+    ((items, physicalCallId, startedAt) =>
+      progress(
+        items.map(({ logicalCallId, attempt }) =>
+          Event.Started({ logicalCallId, report: { physicalCallId, startedAt, attempt } }),
+        ),
+      ));
 
-  const round = Effect.gen(function* () {
-    if (wait) {
-      const delay = yield* retryDelay(backoff, attempt - 1);
-      yield* Effect.sleep(delay);
-    }
-
-    wait = true;
-
-    const retrying = ({ reply }: Report) =>
-      attempt < (policy?.maxAttempts ?? 1) && (!reply || Predicate.isTagged(reply, "Failure"));
-
+  const send = Effect.fnUntraced(function* (
+    ready: Pending[],
+  ): Effect.fn.Return<void, E | EngineError> {
     const reports = yield* dispatch(
       rpc,
-      remaining.map(({ call }) => call),
-      attempt,
-      progress &&
-        ((ids, report) =>
-          progress(ids.map((logicalCallId) => Event.Started({ logicalCallId, report })))),
+      ready.map(({ call }) => call),
+      started,
     );
 
-    if (progress) {
-      yield* progress(
-        reports.map((report, i) =>
-          Event.Replied({
-            logicalCallId: remaining[i]!.call.logicalCallId,
-            report,
-            retry: retrying(report),
-          }),
-        ),
-      );
-    }
+    const remaining: Pending[] = [];
 
-    remaining = remaining.filter((call, position) => {
-      const report = reports[position]!;
-      results[call.index] = report;
-      return retrying(report);
+    const replies = reports.map((report, i) => {
+      const { call, index } = ready[i]!;
+      const { attempt, reply } = report;
+
+      const retry =
+        attempt < (policy?.maxAttempts ?? 1) && (!reply || Predicate.isTagged(reply, "Failure"));
+
+      if (retry) {
+        remaining.push({ call: { ...call, attempt: attempt + 1, wait: true }, index });
+      } else {
+        results[index] = report;
+      }
+
+      return Event.Replied({ logicalCallId: call.logicalCallId, report, retry });
     });
 
-    attempt++;
+    if (progress) {
+      yield* progress(replies);
+    }
+
+    if (remaining.length) {
+      yield* round(remaining);
+    }
   });
 
-  yield* Effect.repeat(round, { until: () => remaining.length === 0 });
+  const round = (pending: Pending[]): Effect.Effect<void, E | EngineError> =>
+    Effect.forEach(
+      Map.groupBy(pending, delay)
+        .entries()
+        .toArray()
+        .sort(([a], [b]) => a - b),
+      ([ms, ready]) =>
+        Effect.gen(function* () {
+          if (ms > 0) {
+            yield* Effect.sleep(ms);
+          }
+
+          // Assignment queues admit the whole wave. Only Acquire knows capacity.
+          if (!batches) {
+            return yield* send(ready);
+          }
+
+          const assignments = yield* batches(
+            rpc,
+            ready.map(({ call }) => call.input),
+          );
+
+          yield* Effect.forEach(assignments, ({ calls }) => send(calls.map((i) => ready[i]!)), {
+            concurrency: 16,
+            discard: true,
+          });
+        }),
+      { concurrency: 16, discard: true },
+    );
+
+  yield* round(calls.map((call, index) => ({ call, index })));
 
   return results;
 });
 
-// Only the dispatcher forms batches. The queue may split or reorder a wave
-// according to shared capacity, so match outcomes by original input position.
+// The local scheduler forms batches before dispatch. The assignment queue
+// accepts a whole wave and forms batches when a worker acquires work.
 export function from<R extends Rpc.Any>(
   rpcs: RpcGroup.RpcGroup<R>,
   dispatch: Dispatch<PhysicalRpc, EngineError>,
-  batches: (
-    rpc: PhysicalRpc,
-    inputs: readonly unknown[],
-  ) => Effect.Effect<readonly { calls: readonly number[] }[]>,
+  batches?: Batches<PhysicalRpc>,
 ) {
   // Registration checks every declaration, so a miss is a deployment mistake.
   const lookup = (name: string) => {
@@ -187,30 +185,8 @@ export function from<R extends Rpc.Any>(
       : Effect.die(`Missing implementation for function or outbox: ${name}`);
   };
 
-  const execute = Effect.fnUntraced(function* (
-    rpc: PhysicalRpc,
-    group: readonly Call[],
-    last: Started | Report | undefined,
-    progress: Progress,
-  ) {
-    const assignments = yield* batches(
-      rpc,
-      group.map((call) => call.input),
-    );
-
-    yield* Effect.forEach(
-      assignments,
-      ({ calls }) =>
-        retry(
-          rpc,
-          calls.map((i) => group[i]!),
-          dispatch,
-          progress,
-          last,
-        ),
-      { concurrency: 16, discard: true },
-    );
-  });
+  const execute = (rpc: PhysicalRpc, group: readonly Call[], progress: Progress) =>
+    Effect.asVoid(retry(rpc, group, dispatch, progress, batches));
 
   return { lookup, dispatch, execute };
 }
@@ -223,7 +199,7 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
 
   return from(
     rpcs,
-    (rpc, calls, attempt, started) =>
+    (rpc, calls, started) =>
       Effect.gen(function* () {
         const { resources, timeout } = Context.get(rpc.annotations, Requirements);
 
@@ -237,17 +213,12 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
           return [];
         }
 
-        const input = yield* Schema.decodeEffect(rpc.payloadSchema)(
-          payload(physicalCallId, calls, attempt),
-        );
+        const input = yield* Schema.decodeEffect(rpc.payloadSchema)(payload(physicalCallId, calls));
 
         const startedAt = yield* Clock.currentTimeMillis;
 
         if (started) {
-          yield* started(
-            calls.map((call) => call.logicalCallId),
-            { physicalCallId, startedAt, attempt },
-          );
+          yield* started(calls, physicalCallId, startedAt);
         }
 
         const call = client(rpc._tag, input).pipe(
@@ -271,7 +242,7 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
 
         const completedAt = yield* Clock.currentTimeMillis;
 
-        return calls.map((_, i) => ({
+        return calls.map(({ attempt }, i) => ({
           physicalCallId,
           attempt,
           startedAt,

@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { eq, Fn, isFailure, isSome, Query } from "@tractorbeam/sdk";
+import { eq, Fn, Query } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -101,27 +101,26 @@ it.effect.prop(
 );
 
 it.effect.prop(
-  "keeps an unmatched join, pending outcome and successful null distinct",
+  "keeps an unmatched join, queued call and successful null distinct",
   { number: Arbitrary.schema(Schema.Int) },
   ({ number }) =>
     Effect.gen(function* () {
-      const codec = Parse.outcome.pipe(Schema.NullOr, Schema.toCodecIso, Schema.Array);
+      const codec = Parse.logicalCalls.schema.fields.status.pipe(
+        Schema.NullOr,
+        Schema.toCodecIso,
+        Schema.Array,
+      );
 
       const values = [
         null,
-        Option.none(),
-        Option.some(Result.succeed(null)),
-        Option.some(Result.succeed(number)),
-      ];
+        { _tag: "Queued" },
+        { _tag: "Succeeded", value: null },
+        { _tag: "Succeeded", value: number },
+      ] as const;
 
       const rows = yield* Schema.encodeEffect(codec)(values);
 
-      expect(rows).toEqual([
-        null,
-        { _tag: "None" },
-        { _tag: "Some", value: { _tag: "Success", success: null } },
-        { _tag: "Some", value: { _tag: "Success", success: number } },
-      ]);
+      expect(rows).toEqual(values);
 
       const decoded = yield* Schema.decodeEffect(codec)(rows);
       expect(decoded).toEqual(values);
@@ -137,30 +136,26 @@ it.effect.prop(
   ({ detail, depth }) =>
     Effect.gen(function* () {
       let terminal = Query.from(Parse.logicalCalls)
-        .where((c) => isSome(c.outcome))
-        .where((c) => isFailure(c.outcome.value))
-        .select((c) => ({ outcome: c.outcome }));
+        .where((c) => eq(c.status._tag, "Failed"))
+        .select((c) => ({ status: c.status }));
 
       for (let i = 0; i < depth; i++) {
-        terminal = Query.from(terminal).select((c) => c);
+        terminal = Query.from(terminal).select((c) => ({ status: c.status }));
       }
 
       const query = Query.from(terminal)
-        .where((c) => eq(c.outcome.value.failure.detail, detail))
-        .select((c) => ({ error: c.outcome.value.failure, outcome: c.outcome }));
+        .where((c) => eq(c.status.error.detail, detail))
+        .select((c) => ({ error: c.status.error, status: c.status }));
 
       const decode = query.schema.pipe(Schema.toCodecIso, Schema.decodeUnknownEffect);
       const error = { _tag: "BadTrace", detail };
-      const outcome = { _tag: "Some", value: { _tag: "Failure", failure: error } };
-      const row = yield* decode({ error, outcome });
+      const status = { _tag: "Failed", error };
+      const row = yield* decode({ error, status });
       expect(row.error).toBeInstanceOf(BadTrace);
-      expect(row.outcome.value.failure).toBeInstanceOf(BadTrace);
-      yield* Effect.flip(decode({ error, outcome: { _tag: "None" } }));
+      expect(row.status.error).toBeInstanceOf(BadTrace);
+      yield* Effect.flip(decode({ error, status: { _tag: "Queued" } }));
       const other = { ...error, detail: `${detail}!` };
-      yield* Effect.flip(decode({ error: other, outcome }));
-
-      yield* Effect.flip(
-        decode({ error, outcome: { _tag: "Some", value: { _tag: "Failure", failure: other } } }),
-      );
+      yield* Effect.flip(decode({ error: other, status }));
+      yield* Effect.flip(decode({ error, status: { _tag: "Failed", error: other } }));
     }),
 );

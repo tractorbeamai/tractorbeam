@@ -1,9 +1,10 @@
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type * as Dispatch from "./dispatch.ts";
-import { dependencies, type RecordedCall, result } from "./execution.ts";
+import { type History, type LogicalCall, settled, Status } from "./execution.ts";
 import type * as Fn from "./fn.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { encode } from "./value.ts";
@@ -11,21 +12,17 @@ import type { Results } from "./workerProtocol.ts";
 
 // Preserve request order even when different inputs share a logical child.
 export const bind = Effect.fnUntraced(function* (
-  parent: RecordedCall,
+  parent: LogicalCall,
+  report: Dispatch.Report,
   functions: ReadonlyMap<string, Fn.Logical>,
-  history: ReadonlyMap<string, RecordedCall>,
-  demand: (functionId: string, input: unknown) => RecordedCall,
+  history: History,
+  demand: (functionId: string, input: unknown) => LogicalCall,
 ) {
-  const report = parent.attempts.at(-1);
-
-  if (
-    !Predicate.isTagged(report?.reply, "Suspended") ||
-    "childLogicalCallId" in report.reply.calls[0]
-  ) {
-    return undefined;
+  if (!Predicate.isTagged(report.reply, "Suspended")) {
+    return;
   }
 
-  const childIds = [];
+  const edges = [...(history.dependencies.get(parent.logicalCallId) ?? [])];
 
   for (const request of report.reply.calls) {
     const fn = functions.get(request.functionId);
@@ -48,43 +45,59 @@ export const bind = Effect.fnUntraced(function* (
         return yield* EngineError.make({ cause: `Cyclic call to ${parent.functionId}` });
       }
 
-      const call = history.get(id)!;
+      const call = history.logical.get(id)!;
 
-      if (call.status !== "settled") {
-        for (const edge of dependencies(call)) {
+      if (!settled(call)) {
+        for (const edge of history.dependencies.get(id) ?? []) {
           reachable.add(edge.childLogicalCallId);
         }
       }
     }
 
-    childIds.push(child.logicalCallId);
+    edges.push({
+      parentLogicalCallId: parent.logicalCallId,
+      physicalCallId: report.physicalCallId,
+      childLogicalCallId: child.logicalCallId,
+      request,
+    });
   }
 
-  return childIds;
+  history.dependencies.set(parent.logicalCallId, edges);
 });
 
 // Earlier results are replayed but must not wake the parent again.
-export function ready(parent: RecordedCall, history: ReadonlyMap<string, RecordedCall>) {
-  const latest = parent.attempts.at(-1)?.physicalCallId;
-  return dependencies(parent).some(
+export function ready(parent: LogicalCall, history: History) {
+  const edges = history.dependencies.get(parent.logicalCallId)!;
+  const latest = edges.at(-1)!.physicalCallId;
+  return edges.some(
     ({ physicalCallId, childLogicalCallId }) =>
-      physicalCallId === latest && history.get(childLogicalCallId)!.status === "settled",
+      physicalCallId === latest && settled(history.logical.get(childLogicalCallId)!),
   );
 }
 
 export const prepare = Effect.fnUntraced(function* (
-  parent: RecordedCall,
+  parent: LogicalCall,
   functions: ReadonlyMap<string, Fn.Logical>,
-  history: ReadonlyMap<string, RecordedCall>,
+  history: History,
 ) {
-  const call: Dispatch.Call = { logicalCallId: parent.logicalCallId, input: parent.input };
+  const replay = Status.guards.Suspended(parent.status);
+
+  const call: Dispatch.Call = {
+    logicalCallId: parent.logicalCallId,
+    input: parent.input,
+    attempt: replay ? parent.attempt : parent.attempt + 1,
+    wait: !replay && parent.attempt > 0,
+  };
 
   const results = new Map<string, (typeof Results.Type)[number]>();
 
-  for (const { functionId, input, childLogicalCallId } of dependencies(parent)) {
-    const child = result(history.get(childLogicalCallId)!);
+  for (const {
+    request: { functionId, input },
+    childLogicalCallId,
+  } of history.dependencies.get(parent.logicalCallId) ?? []) {
+    const { status } = history.logical.get(childLogicalCallId)!;
 
-    if (!child) {
+    if (!Status.guards.Succeeded(status) && !Status.guards.Failed(status)) {
       continue;
     }
 
@@ -95,6 +108,11 @@ export const prepare = Effect.fnUntraced(function* (
     }
 
     const fn = functions.get(functionId)!;
+
+    const child = Status.guards.Succeeded(status)
+      ? Result.succeed(status.value)
+      : Result.fail(status.error);
+
     const output = fn.output.pipe(Schema.toType, Schema.toCodecJson);
     const error = fn.error.pipe(Schema.toType, Schema.toCodecJson);
     const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, error))(child);

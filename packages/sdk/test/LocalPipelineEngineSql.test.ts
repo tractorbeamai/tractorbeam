@@ -121,7 +121,7 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
         Query.from(Normalize.logicalCalls).select((r) => ({ status: r.status })),
       );
 
-      expect(calls).toEqual([{ status: "succeeded" }]);
+      expect(calls).toEqual([{ status: { _tag: "Succeeded", value: "HELLO" } }]);
       const receipt = yield* service.send(Events, "two", [row(2, "deleted")]);
       yield* receipt.await;
 
@@ -213,7 +213,10 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
           status: r.status,
         }));
 
-        const id = yield* Effect.gen(function* () {
+        const dependencies = Query.from(parent.dependencies).select((edge) => edge);
+        const physical = Query.from(parent.physicalCalls).select((p) => p);
+
+        const { id, edges } = yield* Effect.gen(function* () {
           const service = yield* pipeline;
           const receipt = yield* service.send(Requests, "one", [a]);
 
@@ -231,8 +234,14 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
           }
 
           const rows = yield* service.query(calls);
-          expect(rows[0]!.status).toBe(interrupted === "parent" ? "running" : "suspended");
-          return rows[0]!.id;
+
+          expect(rows[0]!.status).toEqual({
+            _tag: interrupted === "parent" ? "Running" : "Suspended",
+          });
+
+          const edges = yield* service.query(dependencies);
+          expect(edges).toHaveLength(interrupted === "parent" ? 1 : 2);
+          return { id: rows[0]!.id, edges };
         }).pipe(Effect.provide(Engine));
 
         yield* Effect.gen(function* () {
@@ -245,9 +254,25 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
           const snapshot = yield* service.snapshot(results);
           const rows = yield* service.query(calls);
           expect(snapshot.rows).toEqual([{ text: "hello/1" }]);
-          expect(rows).toEqual([{ id, status: "succeeded" }]);
+          expect(rows).toEqual([{ id, status: { _tag: "Succeeded", value: "hello/1" } }]);
           expect(reads).toBe(1);
           expect(attempts).toEqual([1, 2]);
+
+          const restored = yield* service.query(dependencies);
+          const invocations = yield* service.query(physical);
+          expect(restored).toEqual(edges);
+          expect(invocations).toHaveLength(3);
+
+          for (const edge of restored) {
+            expect(edge.parentLogicalCallId).toBe(id);
+
+            expect(invocations.find((p) => p.physicalCallId === edge.physicalCallId)).toMatchObject(
+              {
+                status: "completed",
+                calls: [{ logicalCallId: id, attempt: 1 }],
+              },
+            );
+          }
         }).pipe(Effect.provide(Engine));
       }).pipe(Effect.provide(Sql)),
   );
@@ -376,7 +401,7 @@ for (const maxAttempts of [1, 2]) {
           expect(calls).toHaveLength(1);
 
           if (maxAttempts === 1) {
-            expect(calls[0]!.status).toBe("indeterminate");
+            expect(calls[0]!.status).toEqual({ _tag: "Indeterminate" });
           } else {
             const rows = yield* service.query(Query.from(results).select((r) => r));
             expect(rows).toEqual([{ text: a.text }]);

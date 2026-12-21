@@ -14,7 +14,7 @@ This is the production design target for implementing the [engine contract](ENGI
 | --- | --- |
 | Inbox envelopes and call creation | Current demand and live calls |
 | Physical calls, ordered membership, grants, renewals and completions | Pending work, unexpired grants, occupancy and consumption |
-| Terminal outcomes | Answers by function key |
+| Per-input replies and separate parent-to-child dependencies | Logical call status, answers by function key and parents ready for replay |
 | Outbox obligations and delivery receipts | Outstanding deliveries |
 
 Completion frees a slot without refunding the grant. Removing the last input cannot retract a committed delivery or change a call's identity. Scope history to the authorized pipeline and connections. Compact only past supported recovery and query horizons, retaining sufficient checkpoints. Payload retention can be shorter than metadata retention.

@@ -14,8 +14,6 @@ import {
   distinct,
   eq,
   gt,
-  isFailure,
-  isSome,
   or,
 } from "@tractorbeam/sdk";
 import type { EngineError, Frame, PipelineEngine } from "@tractorbeam/sdk/PipelineEngine";
@@ -344,7 +342,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
         expect(first).toEqual([]);
         expect(next).toEqual([]);
         const calls = yield* service.query(Query.from(score.logicalCalls).select((c) => c));
-        expect(calls).toMatchObject([{ status: "indeterminate", outcome: Option.none() }]);
+        const { Indeterminate } = score.logicalCalls.schema.fields.status.cases;
+        expect(calls.map((c) => c.status)).toEqual([Indeterminate.make({})]);
         expect(attempts).toEqual([1, 2]);
       }).pipe(Effect.provide(layer(pipeline)));
     },
@@ -372,9 +371,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     const failed = View.make("Failed", {
       query: Query.from(score.logicalCalls)
-        .where((c) => isSome(c.outcome))
-        .where((c) => isFailure(c.outcome.value))
-        .select((c) => ({ key: c.memoKey, error: c.outcome.value.failure })),
+        .where((c) => eq(c.status._tag, "Failed"))
+        .select((c) => ({ key: c.memoKey, error: c.status.error })),
     });
 
     const sizes = View.make("Sizes", {
@@ -737,7 +735,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const first = yield* service.query(query);
       const installed = yield* service.snapshot(History);
       const observed = yield* service.query(history);
-      expect(installed.rows).toEqual([{ status: "succeeded" }]);
+      const { Succeeded } = Cached.logicalCalls.schema.fields.status.cases;
+      expect(installed.rows).toEqual([{ status: Succeeded.make({ value: result.cached }) }]);
       expect(observed).toEqual(installed.rows);
       const second = yield* service.query(query);
       expect(first).toEqual([result, result]);

@@ -1,198 +1,228 @@
 import { expect, it } from "@effect/vitest";
-import { Fn } from "@tractorbeam/sdk";
+import { Fn, Worker } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Match from "effect/Match";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import * as Dispatch from "../src/internal/dispatch.ts";
 import * as Execution from "../src/internal/execution.ts";
-import { layerMemory, Storage, type Table, Transaction } from "../src/internal/storage.ts";
+import * as Replay from "../src/internal/replay.ts";
+import { layerMemory, Storage, Transaction } from "../src/internal/storage.ts";
+import { Rpcs } from "../src/internal/worker.ts";
 import { Suspended } from "../src/internal/workerProtocol.ts";
 
 const Job = Fn.make("Job", {
   input: Schema.Int,
   output: Schema.Int,
   error: Schema.String,
+  retry: { maxAttempts: 2 },
   run: (n) => Effect.succeed(n),
 });
 
-// What the dispatcher and the engine's restart path can do to one call.
-// The driver applies each move only where that path would, except that it
-// keeps sending every event to a settled call and binds children in any state.
-// Only a suspended call may record them.
-const Move = Schema.Union([
-  Schema.TaggedStruct("Start", {}),
-  Schema.TaggedStruct("Reply", {
-    outcome: Schema.Literals(["success", "failure", "lost", "suspend"]),
-  }),
-  Schema.TaggedStruct("Bind", {}),
-  Schema.TaggedStruct("Abandon", {}),
-  Schema.TaggedStruct("Restart", {}),
-]);
+const logical = { id: "logical", schema: Execution.LogicalCall(Job) };
+const physical = { id: "physical", schema: Execution.PhysicalCall(Job) };
 
-// The engine stores every intermediate call in a table like this one.
-const History: Table<Execution.RecordedCall> = {
-  id: "history",
-  schema: Execution.RecordedCall(Job),
-};
+function queued(logicalCallId: string): Execution.LogicalCall {
+  return {
+    functionId: Job.id,
+    logicalCallId,
+    input: 0,
+    memoKey: logicalCallId,
+    since: undefined,
+    attempt: 0,
+    status: { _tag: "Queued" },
+  };
+}
 
 it.effect.prop(
-  "a call's transitions stay within its retry budget, stop once it settles and survive storage",
+  "replay preserves the ordinal, restart respects the budget and terminal statuses survive storage",
   {
-    moves: Arbitrary.array(Arbitrary.schema(Move), { maxLength: 24 }),
+    moves: Arbitrary.array(
+      Arbitrary.schema(
+        Schema.Literals(["success", "failure", "lost", "suspend", "restart", "abandon"]),
+      ),
+      { maxLength: 24 },
+    ),
     budget: Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 }))),
   },
   ({ moves, budget }) =>
     Effect.gen(function* () {
       const db = yield* Storage;
-      const logicalCallId = "6a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+      const logicalCallId = "a";
+      let call = queued(logicalCallId);
 
-      let call: Execution.RecordedCall = {
-        functionId: Job.id,
-        input: 0,
-        key: "0",
-        since: undefined,
-        logicalCallId,
-        attempts: [],
-        status: "queued",
+      const history: Execution.History = {
+        logical: new Map([[logicalCallId, call]]),
+        physical: new Map(),
+        dependencies: new Map(),
       };
 
-      const attempts: number[] = [];
       let attempt = 0;
+      let replay = false;
+      const functions = new Map([[Job.id, Job]]);
 
       for (const [step, move] of moves.entries()) {
-        const before = call;
-        const settled = before.status === "settled";
-        const running = before.status === "running";
+        const resume = Execution.Event.Resumed({ budget });
 
-        if (move._tag === "Start" && !running && !settled) {
-          if (before.status !== "suspended") {
+        if (Execution.settled(call)) {
+          expect(Execution.transition(call, resume)).toBe(call);
+          expect(Execution.transition(call, Execution.Event.Abandoned())).toBe(call);
+          continue;
+        }
+
+        if (move === "restart" || move === "abandon") {
+          call = Execution.transition(
+            call,
+            move === "restart" ? resume : Execution.Event.Abandoned(),
+          );
+
+          if (move === "restart" && replay) {
+            expect(call.status._tag).toBe("Suspended");
+          }
+        } else {
+          if (!replay) {
             attempt++;
           }
 
-          attempts.push(attempt);
-        }
+          const next = yield* Replay.prepare(call, functions, history);
+          expect(next.attempt).toBe(attempt);
+          expect(attempt).toBeLessThanOrEqual(budget);
+          const report = { physicalCallId: `p${step}`, startedAt: step, attempt };
+          const start = Execution.Event.Started({ logicalCallId, report });
+          Execution.record(history, [start]);
+          call = Execution.transition(call, start);
+          expect(call.status._tag).toBe("Running");
 
-        call = Match.valueTags(move, {
-          Start: () =>
-            running
-              ? before
-              : Execution.transition(
-                  before,
-                  Execution.Event.Started({
-                    logicalCallId,
-                    report: { physicalCallId: `p${step}`, startedAt: step, attempt },
-                  }),
-                ),
-          Reply: ({ outcome }) => {
-            if (!running && !settled) {
-              return before;
-            }
+          const reply = Match.value(move).pipe(
+            Match.when("suspend", () =>
+              Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
+            ),
+            Match.when("success", () => Result.succeed(step)),
+            Match.when("failure", () => Result.fail("boom")),
+            Match.when("lost", () => undefined),
+            Match.exhaustive,
+          );
 
-            const { physicalCallId, startedAt } = before.attempts.at(-1) ?? {
-              physicalCallId: "none",
-              startedAt: 0,
+          const retry = attempt < budget && (move === "failure" || move === "lost");
+
+          const event = Execution.Event.Replied({
+            logicalCallId,
+            retry,
+            report: { ...report, completedAt: step + 1, reply },
+          });
+
+          Execution.record(history, [event]);
+          call = Execution.transition(call, event);
+          replay = move === "suspend";
+
+          if (replay) {
+            const child = {
+              ...queued(`child${step}`),
+              status: { _tag: "Succeeded" as const, value: step },
             };
 
-            return Execution.transition(
-              before,
-              Execution.Event.Replied({
-                logicalCallId,
-                retry: attempt < budget && (outcome === "failure" || outcome === "lost"),
-                report: {
-                  attempt,
-                  physicalCallId,
-                  startedAt,
-                  completedAt: step,
-                  reply: Match.value(outcome).pipe(
-                    Match.when("suspend", () =>
-                      Suspended.make({ calls: [{ functionId: "Child", input: step }] }),
-                    ),
-                    Match.when("success", () => Result.succeed(attempt)),
-                    Match.when("failure", () => Result.fail("boom")),
-                    Match.orElse(() => undefined),
-                  ),
-                },
-              }),
+            history.logical.set(child.logicalCallId, child);
+            yield* Replay.bind(call, event.report, functions, history, () => child);
+            expect(Replay.ready(call, history)).toBe(true);
+
+            expect(history.physical.get(report.physicalCallId)!.calls[0].reply).toEqual(
+              Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
             );
-          },
-          Bind: () =>
-            Execution.transition(before, Execution.Event.Bound({ childIds: [`c${step}`] })),
-          Abandon: () => Execution.transition(before, Execution.Event.Abandoned()),
-          Restart: () => Execution.transition(before, Execution.Event.Resumed({ budget })),
-        });
+          }
 
-        const last = call.attempts.at(-1);
+          if (retry) {
+            expect(call.status._tag).toBe("Retrying");
+          }
 
-        if (settled) {
-          expect(call).toBe(before);
+          if (move === "success") {
+            expect(call.status).toEqual({ _tag: "Succeeded", value: step });
+          }
+
+          if (!retry && move === "failure") {
+            expect(call.status).toEqual({ _tag: "Failed", error: "boom" });
+          }
+
+          if (!retry && move === "lost") {
+            expect(call.status._tag).toBe("Indeterminate");
+          }
         }
 
-        if (move._tag === "Bind" && before.status === "suspended") {
-          expect(call.status).toBe("suspended");
+        history.logical.set(logicalCallId, call);
+        const invocations = [...history.physical.values()];
 
-          expect([...Execution.dependencies(call)].at(-1)).toMatchObject({
-            physicalCallId: last?.physicalCallId,
-            childLogicalCallId: `c${step}`,
-          });
-        } else {
-          expect([...Execution.dependencies(call)]).toEqual([...Execution.dependencies(before)]);
-        }
-
-        const written = [call];
-        yield* db.commit(Effect.flatMap(Transaction, (tx) => tx.replace(History, written)));
-        const { rows } = yield* db.snapshot(History);
-        expect(rows).toEqual([call]);
-
-        // Only the latest attempt can change; earlier ones are history.
-        expect(call.attempts.length).toBeGreaterThanOrEqual(before.attempts.length);
-
-        expect(call.attempts.slice(0, before.attempts.length - 1)).toEqual(
-          before.attempts.slice(0, -1),
+        yield* db.commit(
+          Effect.gen(function* () {
+            const tx = yield* Transaction;
+            yield* tx.replace(logical, [call]);
+            yield* tx.replace(physical, invocations);
+          }),
         );
 
-        expect(attempt).toBeLessThanOrEqual(budget);
-
-        if (before.status === "suspended" && move._tag === "Restart") {
-          expect(call.status).toBe("suspended");
-        }
-
-        if (call.status === "queued") {
-          expect(attempt).toBeLessThan(budget);
-        }
-
-        if (call.status === "running") {
-          expect(last?.completedAt).toBeUndefined();
-        }
-
-        if (call.status === "retrying") {
-          expect(last?.completedAt).toBeDefined();
-          expect(last?.reply?._tag).not.toBe("Success");
-        }
-      }
-
-      // Only a settled call exposes an outcome, and its last attempt decides it.
-      const sources = new Map<string, readonly unknown[]>();
-      Execution.inspect(Job, [call], sources);
-      const [row] = sources.get(Job.logicalCalls.id) as { status: string; outcome: unknown }[];
-
-      expect(sources.get(Job.physicalCalls.id)).toMatchObject(
-        attempts.map((attempt) => ({ calls: [{ logicalCallId, attempt }] })),
-      );
-
-      const result = call.attempts.at(-1)?.reply;
-
-      if (call.status !== "settled") {
-        expect(row).toMatchObject({ status: call.status, outcome: Option.none() });
-      } else if (result === undefined || result._tag === "Suspended") {
-        expect(row).toMatchObject({ status: "indeterminate", outcome: Option.none() });
-      } else {
-        expect(row).toMatchObject({
-          status: Result.isSuccess(result) ? "succeeded" : "failed",
-          outcome: Option.some(result),
-        });
+        const stored = yield* db.snapshot(logical);
+        const batches = yield* db.snapshot(physical);
+        expect(stored.rows).toEqual([call]);
+        expect(batches.rows).toEqual(invocations);
       }
     }).pipe(Effect.provide(layerMemory)),
+);
+
+it.effect("a shared physical call retries only the input with budget left", () =>
+  Effect.gen(function* () {
+    const rpc = Worker.make(Job)[Rpcs].requests.get(Job.id)!;
+
+    const history: Execution.History = {
+      logical: new Map([
+        ["a", queued("a")],
+        ["b", queued("b")],
+      ]),
+      physical: new Map(),
+      dependencies: new Map(),
+    };
+
+    let batch = 0;
+
+    yield* Dispatch.retry(
+      rpc,
+      [
+        { logicalCallId: "a", input: 1, attempt: 2, wait: true },
+        { logicalCallId: "b", input: 2, attempt: 1, wait: false },
+      ],
+      (_, items, started) =>
+        Effect.gen(function* () {
+          const physicalCallId = `p${++batch}`;
+          yield* started!(items, physicalCallId, batch);
+          return items.map(({ attempt }) => ({
+            physicalCallId,
+            startedAt: batch,
+            completedAt: batch + 1,
+            attempt,
+            reply: batch === 1 ? Result.fail("boom") : Result.succeed(2),
+          }));
+        }),
+      (events) =>
+        Effect.sync(() => {
+          Execution.record(history, events);
+
+          for (const event of events) {
+            const call = history.logical.get(event.logicalCallId)!;
+            history.logical.set(event.logicalCallId, Execution.transition(call, event));
+          }
+        }),
+    );
+
+    expect([...history.physical.values()]).toMatchObject([
+      {
+        calls: [
+          { logicalCallId: "a", attempt: 2 },
+          { logicalCallId: "b", attempt: 1 },
+        ],
+      },
+      { calls: [{ logicalCallId: "b", attempt: 2 }] },
+    ]);
+
+    expect(history.logical.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
+    expect(history.logical.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
+  }),
 );

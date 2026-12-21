@@ -115,7 +115,9 @@ Three copies of a trace produce one demanded key and, on success, three copies o
 
 A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. Each row of `Fn.physicalCalls` lists the logical calls it served in `calls`, with an attempt number and optional result for each. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
 
-Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Exhausting the budget without a reply leaves an `indeterminate` call with no typed outcome. Reading `Fn.logicalCalls`, `Fn.physicalCalls` or `Fn.dependencies` creates no demand.
+Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Keep each physical reply immutable across retries and replay. Record dependencies separately, linking a suspension's physical call and parent logical call to each child logical call.
+
+`Fn.logicalCalls` exposes one current `status` per memo key. Its `_tag` is `Queued`, `Running`, `Suspended`, `Retrying`, `Indeterminate`, `Succeeded` or `Failed`. Only `Succeeded` carries a `value`; only `Failed` carries an `error`. A retryable failure remains visible in physical history while the logical call is `Retrying`. Exhausting the budget without a reply leaves the logical call `Indeterminate`. Reading `Fn.logicalCalls`, `Fn.physicalCalls` or `Fn.dependencies` creates no demand.
 
 Demand contains distinct keys across all uses of a function. Joining successes back to the original rows preserves duplicates. For one use with non-null string inputs, the relational model is:
 
@@ -174,7 +176,7 @@ const Extract = Fn.make("Extract", {
 
 `Fn.all` lets each branch discover missing calls independently and returns results in input order. Ordinary concurrent `Effect.all` can interrupt siblings on the first suspension. The worker uses Effect's `Workflow.suspend` and `Workflow.intoResult` and releases its slot when it reports missing inputs. Tractorbeam owns the dependency graph. It doesn't implement `WorkflowEngine` or inherit parent interruption, durable clocks or deferreds.
 
-Each physical invocation returns an Effect `Result` or suspends with a list of child calls. The engine records each requested input and the child's logical call ID together on the suspension. `Query.from(Extract.dependencies)` projects those requests from invocation history. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
+Each physical invocation returns an Effect `Result` per input or suspends with a list of child calls. The engine preserves the suspension reply and records each requested input and its child logical call ID in a separate dependency record. `Query.from(Extract.dependencies)` exposes the parent and child IDs, the physical call ID and the child function ID. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
 
 The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
 
