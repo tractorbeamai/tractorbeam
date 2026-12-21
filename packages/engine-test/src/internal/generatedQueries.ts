@@ -48,30 +48,36 @@ export function doubling() {
   return { calls, Double: implementation };
 }
 
+type Size = { readonly minLength?: number; readonly maxLength: number };
+
 // Few distinct values make duplicates, empty groups and join matches common.
 // Each left row gets its position as a unique `id` for ordered operators.
-export const data = {
-  left: Arbitrary.array(
-    Arbitrary.all({
-      k: between(0, 2),
-      v: between(-3, 3),
-      n: Arbitrary.schema(
-        Schema.Int.check(Schema.isBetween({ minimum: -2, maximum: 2 })).pipe(Schema.NullOr),
-      ),
-      s: Arbitrary.schema(Schema.Literals(["a", "b", ""])),
-      flag: Arbitrary.schema(Schema.Boolean),
-    }),
-    { maxLength: 8 },
-  ).pipe(Arbitrary.map((rows) => rows.map((row, id): LRow => ({ id, ...row })))),
-  right: Arbitrary.array(
-    Arbitrary.all({
-      k: between(0, 3),
-      w: between(-3, 3),
-      tag: Arbitrary.schema(Schema.Literals(["a", "b"])),
-    }),
-    { maxLength: 5 },
-  ),
+export const rows = {
+  left: (size: Size) =>
+    Arbitrary.array(
+      Arbitrary.all({
+        k: between(0, 2),
+        v: between(-3, 3),
+        n: Arbitrary.schema(
+          Schema.Int.check(Schema.isBetween({ minimum: -2, maximum: 2 })).pipe(Schema.NullOr),
+        ),
+        s: Arbitrary.schema(Schema.Literals(["a", "b", ""])),
+        flag: Arbitrary.schema(Schema.Boolean),
+      }),
+      size,
+    ).pipe(Arbitrary.map((rows) => rows.map((row, id): LRow => ({ id, ...row })))),
+  right: (size: Size) =>
+    Arbitrary.array(
+      Arbitrary.all({
+        k: between(0, 3),
+        w: between(-3, 3),
+        tag: Arbitrary.schema(Schema.Literals(["a", "b"])),
+      }),
+      size,
+    ),
 };
+
+export const data = { left: rows.left({ maxLength: 8 }), right: rows.right({ maxLength: 5 }) };
 
 export const choices = Arbitrary.array(between(0, 65535), { minLength: 30, maxLength: 80 });
 
@@ -96,12 +102,16 @@ type Term = {
   readonly text: string;
 };
 
-class Choices {
+export class Choices {
   #next = 0;
   readonly values: readonly number[];
 
   constructor(values: readonly number[]) {
     this.values = values;
+  }
+
+  get done() {
+    return this.#next >= this.values.length;
   }
 
   pick(n: number) {

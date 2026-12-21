@@ -532,6 +532,9 @@ importers:
       '@tractorbeam/sdk':
         specifier: workspace:*
         version: link:../sdk
+      '@tractorbeam/testing':
+        specifier: workspace:*
+        version: link:../testing
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -542,9 +545,6 @@ importers:
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      '@tractorbeam/testing':
-        specifier: workspace:*
-        version: link:../testing
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.12
