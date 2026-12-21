@@ -23,8 +23,8 @@ const Offline = Layer.effect(
 const demo = Effect.gen(function* () {
   const audit = yield* TourAudit;
 
-  yield* audit
-    .send(Turns, "conversation", [
+  yield* audit.evaluate(
+    Turns.insert([
       {
         traceId: "tour-17",
         turn: 6,
@@ -36,27 +36,28 @@ const demo = Effect.gen(function* () {
           reply: "I've moved your tour to 4 pm.",
         },
       },
-    ])
-    .pipe(Effect.flatMap((receipt) => receipt.await));
+    ]),
+    { id: "conversation" },
+  );
 
-  yield* audit
-    .send(Tours, "new", [{ id: "4pm", revision: 1, status: "booked" }])
-    .pipe(Effect.flatMap((receipt) => receipt.await));
+  yield* audit.evaluate(Tours.insert([{ id: "4pm", revision: 1, status: "booked" }]), {
+    id: "new",
+  });
 
-  const waiting = yield* audit.query(AwaitingEvidence);
+  const waiting = yield* audit.evaluate(AwaitingEvidence);
   yield* Console.log("Waiting for booking records", waiting);
 
-  yield* audit
-    .send(Tours, "original", [{ id: "3pm", revision: 2, status: "booked" }])
-    .pipe(Effect.flatMap((receipt) => receipt.await));
+  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 2, status: "booked" }]), {
+    id: "original",
+  });
 
-  yield* audit
-    .send(Tours, "correction", [{ id: "3pm", revision: 3, status: "canceled" }])
-    .pipe(Effect.flatMap((receipt) => receipt.await));
+  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]), {
+    id: "correction",
+  });
 
-  yield* audit
-    .send(Tours, "late", [{ id: "3pm", revision: 1, status: "booked" }])
-    .pipe(Effect.flatMap((receipt) => receipt.await));
+  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 1, status: "booked" }]), {
+    id: "late",
+  });
 });
 
 const Live = LocalPipelineEngine.layerMemory(TourAudit).pipe(Layer.provide(Offline));

@@ -29,12 +29,10 @@ const demo = Effect.gen(function* () {
   const deliveries = yield* Deliveries;
 
   yield* Stream.runForEach(deliveries, (delivery) =>
-    analytics
-      .send(Deliveries, delivery.id, [delivery])
-      .pipe(Effect.flatMap((receipt) => receipt.await)),
+    analytics.evaluate(Deliveries.insert([delivery]), { id: delivery.id }),
   );
 
-  const failures = yield* analytics.query(
+  const failures = yield* analytics.evaluate(
     FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
   );
 

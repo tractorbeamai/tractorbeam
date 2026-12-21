@@ -63,8 +63,7 @@ const demo = Effect.gen(function* () {
     { id: "faq", revision: 2, text: "", deleted: true },
   ]) {
     const batch = `${row.id}:${row.revision}`;
-    const receipt = yield* library.send(Documents, batch, [row]);
-    yield* receipt.await;
+    yield* library.evaluate(Documents.insert([row]), { id: batch });
     yield* Console.log(batch, "free", search("free"), "paid", search("paid"));
   }
 });

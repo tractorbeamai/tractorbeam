@@ -33,13 +33,12 @@ it.effect("two traces with the same text share one embedding", () =>
     const rows = yield* Effect.gen(function* () {
       const search = yield* Search;
 
-      yield* search.send(
-        Traces,
-        "one",
-        ["a", "b"].map((id) => ({ id, details: { text: "timeout" } })),
+      yield* search.evaluate(
+        Traces.insert(["a", "b"].map((id) => ({ id, details: { text: "timeout" } }))),
+        { id: "one" },
       );
 
-      return yield* search.query(
+      return yield* search.evaluate(
         Query.from(Traces).select((t) => ({ vector: Embed.call(t.details.text) })),
       );
     }).pipe(
@@ -99,8 +98,8 @@ it.effect.prop(
 
         return Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.send(Traces, "one", [trace]);
-          return yield* service.query(
+          yield* service.evaluate(Traces.insert([trace]), { id: "one" });
+          return yield* service.evaluate(
             Query.from(Traces).select((t) => ({ result: detect.call(t) })),
           );
         }).pipe(

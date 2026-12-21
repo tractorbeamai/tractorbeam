@@ -48,6 +48,12 @@ export function webhook<N extends string, I, E>(
   });
 }
 
+export type Insert<A = unknown> = {
+  readonly inbox: string;
+  readonly schema: Schema.Schema<A>;
+  readonly rows: readonly A[];
+};
+
 export interface Inbox<N extends string, F extends Fields> extends Context.Service<
   `Inbox/${N}`,
   Stream.Stream<Schema.Struct.Type<F>, InboxError>
@@ -55,6 +61,7 @@ export interface Inbox<N extends string, F extends Fields> extends Context.Servi
   readonly id: N;
   readonly kind: "inbox";
   readonly schema: Schema.Struct<F>;
+  readonly insert: (rows: readonly Schema.Struct.Type<F>[]) => Insert<Schema.Struct.Type<F>>;
   readonly layer: <E, R>(
     from: Stream.Stream<Schema.Struct.Type<F>, E, R>,
   ) => Layer.Layer<`Inbox/${N}`, never, R>;
@@ -88,7 +95,11 @@ function declare<N extends string, F extends Fields>(
     );
   }
 
-  return Object.assign(reader, { id: name, schema, kind: "inbox" as const, layer });
+  function insert(rows: readonly A[]): Insert<A> {
+    return { inbox: name, schema, rows };
+  }
+
+  return Object.assign(reader, { id: name, schema, kind: "inbox" as const, layer, insert });
 }
 
 export function make<N extends string, F extends Fields, E, R>(

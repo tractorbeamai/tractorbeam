@@ -49,6 +49,6 @@ If you're estimating cost, counting distinct messages tells you how many differe
 
 ## Choose when to run it
 
-`analytics.query(totals)` evaluates the query over the input present when you ask. Data arriving later belongs to a later evaluation. Register a [view](when-queries-run.md) if the result should keep changing after the call returns.
+`analytics.evaluate(totals)` evaluates the query over the input present when you ask. Data arriving later belongs to a later evaluation. Register a [view](when-queries-run.md) if the result should keep changing after the call returns.
 
 See [Query](../reference/query.md) for the operators or [mine agent traces](../trace-mining.md) to compare findings with affected sessions.

@@ -79,11 +79,11 @@ Send both bookings together and wait for the view to catch up. A snapshot gives 
 ```ts
 const load = Effect.gen(function* () {
   const schedule = yield* Schedule;
-  const receipt = yield* schedule.send(Tours, "both", [
+  const bookings = Tours.insert([
     { id: "4pm", revision: 1, status: "booked" },
     { id: "3pm", revision: 2, status: "booked" },
   ]);
-  yield* receipt.await;
+  yield* schedule.evaluate(bookings, { id: "both" });
   return yield* schedule.snapshot(Booked);
 });
 ```
@@ -100,10 +100,8 @@ To try this, cancel the original tour and wait for the cancellation to take effe
 const demo = Effect.gen(function* () {
   const schedule = yield* Schedule;
   const start = yield* load;
-  const receipt = yield* schedule.send(Tours, "correction", [
-    { id: "3pm", revision: 3, status: "canceled" },
-  ]);
-  yield* receipt.await;
+  const cancellation = Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]);
+  yield* schedule.evaluate(cancellation, { id: "correction" });
 
   let bookings = start.rows.length;
   yield* schedule.subscribe(Booked, start.cursor).pipe(

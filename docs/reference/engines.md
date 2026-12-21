@@ -31,7 +31,7 @@ If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`
 
 ## Function attempts
 
-The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one invocation. It doesn't set a deadline for the entire query or receipt.
+The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one invocation. It doesn't set a deadline for the entire evaluation.
 
 | Deployment | What to allow for |
 | --- | --- |
@@ -48,12 +48,12 @@ After the last attempt, a typed failure gives the call the `Failed` status. A mi
 
 ## Storage and recovery
 
-When `send` returns a receipt, SQLite has saved your input. A worker might still be classifying it, or a destination might still be waiting for an update. Reopen the same pipeline against the same file to [resume after a crash](../recovery.md) without sending the data again.
+When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, SQLite has saved your input by the time you get the evaluation. A worker might still be classifying it, or a destination might still be waiting for an update. Reopen the same pipeline against the same file to [resume after a crash](../recovery.md) without sending the data again.
 
 - Recorded answers remain available. A call that started but never reported counts as an attempt. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
-- If you need to wait for a batch again, send it with the original batch ID to get a new receipt handle. This won't append another copy.
+- If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.
 
 Use one writer per pipeline and file. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
 

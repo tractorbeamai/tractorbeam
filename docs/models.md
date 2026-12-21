@@ -28,11 +28,11 @@ To use your client, import its `classify` function and pass `Layer.succeed(Model
 
 When the classifier returns `other`, it has ruled out a timeout. When the request fails, you don't know whether the session timed out. To keep that distinction in your results, `Classify` wraps the promise with `Effect.tryPromise` and turns a rejection into a declared failure.
 
-Try returning `Promise.reject(new Error("offline"))` for `Permission denied`. The `other` group disappears. To see why, add this inside `program` after the second receipt finishes:
+Try returning `Promise.reject(new Error("offline"))` for `Permission denied`. The `other` group disappears. To see why, add this inside `program` just before `analytics.snapshot(Totals)`:
 
 <!-- prettier-ignore -->
 ```ts
-  const calls = yield* analytics.query(Query.from(Classify.logicalCalls).select((c) => c));
+  const calls = yield* analytics.evaluate(Query.from(Classify.logicalCalls).select((c) => c));
   yield* Console.log(calls);
 ```
 

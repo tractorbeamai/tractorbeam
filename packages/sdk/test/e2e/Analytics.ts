@@ -58,14 +58,13 @@ export const run = Effect.gen(function* () {
   const next = [yield* trace("c", 3n, "Request timed out", 2000)];
 
   for (const page of [first, first, next]) {
-    const receipt = yield* pipeline.send(Deliveries, page[0]!.id, page);
-    yield* receipt.await;
+    yield* pipeline.evaluate(Deliveries.insert(page), { id: page[0]!.id });
   }
 
   const { rows } = yield* pipeline.snapshot(Analyses);
   const embeddings = yield* pipeline.snapshot(Embeddings);
 
-  const attempts = yield* pipeline.query(
+  const attempts = yield* pipeline.evaluate(
     Query.from(AnalyzeTrace.physicalCalls)
       .unnest((p) => ({ call: p.calls }))
       .select((p) => ({ attempt: p.call.attempt })),

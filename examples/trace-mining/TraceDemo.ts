@@ -125,13 +125,15 @@ const demo = Effect.gen(function* () {
   // Pace the producer. The query never reads a clock.
   yield* Stream.range(1, 20).pipe(
     Stream.schedule(Schedule.fixed("100 millis")),
-    Stream.runForEach((i) => pipeline.send(Traces, `delivery-${i}`, [trace(i)])),
+    Stream.runForEach((i) =>
+      pipeline.evaluate(Traces.insert([trace(i)]), { id: `delivery-${i}`, wait: false }),
+    ),
   );
 
-  const leaders = yield* pipeline.query(TopFailures);
+  const leaders = yield* pipeline.evaluate(TopFailures);
   yield* Console.log("Top failures", leaders);
-  const coverage = yield* pipeline.query(ExtractionCoverage);
-  const failures = yield* pipeline.query(FailedExtractions);
+  const coverage = yield* pipeline.evaluate(ExtractionCoverage);
+  const failures = yield* pipeline.evaluate(FailedExtractions);
   yield* Console.log("Extraction coverage", coverage);
   yield* Console.log("Failed extractions", failures);
   yield* Console.log("Provider inputs", Object.fromEntries(calls));

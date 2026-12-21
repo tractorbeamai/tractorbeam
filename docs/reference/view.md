@@ -2,7 +2,7 @@
 
 When someone opens a dashboard, you may want to show the failures you've already classified while the latest messages are still being processed. A **view** gives a [query](query.md) result a name and asks the engine to keep it current. You can read the available rows immediately and subscribe to changes as more answers arrive.
 
-That choice affects [how much work you pay for](../concepts/when-queries-run.md). The engine runs the functions a registered view needs even when nobody reads it. For an occasional read, [run the query directly](pipeline.md#query). To deliver changes to another system, use an [outbox](outbox.md).
+That choice affects [how much work you pay for](../concepts/when-queries-run.md). The engine runs the functions a registered view needs even when nobody reads it. For an occasional read, [run the query directly](pipeline.md#run-a-query). To deliver changes to another system, use an [outbox](outbox.md).
 
 ## Declare a view
 
@@ -32,7 +32,7 @@ const WithViews = Pipeline.make("WithViews", {
 
 ## Read a view
 
-`snapshot` returns the rows available now. If you take a snapshot just after sending a new failure, it might be missing because `Classify` hasn't answered yet. To include processing through a particular batch, wait for its [receipt](pipeline.md#send) first.
+`snapshot` returns the rows available now. If you [insert a failure](pipeline.md#insert-a-batch) with `wait: false`, it might be missing because `Classify` hasn't answered yet. To include processing through that batch, run `yield* evaluation.await` first or use the default `wait: true` when inserting.
 
 ```ts
 const readTimeouts = Effect.gen(function* () {

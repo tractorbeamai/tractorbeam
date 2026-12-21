@@ -1,13 +1,13 @@
 # Pipeline
 
-A **pipeline** brings together the data you receive, the functions you run and the results you want to read or deliver. For a failure dashboard, you'd use [`send`](#send) to append new failures, [`snapshot`](#snapshot) to load the current totals and [`subscribe`](#subscribe) to update the screen. To investigate a spike without adding another chart, run a one-off [`query`](#query).
+A **pipeline** brings together the data you receive, the functions you run and the results you want to read or deliver. For a failure dashboard, use [`evaluate`](#evaluate) to insert new failures or run a one-off query to investigate a spike. Use [`snapshot`](#snapshot) to load the current totals and [`subscribe`](#subscribe) to update the screen.
 
 The engine can accept a failure before the classifier has answered. Which [progress check](../concepts/execution-and-recovery.md) you need depends on what you want to do next:
 
 | Question | What to check |
 | --- | --- |
-| Did the engine accept the input? | `send` returns a receipt after the input commits. |
-| Has processing caught up? | `receipt.await` waits through this batch, including automatic delivery retries. |
+| Did the engine accept the input? | Evaluate the insert with `wait: false` to return as soon as the input commits. |
+| Has processing caught up? | Evaluate the insert with the default `wait: true`, or run `yield* evaluation.await` if you chose `wait: false`. |
 | Did every call succeed? | Inspect [function outcomes](fn.md#inspect-missing-results). A successful wait can include failed calls. |
 
 ## Declare a pipeline
@@ -35,7 +35,7 @@ List every declaration, including functions used only in one-off queries or nest
 - **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and history tables for functions and outboxes must have unique names within the second. A duplicate in either set throws an error.
 - **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. If the worker lacks an implementation for a function or outbox, registration fails with a defect even if no query uses it yet.
 
-The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
+The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, batch history or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
 
 ## Provide an engine
 
@@ -59,50 +59,63 @@ Both examples keep state in memory. To keep your results across restarts, [use S
 
 ## Use the running pipeline
 
-To read totals that account for processing through the batch you just sent, wait for its receipt before taking the snapshot:
+### evaluate
+
+To read totals that include processing through a new batch, evaluate an insert before taking the snapshot:
 
 ```ts
 const program = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  const receipt = yield* analytics.send(Failures, "page-1", [
-    { traceId: "a", message: "Request timed out" },
-  ]);
-  yield* receipt.await;
+  const batch = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
+  yield* analytics.evaluate(batch, { id: "page-1" });
   return yield* analytics.snapshot(Totals);
 });
 ```
 
-### send
+`Pipeline.Statement` is either an inbox insert or a query. Building a statement does no work. `evaluate` runs it and waits for the result by default.
+
+| Statement | `wait: true` (default) | `wait: false` |
+| --- | --- | --- |
+| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls and deliveries. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation.await` waits for processing and returns `void`. |
+| `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation.await` returns the rows. |
+
+Only inserts require an `id` option, and only their evaluations expose `evaluation.id`. You can await an evaluation repeatedly within the engine's scope.
+
+#### Insert a batch
+
+To keep accepting input while the classifier runs, keep the layer open and pass `wait: false`:
 
 ```ts
-analytics.send(inbox, batchId, rows): Effect<Receipt, EngineError>
+const accept = Effect.gen(function* () {
+  const analytics = yield* Analytics;
+  const batch = Failures.insert([{ traceId: "b", message: "Permission denied" }]);
+  return yield* analytics.evaluate(batch, { id: "page-2", wait: false });
+});
 ```
 
-`send` returns a receipt when the engine commits the input. Within one pipeline and inbox, the first valid submission of a batch ID wins.
+Within one pipeline and inbox, the first valid submission of a batch ID wins.
 
 | What happened? | What to send next |
 | --- | --- |
-| You lost the reply. | Retry with the same ID. If the first batch committed, you get the original `receipt.id` without appending rows again. |
+| You lost the reply. | Retry with the same ID. If the first batch committed, you can wait for it without appending rows again. |
 | The same failure occurred again. | Use a new ID to count another occurrence, even if the rows are identical. |
-| You need to correct an accepted batch. | Append a new revision with a new ID. Reusing the old ID with different valid rows returns the original receipt ID and ignores the new rows. |
+| You need to correct an accepted batch. | Append a new revision with a new ID. Reusing the old ID with different valid rows ignores the new rows. |
 | The engine rejected invalid input with `EngineError`. | Fix the rows and try again. Validation doesn't consume a new ID. |
 
-`yield* receipt.await` waits for outstanding work through this batch, including downstream calls and deliveries. If you send A and then B, A can finish while B is running. B waits for both. Keep the layer open to send continuously without awaiting each receipt.
+If you insert A and then B, A can finish while B is running. B waits for both. This boundary is the same whether you wait immediately or later with `yield* evaluation.await`.
 
 A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls.
 
-If a delivery from A needs another attempt, both receipts keep waiting through automatic retries. If it [exhausts its attempts](outbox.md#failed-deliveries), both waits fail with `EngineError` whose `cause` is `Outbox.Undeliverable`. Neither input rolls back. A failed delivery from B doesn't affect A's receipt.
+If a delivery from A needs another attempt, both waits include automatic retries. If it [exhausts its attempts](outbox.md#failed-deliveries), both waits fail with `EngineError` whose `cause` is `Outbox.Undeliverable`. Neither input rolls back. A failed delivery from B doesn't affect the wait for A.
 
-### query
+#### Run a query
 
-Use `query` when you want an answer for the inbox rows present when you start. New arrivals don't extend the evaluation, even if you're continuously sending data.
-
-By default `query` waits for the result. To do other work while it runs, pass `{ wait: false }` and await the returned handle when you're ready. You can await it repeatedly within the engine's scope.
+Evaluating a query captures the inbox rows present when you start. New arrivals don't extend the evaluation, even if you wait for the rows later:
 
 ```ts
 const evaluateTotals = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  const evaluation = yield* analytics.query(totals, { wait: false });
+  const evaluation = yield* analytics.evaluate(totals, { wait: false });
   return yield* evaluation.await;
 });
 ```
@@ -112,7 +125,7 @@ For example, to investigate a spike, ask which traces timed out. The result rows
 ```ts
 const timeouts = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  return yield* analytics.query(
+  return yield* analytics.evaluate(
     Query.from(Failures)
       .where((f) => eq(Classify.call(f.message), "timeout"))
       .select((f) => ({ traceId: f.traceId })),
@@ -126,9 +139,9 @@ const timeouts = Effect.gen(function* () {
 analytics.snapshot(view): Effect<{ cursor: string; rows }, EngineError | SchemaError>
 ```
 
-Use `snapshot` to show a dashboard immediately, even while classification is running. It reads the available rows of a registered [view](view.md) without calling any function or waiting for pending work. A snapshot just after `send` can omit messages still awaiting classification.
+Use `snapshot` to show a dashboard immediately, even while classification is running. It reads the available rows of a registered [view](view.md) without calling any function or waiting for pending work. A snapshot just after an insert with `wait: false` can omit messages still awaiting classification.
 
-The engine looks up the view by name. An unknown name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.query(totals)` to evaluate a query directly.
+The engine looks up the view by name. An unknown name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.evaluate(totals)` to evaluate a query directly.
 
 Rows have no defined order. The `cursor` is an opaque string marking the position of this snapshot. Pass it unchanged to `subscribe` on the same view. Don't parse it or compare cursors to decide which result is newer.
 
@@ -150,7 +163,10 @@ import * as Stream from "effect/Stream";
 const firstChange = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const start = yield* analytics.snapshot(Totals);
-  yield* analytics.send(Failures, "page-3", [{ traceId: "d", message: "Disk full" }]);
+  yield* analytics.evaluate(Failures.insert([{ traceId: "d", message: "Disk full" }]), {
+    id: "page-3",
+    wait: false,
+  });
   return yield* analytics.subscribe(Totals, start.cursor).pipe(
     Stream.filter((frame) => frame.changes.length > 0),
     Stream.take(1),

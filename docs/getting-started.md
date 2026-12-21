@@ -43,8 +43,9 @@ const Analytics = Pipeline.make("Analytics", {
 
 const program = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  yield* analytics.send(Failures, "page-1", [{ traceId: "a", message: "Request timed out" }]);
-  const rows = yield* analytics.query(classified);
+  const first = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
+  yield* analytics.evaluate(first, { id: "page-1" });
+  const rows = yield* analytics.evaluate(classified);
   yield* Console.log(rows);
 });
 
@@ -72,7 +73,9 @@ Notice that defining the query doesn't run the classifier. Tractorbeam knows whi
 
 ### When the classifier runs
 
-Tractorbeam uses [Effect](https://effect.website/) to describe operations that can take time or fail. Inside `Effect.gen`, each `yield*` runs an operation and gives you its result. Here `yield* Analytics` gives you the running pipeline. `analytics.send` adds the first batch of failures, and `analytics.query(classified)` asks for the rows. That's when you see the `classify` line.
+Tractorbeam uses [Effect](https://effect.website/) to describe operations that can take time or fail. Inside `Effect.gen`, each `yield*` runs an operation and gives you its result. Here `yield* Analytics` gives you the running pipeline.
+
+`Failures.insert(...)` describes the batch to add. The first `evaluate` appends it to the inbox under the ID `page-1`. Nothing needs a classification yet. The second `evaluate` asks for the rows of `classified`. That's when you see the `classify` line.
 
 The last line supplies an in-memory engine and runs the program. For the next few steps, each run starts with an empty inbox and no saved classifications. Make each change to the same file, keeping the changes from the previous step.
 
@@ -81,8 +84,8 @@ The last line supplies an in-memory engine and runs the program. For the next fe
 Add a different message to the first batch:
 
 ```diff
--  yield* analytics.send(Failures, "page-1", [{ traceId: "a", message: "Request timed out" }]);
-+  yield* analytics.send(Failures, "page-1", [
+-  const first = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
++  const first = Failures.insert([
 +    { traceId: "a", message: "Request timed out" },
 +    { traceId: "b", message: "Permission denied" },
 +  ]);
@@ -95,15 +98,14 @@ You'll see two `classify` lines and two rows. The new message doesn't contain `t
 Send a second batch before running the query. This time the session is new but the message is familiar.
 
 ```diff
-+  yield* analytics.send(Failures, "page-2", [
-+    { traceId: "c", message: "Request timed out" },
-+  ]);
-   const rows = yield* analytics.query(classified);
++  const second = Failures.insert([{ traceId: "c", message: "Request timed out" }]);
++  yield* analytics.evaluate(second, { id: "page-2" });
+   const rows = yield* analytics.evaluate(classified);
 ```
 
 You get **three rows and two classifications**. Tractorbeam makes two separate decisions here.
 
-First, should it add the new session to the inbox? Yes. You gave this batch a new ID, `page-2`. If you had used `page-1` again, Tractorbeam would have treated the send as a retry of the first batch and kept its original contents.
+First, should it add the new session to the inbox? Yes. You gave this batch a new ID, `page-2`. If you had used `page-1` again, Tractorbeam would have treated the insert as a retry of the first batch and kept its original contents.
 
 Second, does the classifier need to run for both sessions that timed out? Look back at `Classify.call(f.message)`. The query passes only the message to the function. Sessions `a` and `c` have different IDs but the same message, so they can share an answer.
 
@@ -137,12 +139,7 @@ A **view** lets you do that work as the messages arrive. Let's keep a count for 
 Registering `Totals` in the pipeline's `views` tells Tractorbeam to maintain those counts. Replace the one-off query with a read of the view:
 
 ```diff
--  yield* analytics.send(Failures, "page-2", [
-+  const receipt = yield* analytics.send(Failures, "page-2", [
-     { traceId: "c", message: "Request timed out" },
-   ]);
--  const rows = yield* analytics.query(classified);
-+  yield* receipt.await;
+-  const rows = yield* analytics.evaluate(classified);
 +  const { rows } = yield* analytics.snapshot(Totals);
 ```
 
@@ -155,7 +152,7 @@ You should see the same two calls and these totals, in either order:
 ]
 ```
 
-Why wait before reading? `send` returns a receipt as soon as the engine accepts the input. At that point the classifier may still be running. A `snapshot` gives you the rows available at the moment you read it. Waiting on the second receipt makes sure the pipeline has finished processing both batches before you print the counts.
+A `snapshot` gives you the rows available at the moment you read it. Why are both counts ready? By default, `evaluate` waits for processing through the batch you insert. With `Totals` registered, that includes classification. If you want to keep accepting batches while the classifier runs, [pass `wait: false`](reference/pipeline.md#insert-a-batch).
 
 ## Keep state in SQLite
 
@@ -179,7 +176,7 @@ To keep the inbox, classifications and counts between runs, tell the local engin
 +await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
-Run `node examples/First.ts` twice. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch receipts and the answers. Sending the same batch IDs again doesn't add more failures.
+Run `node examples/First.ts` twice. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch IDs and the answers. Sending the same batch IDs again doesn't add more failures.
 
 ## Next steps
 

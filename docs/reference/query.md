@@ -1,6 +1,6 @@
 # Query
 
-A **query** describes how to compute a result from inboxes, views and other queries. You can [run it on demand](pipeline.md#query) or [keep the result current](view.md). Building the query doesn't run it.
+A **query** describes how to compute a result from inboxes, views and other queries. You can [run it on demand](pipeline.md#run-a-query) or [keep the result current](view.md). Building the query doesn't run it.
 
 For example, if your dashboard shows a spike in timeouts, you'll want to know which sessions to investigate. With `Failures` and `Classify` from [Getting started](../getting-started.md), filter by the classifier's answer and keep the trace ID:
 
@@ -254,7 +254,7 @@ Call `.over` on `count`, `sum`, `min`, `max` or `avg` to include rows from the f
 
 ### Outputs
 
-Pass a finished query to `pipeline.query` for a finite evaluation, to a [View](view.md) for a continuously readable result, or to an [Outbox](outbox.md) for continuous delivery. You can reuse one query for all three.
+Pass a finished query to `pipeline.evaluate` for a finite evaluation, to a [View](view.md) for a continuously readable result, or to an [Outbox](outbox.md) for continuous delivery. You can reuse one query for all three.
 
 ### Queries over queries
 

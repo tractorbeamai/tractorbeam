@@ -63,7 +63,7 @@ Two distinct deliveries can change the same review item. Deduplicating on the it
 
 ## Configure retries
 
-If the destination is temporarily unavailable, `receipt.await` keeps waiting while Tractorbeam retries the write. You don't need to send the input again. By default, each delivery gets **10 attempts including the first**. The delay before the first retry is one second. Each subsequent delay doubles up to five minutes. Time spent in the handler is separate from these delays.
+If the destination is temporarily unavailable, the insert waits while Tractorbeam retries the write. You don't need to send the input again. By default, each delivery gets **10 attempts including the first**. The delay before the first retry is one second. Each subsequent delay doubles up to five minutes. Time spent in the handler is separate from these delays.
 
 To give a destination two retries, after two and four seconds respectively, set `retry` on the outbox:
 
@@ -93,7 +93,7 @@ If the [dashboard](../../examples/failures/Failures.ts) is behind, check whether
 const deliveries = Query.from(Metrics.deliveries).select((d) => d);
 ```
 
-Inside `program`, run `yield* analytics.query(deliveries)` without waiting for the receipt first. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
+Inside `program`, [insert the batch with `wait: false`](pipeline.md#insert-a-batch) and run `yield* analytics.evaluate(deliveries)` before `yield* evaluation.await`. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
 
 | Tag | What it means |
 | --- | --- |
@@ -120,7 +120,7 @@ The rows follow the [function history format](fn.md#see-what-happened-to-each-in
 
 ## Failed deliveries
 
-Only when a delivery exhausts its attempts does it fail `receipt.await`. This affects every receipt covering the input that produced the delivery, including receipts for later inputs. Inspect `EngineError.cause` to identify the delivery:
+When a delivery exhausts its attempts, the wait for the batch that produced it fails, as do waits for later batches. This applies both to `evaluate` with the default `wait: true` and to `evaluation.await` with `wait: false`. Inspect `EngineError.cause` to identify the delivery:
 
 ```ts
 const stoppedOutbox = (error: { cause: unknown }) =>

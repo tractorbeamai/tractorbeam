@@ -140,7 +140,7 @@ The SDK is private to this repository. Run examples from a checkout. The local e
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Work in memory and with SQLite |
 | Batch deduplication by ID and shared function calls by key | Work in memory and with SQLite |
-| `send`, `query`, `snapshot` and `subscribe` | Work in memory and with SQLite |
+| `evaluate`, `snapshot` and `subscribe` | Work in memory and with SQLite |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
 | Workers over Effect RPC, outbound (`Worker.run`) or push (`WorkerHttp.toWebHandler`) | Works over loopback HTTP, without authentication |

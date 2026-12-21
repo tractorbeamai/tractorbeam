@@ -1,6 +1,6 @@
 # Inbox
 
-An **inbox** stores the facts your application receives. Declare the shape of one row, then use [`send`](pipeline.md#send) to append a batch of rows with a batch ID.
+An **inbox** stores the facts your application receives. Declare the shape of one row, then use `insert` to describe a batch. Nothing is appended until you [evaluate the insert](pipeline.md#insert-a-batch) with a batch ID.
 
 The history is append-only. For example, if an issue closes, you can keep both the notification that opened it and the one that closed it. To show only its [current state](../concepts/time-and-changing-data.md), use a query such as [`latestBy`](query.md#latestby).
 
@@ -14,13 +14,13 @@ const Failures = Inbox.make("Failures", {
 });
 ```
 
-`schema` is an Effect `Schema.Struct`. Pass the typed values to `send`. For example, if a field uses `Schema.NumberFromString`, send a number. Decode text from a source before sending it.
+`schema` is an Effect `Schema.Struct`. Pass the typed values to `Failures.insert(rows)`. For example, if a field uses `Schema.NumberFromString`, pass a number. Decode text from a source before inserting it.
 
 Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engine also recognizes Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
 
 ## Choose a batch ID
 
-If you lose the reply to `send`, can you reconstruct the ID you used? A stable source ID lets you safely retry without counting the same failure twice. Within a pipeline and inbox, the first accepted batch wins.
+If you lose the reply to an insert, can you reconstruct the ID you used? A stable source ID lets you safely retry without counting the same failure twice. Within a pipeline and inbox, the first accepted batch wins.
 
 Use a new ID for a correction. Sending different rows with the old ID leaves the original rows unchanged. Append the revision in a new batch and derive the [current state](../changes.md) from the history.
 
@@ -28,7 +28,7 @@ Use a new ID for a correction. Sending different rows with the old ID leaves the
 
 If your data arrives as an Effect stream, pass it as `from` to get a `Live` layer for the inbox service. Reading the stream and appending rows are separate operations so you can choose how to group the rows and identify each batch.
 
-Here `yield* Seeded` gives you the stream. `Stream.runForEach` reads it and calls `send` once per row:
+Here `yield* Seeded` gives you the stream. `Stream.runForEach` reads it and inserts one row at a time:
 
 ```ts
 const Seeded = Inbox.make("Seeded", {
@@ -41,7 +41,9 @@ const Ingest = Pipeline.make("Ingest", { inboxes: [Seeded], functions: [], outbo
 const forward = Effect.gen(function* () {
   const ingest = yield* Ingest;
   const rows = yield* Seeded;
-  yield* Stream.runForEach(rows, (row) => ingest.send(Seeded, row.traceId, [row]));
+  yield* Stream.runForEach(rows, (row) =>
+    ingest.evaluate(Seeded.insert([row]), { id: row.traceId }),
+  );
 }).pipe(Effect.provide(Seeded.Live));
 ```
 

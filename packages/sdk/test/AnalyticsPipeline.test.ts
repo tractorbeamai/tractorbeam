@@ -110,9 +110,7 @@ it.effect(
       const service = yield* pipeline;
       const before = yield* service.snapshot(Bytes);
 
-      yield* service
-        .send(Deliveries, "traces/e1", [delivery])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Deliveries.insert([delivery]), { id: "traces/e1" });
 
       const snapshot = yield* service.snapshot(Bytes);
       expect(snapshot.rows).toEqual([{ body: delivery.body, offset: 3n }]);
@@ -122,7 +120,7 @@ it.effect(
         schema: Schema.Struct({ body: Schema.String, offset: Schema.BigInt }),
       };
 
-      const malformed = yield* Effect.flip(service.query(incompatible));
+      const malformed = yield* Effect.flip(service.evaluate(incompatible));
       expect(malformed._tag).toBe("SchemaError");
       const WrongSchema = View.make("Bytes", { query: incompatible });
       const mismatch = yield* Effect.flip(service.snapshot(WrongSchema));

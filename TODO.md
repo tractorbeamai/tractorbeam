@@ -55,7 +55,7 @@
 
 ## Drive execution from materialized demand
 
-- [x] [P0] Define `send`, `snapshot`, `subscribe` and `query` so callers know which operations wait for work.
+- [x] [P0] Define `evaluate`, `snapshot` and `subscribe` so callers know which operations wait for work.
 - [x] [P0] Document pending computation as a valid snapshot state so readers can distinguish incremental publication from finite evaluation.
 - [x] [P0] Lower `Fn.call` into demand relations and successful outcome lookups so queries share memo keys, preserve duplicate rows and drive chained calls.
 - [x] [P0] Define the internal execution relations and schemas so users can inspect queued, running and retrying calls during inference.
@@ -71,8 +71,8 @@
 - [x] [P0] Share calls between finite and continuous demand while keeping finite inputs fixed and results private.
 - [x] [P0] Remove the separate in-flight index and finite persistence path so each call has one owner.
 - [x] [P0] Give retry accounting one owner so the status and remaining budget cannot disagree.
-- [x] [P0] Offer one query operation with a wait option so callers can choose rows or a handle without changing execution semantics.
-- [x] [P0] Bound receipt waiting to work through the accepted input so a producer can finish without waiting for unrelated future inputs.
+- [x] [P0] Evaluate inserts and queries with the same wait option so callers can choose when to wait without changing execution semantics.
+- [x] [P0] Bound the wait for an insert to work through the accepted input so a producer can finish without waiting for unrelated future inputs.
 
 ## Make inference and nested calls inspectable
 

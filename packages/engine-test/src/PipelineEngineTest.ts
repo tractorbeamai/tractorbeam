@@ -199,15 +199,16 @@ export function suite<E>(name: string, engine: Engine<E>) {
         const high = { name: "a", score: 6 };
         const low = { name: "b", score: 0 };
 
-        yield* service
-          .send(findings, "first", [
+        yield* service.evaluate(
+          findings.insert([
             { id: "1", items: [low, high, high, { name: "0", score: 5 }] },
             { id: "2", items: [] },
-          ])
-          .pipe(Effect.flatMap((receipt) => receipt.await));
+          ]),
+          { id: "first" },
+        );
 
         const previous = { name: "a", occurrences: 2, traces: 1 };
-        const first = yield* service.query(leader);
+        const first = yield* service.evaluate(leader);
         expect(first).toEqual([previous]);
         yield* board.follow(first);
 
@@ -216,18 +217,16 @@ export function suite<E>(name: string, engine: Engine<E>) {
           .limit(1)
           .select((r) => r);
 
-        const failure = yield* Effect.flip(service.query(ambiguous));
+        const failure = yield* Effect.flip(service.evaluate(ambiguous));
         expect(failure._tag).toBe("EngineError");
 
-        yield* service
-          .send(findings, "next", [{ id: "3", items: [low] }])
-          .pipe(Effect.flatMap((receipt) => receipt.await));
+        yield* service.evaluate(findings.insert([{ id: "3", items: [low] }]), { id: "next" });
 
-        const second = yield* service.query(leader);
+        const second = yield* service.evaluate(leader);
         expect(second).toEqual([{ name: "b", occurrences: 2, traces: 2 }]);
         yield* board.follow(second);
 
-        const empty = yield* service.query(ranked.limit(0).select((r) => r));
+        const empty = yield* service.evaluate(ranked.limit(0).select((r) => r));
         expect(empty).toEqual([]);
         expect(() => ranked.limit(-1)).toThrow(RangeError);
       }).pipe(Effect.provide(layer(pipeline)));
@@ -267,11 +266,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service
-        .send(Requests, "1", [a, { ...b, text: "slow" }, { id: "c", text: "blocked" }])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(
+        Requests.insert([a, { ...b, text: "slow" }, { id: "c", text: "blocked" }]),
+        { id: "1" },
+      );
 
-      const reading = yield* service.query(query).pipe(Effect.forkChild);
+      const evaluation = yield* service.evaluate(query, { wait: false });
+      const reading = yield* Effect.forkChild(evaluation.await);
 
       // Committing each attempt can yield to the SQL driver before the
       // next backoff starts. Advance through those sleeps as they register.
@@ -291,7 +292,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(new Set(slow.map((s) => s.execution.attempts[0].logicalCallId)).size).toBe(1);
       expect(new Set(slow.map((s) => s.execution.physicalCallId)).size).toBe(4);
       // The typed failure is a durable outcome, so a later read reuses it.
-      yield* service.query(query);
+      yield* service.evaluate(query);
       expect(seen.filter((s) => s.text === "blocked")).toHaveLength(4);
       expect(seen.filter((s) => s.text === "hello")).toHaveLength(1);
     }).pipe(Effect.provide(layer(pipeline)));
@@ -327,8 +328,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       return Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.send(Requests, "1", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
-        const reading = yield* service.query(query).pipe(Effect.forkChild);
+        yield* service.evaluate(Requests.insert([a]), { id: "1" });
+        const evaluation = yield* service.evaluate(query, { wait: false });
+        const reading = yield* Effect.forkChild(evaluation.await);
         const initial = yield* Queue.take(started);
         expect(initial).toBe(1);
         yield* TestClock.adjust(50);
@@ -338,10 +340,10 @@ export function suite<E>(name: string, engine: Engine<E>) {
         expect(reading.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust(1);
         const first = yield* Fiber.join(reading);
-        const next = yield* service.query(query);
+        const next = yield* service.evaluate(query);
         expect(first).toEqual([]);
         expect(next).toEqual([]);
-        const calls = yield* service.query(Query.from(score.logicalCalls).select((c) => c));
+        const calls = yield* service.evaluate(Query.from(score.logicalCalls).select((c) => c));
         const { Indeterminate } = score.logicalCalls.schema.fields.status.cases;
         expect(calls.map((c) => c.status)).toEqual([Indeterminate.make({})]);
         expect(attempts).toEqual([1, 2]);
@@ -389,14 +391,15 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service
-        .send(Requests, "1", [
+      yield* service.evaluate(
+        Requests.insert([
           a,
           { ...b, text: "slow" },
           { id: "c", text: "bad" },
           { id: "d", text: "bad" },
-        ])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+        ]),
+        { id: "1" },
+      );
 
       const snapshot = yield* service.snapshot(sizes);
       expectRows(snapshot.rows, [{ size: 5 }, { size: 4 }]);
@@ -405,16 +408,16 @@ export function suite<E>(name: string, engine: Engine<E>) {
         .join(failed, (r, c) => eq(score.memoKey(r.text), c.key))
         .select(({ left, right }) => ({ id: left.id, error: right.error }));
 
-      const failures = yield* service.query(missing);
+      const failures = yield* service.evaluate(missing);
 
       expectRows(failures, [
         { id: "c", error: "busy" },
         { id: "d", error: "busy" },
       ]);
 
-      const physical = yield* service.query(Query.from(score.physicalCalls).select((c) => c));
+      const physical = yield* service.evaluate(Query.from(score.physicalCalls).select((c) => c));
 
-      const attempts = yield* service.query(
+      const attempts = yield* service.evaluate(
         Query.from(score.physicalCalls)
           .unnest((p) => ({ call: p.calls }))
           .select((p) => ({
@@ -427,7 +430,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       expect(physical).toHaveLength(batches.length);
 
-      const logical = yield* service.query(Query.from(score.logicalCalls).select((c) => c));
+      const logical = yield* service.evaluate(Query.from(score.logicalCalls).select((c) => c));
       const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
 
       expectRows(
@@ -496,8 +499,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.send(Requests, "1", [a, b]).pipe(Effect.flatMap((receipt) => receipt.await));
-      const result = yield* service.query(query);
+      yield* service.evaluate(Requests.insert([a, b]), { id: "1" });
+      const result = yield* service.evaluate(query);
       expect(result).toEqual([{ size: 10 }]);
       expect(seen).toEqual([10]);
     }).pipe(Effect.provide(layer(pipeline)));
@@ -531,18 +534,18 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.send(Requests, "1", [a, b]).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Requests.insert([a, b]), { id: "1" });
       const empty = yield* service.snapshot(Summary);
       expect(empty.rows).toEqual([{ rows: 2, matched: 0, prices: 0, total: null, unique: null }]);
 
-      yield* service
-        .send(Events, "2", [row(3, "x"), row(3, "y"), row(8, "z", "c")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Events.insert([row(3, "x"), row(3, "y"), row(8, "z", "c")]), {
+        id: "2",
+      });
 
       const result = yield* service.snapshot(Summary);
       expect(result.rows).toEqual([{ rows: 3, matched: 2, prices: 1, total: 6, unique: 3 }]);
 
-      const unique = yield* service.query(
+      const unique = yield* service.evaluate(
         Query.from(joined)
           .select((j) => ({ cost: j.cost }))
           .distinct(),
@@ -550,7 +553,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       expectRows(unique, [{ cost: 3 }, { cost: null }]);
 
-      const matches = yield* service.query(
+      const matches = yield* service.evaluate(
         Query.from(Requests)
           .join(history, (r, h) => eq(r.id, h.id))
           .select(({ right }) => ({ cost: right.cost })),
@@ -558,13 +561,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       expect(matches).toEqual([{ cost: 3 }, { cost: 3 }]);
 
-      const present = yield* service.query(
+      const present = yield* service.evaluate(
         Query.from(Requests)
           .semiJoin(history, (r, h) => eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
       );
 
-      const missing = yield* service.query(
+      const missing = yield* service.evaluate(
         Query.from(Requests)
           .antiJoin(history, (r, h) => eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
@@ -573,7 +576,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(present).toEqual([{ id: "a" }]);
       expect(missing).toEqual([{ id: "b" }]);
 
-      const pairs = yield* service.query(
+      const pairs = yield* service.evaluate(
         Query.from(Requests)
           .crossJoin(summary)
           .select(({ left, right }) => ({ id: left.id, rows: right.rows })),
@@ -611,11 +614,11 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service
-        .send(Events, "1", [row(3, "x"), row(3, "deleted", "b"), row(1, "y")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Events.insert([row(3, "x"), row(3, "deleted", "b"), row(1, "y")]), {
+        id: "1",
+      });
 
-      const result = yield* service.query(debt);
+      const result = yield* service.evaluate(debt);
 
       expectRows(result, [
         { id: "a", debt: 5 },
@@ -623,11 +626,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
       ]);
 
       // A tie within a partition has no defined running total.
-      yield* service
-        .send(Events, "2", [row(3, "tie")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Events.insert([row(3, "tie")]), { id: "2" });
 
-      const failed = yield* Effect.flip(service.query(debt));
+      const failed = yield* Effect.flip(service.evaluate(debt));
       expect(failed._tag).toBe("EngineError");
     }).pipe(Effect.provide(layer(pipeline)));
   });
@@ -661,14 +662,14 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const empty = yield* service.query(summary);
+      const empty = yield* service.evaluate(summary);
       expect(empty).toEqual([{ copies: 0, ids: 0, total: null, first: null, last: null }]);
-      const grouped = yield* service.query(totals);
+      const grouped = yield* service.evaluate(totals);
       expect(grouped).toEqual([]);
 
-      yield* service
-        .send(Events, "1", [row(2, "x"), row(5, "x", "b"), row(1, "y", "c")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Events.insert([row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]), {
+        id: "1",
+      });
 
       const before = yield* service.snapshot(Totals);
 
@@ -677,13 +678,11 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { label: "y", copies: 1, total: 1, first: 1, last: 1 },
       ]);
 
-      yield* service
-        .send(Events, "2", [row(6, "y"), row(7, "deleted", "b")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Events.insert([row(6, "y"), row(7, "deleted", "b")]), { id: "2" });
 
       const after = yield* service.snapshot(Totals);
       expect(after.rows).toEqual([{ label: "y", copies: 2, total: 7, first: 1, last: 6 }]);
-      const all = yield* service.query(summary);
+      const all = yield* service.evaluate(summary);
       expect(all).toEqual([{ copies: 5, ids: 3, total: 21, first: 1, last: 7 }]);
     }).pipe(Effect.provide(layer(pipeline)));
   });
@@ -727,22 +726,22 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.send(Requests, "1", [a, b]).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Requests.insert([a, b]), { id: "1" });
       const before = yield* service.snapshot(Texts);
       yield* mirror.follow(before.rows);
       expect(calls).toEqual([]);
       const result = { cached: "HELLO", other: "HELLO" };
-      const first = yield* service.query(query);
+      const first = yield* service.evaluate(query);
       const installed = yield* service.snapshot(History);
-      const observed = yield* service.query(history);
+      const observed = yield* service.evaluate(history);
       const { Succeeded } = Cached.logicalCalls.schema.fields.status.cases;
       expect(installed.rows).toEqual([{ status: Succeeded.make({ value: result.cached }) }]);
       expect(observed).toEqual(installed.rows);
-      const second = yield* service.query(query);
+      const second = yield* service.evaluate(query);
       expect(first).toEqual([result, result]);
       expect(second).toEqual([result, result]);
 
-      const direct = yield* service.query(
+      const direct = yield* service.evaluate(
         Query.from(Requests).select((r) => ({ value: Cached.call(r.text) })),
       );
 
@@ -752,7 +751,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const after = yield* service.snapshot(Texts);
       expectRows(after.rows, before.rows);
       const unpublished = yield* Effect.flip(service.snapshot(View.make("Unpublished", { query })));
-      const unknown = yield* Effect.flip(service.query(current.select((r) => ({ id: r.id }))));
+      const unknown = yield* Effect.flip(service.evaluate(current.select((r) => ({ id: r.id }))));
       expect(unpublished._tag).toBe("EngineError");
       expect(unknown._tag).toBe("EngineError");
     }).pipe(Effect.provide(layer(pipeline)));
@@ -785,9 +784,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         ["3", 3, "published", "published"],
         ["2", 2, "late", "published"],
       ] as const) {
-        yield* service
-          .send(Events, id, [row(at, value)])
-          .pipe(Effect.flatMap((receipt) => receipt.await));
+        yield* service.evaluate(Events.insert([row(at, value)]), { id });
 
         const state = yield* service.snapshot(Latest);
         expect(state.rows).toEqual([{ value: expected }]);
@@ -803,9 +800,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         ),
       );
 
-      yield* service
-        .send(Events, "4", [row(4, "deleted")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Events.insert([row(4, "deleted")]), { id: "4" });
 
       const final = yield* service.snapshot(Latest);
       const log = yield* service.snapshot(History);
@@ -825,7 +820,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }).pipe(Effect.provide(engine(Worker.make())));
   });
 
-  it.effect(`${name}: named pipelines on one engine isolate inbox rows and receipts`, () => {
+  it.effect(`${name}: named pipelines on one engine isolate inbox rows and insert IDs`, () => {
     const members = { inboxes: [Requests], functions: [], outboxes: [] };
     const East = Pipeline.make("East", members);
     const West = Pipeline.make("West", members);
@@ -835,10 +830,10 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const east = yield* East;
       const west = yield* West;
-      yield* east.send(Requests, "one", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
-      yield* west.send(Requests, "one", [b]).pipe(Effect.flatMap((receipt) => receipt.await));
-      const eastRows = yield* east.query(ids);
-      const westRows = yield* west.query(ids);
+      yield* east.evaluate(Requests.insert([a]), { id: "one" });
+      yield* west.evaluate(Requests.insert([b]), { id: "one" });
+      const eastRows = yield* east.evaluate(ids);
+      const westRows = yield* west.evaluate(ids);
       expect(eastRows).toEqual([{ id: "a" }]);
       expect(westRows).toEqual([{ id: "b" }]);
     }).pipe(Effect.provide(Live));
@@ -882,11 +877,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
-      yield* engine.send(Requests, "1", [a, b]).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Requests.insert([a, b]), { id: "1" });
 
-      yield* engine
-        .send(Requests, "2", [{ id: "c", text: "other" }])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Requests.insert([{ id: "c", text: "other" }]), { id: "2" });
 
       const snapshot = yield* engine.snapshot(Pairs);
       expect(snapshot.rows).toEqual(Array(3).fill({ left: "left", right: "right" }));
@@ -918,8 +911,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const engine = yield* pipeline;
       const events = [row(1, "hello"), row(1, "hello", "b")];
-      yield* engine.send(Events, "1", events).pipe(Effect.flatMap((receipt) => receipt.await));
-      yield* engine.send(Events, "1", events).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Events.insert(events), { id: "1" });
+      yield* engine.evaluate(Events.insert(events), { id: "1" });
       const start = yield* engine.snapshot(Scores);
 
       expectRows(start.rows, [
@@ -927,9 +920,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { id: "b", score: 1 },
       ]);
 
-      yield* engine
-        .send(Events, "2", [row(2, "deleted")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Events.insert([row(2, "deleted")]), { id: "2" });
 
       const resumed = replica(start.rows);
       const removed = yield* engine.snapshot(Scores);
@@ -942,21 +933,17 @@ export function suite<E>(name: string, engine: Engine<E>) {
         ),
       );
 
-      yield* engine
-        .send(Events, "3", [row(2, "deleted", "b")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Events.insert([row(2, "deleted", "b")]), { id: "3" });
 
       const empty = yield* engine.snapshot(Scores);
       expect(empty.rows).toEqual([]);
       expect(runs).toBe(1);
 
-      yield* engine
-        .send(Events, "4", [row(3, "hello")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Events.insert([row(3, "hello")]), { id: "4" });
 
       const again = yield* engine.snapshot(Scores);
       expect(again.rows).toEqual([{ id: "a", score: 1 }]);
-      const history = yield* engine.query(Query.from(Score.logicalCalls).select((c) => c));
+      const history = yield* engine.evaluate(Query.from(Score.logicalCalls).select((c) => c));
       expect(history).toHaveLength(1);
     }).pipe(Effect.provide(layer(pipeline)));
   });
@@ -968,7 +955,7 @@ export function durability<R, E, SE>(
   engine: PipelineLayer<R, E>,
   storage: Layer.Layer<R, SE>,
 ) {
-  it.effect(`${name}: receipts, outcomes and acknowledged deliveries survive reopening`, () => {
+  it.effect(`${name}: insert IDs, outcomes and acknowledged deliveries survive reopening`, () => {
     let runs = 0;
 
     const score = Fn.make("Score", {
@@ -1000,22 +987,21 @@ export function durability<R, E, SE>(
     return Effect.gen(function* () {
       const original = yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const receipt = yield* service.send(Requests, "one", [a]);
-        yield* receipt.await;
+        const first = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
+        yield* first.await;
         expect(deliveries).toHaveLength(1);
-        return receipt.id;
+        return first.id;
       }).pipe(Effect.provide(live));
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const retry = yield* service.send(Requests, "one", [b]);
+        const retry = yield* service.evaluate(Requests.insert([b]), { id: "one", wait: false });
         yield* retry.await;
         expect(retry.id).toBe(original);
         const reopened = yield* service.snapshot(scores);
         expect(reopened.rows).toEqual([{ id: "a", score: 1 }]);
         expect(deliveries).toHaveLength(1);
-        const next = yield* service.send(Requests, "two", [b]);
-        yield* next.await;
+        yield* service.evaluate(Requests.insert([b]), { id: "two" });
         const updated = yield* service.snapshot(scores);
 
         expectRows(updated.rows, [

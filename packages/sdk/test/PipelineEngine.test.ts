@@ -86,13 +86,17 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
 
   return Effect.gen(function* () {
     const stats = yield* Stats;
-    const invalid = yield* stats.send(Counts, "a", [{ count: 7, id: 1.5 }]).pipe(Effect.flip);
+
+    const invalid = yield* stats
+      .evaluate(Counts.insert([{ count: 7, id: 1.5 }]), { id: "a" })
+      .pipe(Effect.flip);
+
     expect(invalid._tag).toBe("EngineError");
-    yield* stats.send(Counts, "a", [{ count: 7, id: 1 }]);
+    yield* stats.evaluate(Counts.insert([{ count: 7, id: 1 }]), { id: "a" });
     expect(writes).toEqual([["Stats", "Counts", "a", [{ count: 7, id: 1 }]]]);
-    const rows = yield* stats.query(query);
+    const rows = yield* stats.evaluate(query);
     expect(rows).toEqual([{ count: 7, id: 1 }]);
-    const handle = yield* stats.query(query, { wait: false });
+    const handle = yield* stats.evaluate(query, { wait: false });
     const later = yield* handle.await;
     expect(later).toEqual(rows);
     const mismatch = yield* stats.snapshot(View.make("Totals", { query })).pipe(Effect.flip);

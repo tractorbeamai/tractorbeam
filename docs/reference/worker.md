@@ -79,7 +79,7 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-You can restart a worker while the host keeps its history. Restarting the experimental host loses that history, including receipts and recorded answers. If you need [restart recovery](../recovery.md), run the worker locally with SQLite.
+You can restart a worker while the host keeps its history. Restarting the experimental host loses that history, including batch IDs and recorded answers. If you need [restart recovery](../recovery.md), run the worker locally with SQLite.
 
 ### When a worker disconnects
 

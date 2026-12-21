@@ -10,7 +10,9 @@ import type { View } from "../View.ts";
 import * as Fn from "./fn.ts";
 import {
   PipelineEngine,
+  type Evaluate,
   type EngineError,
+  type ReadError,
   type Snapshot,
   type Frame,
   type InvalidCursor,
@@ -43,19 +45,9 @@ export type LogicalPlan = {
   readonly outboxes: readonly LogicalOutbox[];
 };
 
-type ReadError = EngineError | Schema.SchemaError;
-
-export type Receipt = {
-  readonly id: string;
-  readonly await: Effect.Effect<void, EngineError>;
-};
-
-export type Evaluation<A, E = ReadError> = { readonly await: Effect.Effect<readonly A[], E> };
-
-export type QueryResult<F extends Fields, Wait extends boolean> = Effect.Effect<
-  Wait extends false ? Evaluation<Schema.Struct.Type<F>> : readonly Schema.Struct.Type<F>[],
-  Wait extends false ? EngineError : ReadError
->;
+export type Statement = Query<Fields> | Inbox.Insert;
+export type Evaluation<A, E = ReadError> = { readonly await: Effect.Effect<A, E> };
+export type InsertEvaluation = Evaluation<void, EngineError> & { readonly id: string };
 
 /**
  * Backend operations for one registered pipeline. Rows use the encoded side
@@ -66,10 +58,10 @@ export interface Encoded {
     inbox: string,
     id: string,
     rows: readonly unknown[],
-  ) => Effect.Effect<Receipt, EngineError>;
+  ) => Effect.Effect<InsertEvaluation, EngineError>;
   readonly submit: (
     query: Query<Fields>,
-  ) => Effect.Effect<Evaluation<unknown, EngineError>, EngineError>;
+  ) => Effect.Effect<Evaluation<readonly unknown[], EngineError>, EngineError>;
   readonly snapshot: (view: string) => Effect.Effect<Snapshot<unknown>, EngineError>;
   readonly subscribe: (
     view: string,
@@ -78,19 +70,7 @@ export interface Encoded {
 }
 
 export interface Service {
-  readonly send: <A>(
-    inbox: { kind: "inbox"; id: string; schema: Schema.Schema<A> },
-    id: string,
-    rows: readonly NoInfer<A>[],
-  ) => Effect.Effect<Receipt, EngineError>;
-  // One-shot demand can run workers. Only snapshot and subscribe are passive.
-  readonly query: {
-    <F extends Fields>(query: Query<F>): QueryResult<F, true>;
-    <F extends Fields, Wait extends boolean>(
-      query: Query<F>,
-      options: { readonly wait: Wait },
-    ): QueryResult<F, Wait>;
-  };
+  readonly evaluate: Evaluate;
   readonly snapshot: <F extends Fields>(
     view: View<F>,
   ) => Effect.Effect<Snapshot<Schema.Struct.Type<F>>, ReadError>;

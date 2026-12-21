@@ -54,30 +54,27 @@ const Analytics = Pipeline.make("Analytics", {
 
 ## Retry one write and send one new fact
 
-We'll make three sends. The first two represent the same page of data, as if the sender lost the reply and tried again. They use the same batch ID, so we expect the same receipt ID. The third send represents a different session. It has a new batch ID and trace ID but the same message.
+We'll insert the same page twice, as if the sender lost the reply and tried again. Use `wait: false` to compare the IDs of the two evaluations. Then insert a different session with a new batch ID and trace ID but the same message.
 
-`it.effect` lets the test return an Effect directly. Provide `LocalPipelineEngine.layerMemory(Analytics)` inside the test so each run starts without receipts or answers from another test. Wait for the receipts before reading the view so you're checking the final count.
+`it.effect` lets the test return an Effect directly. Provide `LocalPipelineEngine.layerMemory(Analytics)` inside the test so each run starts without data or answers from another test. The last insert waits for processing through both pages by default, so the snapshot shows the final count.
 
 ```ts
-it.effect("two traces share one classification even after a duplicate send", () =>
+it.effect("two traces share one classification even after a duplicate insert", () =>
   Effect.gen(function* () {
     const analytics = yield* Analytics;
-    const first = [{ traceId: "a", message: "Request timed out" }];
-    const receipt = yield* analytics.send(Failures, "page-1", first);
-    yield* receipt.await;
+    const page = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
+    const first = yield* analytics.evaluate(page, { id: "page-1", wait: false });
+    yield* first.await;
+    const replay = yield* analytics.evaluate(page, { id: "page-1", wait: false });
+    expect(replay.id).toBe(first.id);
 
-    const replay = yield* analytics.send(Failures, "page-1", first);
-    expect(replay.id).toBe(receipt.id);
-
-    const next = yield* analytics.send(Failures, "page-2", [
-      { traceId: "b", message: "Request timed out" },
-    ]);
-    yield* next.await;
+    const next = Failures.insert([{ traceId: "b", message: "Request timed out" }]);
+    yield* analytics.evaluate(next, { id: "page-2" });
 
     const { rows } = yield* analytics.snapshot(Totals);
     expect(rows).toEqual([{ reason: "timeout", failures: 2 }]);
 
-    const attempts = yield* analytics.query(
+    const attempts = yield* analytics.evaluate(
       Query.from(Classify.physicalCalls)
         .unnest((p) => ({ call: p.calls }))
         .select((p) => ({ attempt: p.call.attempt })),
@@ -107,6 +104,6 @@ This test uses one model input per invocation and no retries. If you add batchin
 
 ## Choose what to run for real
 
-The in-memory test tells you what happens when the same pipeline receives a page twice. If you also need to know whether the receipt survives a restart, run the test with [SQLite](getting-started.md#keep-state-in-sqlite) and reopen the same file between sends.
+The in-memory test tells you what happens when the same pipeline receives a page twice. To check that the engine recognizes the batch ID after a restart, run the test with [SQLite](getting-started.md#keep-state-in-sqlite) and reopen the same file between inserts.
 
 If you deploy workers over HTTP, run the same inputs through a real worker before you ship. Check that the worker can reach its dependencies and that the destination ends up with the same rows as in your local test. Compare the changes across deliveries rather than expecting them to arrive in the same groups. Two calls that finish together on your machine may finish seconds apart over the network.

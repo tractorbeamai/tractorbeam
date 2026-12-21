@@ -29,8 +29,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       deliveries,
       (event) =>
         Effect.gen(function* () {
-          const receipt = yield* triage.send(Events, event.id, [event]);
-          yield* receipt.await;
+          yield* triage.evaluate(Events.insert([event]), { id: event.id });
 
           const { rows } = yield* triage.snapshot(github.Issues);
           return rows;
@@ -45,7 +44,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
       [],
     ]);
 
-    const calls = yield* triage.query(
+    const calls = yield* triage.evaluate(
       Query.from(Triage.functions[1].logicalCalls)
         .where((c) => eq(c.status._tag, "Succeeded"))
         .select((c) => ({ id: c.input.deliveryId, title: c.status.value.title })),

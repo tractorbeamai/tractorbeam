@@ -21,7 +21,7 @@ export class OutboxError extends Schema.TaggedError<OutboxError>(
 }) {}
 
 // A delivery used up its attempts. Its outbox delivers nothing more, so every
-// receipt that waits on this or a later delivery to it fails with this error.
+// evaluation waiting on this or a later delivery to it fails with this error.
 export class Undeliverable extends Schema.TaggedError<Undeliverable>(
   "@tractorbeam/sdk/Outbox/Undeliverable",
 )("Undeliverable", { outbox: Schema.String, deliveryId: Schema.String, attempts: Schema.Int }) {}

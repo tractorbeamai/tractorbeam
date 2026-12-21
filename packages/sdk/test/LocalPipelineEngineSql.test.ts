@@ -104,8 +104,9 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
     const start = yield* Effect.gen(function* () {
       const service = yield* pipeline;
 
-      const receipt = yield* service.send(Events, "one", [row(1, "hello"), row(1, "hello", "b")]);
-      yield* receipt.await;
+      yield* service.evaluate(Events.insert([row(1, "hello"), row(1, "hello", "b")]), {
+        id: "one",
+      });
 
       return yield* service.snapshot(Results);
     }).pipe(Effect.provide(Engine));
@@ -118,13 +119,12 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
       const restored = yield* service.snapshot(Results);
       expect(restored).toEqual(start);
 
-      const calls = yield* service.query(
+      const calls = yield* service.evaluate(
         Query.from(Normalize.logicalCalls).select((r) => ({ status: r.status })),
       );
 
       expect(calls).toEqual([{ status: { _tag: "Succeeded", value: "HELLO" } }]);
-      const receipt = yield* service.send(Events, "two", [row(2, "deleted")]);
-      yield* receipt.await;
+      yield* service.evaluate(Events.insert([row(2, "deleted")]), { id: "two" });
 
       const changes = yield* service
         .subscribe(Results, start.cursor)
@@ -219,13 +219,17 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
 
         const { id, edges } = yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          const receipt = yield* service.send(Requests, "one", [a]);
+
+          const evaluation = yield* service.evaluate(Requests.insert([a]), {
+            id: "one",
+            wait: false,
+          });
 
           if (interrupted === "rejected child") {
-            const failure = yield* Effect.flip(receipt.await);
+            const failure = yield* Effect.flip(evaluation.await);
 
             const queryFailure = yield* Effect.flip(
-              service.query(Query.from(results).select((r) => r)),
+              service.evaluate(Query.from(results).select((r) => r)),
             );
 
             expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
@@ -234,33 +238,38 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
             yield* Deferred.await(started);
           }
 
-          const rows = yield* service.query(calls);
+          const rows = yield* service.evaluate(calls);
 
           expect(rows[0]!.status).toEqual({
             _tag: interrupted === "parent" ? "Running" : "Suspended",
           });
 
-          const edges = yield* service.query(dependencies);
+          const edges = yield* service.evaluate(dependencies);
           expect(edges).toHaveLength(interrupted === "parent" ? 1 : 2);
           return { id: rows[0]!.id, edges };
         }).pipe(Effect.provide(Engine));
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          const receipt = yield* service.send(Requests, "one", []);
+
+          const evaluation = yield* service.evaluate(Requests.insert([]), {
+            id: "one",
+            wait: false,
+          });
+
           yield* TestClock.adjust(999);
           expect(attempts).toEqual([1]);
           yield* TestClock.adjust(1);
-          yield* receipt.await;
+          yield* evaluation.await;
           const snapshot = yield* service.snapshot(results);
-          const rows = yield* service.query(calls);
+          const rows = yield* service.evaluate(calls);
           expect(snapshot.rows).toEqual([{ text: "hello/1" }]);
           expect(rows).toEqual([{ id, status: { _tag: "Succeeded", value: "hello/1" } }]);
           expect(reads).toBe(1);
           expect(attempts).toEqual([1, 2]);
 
-          const restored = yield* service.query(dependencies);
-          const invocations = yield* service.query(physical);
+          const restored = yield* service.evaluate(dependencies);
+          const invocations = yield* service.evaluate(physical);
           expect(restored).toEqual(edges);
           expect(invocations).toHaveLength(3);
 
@@ -318,8 +327,13 @@ for (const maxAttempts of [1, 2]) {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const receipt = yield* service.send(Requests, "one", [a, { ...b, text: "hi" }]);
-        const failure = yield* Effect.flip(receipt.await);
+
+        const evaluation = yield* service.evaluate(Requests.insert([a, { ...b, text: "hi" }]), {
+          id: "one",
+          wait: false,
+        });
+
+        const failure = yield* Effect.flip(evaluation.await);
         expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
 
         expect(executions).toHaveLength(1);
@@ -332,7 +346,7 @@ for (const maxAttempts of [1, 2]) {
           yield* Deferred.await(resumed);
         }
 
-        const rows = yield* service.query(Query.from(scores).select((r) => r));
+        const rows = yield* service.evaluate(Query.from(scores).select((r) => r));
         expect(rows).toEqual(maxAttempts === 2 ? [{ size: 5 }, { size: 2 }] : []);
         expect(executions).toHaveLength(maxAttempts);
 
@@ -387,7 +401,7 @@ for (const maxAttempts of [1, 2]) {
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.send(Requests, "one", [a]);
+          yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
           yield* Deferred.await(started);
         }).pipe(Effect.provide(Engine));
 
@@ -398,13 +412,13 @@ for (const maxAttempts of [1, 2]) {
             yield* Deferred.await(resumed);
           }
 
-          const calls = yield* service.query(Query.from(analyze.logicalCalls).select((r) => r));
+          const calls = yield* service.evaluate(Query.from(analyze.logicalCalls).select((r) => r));
           expect(calls).toHaveLength(1);
 
           if (maxAttempts === 1) {
             expect(calls[0]!.status).toEqual({ _tag: "Indeterminate" });
           } else {
-            const rows = yield* service.query(Query.from(results).select((r) => r));
+            const rows = yield* service.evaluate(Query.from(results).select((r) => r));
             expect(rows).toEqual([{ text: a.text }]);
           }
 
@@ -471,15 +485,15 @@ it.effect("one resumed worker batch preserves each input's downstream delivery b
   return Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.send(Requests, "one", [a]);
-      yield* service.send(Requests, "two", [b]);
+      yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
+      yield* service.evaluate(Requests.insert([b]), { id: "two", wait: false });
       yield* Deferred.await(started);
     }).pipe(Effect.provide(Engine));
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      const first = yield* service.send(Requests, "one", []);
-      const second = yield* service.send(Requests, "two", []);
+      const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
+      const second = yield* service.evaluate(Requests.insert([]), { id: "two", wait: false });
       const waiting = yield* Effect.forkChild(second.await);
       yield* Deferred.await(writing);
       yield* first.await;
@@ -526,15 +540,15 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
   return Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.send(Requests, "one", [a]);
+      yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
       yield* Deferred.await(started);
     }).pipe(Effect.provide(Engine));
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      const first = yield* service.send(Requests, "one", []);
+      const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
       const failure = yield* Effect.flip(first.await);
-      const calls = yield* service.query(Query.from(sink.physicalCalls).select((r) => r));
+      const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
       const snapshot = yield* service.snapshot(failed);
       expect(writes).toBe(1);
       expect(calls).toMatchObject([{ status: "indeterminate" }]);
@@ -586,10 +600,10 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
     );
 
     expect(unreadable._tag).toBe("EngineError");
-    const first = yield* engine.send(Requests, "one", [a]);
+    const first = yield* engine.evaluate(Requests.insert([a]), { id: "one", wait: false });
     const waiting = yield* Effect.forkChild(first.await);
     yield* Deferred.await(started);
-    const running = yield* engine.query(deliveries);
+    const running = yield* engine.evaluate(deliveries);
 
     expect(running).toEqual([
       {
@@ -600,10 +614,10 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
       },
     ]);
 
-    const second = yield* engine.send(Requests, "two", [b]);
+    const second = yield* engine.evaluate(Requests.insert([b]), { id: "two", wait: false });
     yield* Deferred.succeed(release, undefined);
 
-    const pending = yield* engine.query(deliveries).pipe(
+    const pending = yield* engine.evaluate(deliveries).pipe(
       Effect.repeat({
         times: 100,
         until: (rows) => rows.some((r) => r.status._tag === "Retrying"),
@@ -627,14 +641,14 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
 
     const resume = Effect.gen(function* () {
       const engine = yield* pipeline;
-      const first = yield* engine.send(Requests, "one", []);
-      const second = yield* engine.send(Requests, "two", []);
+      const first = yield* engine.evaluate(Requests.insert([]), { id: "one", wait: false });
+      const second = yield* engine.evaluate(Requests.insert([]), { id: "two", wait: false });
       expect([first.id, second.id]).toEqual([accepted.first, accepted.second]);
       yield* TestClock.adjust("1 second");
       yield* first.await;
       yield* second.await;
       expect(ids).toEqual([ids[0], ids[0], accepted.queued]);
-      const rows = yield* engine.query(deliveries);
+      const rows = yield* engine.evaluate(deliveries);
       expect(rows).toHaveLength(2);
 
       for (const [deliveryId, id, attempt] of [
@@ -649,7 +663,7 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
         });
       }
 
-      const calls = yield* engine.query(physical);
+      const calls = yield* engine.evaluate(physical);
       expect(calls).toHaveLength(3);
       expect(new Set(executions.map((e) => e.physicalCallId)).size).toBe(3);
 

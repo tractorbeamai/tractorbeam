@@ -71,7 +71,12 @@ it.effect.prop(
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const receipt = yield* service.send(jobs, "one", [{ id: value }]);
+
+        const evaluation = yield* service.evaluate(jobs.insert([{ id: value }]), {
+          id: "one",
+          wait: false,
+        });
+
         const grant = yield* client.Acquire();
 
         const payload = yield* Schema.decodeEffect(
@@ -85,7 +90,7 @@ it.effect.prop(
         }));
 
         const running = yield* service
-          .query(physical)
+          .evaluate(physical)
           .pipe(Effect.repeat({ until: (rows) => rows.length > 0 }));
 
         expect(running).toEqual([
@@ -101,8 +106,8 @@ it.effect.prop(
         );
 
         yield* client.Complete({ token: grant.token, exit });
-        yield* receipt.await;
-        const completed = yield* service.query(physical);
+        yield* evaluation.await;
+        const completed = yield* service.evaluate(physical);
 
         expect(completed).toEqual([
           {
@@ -147,13 +152,13 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.send(source, "one", [{ id: 3 }]);
+      yield* service.evaluate(source.insert([{ id: 3 }]), { id: "one" });
 
-      const rows = yield* service.query(
+      const rows = yield* service.evaluate(
         Query.from(source).select((r) => ({ id: parent.call(r.id) })),
       );
 
-      const attempts = yield* service.query(
+      const attempts = yield* service.evaluate(
         Query.from(parent.physicalCalls)
           .unnest((p) => ({ call: p.calls }))
           .select((p) => ({ attempt: p.call.attempt })),

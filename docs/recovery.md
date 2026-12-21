@@ -10,7 +10,7 @@ The examples below use SQLite so you can reopen the pipeline after a restart. St
 
 ## When the sender loses the reply
 
-Suppose you're importing a page of traces. Give the page a batch ID you can recover after a restart. If you lose the reply, send the same page with that ID. If Tractorbeam never received the page, it can accept it now. If it already accepted the page, you get the original receipt back.
+Suppose you're importing a page of traces. Give the page a batch ID you can recover after a restart. If you lose the reply, evaluate the same insert with that ID. If Tractorbeam never received the page, it can accept it now. If it already accepted the page, you wait for the original batch without appending a second copy.
 
 Within the same pipeline and inbox, the first accepted batch wins. A new ID for the same page could count its traces twice. Conversely, changing the data under an existing ID won't correct a mistake. To do that, [send a new revision](changes.md) in a new batch.
 
@@ -27,7 +27,7 @@ Both runs finished. What if the worker stopped before it could report an answer?
 
 ## When a worker stops mid-call
 
-Reopen the same named pipeline with the same SQLite file and one writer. The engine resumes pending work without a new send. To find out whether the classifier will run again, look up the missing message in [function history](reference/fn.md#inspect-missing-results). What matters is whether the engine recorded the outcome.
+Reopen the same named pipeline with the same SQLite file and one writer. The engine resumes pending work without a new insert. To find out whether the classifier will run again, look up the missing message in [function history](reference/fn.md#inspect-missing-results). What matters is whether the engine recorded the outcome.
 
 | Last recorded state | What happens next |
 | --- | --- |
@@ -44,15 +44,15 @@ Suppose a review queue accepts an item, but the worker never receives confirmati
 
 Store the ID and apply the changes in one destination transaction. If you save the ID first and crash before adding the item, you could skip it on retry. If you add the item first and crash before saving the ID, you could add it twice. With both writes in one transaction, you can safely acknowledge a previously recorded ID without applying its changes again.
 
-Keep waiting on `receipt.await` while the outbox retries automatically. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Failed` means the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
+By default, `evaluate` waits through automatic delivery retries. If you inserted with `wait: false`, run `yield* evaluation.await` to wait for the same work. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Failed` means the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
 
-In that case, receipts covering the failed delivery fail with `Outbox.Undeliverable` as the cause. Use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
+In that case, waits covering the failed delivery fail with `Outbox.Undeliverable` as the cause. Use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
 
 ## Exercise an interruption
 
 Before connecting a real destination, try losing a reply in a test. Have your destination record the delivery ID and apply the change, then report a failure on that first attempt. Let the next attempt succeed.
 
-The original `receipt.await` should succeed. Check both sides: your handler should see the same delivery ID twice, and the destination should show the change only once. If you see two writes, check that the destination saves the ID and the change together. See [Outbox](reference/outbox.md#handle-a-lost-acknowledgement) for the transaction pattern.
+The original insert should finish successfully. Check both sides: your handler should see the same delivery ID twice, and the destination should show the change only once. If you see two writes, check that the destination saves the ID and the change together. See [Outbox](reference/outbox.md#handle-a-lost-acknowledgement) for the transaction pattern.
 
 ## Check your deployment
 

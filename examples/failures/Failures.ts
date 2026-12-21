@@ -66,19 +66,17 @@ const program = Effect.gen(function* () {
     { traceId: "b", message: "Permission denied" },
   ];
 
-  const first = yield* analytics.send(Failures, "page-1", page);
-  yield* first.await;
-  yield* analytics.send(Failures, "page-1", page);
+  yield* analytics.evaluate(Failures.insert(page), { id: "page-1" });
+  yield* analytics.evaluate(Failures.insert(page), { id: "page-1" });
 
-  const second = yield* analytics.send(Failures, "page-2", [
-    { traceId: "c", message: "Request timed out" },
-  ]);
+  yield* analytics.evaluate(Failures.insert([{ traceId: "c", message: "Request timed out" }]), {
+    id: "page-2",
+  });
 
-  yield* second.await;
   const { rows } = yield* analytics.snapshot(Totals);
   yield* Console.log("totals", rows);
 
-  const timeouts = yield* analytics.query(
+  const timeouts = yield* analytics.evaluate(
     Query.from(Failures)
       .where((f) => eq(Classify.call(f.message), "timeout"))
       .select((f) => ({ traceId: f.traceId })),

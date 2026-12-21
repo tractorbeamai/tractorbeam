@@ -71,8 +71,8 @@ it.effect(
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const first = yield* service.send(Requests, "first", [a]);
-      yield* service.send(Requests, "second", [b]);
+      const first = yield* service.evaluate(Requests.insert([a]), { id: "first", wait: false });
+      yield* service.evaluate(Requests.insert([b]), { id: "second", wait: false });
       yield* Deferred.await(started);
       yield* Deferred.succeed(allowFirst, undefined);
       yield* service.snapshot(texts).pipe(Effect.repeat({ until: (s) => s.rows.length === 2 }));
@@ -169,11 +169,9 @@ it.effect.prop(
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service
-        .send(Requests, "inputs", inputs)
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Requests.insert(inputs), { id: "inputs" });
 
-      const rows = yield* service.query(query);
+      const rows = yield* service.evaluate(query);
       expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
       expect(started).toEqual(planned);
       expect(physical.size).toBe(planned.length);
@@ -214,9 +212,9 @@ it.effect(
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service
-        .send(Requests, "batch", [a, a, b, { id: "c", text: "other" }])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* service.evaluate(Requests.insert([a, a, b, { id: "c", text: "other" }]), {
+        id: "batch",
+      });
 
       expect(batches).toEqual([["a", "b"], ["c"]]);
       const snapshot = yield* service.snapshot(Labeled);
@@ -263,14 +261,15 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
   return Effect.gen(function* () {
     const service = yield* pipeline;
 
-    yield* service
-      .send(Requests, "1", [
+    yield* service.evaluate(
+      Requests.insert([
         a,
         { ...b, text: "slow" },
         { id: "c", text: "bad" },
         { id: "d", text: "bad" },
-      ])
-      .pipe(Effect.flatMap((receipt) => receipt.await));
+      ]),
+      { id: "1" },
+    );
 
     expect(batches).toEqual([
       ["hello", "slow", "bad"],
@@ -279,7 +278,7 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 });
 
-it.effect("non-finite inputs fail as EngineError without consuming the receipt", () => {
+it.effect("non-finite inputs fail as EngineError without consuming the batch ID", () => {
   const Raw = Inbox.make("Raw", { schema: Schema.Struct({ value: Schema.Unknown }) });
   const pipeline = Pipeline.make("Numbers", { inboxes: [Raw], functions: [], outboxes: [] });
 
@@ -289,14 +288,12 @@ it.effect("non-finite inputs fail as EngineError without consuming the receipt",
     const engine = yield* pipeline;
 
     for (const value of [NaN, Infinity, -Infinity]) {
-      const failed = yield* Effect.flip(
-        engine.send(Raw, "one", [{ value }]).pipe(Effect.flatMap((receipt) => receipt.await)),
-      );
+      const failed = yield* Effect.flip(engine.evaluate(Raw.insert([{ value }]), { id: "one" }));
 
       expect(failed.cause).toBeInstanceOf(TypeError);
     }
 
-    yield* engine.send(Raw, "one", [{ value: 1 }]).pipe(Effect.flatMap((receipt) => receipt.await));
+    yield* engine.evaluate(Raw.insert([{ value: 1 }]), { id: "one" });
   }).pipe(Effect.provide(Live));
 });
 
@@ -327,22 +324,18 @@ it.effect(
       const y = row(3, "y");
       const z = row(5, "z");
 
-      yield* engine
-        .send(Events, "ok", [row(3, "other", "b")])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Events.insert([row(3, "other", "b")]), { id: "ok" });
 
       for (const delta of [
         [z, x, y],
         [x, y, z],
       ]) {
-        const failed = yield* Effect.flip(
-          engine.send(Events, "tie", delta).pipe(Effect.flatMap((receipt) => receipt.await)),
-        );
+        const failed = yield* Effect.flip(engine.evaluate(Events.insert(delta), { id: "tie" }));
 
         expect(failed.cause).toEqual(new Error("latestBy needs a unique order"));
       }
 
-      yield* engine.send(Events, "tie", [x, z]).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Events.insert([x, z]), { id: "tie" });
     }).pipe(Effect.provide(Live));
   },
 );
@@ -374,17 +367,21 @@ it.effect("a malformed batch reply fails processing without retrying the handler
   return Effect.gen(function* () {
     const service = yield* pipeline;
 
-    const receipt = yield* service.send(Requests, "1", [a, { ...b, text: "other" }]);
-    const failure = yield* Effect.flip(receipt.await);
+    const evaluation = yield* service.evaluate(Requests.insert([a, { ...b, text: "other" }]), {
+      id: "1",
+      wait: false,
+    });
+
+    const failure = yield* Effect.flip(evaluation.await);
 
     expect(failure).toMatchObject({ _tag: "EngineError", cause: { reason: "WrongResultCount" } });
 
-    const history = yield* service.query(
+    const history = yield* service.evaluate(
       Query.from(score.logicalCalls).select((c) => ({ status: c.status })),
     );
 
     expect(history).toEqual([{ status: { _tag: "Queued" } }, { status: { _tag: "Queued" } }]);
-    const queryFailure = yield* Effect.flip(service.query(query));
+    const queryFailure = yield* Effect.flip(service.evaluate(query));
     expect(queryFailure).toEqual(failure);
     expect(calls).toBe(1);
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
@@ -427,16 +424,12 @@ it.effect(
     return Effect.gen(function* () {
       const engine = yield* pipeline;
 
-      yield* engine
-        .send(Requests, "skip", [{ ...b, text: "skip" }])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Requests.insert([{ ...b, text: "skip" }]), { id: "skip" });
 
-      yield* engine.send(Requests, "deny", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
-      yield* engine.send(Requests, "deny", [a]).pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Requests.insert([a]), { id: "deny" });
+      yield* engine.evaluate(Requests.insert([a]), { id: "deny" });
 
-      yield* engine
-        .send(Requests, "accept", [{ ...a, text: "pass" }])
-        .pipe(Effect.flatMap((receipt) => receipt.await));
+      yield* engine.evaluate(Requests.insert([{ ...a, text: "pass" }]), { id: "accept" });
 
       expect(calls).toEqual(["hello", "pass"]);
       const snapshot = yield* engine.snapshot(Scores);

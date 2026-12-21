@@ -1,7 +1,7 @@
 export {
   make,
   type Members,
-  type Receipt,
+  type Statement,
   type Evaluation,
   type Service,
 } from "./internal/pipeline.ts";

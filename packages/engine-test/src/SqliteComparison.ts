@@ -36,9 +36,9 @@ export function suite<E>(name: string, engine: Engine<never, E>) {
 
         const exit = yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.send(L, "left", left);
-          yield* service.send(R, "right", right);
-          return yield* service.query(generated.query);
+          yield* service.evaluate(L.insert(left), { id: "left" });
+          yield* service.evaluate(R.insert(right), { id: "right" });
+          return yield* service.evaluate(generated.query);
         }).pipe(Effect.provide(engine(pipeline)), Effect.exit);
 
         if (Exit.isFailure(exit)) {

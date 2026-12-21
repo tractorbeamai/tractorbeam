@@ -20,7 +20,7 @@ After `pnpm install`, run this from the repository root with Node.js 26.15.1:
 node examples/search/Search.ts
 ```
 
-The program sends one revision at a time. It waits for `receipt.await` before searching for both words so the results reflect the changes the index has received.
+The program inserts one revision at a time. By default, `evaluate` waits for delivery to the index, so both searches reflect the latest change.
 
 | Revision received                                  | Search for `free` | Search for `paid` |
 | -------------------------------------------------- | ----------------- | ----------------- |

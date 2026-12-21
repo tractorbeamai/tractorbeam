@@ -17,8 +17,8 @@ This document defines what a pipeline can observe on any engine that accepts its
 ```ts
 const program = Effect.gen(function* () {
   const analytics = yield* AgentAnalytics;
-  yield* analytics.send(Deliveries, delivery.id, [delivery]);
-  return yield* analytics.query(
+  yield* analytics.evaluate(Deliveries.insert([delivery]), { id: delivery.id });
+  return yield* analytics.evaluate(
     FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
   );
 });
@@ -34,17 +34,21 @@ The pipeline name identifies both the service and its state within an engine. Us
 
 Each query describes its operations through `from`, `steps` and `select`. `query.schema` describes one output row after projection and narrowing. `Schema.toRepresentation(Schema.toCodecIso(query.schema))` exposes structural fields and tags while keeping a number parsed from text numeric. Keep the codec to check narrowed cases and reconstruct native values. The [schema properties](packages/sdk/test/LogicalPlan.test.ts) exercise these guarantees.
 
-`send` acknowledges a committed input. A snapshot with pending calls is valid even if inference takes twenty minutes. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. `receipt.await` waits for outstanding work through that input, including downstream calls and deliveries it unlocks. Later sends cannot extend the receipt's input range.
+`Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation` whose `await` effect yields the same result. Only inserts require an `id` option and expose an evaluation ID.
 
-Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Earlier receipts are unaffected.
+For an insert, `wait: false` returns after the engine commits the batch. The default wait or `evaluation.await` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range.
 
-Building a query does no work. Registering a view or outbox requests continuous maintenance, even without a subscriber. Running `pipeline.query(plan)` captures finite inbox inputs and waits for rows. `{ wait: false }` starts the same work and returns a handle. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
+Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Waits for earlier batches are unaffected.
+
+Running `pipeline.evaluate(query)` captures finite inbox inputs and returns rows. With `wait: false` the query captures its inputs when started, not when awaited. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
+
+Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending calls is valid even if inference takes twenty minutes.
 
 ## What every engine owes a pipeline
 
 The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed plan, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
 
-- **Input:** `send(inbox, id, rows)` accepts a batch of immutable facts together. Within a pipeline and inbox, the first valid submission wins. Resending the ID with different valid rows returns the original receipt and ignores the new rows. Distinct batches can contain identical facts.
+- **Input:** `pipeline.evaluate(inbox.insert(rows), { id })` accepts a batch of immutable facts together. Within a pipeline and inbox, the first valid submission wins. Reusing the ID with different valid rows preserves the original evaluation ID and wait boundary and ignores the new rows. Distinct batches can contain identical facts.
 - **Execution:** Share active demand by function and key. Preserve committed outcomes for the engine's stated lifetime. Only `deterministic: true` allows the engine to reconstruct an outcome instead of retaining it. Neither handler placement nor batch composition may change the answer.
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its cursor. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidCursor`.
 - **Delivery:** An outbox requests change batches. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
@@ -68,11 +72,11 @@ const current = Query.from(Events)
 | Boundary | Owns | Example |
 | --- | --- | --- |
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/internal/pipeline.ts), [Query](packages/sdk/src/internal/query.ts), [Fn](packages/sdk/src/internal/fn.ts), views, inboxes and outboxes |
-| Engine contract | Register a plan. Provide `Pipeline.Service` for `send`, `query`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/internal/pipelineEngine.ts) and its [schema checks](packages/sdk/test/AnalyticsPipeline.test.ts) |
+| Engine contract | Register a plan. Provide `Pipeline.Service` for `evaluate`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/internal/pipelineEngine.ts) and its [schema checks](packages/sdk/test/AnalyticsPipeline.test.ts) |
 | Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) orders views, [schedules](packages/sdk/src/internal/scheduler.ts) each wave of misses and [dispatches](packages/sdk/src/internal/dispatch.ts) through Effect RPC. |
 | Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine can store snapshots in [SQL](packages/sdk/src/internal/sqlStorage.ts). The [database design](DATABASE.md) uses incremental circuits and persistent traces. |
 
-Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `send`. Both can implement `PipelineEngine` without implementing a shared database API.
+Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `evaluate`. Both can implement `PipelineEngine` without implementing a shared database API.
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
@@ -192,7 +196,7 @@ For example, passing `Date.now()` to a child on each replay can create a fresh m
 
 ## Check conformance at the pipeline boundary
 
-Run [PipelineEngineTest.suite](packages/engine-test/src/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/engine-test/src/internal/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and receipt boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
+Run [PipelineEngineTest.suite](packages/engine-test/src/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/engine-test/src/internal/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and insert wait boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
 
 For example, the shared suite appends a draft, a replacement, a late revision and a deletion. The event history contains four rows. The current relation ends empty. The replacement produces one removal and one insertion in the same delivery.
 
@@ -200,7 +204,7 @@ Register additional checks for the guarantees or comparisons you need:
 
 | Registration | What it checks |
 | --- | --- |
-| [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify receipts, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
+| [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
 | [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention. Supply storage to exercise reopening too. |
 | [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against an independent SQLite evaluator. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 
