@@ -120,7 +120,6 @@ export function plan(name: string, members: Members) {
         "logicalCalls",
         "physicalCalls",
         "dependencies",
-        "attempts",
       ]),
     ),
     views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
@@ -135,12 +134,7 @@ export function plan(name: string, members: Members) {
   unique("relation", [
     ...logicalPlan.inboxes,
     ...logicalPlan.views,
-    ...logicalPlan.functions.flatMap((fn) => [
-      fn.logicalCalls,
-      fn.physicalCalls,
-      fn.attempts,
-      fn.dependencies,
-    ]),
+    ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.dependencies]),
   ]);
 
   return logicalPlan;

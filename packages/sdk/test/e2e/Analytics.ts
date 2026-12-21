@@ -66,7 +66,9 @@ export const run = Effect.gen(function* () {
   const embeddings = yield* pipeline.snapshot(Embeddings);
 
   const attempts = yield* pipeline.query(
-    Query.from(AnalyzeTrace.attempts).select((r) => ({ attempt: r.attempt })),
+    Query.from(AnalyzeTrace.physicalCalls)
+      .unnest((p) => ({ call: p.calls }))
+      .select((p) => ({ attempt: p.call.attempt })),
   );
 
   yield* print({ rows, embeddings: embeddings.rows, attempts });

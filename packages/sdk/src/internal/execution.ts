@@ -165,8 +165,8 @@ export function inspect(
   sources: Map<string, readonly unknown[]>,
 ) {
   const logical = [];
-  const physical = new Map<string, unknown>();
-  const attempts = [];
+  const physical = [];
+  const callsByPhysicalId = new Map<string, unknown[]>();
   const edges = [];
 
   for (const call of history) {
@@ -190,18 +190,22 @@ export function inspect(
 
       outcome = Result.isResult(reply) ? Option.some(reply) : Option.none();
 
-      attempts.push({
-        logicalCallId: call.logicalCallId,
-        physicalCallId,
-        attempt,
-        result: outcome,
-      });
+      const entry = { logicalCallId: call.logicalCallId, attempt, result: outcome };
+      const batch = callsByPhysicalId.get(physicalCallId);
 
+      if (batch) {
+        batch.push(entry);
+        continue;
+      }
+
+      const calls = [entry];
+      callsByPhysicalId.set(physicalCallId, calls);
       const running = call.status === "running" && i === call.attempts.length - 1;
       const settled = reply ? "completed" : "indeterminate";
 
-      physical.set(physicalCallId, {
+      physical.push({
         physicalCallId,
+        calls,
         status: running ? "running" : settled,
         authorizedAt: DateTime.makeUnsafe(report.startedAt),
         completedAt: reply ? Option.some(DateTime.makeUnsafe(report.completedAt)) : Option.none(),
@@ -224,7 +228,6 @@ export function inspect(
   }
 
   sources.set(fn.logicalCalls.id, logical);
-  sources.set(fn.physicalCalls.id, [...physical.values()]);
-  sources.set(fn.attempts.id, attempts);
+  sources.set(fn.physicalCalls.id, physical);
   sources.set(fn.dependencies.id, edges);
 }

@@ -119,6 +119,9 @@ function relations<
         status: Schema.Literals(["running", "completed", "indeterminate"]),
         authorizedAt: Schema.DateTimeUtc,
         completedAt: Schema.Option(Schema.DateTimeUtc),
+        calls: Schema.NonEmptyArray(
+          Schema.Struct({ logicalCallId, attempt: Schema.Int, result: outcome }),
+        ),
       }),
     },
     dependencies: {
@@ -129,16 +132,6 @@ function relations<
         physicalCallId,
         childLogicalCallId: logicalCallId,
         functionId: Schema.String,
-      }),
-    },
-    attempts: {
-      kind: "table",
-      id: `@tractorbeam/sdk/Fn/${name}/attempts`,
-      schema: Schema.Struct({
-        logicalCallId,
-        physicalCallId,
-        attempt: Schema.Int,
-        result: outcome,
       }),
     },
   } as const;
@@ -162,7 +155,6 @@ export interface Logical extends Contract {
   readonly logicalCalls: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
   readonly dependencies: { id: string; schema: Schema.Top };
-  readonly attempts: { id: string; schema: Schema.Top };
 }
 
 export interface Fn<

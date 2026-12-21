@@ -162,13 +162,33 @@ export const failed = Query.from(Classify.logicalCalls)
   .select((c) => ({ message: c.input, error: c.outcome.value.failure }));
 ```
 
-You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. If you expected one model request and saw several, use `attempts` to distinguish a retry from a replay, then `physicalCalls` to count worker invocations. A worker can call a provider several times or not at all, so check provider usage separately when estimating cost.
+You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. To see which calls ran together and what happened to each one, read `physicalCalls`.
 
 | Relation | Columns and meaning |
 | --- | --- |
 | `F.logicalCalls` | `logicalCallId`, representative `input`, `memoKey`, `status`, `outcome`. Only `succeeded` and `failed` have `Some(Result)`. `queued`, `running`, `suspended`, `retrying` and `indeterminate` have `None`. |
-| `F.physicalCalls` | `physicalCallId`, `status` (`running`, `completed`, `indeterminate`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical invocation. |
-| `F.attempts` | `logicalCallId`, `physicalCallId`, one-based `attempt`, `result` (`Option<Result<Output, Error>>`). One row per input per invocation. Running, suspended and unanswered invocations have `None`. A retryable failure has `Some` even before a terminal outcome. |
+| `F.physicalCalls` | `physicalCallId`, `calls`, `status` (`running`, `completed`, `indeterminate`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. |
 | `F.dependencies` | `parentLogicalCallId`, parent `physicalCallId`, `childLogicalCallId` and child `functionId` for requests recorded on suspension. Different requested inputs can share a child ID. |
 
-Count physical rows for worker invocations, distinct `(logicalCallId, attempt)` pairs for attempts, and logical rows for unique questions. Inside `run`, `yield* Execution` from `@tractorbeam/sdk` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order.
+### See what happened to each input
+
+Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `calls`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.
+
+Use `unnest` to get one row for each logical call in each physical call:
+
+```ts
+const history = Query.from(Classify.physicalCalls)
+  .unnest((p) => ({ call: p.calls }))
+  .select((p) => ({
+    physicalCallId: p.physicalCallId,
+    logicalCallId: p.call.logicalCallId,
+    attempt: p.call.attempt,
+    result: p.call.result,
+  }));
+```
+
+The `attempt` number starts at 1 for each logical call. A retry advances it. When a function waits for a child and [replays](../functions.md#replay-and-retry), the physical call ID changes but the attempt number stays the same. Count distinct `(logicalCallId, attempt)` pairs to see how many tries counted toward the retry budget.
+
+Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the worker will retry the failure. A running, suspended or unanswered call has `None`. Use `logicalCallId` to look up the input and final outcome in `logicalCalls`.
+
+Inside `run`, `yield* Execution` from `@tractorbeam/sdk` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.

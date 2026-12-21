@@ -109,8 +109,9 @@ const program = Effect.gen(function* () {
 
   yield* Console.log((yield* library.snapshot(Texts)).rows);
   yield* Console.log(yield* library.query(Query.from(Extract.dependencies).select((d) => d)));
-  yield* Console.log(yield* library.query(Query.from(Extract.attempts).select((a) => a)));
-  yield* Console.log(yield* library.query(Query.from(ReadPage.attempts).select((a) => a)));
+  const parents = yield* library.query(Query.from(Extract.physicalCalls).select((p) => p));
+  const children = yield* library.query(Query.from(ReadPage.physicalCalls).select((p) => p));
+  yield* Console.dir({ parents, children }, { depth: 5 });
 });
 
 await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Library))));
@@ -131,9 +132,11 @@ How many times did the reader actually try to recognize the page? Start with doc
 
 Start with `Extract.dependencies`. P1 requested the page at two different indexes. Both rows point to the same child logical ID because the page key is the same.
 
-Now compare the attempt numbers. `ReadPage.attempts` shows **1** and **2** because the reader failed and tried again. The rows for P1 and P2 in `Extract.attempts` both say **1**. P1 stopped without a result while it waited for the page. P2 finished that same attempt. That's why `Extract` can finish without a retry policy. See [Replay and retry](concepts/replay-and-retry.md) for how to tell the two apart in your own functions.
+Now look inside each physical call's `calls` array. Neither function batches inputs, so each array has one entry. Compare the `attempt` numbers for the same `logicalCallId`.
 
-B has a different array, so it needs a new `Extract` call. It reuses the recorded page answer. `ReadPage.attempts` still has just two rows.
+For `ReadPage`, you'll see **1** and **2** because the reader failed and tried again. For `Extract`, P1 and P2 both say **1**. P1 stopped without a result while it waited for the page. P2 finished that same attempt. That's why `Extract` can finish without a retry policy. See [Replay and retry](concepts/replay-and-retry.md) for how to tell the two apart in your own functions.
+
+B has a different array of pages, so it needs a new `Extract` call. It reuses the recorded page answer. `ReadPage.physicalCalls` still has just two rows.
 
 ## Handle failures and side effects
 

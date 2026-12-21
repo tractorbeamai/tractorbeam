@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
@@ -80,13 +81,20 @@ it.effect.prop(
         const physical = Query.from(echo.physicalCalls).select((r) => ({
           id: r.physicalCallId,
           status: r.status,
+          calls: r.calls,
         }));
 
         const running = yield* service
           .query(physical)
           .pipe(Effect.repeat({ until: (rows) => rows.length > 0 }));
 
-        expect(running).toEqual([{ id: payload.physicalCallId, status: "running" }]);
+        expect(running).toEqual([
+          {
+            id: payload.physicalCallId,
+            status: "running",
+            calls: [{ ...payload.attempts[0], result: Option.none() }],
+          },
+        ]);
 
         const exit = yield* Schema.encodeEffect(exitCodec(echo.Live[RpcId]))(
           Exit.succeed([Result.succeed(value)]),
@@ -95,7 +103,14 @@ it.effect.prop(
         yield* client.Complete({ token: grant.token, exit });
         yield* receipt.await;
         const completed = yield* service.query(physical);
-        expect(completed).toEqual([{ id: payload.physicalCallId, status: "completed" }]);
+
+        expect(completed).toEqual([
+          {
+            id: payload.physicalCallId,
+            status: "completed",
+            calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
+          },
+        ]);
       }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(queue.engine))));
     }),
 );
@@ -139,7 +154,9 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
       );
 
       const attempts = yield* service.query(
-        Query.from(parent.attempts).select((r) => ({ attempt: r.attempt })),
+        Query.from(parent.physicalCalls)
+          .unnest((p) => ({ call: p.calls }))
+          .select((p) => ({ attempt: p.call.attempt })),
       );
 
       expect(rows).toEqual([{ id: 5 }]);

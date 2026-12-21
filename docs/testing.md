@@ -78,7 +78,9 @@ it.effect("two traces share one classification even after a duplicate send", () 
     expect(rows).toEqual([{ reason: "timeout", failures: 2 }]);
 
     const attempts = yield* analytics.query(
-      Query.from(Classify.attempts).select((a) => ({ attempt: a.attempt })),
+      Query.from(Classify.physicalCalls)
+        .unnest((p) => ({ call: p.calls }))
+        .select((p) => ({ attempt: p.call.attempt })),
     );
     expect(attempts).toEqual([{ attempt: 1 }]);
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))),
@@ -91,7 +93,9 @@ Run the file from the repository root:
 pnpm --filter @tractorbeam/sdk exec vitest run test/Failures.test.ts
 ```
 
-The test should pass. The total of two rules out two mistakes: counting the retried page would give you three failures, and dropping the new trace because its message looked familiar would give you one. If the classifier ran twice, the count would still be right. Only the assertion on `Classify.attempts` would catch the extra work.
+The test should pass. The total of two rules out two mistakes: counting the retried page would give you three failures, and dropping the new trace because its message looked familiar would give you one.
+
+If the classifier processed the same message twice, the count would still be right. That's why the test also reads `Classify.physicalCalls`. Each physical call lists the logical calls it handled. `unnest` gives us one row per input in each batch, so the test would catch the extra work even if both inputs went to the worker together.
 
 ## Check that different inputs stay separate
 

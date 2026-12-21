@@ -415,8 +415,42 @@ export function suite<E>(name: string, engine: Engine<E>) {
       ]);
 
       const physical = yield* service.query(Query.from(score.physicalCalls).select((c) => c));
-      const attempts = yield* service.query(Query.from(score.attempts).select((c) => c));
+
+      const attempts = yield* service.query(
+        Query.from(score.physicalCalls)
+          .unnest((p) => ({ call: p.calls }))
+          .select((p) => ({
+            physicalCallId: p.physicalCallId,
+            logicalCallId: p.call.logicalCallId,
+            attempt: p.call.attempt,
+            result: p.call.result,
+          })),
+      );
+
       expect(physical).toHaveLength(batches.length);
+
+      const logical = yield* service.query(Query.from(score.logicalCalls).select((c) => c));
+      const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
+
+      expectRows(
+        physical.map((p) => p.calls.map((c) => inputs.get(c.logicalCallId)).sort()),
+        batches.map((batch) => batch.toSorted()),
+      );
+
+      expectRows(
+        attempts.map(({ logicalCallId, attempt, result }) => ({
+          input: inputs.get(logicalCallId),
+          attempt,
+          result,
+        })),
+        [
+          { input: "hello", attempt: 1, result: Option.some(Result.succeed(5)) },
+          { input: "slow", attempt: 1, result: Option.some(Result.fail("busy")) },
+          { input: "slow", attempt: 2, result: Option.some(Result.succeed(4)) },
+          { input: "bad", attempt: 1, result: Option.some(Result.fail("busy")) },
+          { input: "bad", attempt: 2, result: Option.some(Result.fail("busy")) },
+        ],
+      );
 
       expect(new Set(attempts.map((c) => c.physicalCallId))).toEqual(
         new Set(physical.map((c) => c.physicalCallId)),
@@ -424,7 +458,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       // Three logical calls; the two "bad" rows share one key.
       expect(new Set(attempts.map((c) => c.logicalCallId)).size).toBe(3);
-      expect(attempts.map((c) => c.attempt).toSorted()).toEqual([1, 1, 1, 2, 2]);
       expect(batches.flat().toSorted()).toEqual(["bad", "bad", "hello", "slow", "slow"]);
       expect(batches.every((batch) => batch.length <= 3)).toBe(true);
     }).pipe(Effect.provide(layer(pipeline)));

@@ -158,7 +158,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
     const callTables = new Map<string, Fn.Logical>();
 
     for (const fn of pipeline.functions) {
-      for (const table of [fn.logicalCalls, fn.physicalCalls, fn.attempts, fn.dependencies]) {
+      for (const table of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
         callTables.set(table.id, fn);
       }
     }

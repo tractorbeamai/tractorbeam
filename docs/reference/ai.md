@@ -61,7 +61,9 @@ Use a field list only if those fields identify interchangeable inputs. `key: []`
 
 A missing answer is different from `detected: false`. A successful negative answer produces a row through `.call`. A failed call produces no row, so counting successful answers alone can understate how many sessions you tried to analyze.
 
-Read `.logicalCalls` for the input and outcome or `.attempts` for individual tries. `Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too. [Reading history](fn.md#inspect-missing-results) does not request another inference.
+Read `logicalCalls` for the input and final outcome. To see whether an earlier try failed before the model returned a valid answer, [inspect the results in `physicalCalls`](fn.md#see-what-happened-to-each-input). Reading history doesn't request another inference.
+
+`Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too.
 
 ## Embed text for search
 

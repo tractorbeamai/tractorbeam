@@ -47,7 +47,7 @@ The programming model describes relations. Incremental maintenance is an executi
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its cursor. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidCursor`.
 - **Delivery:** An outbox requests change batches. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
-Engines can choose different batch boundaries, polling intervals, storage layouts and commit protocols. Their execution histories can differ. A query over attempts reports the work that actually ran. Equal application inputs alone do not imply equal attempt counts, costs or intermediate snapshots.
+Engines can choose different batch boundaries, polling intervals, storage layouts and commit protocols. Their execution histories can differ. A query over physical calls reports the work the engine authorized. Equal application inputs alone do not imply equal attempt counts, costs or intermediate snapshots.
 
 CDC belongs to the connector. For example, [@tractorbeam/connect-github](packages/connect-github/src/GitHub.ts) selects the latest event **before** filtering deletes. Filtering first would resurrect the previous issue. A different connector might order by source revision instead of arrival offset. Neither requires an inbox mutation API.
 
@@ -113,9 +113,9 @@ Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engi
 
 Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
 
-A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. `Fn.attempts` links the two: each row records one logical call's participation in one physical call, including its attempt number and any result. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
+A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. Each row of `Fn.physicalCalls` lists the logical calls it served in `calls`, with an attempt number and optional result for each. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
 
-Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Exhausting the budget without a reply leaves an `indeterminate` call with no typed outcome. Reading `Fn.logicalCalls`, `Fn.physicalCalls`, `Fn.attempts` or `Fn.dependencies` creates no demand.
+Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Exhausting the budget without a reply leaves an `indeterminate` call with no typed outcome. Reading `Fn.logicalCalls`, `Fn.physicalCalls` or `Fn.dependencies` creates no demand.
 
 Demand contains distinct keys across all uses of a function. Joining successes back to the original rows preserves duplicates. For one use with non-null string inputs, the relational model is:
 
@@ -178,7 +178,7 @@ Each physical invocation returns an Effect `Result` or suspends with a list of c
 
 The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
 
-`Query.from(Extract.attempts)` shows the attempt number the engine authorized for each physical invocation. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
+`Query.from(Extract.physicalCalls).unnest((p) => ({ call: p.calls }))` shows the attempt number the engine authorized for each physical invocation. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
 
 The engine may restart the handler from the beginning as child results arrive. **Authors must keep the code between calls deterministic.** Given the same input and recorded child outcomes, the handler must request the same work and produce the same result. The SDK does not enforce this contract.
 

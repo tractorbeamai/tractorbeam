@@ -177,7 +177,11 @@ it.effect.prop(
       const sources = new Map<string, readonly unknown[]>();
       Execution.inspect(Job, [call], sources);
       const [row] = sources.get(Job.logicalCalls.id) as { status: string; outcome: unknown }[];
-      expect(sources.get(Job.attempts.id)).toMatchObject(attempts.map((n) => ({ attempt: n })));
+
+      expect(sources.get(Job.physicalCalls.id)).toMatchObject(
+        attempts.map((attempt) => ({ calls: [{ logicalCallId, attempt }] })),
+      );
+
       const result = call.attempts.at(-1)?.reply;
 
       if (call.status !== "settled") {

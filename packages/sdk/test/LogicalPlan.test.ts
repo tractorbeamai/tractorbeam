@@ -36,7 +36,6 @@ it("exposes the same logical contract with or without an implementation", () => 
         logicalCalls: Parse.logicalCalls,
         physicalCalls: Parse.physicalCalls,
         dependencies: Parse.dependencies,
-        attempts: Parse.attempts,
       },
     ]);
   }

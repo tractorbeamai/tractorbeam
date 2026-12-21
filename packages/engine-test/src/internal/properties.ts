@@ -181,10 +181,12 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         expect(seen.sort()).toEqual([...unique].sort());
 
         const attempts = yield* service.query(
-          Query.from(extract.attempts).select((r) => ({
-            attempt: r.attempt,
-            id: r.physicalCallId,
-          })),
+          Query.from(extract.physicalCalls)
+            .unnest((p) => ({ call: p.calls }))
+            .select((r) => ({
+              attempt: r.call.attempt,
+              id: r.physicalCallId,
+            })),
         );
 
         expect(attempts.every((a) => a.attempt === 1)).toBe(true);

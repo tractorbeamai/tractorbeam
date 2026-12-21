@@ -50,7 +50,7 @@
 - [x] [P0] Project failed inputs and errors from engine records so users can inspect missing rows without maintaining a dead-letter queue.
 - [x] [P0] Return one `Result` per batch input so users can distinguish individual failures from a failed request or malformed reply.
 - [x] [P0] Track retries per logical call so regrouping failed inputs preserves their budgets and skips successful siblings.
-- [x] [P0] Expose logical calls, attempts and physical calls as queryable history so users can trace missing results and retries.
+- [x] [P0] Expose logical calls and physical calls with per-input attempt numbers as queryable history so users can trace missing results and retries.
 - [x] [P0] Show analysis coverage in the flagship example so failed inference cannot masquerade as improved agent reliability.
 
 ## Drive execution from materialized demand
