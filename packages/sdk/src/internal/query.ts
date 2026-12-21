@@ -546,6 +546,19 @@ type Input<R extends string, F extends Fields> =
   | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F> }
   | Query<F>;
 type Nullable<F extends Fields> = { [K in keyof F]: Schema.NullOr<F[K]> };
+
+function hasWindow(node: Node): boolean {
+  if ("args" in node) {
+    return node.args.some(hasWindow);
+  }
+
+  if ("argument" in node) {
+    return hasWindow(node.argument);
+  }
+
+  return "window" in node;
+}
+
 type Join = "inner" | "left" | "cross" | "semi" | "anti";
 type On<R extends string, C extends Selection<R>, F extends Fields> = (
   left: Columns<R, Selected<C>>,
@@ -636,6 +649,12 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const on = test?.(columns(this.#from, left, ["left"]), columns(this.#from, fields, ["right"]))[
       ExpressionTypeId
     ].node ?? { literal: true };
+
+    if (hasWindow(on)) {
+      throw new TypeError(
+        "Compute the window in select before using its result in a join predicate",
+      );
+    }
 
     const step: Step = { join: kind, on, right };
 

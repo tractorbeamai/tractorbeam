@@ -95,7 +95,7 @@ function accumulator(aggregate: AggregateNode) {
       } else if (aggregate.op === "max") {
         total = count ? Math.max(total, n) : n;
       } else if (aggregate.op !== "count") {
-        total += n;
+        total = finite(aggregate.op, total + n);
       }
 
       count++;
@@ -111,6 +111,14 @@ function accumulator(aggregate: AggregateNode) {
 
     return aggregate.op === "avg" ? total / count : total;
   };
+}
+
+function finite(op: string, value: number) {
+  if (!Number.isFinite(value)) {
+    throw new RangeError(`${op} must produce a finite number`);
+  }
+
+  return value;
 }
 
 // Scale before multiplying so even extreme finite vectors have a usable norm.
@@ -282,13 +290,17 @@ export function evaluate(
       case "lte":
         return a <= b;
       case "add":
-        return a + b;
+        return finite(node.op, a + b);
       case "sub":
-        return a - b;
+        return finite(node.op, a - b);
       case "mul":
-        return a * b;
+        return finite(node.op, a * b);
       case "div":
-        return a / b;
+        if (b === 0) {
+          throw new RangeError("Division by zero");
+        }
+
+        return finite(node.op, a / b);
       case "greatest":
         return Math.max(a, b);
       case "ceil":

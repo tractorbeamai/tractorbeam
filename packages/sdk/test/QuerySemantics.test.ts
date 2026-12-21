@@ -46,6 +46,111 @@ const Pairs = {
 
 const noCalls = () => expect.fail("A filter cannot dispatch work");
 
+const ratios = {
+  kind: "table",
+  id: "Ratios",
+  schema: Schema.Struct({ amount: Schema.Finite, units: Schema.Finite }),
+} as const;
+
+it("division rejects zero and overflow before a comparison can hide the result", () => {
+  const query = Query.from(ratios)
+    .where((r) => Query.gt(Query.div(r.amount, r.units), 1))
+    .select((r) => r);
+
+  const run = (amount: number, units: number) =>
+    evaluate(query, new Map([[ratios.id, [{ amount, units }]]]), noCalls);
+
+  expect(run(-5, -2)).toEqual([{ amount: -5, units: -2 }]);
+  expect(() => run(1, 0)).toThrow(/division by zero/i);
+  expect(() => run(0, -0)).toThrow(/division by zero/i);
+  expect(() => run(Number.MAX_VALUE, 0.5)).toThrow(/finite/);
+});
+
+it("arithmetic and aggregate totals reject overflow", () => {
+  const input = new Map([
+    [
+      ratios.id,
+      [
+        { amount: Number.MAX_VALUE, units: 2 },
+        { amount: Number.MAX_VALUE, units: 3 },
+      ],
+    ],
+  ]);
+
+  const rows = Query.from(ratios);
+
+  for (const query of [
+    rows.select((r) => ({ value: Query.add(r.amount, r.amount) })),
+    rows.select((r) => ({ value: Query.sub(r.amount, -Number.MAX_VALUE) })),
+    rows.select((r) => ({ value: Query.mul(r.amount, r.units) })),
+    rows.aggregate((r) => ({ value: Query.sum(r.amount) })),
+    rows.select((r) => ({ value: Query.avg(r.amount).over({ orderBy: r.units }) })),
+  ]) {
+    expect(() => evaluate(query, input, noCalls)).toThrow(/finite/);
+  }
+});
+
+it("a conditional can skip division when the denominator is zero", () => {
+  const query = Query.from(ratios).select((r) => ({
+    price: Query.when(eq(r.units, 0), 0).otherwise(Query.div(r.amount, r.units)),
+  }));
+
+  expect(
+    evaluate(
+      query,
+      new Map([
+        [
+          ratios.id,
+          [
+            { amount: 4, units: 0 },
+            { amount: 7, units: 2 },
+          ],
+        ],
+      ]),
+      noCalls,
+    ),
+  ).toEqual([{ price: 0 }, { price: 3.5 }]);
+});
+
+it("a join can use a window computed on its input but cannot define one in its predicate", () => {
+  const rows = Query.from(ratios);
+
+  expect(() =>
+    rows.leftJoin(ratios, (l, r) => eq(Query.count().over({ orderBy: l.amount }), r.units)),
+  ).toThrow(/window.*join/i);
+
+  expect(() =>
+    rows.antiJoin(ratios, (l, r) =>
+      and(
+        eq(l.units, r.units),
+        eq(l.amount, Query.add(Query.count().over({ orderBy: r.units }), 1)),
+      ),
+    ),
+  ).toThrow(/window.*join/i);
+
+  const ranked = rows.select((r) => ({ rank: Query.count().over({ orderBy: r.amount }) }));
+
+  const query = Query.from(ranked)
+    .join(ratios, (l, r) => eq(l.rank, r.units))
+    .select((r) => ({ amount: r.right.amount }));
+
+  expect(
+    evaluate(
+      query,
+      new Map([
+        [
+          ratios.id,
+          [
+            { amount: 7, units: 2 },
+            { amount: 4, units: 3 },
+          ],
+        ],
+      ]),
+      noCalls,
+    ),
+  ).toEqual([{ amount: 7 }]);
+});
+
 it("cosine similarity handles extreme scales and rejects undefined directions", () => {
   const vector = Schema.Array(Schema.Finite);
 

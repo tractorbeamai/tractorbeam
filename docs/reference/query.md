@@ -265,6 +265,8 @@ If one customer spends 30 and then 20, the two orders have `spent` values of 30 
 
 Call `.over` on any aggregate to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. A windowed `arrayAgg` follows this explicit order. With `distinct`, it keeps the first occurrence of each value.
 
+If you want to match orders using a running total, compute `spent` before the join. Otherwise, an order that matches several rows could count toward the total several times. Start the join with `Query.from(running)` and refer to `spent` like any other column. Tractorbeam rejects `.over(...)` inside a join condition when you build the query.
+
 ### Outputs
 
 Pass a finished query to `pipeline.evaluate` for a finite evaluation, to a [View](view.md) for a continuously readable result, or to an [Outbox](outbox.md) for continuous delivery. You can reuse one query for all three.
@@ -302,6 +304,10 @@ Import these from `@tractorbeam/sdk`. This is the complete set.
 | `when(test, yes).otherwise(no)`     | Chooses between two numbers. `no` can also be `null`.  |
 
 The second argument of a comparison or arithmetic operator can be a literal or an expression. A [Fn](fn.md) call is also an expression.
+
+Division by zero fails the query. If a row can have zero units, decide what price to show for that row. For example, `Query.when(eq(r.units, 0), 0).otherwise(Query.div(r.amount, r.units))` returns zero without evaluating the division. For an amount of 7 and two units, it returns 3.5.
+
+Evaluation also fails if `add`, `sub`, `mul` or `div` produces a non-finite number, or if the running total in `sum` or `avg` overflows.
 
 `cosineSimilarity` takes two array expressions. Both vectors must have the same length, finite components and nonzero magnitude. Invalid vectors fail evaluation. Parallel vectors score 1, perpendicular vectors score 0 and opposite vectors score −1, subject to floating-point rounding. Use `gt(cosineSimilarity(a.vector, b.vector), 0.88)` in a join to keep pairs above a threshold.
 

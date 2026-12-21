@@ -107,13 +107,15 @@ Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a
 
 `Query.from(outbox.deliveries)` exposes the current state of each delivery. `Query.from(outbox.physicalCalls)` exposes individual write attempts keyed back to the delivery by `logicalCallId = deliveryId`. A worker executes a write without suspension. The engine retries in commit order under the outbox's policy. An exhausted delivery remains at the head of that outbox and blocks later writes to it.
 
-`over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition. The window orders the calculation, not the output rows.
+`over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition. The window orders the calculation, not the output rows. Join predicates can reference window results projected by either input but cannot define windows.
 
 `join`, `leftJoin` and `crossJoin` expose `{ left, right }` to preserve both schemas. A left join makes each right column nullable. `semiJoin` and `antiJoin` keep only the left columns and never multiply a left row by its number of matches.
 
 Group keys become output columns alongside the metrics. With no input, grouped queries produce no rows. A global aggregate produces one row: counts return zero, numeric reductions return null and `arrayAgg` returns an empty array. `count()` counts rows. `count(column)` skips nulls. `count(distinct(column))` deduplicates only that aggregate's non-null inputs. `.distinct()` deduplicates whole projected rows.
 
-`arrayAgg` preserves nulls and multiplicity. Grouped and global collections use canonical value order so equal multisets yield identical arrays and function keys. Window collections follow the window order. `distinct` keeps one copy of each value, including null, at its first position. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
+`arrayAgg` preserves nulls and multiplicity. Grouped and global collections use canonical value order so equal multisets yield identical arrays and function keys. Window collections follow the window order. `distinct` keeps one copy of each value, including null, at its first position.
+
+Division by zero, non-finite results from `add`, `sub`, `mul` or `div`, and overflowing totals in `sum` or `avg` fail evaluation at the operation. `when` evaluates only the selected branch. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
 
 ## Fn maps values to values and preserves multiplicity
 
