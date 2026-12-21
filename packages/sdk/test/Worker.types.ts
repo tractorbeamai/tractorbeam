@@ -51,10 +51,10 @@ Effect.gen(function* () {
 
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
 
-  output satisfies readonly (
-    | Result.Result<readonly number[], never>
-    | typeof WorkerProtocol.Suspended.Type
-  )[];
+  output satisfies readonly Result.Result<readonly number[], never>[];
+
+  // @ts-expect-error A batch of one cannot replay a suspended handler.
+  client.EmbedTrace({ ...attempt, inputs: ["text"], results: [] });
 
   // @ts-expect-error A worker only exposes its declared subset.
   client.AnalyzeTrace({ ...attempt, inputs: ["text"] });

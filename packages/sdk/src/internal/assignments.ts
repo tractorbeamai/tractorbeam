@@ -23,13 +23,13 @@ import { Resources } from "./procedure.ts";
 import type { Fields, Query } from "./query.ts";
 import * as Resource from "./resource.ts";
 import * as Scheduler from "./scheduler.ts";
+import { project } from "./value.ts";
 import { Rpcs, type Worker } from "./worker.ts";
 import {
   Control,
   exitCodec,
   InvalidCompletion,
   type Procedure,
-  project,
   StaleAssignment,
 } from "./workerProtocol.ts";
 
@@ -290,8 +290,8 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
           const physicalCallId = SecureRandom.uuidV4Unsafe();
 
           const encoded = yield* Effect.result(
-            Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))(
-              Dispatch.payload(physicalCallId, items),
+            Dispatch.payload(physicalCallId, items).pipe(
+              Effect.flatMap(Schema.encodeEffect(Schema.toCodecJson(owner.rpc.payloadSchema))),
             ),
           );
 

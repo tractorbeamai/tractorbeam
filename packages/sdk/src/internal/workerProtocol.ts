@@ -1,5 +1,7 @@
+import type * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import type * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
@@ -62,36 +64,18 @@ export type PhysicalRpc<
   E = unknown,
 > = Rpc.Rpc<
   N,
-  Schema.Struct<
-    typeof executionFields & {
-      readonly results: Schema.optional<typeof Results>;
-      readonly inputs: Schema.NonEmptyArray<Schema.toType<I>>;
+  Schema.Codec<
+    Schema.Struct.Type<typeof executionFields> & {
+      readonly results?: typeof Results.Type | undefined;
+      readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
     }
   >,
-  Schema.$Array<
-    Schema.Union<
-      readonly [
-        Schema.Result<Schema.toType<Schema.Schema<O>>, Schema.toType<Schema.Schema<E>>>,
-        typeof Suspended,
-      ]
-    >
-  >,
+  Schema.Codec<readonly (Result.Result<O, E> | typeof Suspended.Type)[]>,
   typeof Rejected
 >;
 
 // RPC tags are invariant. A deployment may contain any mix of literal tags.
-export type Procedure = Rpc.Rpc<
-  any,
-  Schema.Codec<Rpc.Payload<PhysicalRpc>>,
-  Schema.Codec<Rpc.Success<PhysicalRpc>>,
-  Schema.Codec<Rejected, (typeof Rejected)["Encoded"]>
->;
-
-// Batch and memo keys project an input onto named fields and compare the
-// resulting tuples with Equal.
-export function project(input: unknown, fields: readonly string[]) {
-  return fields.map((field) => Reflect.get(input as object, field));
-}
+export type Procedure = PhysicalRpc<any>;
 
 const Token = Schema.NonEmptyString;
 

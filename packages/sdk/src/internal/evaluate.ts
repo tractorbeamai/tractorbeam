@@ -13,7 +13,7 @@ import {
   type Node,
   type RelationPlan,
 } from "./query.ts";
-import { encode } from "./value.ts";
+import { encode, readPath } from "./value.ts";
 
 export const pending = Symbol("pending");
 
@@ -167,9 +167,7 @@ export function evaluate(
 
   function read(node: Node, row: unknown, original: unknown): unknown {
     if ("path" in node) {
-      return node.path.length === 0
-        ? original
-        : node.path.reduce<unknown>((v, k) => Reflect.get(v as object, k), row);
+      return node.path.length === 0 ? original : readPath(row, node.path);
     }
 
     if ("literal" in node) {

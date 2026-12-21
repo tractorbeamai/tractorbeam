@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as Fn from "./internal/fn.ts";
-import * as Query from "./internal/query.ts";
+import { type Children, mapField, readPath } from "./internal/value.ts";
 
 export function embed<const N extends string>(name: N, options: Fn.ExecutionOptions = {}) {
   return Fn.make(name, {
@@ -23,16 +23,21 @@ export function embed<const N extends string>(name: N, options: Fn.ExecutionOpti
   });
 }
 
+const Reference = Symbol.for("@tractorbeam/sdk/Ai/Reference");
 type Ref = {
-  readonly [Query.ExpressionTypeId]: {
-    readonly relation: string;
+  readonly [Reference]: {
+    readonly source: symbol;
     readonly schema: Schema.Schema<unknown>;
-    readonly node: { readonly path: readonly string[] };
+    readonly path: readonly string[];
   };
 };
 
-type FieldsOf<I> = I extends { fields: infer F extends Query.Fields } ? F : {};
-type Input<I> = Ref & Query.Columns<string, FieldsOf<I>>;
+type Input<I> = Ref &
+  ([Children<I>] extends [never]
+    ? unknown
+    : {
+        readonly [K in keyof Children<I> & string]: Input<Children<I>[K]>;
+      });
 
 // Fold static substitutions into the text. Only input references vary between calls.
 export function prompt(strings: TemplateStringsArray, ...values: readonly (Ref | string)[]) {
@@ -63,20 +68,24 @@ export function generateObject<
     },
 ) {
   const { input, output, prompt: build, ...policy } = options;
-  const row = { [Query.ExpressionTypeId]: { relation: name, schema: input, node: { path: [] } } };
-  const fields = ("fields" in input ? input.fields : {}) as FieldsOf<I>;
-  const { strings, refs } = build(Object.assign(row, Query.columns(name, fields)));
+  const source = Symbol(name);
 
-  const paths = refs.map(({ [Query.ExpressionTypeId]: { relation, node } }) => {
-    if (relation !== name) {
+  const ref = (schema: Schema.Schema<unknown>, path: string[]): Ref => ({
+    [Reference]: { source, schema, path },
+  });
+
+  const { strings, refs } = build(mapField(input, ref) as Input<I>);
+
+  const paths = refs.map(({ [Reference]: field }) => {
+    if (field.source !== source) {
       throw new TypeError(`Prompt references must belong to ${name}`);
     }
 
-    return node.path;
+    return field.path;
   });
 
   const encoders = refs.map((ref) =>
-    ref[Query.ExpressionTypeId].schema.pipe(
+    ref[Reference].schema.pipe(
       Schema.toType,
       Schema.toCodecJson,
       Schema.fromJsonString,
@@ -95,7 +104,7 @@ export function generateObject<
         let text = strings[0]!;
 
         for (const [i, path] of paths.entries()) {
-          const field = path.reduce<unknown>((v, k) => Reflect.get(v as object, k), value);
+          const field = readPath(value, path);
           const json = yield* encoders[i]!(field);
           text += json + strings[i + 1]!;
         }

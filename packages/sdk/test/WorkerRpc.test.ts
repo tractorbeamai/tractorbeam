@@ -94,6 +94,13 @@ it.effect(
       const request = { ...assignmentIds(2), inputs: ["x", "four"] as const };
       const single = yield* RpcTest.makeClient(one[Rpcs]).pipe(Effect.provide(one[Handlers]));
       const batch = yield* RpcTest.makeClient(many[Rpcs]).pipe(Effect.provide(many[Handlers]));
+      const replay = { ...assignmentIds(), inputs: ["x"] as const, results: [] };
+      const replayed = yield* single.Size(replay);
+      expect(replayed).toEqual([Result.succeed(1)]);
+      expect(Schema.is(batched[RpcId].payloadSchema)(replay)).toBe(false);
+      const suspended = [{ _tag: "Suspended", calls: [{ functionId: "Child", input: "x" }] }];
+      expect(Schema.is(size.Live[RpcId].successSchema)(suspended)).toBe(true);
+      expect(Schema.is(batched[RpcId].successSchema)(suspended)).toBe(false);
       const rejection = yield* Effect.flip(single.Size(request));
       const result = yield* batch.Size(request);
       expect(rejection).toMatchObject({ reason: "InvalidBatch" });

@@ -12,34 +12,42 @@ import { Execution } from "../Execution.ts";
 import * as Evaluation from "./evaluation.ts";
 import type { Handler } from "./fn.ts";
 import type { Requirement } from "./resource.ts";
+import { project } from "./value.ts";
 import {
   executionFields,
   type PhysicalRpc,
-  project,
   Rejected,
   Results,
   Suspended,
 } from "./workerProtocol.ts";
 
-export function procedure<const N extends string, I extends Schema.Top, O, E>(
+export function batch<const N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: {
     input: I;
     output: Schema.Schema<O>;
     error: Schema.Schema<E>;
   },
-): PhysicalRpc<N, I, O, E> {
+) {
   return Rpc.make(name, {
     payload: {
       ...executionFields,
-      results: Schema.optional(Results),
+      results: Schema.optionalKey(Schema.Never),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
-    success: Schema.Array(
-      Schema.Union([Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error)), Suspended]),
-    ),
+    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
     error: Rejected,
   });
+}
+
+export function procedure<N extends string, I extends Schema.Top, O, E>(
+  name: N,
+  fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
+) {
+  const rpc = batch(name, fn);
+  return rpc
+    .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
+    .setSuccess(Schema.Array(Schema.Union([rpc.successSchema.value, Suspended])));
 }
 
 export function delivery<const N extends string, I, E>(
@@ -47,14 +55,7 @@ export function delivery<const N extends string, I, E>(
   input: Schema.Codec<I>,
   error: Schema.Schema<E>,
 ) {
-  return Rpc.make(name, {
-    payload: {
-      ...executionFields,
-      inputs: input.pipe(Schema.toType, Schema.NonEmptyArray),
-    },
-    success: Schema.Array(Schema.Result(Schema.Void, Schema.toType(error))),
-    error: Rejected,
-  });
+  return batch(name, { input, output: Schema.Void, error });
 }
 
 export const RpcId = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
@@ -98,8 +99,8 @@ export function writerLayer<D, N extends string, I, E, R>(
   rpc: ReturnType<typeof delivery<N, I, E>>,
   write: (input: I) => Effect.Effect<void, E, R>,
 ) {
-  return layer(definition, rpc, [], ({ inputs, ...execution }) => {
-    if (inputs.length !== 1 || execution.attempts.length !== 1) {
+  return layer(definition, rpc, [], ({ inputs, results, ...execution }) => {
+    if (results !== undefined || inputs.length !== 1 || execution.attempts.length !== 1) {
       return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
     }
 
@@ -147,6 +148,7 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
   const limit = handler.batch?.maxSize ?? 1;
 
   if (
+    (handler.batch && results !== undefined) ||
     !Number.isSafeInteger(limit) ||
     inputs.length < 1 ||
     inputs.length > limit ||

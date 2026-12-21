@@ -150,9 +150,14 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
         const attempts: number[] = [];
 
         const first = Fn.make("First", {
-          input: Schema.Struct({ text: Schema.String }),
+          input: Schema.Struct({ text: Schema.String, trace: Schema.Int }),
           output: Schema.String,
-          run: ({ text }) => Effect.sync(() => `${text}/${++reads}`),
+          error: Schema.String,
+          key: ["text"],
+          run: ({ text }) => {
+            const answer = `${text}/${++reads}`;
+            return interrupted === "rejected child" ? Effect.fail(answer) : Effect.succeed(answer);
+          },
         });
 
         const retry = { maxAttempts: 2, initialDelay: 1000 };
@@ -191,7 +196,16 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
           output: Schema.String,
           retry,
           run: Effect.fn("Parent")(function* (text: string) {
-            const value = yield* first({ text });
+            const answers = yield* Fn.all(
+              [1, 2, 1].map((trace) => Effect.result(first({ text, trace }))),
+            );
+
+            const value = Result.getOrElse(answers[0]!, (error) => error);
+
+            const answer =
+              interrupted === "rejected child" ? Result.fail(value) : Result.succeed(value);
+
+            expect(answers).toEqual([answer, answer, answer]);
             return yield* interrupted === "parent" ? pause(value) : last(value);
           }),
         });
@@ -245,7 +259,10 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
           });
 
           const edges = yield* service.evaluate(dependencies);
-          expect(edges).toHaveLength(interrupted === "parent" ? 1 : 2);
+          expect(edges).toHaveLength(interrupted === "parent" ? 2 : 3);
+          const shared = edges.filter((edge) => edge.functionId === first.id);
+          expect(shared).toHaveLength(2);
+          expect(shared[0]!.childLogicalCallId).toEqual(shared[1]!.childLogicalCallId);
           return { id: rows[0]!.id, edges };
         }).pipe(Effect.provide(Engine));
 
@@ -370,44 +387,50 @@ for (const maxAttempts of [1, 2]) {
         const analyze = Fn.make("Analyze", {
           input: Schema.String,
           output: Schema.String,
-          retry: { maxAttempts },
-          run: (text) =>
-            Effect.gen(function* () {
-              const execution = yield* Execution;
-              executions.push(execution);
-
-              if (executions.length === 1) {
-                yield* Deferred.succeed(started, undefined);
-                return yield* Effect.never;
-              }
-
-              yield* Deferred.succeed(resumed, undefined);
-              return text;
-            }),
         });
 
         const results = View.make("Results", {
           query: Query.from(Requests).select((r) => ({ text: analyze.call(r.text) })),
         });
 
-        const pipeline = Pipeline.make("Resume", {
-          inboxes: [Requests],
-          functions: [analyze],
-          views: [results],
-          outboxes: [],
-        });
+        const deploy = (budget: number) =>
+          Pipeline.make("Resume", {
+            inboxes: [Requests],
+            views: [results],
+            outboxes: [],
+            functions: [
+              analyze.toLayer({
+                retry: { maxAttempts: budget },
+                run: (text) =>
+                  Effect.gen(function* () {
+                    const execution = yield* Execution;
+                    executions.push(execution);
 
+                    if (executions.length === 1) {
+                      yield* Deferred.succeed(started, undefined);
+                      return yield* Effect.never;
+                    }
+
+                    yield* Deferred.succeed(resumed, undefined);
+                    return text;
+                  }),
+              }),
+            ],
+          });
+
+        const initial = deploy(maxAttempts === 1 ? 2 : 1);
+        const pipeline = deploy(maxAttempts);
         const Engine = LocalPipelineEngine.layerSql(pipeline);
 
         yield* Effect.gen(function* () {
-          const service = yield* pipeline;
+          const service = yield* initial;
 
           yield* service
             .evaluate(Requests.insert([a]), { id: "one", wait: false })
             .pipe(Effect.asVoid);
 
           yield* Deferred.await(started);
-        }).pipe(Effect.provide(Engine));
+        }).pipe(Effect.provide(LocalPipelineEngine.layerSql(initial)));
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;

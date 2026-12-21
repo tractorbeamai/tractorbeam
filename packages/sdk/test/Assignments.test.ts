@@ -201,6 +201,26 @@ const report = (token: string, sizes: number[]) =>
     return { token, exit };
   });
 
+it.effect("a singleton batch rejects suspension without losing the assignment", () =>
+  Effect.gen(function* () {
+    const queue = yield* makeQueue.pipe(Effect.provide(InferenceLive));
+    const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const wave = yield* queue.run("EmbedTrace", [row("one")]).pipe(Effect.forkChild);
+    const { token } = yield* client.Acquire();
+
+    const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.definition[RpcId]))(
+      Exit.succeed([{ _tag: "Suspended", calls: [{ functionId: "Child", input: "one" }] }]),
+    );
+
+    const error = yield* Effect.flip(client.Complete({ token, exit }));
+    expect(error).toBeInstanceOf(InvalidCompletion);
+    const reply = yield* report(token, [3]);
+    yield* client.Complete(reply);
+    const results = yield* Fiber.join(wave);
+    expect(results).toEqual([Result.succeed([3])]);
+  }),
+);
+
 it.effect(
   "renewal extends authority and expiry retries only the logical call with fresh authority",
   () =>

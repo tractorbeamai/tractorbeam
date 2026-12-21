@@ -26,7 +26,6 @@ import * as SqlStorage from "./sqlStorage.ts";
 import { layerMemory as memory, Storage, type Table, Transaction } from "./storage.ts";
 import { encode } from "./value.ts";
 import * as Worker from "./worker.ts";
-import { project } from "./workerProtocol.ts";
 
 type History = Execution.History & { deliveries: Map<string, readonly Delivery[]> };
 
@@ -218,13 +217,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         throw new Error(`Unknown function: ${functionId}`);
       }
 
-      const operation = fn[Fn.Operation];
-
-      if (fn.key === undefined && operation) {
-        return encode([functionId, operation.name, operation.config, arg]);
-      }
-
-      return encode([functionId, fn.key && fn.key !== "input" ? project(arg, fn.key) : arg]);
+      return Fn.memoKey(fn, arg);
     }
 
     let committed: History = {
@@ -762,7 +755,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
             if (!Execution.settled(call)) {
               const rpc = yield* worker.lookup(call.functionId);
               const { retry } = Context.get(rpc.annotations, Fn.Requirements);
-              const resumed = Execution.Event.Resumed({ budget: retry?.maxAttempts ?? 1 });
+              const resumed = Execution.Event.Resumed({ budget: retry.maxAttempts });
               resume.push(Execution.transition(call, resumed));
             }
           }

@@ -1,7 +1,9 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as HashMap from "effect/HashMap";
+import * as MutableHashSet from "effect/MutableHashSet";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -16,8 +18,8 @@ const { WorkflowInstance } = WorkflowEngine;
 export class Evaluation extends Context.Service<
   Evaluation,
   {
-    readonly results: typeof Results.Type;
-    readonly calls: (typeof Call.Type)[];
+    readonly results: HashMap.HashMap<typeof Call.Type, (typeof Results.Type)[number]["result"]>;
+    readonly calls: MutableHashSet.MutableHashSet<typeof Call.Type>;
     readonly instance: WorkflowEngine.WorkflowInstance["Service"];
   }
 >()("@tractorbeam/sdk/internal/evaluation") {}
@@ -31,8 +33,8 @@ const pass = Workflow.make("Fn", { payload: {}, idempotencyKey: () => "" }).anno
 function evaluate<A, E, R>(
   body: Effect.Effect<A, E, R>,
   id: string,
-  results: typeof Results.Type,
-  calls: (typeof Call.Type)[],
+  results: Evaluation["Service"]["results"],
+  calls: Evaluation["Service"]["calls"],
 ) {
   return Effect.acquireUseRelease(
     Effect.sync(() => WorkflowInstance.initial(pass, id)),
@@ -63,21 +65,14 @@ export function invoke<I, O, E>(
 
   return Effect.fnUntraced(function* (value: I) {
     const { results, calls, instance } = yield* Evaluation;
-    const arg = yield* encode(value).pipe(Effect.orDie);
+    const request = { functionId, input: yield* encode(value).pipe(Effect.orDie) };
+    const result = HashMap.get(results, request);
 
-    const matches = (request: typeof Call.Type) =>
-      request.functionId === functionId && Equal.equals(request.input, arg);
-
-    const result = results.find(matches)?.result;
-
-    if (result) {
-      return yield* decode(result).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));
+    if (Option.isSome(result)) {
+      return yield* decode(result.value).pipe(Effect.orDie, Effect.flatMap(Effect.fromResult));
     }
 
-    if (!calls.some(matches)) {
-      calls.push({ functionId, input: arg });
-    }
-
+    MutableHashSet.add(calls, request);
     return yield* Workflow.suspend(instance);
   });
 }
@@ -106,8 +101,13 @@ export const run = Effect.fnUntraced(function* <A, E, R>(
   id: string,
   results: typeof Results.Type = [],
 ) {
-  const calls: (typeof Call.Type)[] = [];
-  const result = yield* evaluate(body, id, results, calls);
+  const calls = MutableHashSet.empty<typeof Call.Type>();
+
+  const answers = HashMap.fromIterable(
+    results.map(({ result, ...request }) => [request, result] as const),
+  );
+
+  const result = yield* evaluate(body, id, answers, calls);
 
   if (Predicate.isTagged(result, "Complete")) {
     return yield* Effect.map(result.exit, Result.succeed);

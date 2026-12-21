@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as MutableHashMap from "effect/MutableHashMap";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -7,8 +8,7 @@ import type * as Dispatch from "./dispatch.ts";
 import { type History, type LogicalCall, settled, Status } from "./execution.ts";
 import type * as Fn from "./fn.ts";
 import { EngineError } from "./pipelineEngine.ts";
-import { encode } from "./value.ts";
-import type { Results } from "./workerProtocol.ts";
+import type { Call, Results } from "./workerProtocol.ts";
 
 // Preserve request order even when different inputs share a logical child.
 export const bind = Effect.fnUntraced(function* (
@@ -89,25 +89,21 @@ export const prepare = Effect.fnUntraced(function* (
     wait: !replay && parent.attempt > 0,
   };
 
-  const results = new Map<string, (typeof Results.Type)[number]>();
+  const results = MutableHashMap.empty<typeof Call.Type, (typeof Results.Type)[number]>();
 
-  for (const {
-    request: { functionId, input },
-    childLogicalCallId,
-  } of history.dependencies.get(parent.logicalCallId) ?? []) {
+  for (const { request, childLogicalCallId } of history.dependencies.get(parent.logicalCallId) ??
+    []) {
     const { status } = history.logical.get(childLogicalCallId)!;
 
     if (!Status.guards.Succeeded(status) && !Status.guards.Failed(status)) {
       continue;
     }
 
-    const key = encode([functionId, input]);
-
-    if (results.has(key)) {
+    if (MutableHashMap.has(results, request)) {
       continue;
     }
 
-    const fn = functions.get(functionId)!;
+    const fn = functions.get(request.functionId)!;
 
     const child = Status.guards.Succeeded(status)
       ? Result.succeed(status.value)
@@ -117,8 +113,10 @@ export const prepare = Effect.fnUntraced(function* (
     const error = fn.error.pipe(Schema.toType, Schema.toCodecJson);
     const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, error))(child);
 
-    results.set(key, { functionId, input, result: value });
+    MutableHashMap.set(results, request, { ...request, result: value });
   }
 
-  return results.size ? { ...call, results: [...results.values()] } : call;
+  return MutableHashMap.size(results)
+    ? { ...call, results: [...MutableHashMap.values(results)] }
+    : call;
 });

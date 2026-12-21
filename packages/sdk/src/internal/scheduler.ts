@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 
 import type * as Resource from "./resource.ts";
-import { project } from "./workerProtocol.ts";
+import { project } from "./value.ts";
 
 // Local ids are positions within a single finite queue. The application graph owns demand.
 // Tractorbeam derives candidates by excluding terminal outcomes and active claims.

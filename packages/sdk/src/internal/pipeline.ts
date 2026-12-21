@@ -97,18 +97,8 @@ export function plan(name: string, members: Members) {
   const logicalPlan: LogicalPlan = {
     name,
     inboxes: members.inboxes.map(({ id, schema }) => ({ id, schema })),
-    functions: members.functions.map((member) =>
-      Struct.pick("definition" in member ? member.definition : member, [
-        "id",
-        "input",
-        "output",
-        "error",
-        Fn.Operation,
-        "key",
-        "logicalCalls",
-        "physicalCalls",
-        "dependencies",
-      ]),
+    functions: members.functions.map(
+      (member) => ("definition" in member ? member.definition : member)[Fn.Logical],
     ),
     views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
     outboxes: members.outboxes.map((member) =>

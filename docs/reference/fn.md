@@ -128,7 +128,7 @@ Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
 The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
 
-Handler defects and protocol errors stop the affected calls until you [reopen the SQLite pipeline](engines.md#storage-and-recovery). Restarting doesn't reset the attempt count.
+Handler defects and protocol errors stop the affected calls until you [reopen the SQLite pipeline](engines.md#storage-and-recovery). SQLite uses the retry policy you register when you reopen the pipeline. If a call was interrupted on its first attempt and you raise `maxAttempts` from one to two, it can try once more. Restarting doesn't reset the attempt count.
 
 ## When to declare a function deterministic
 
@@ -151,7 +151,7 @@ A batch handler receives a nonempty readonly array and must return one `Result` 
 - `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input.
 - `batch.key` lists top-level input fields that must match for calls to travel together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
 
-Batch handlers can serve as children but cannot request children. Each answer must depend only on its own input: retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.
+Other functions can call a batch handler, but the batch handler cannot call child functions, even when it receives just one input. Each answer must depend only on its own input because retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.
 
 ## Inspect missing results
 

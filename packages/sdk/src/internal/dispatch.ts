@@ -19,7 +19,7 @@ import { Event } from "./execution.ts";
 import { type ExecutionOptions, Requirements } from "./fn.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { schedule, Scheduler } from "./scheduler.ts";
-import type { PhysicalRpc, Results } from "./workerProtocol.ts";
+import { type PhysicalRpc, Rejected, type Results } from "./workerProtocol.ts";
 
 export type Started = {
   physicalCallId: string;
@@ -40,14 +40,18 @@ export type Call = {
 };
 
 export function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Call>) {
-  // Only single-input handlers can request children.
-  const results = calls.length === 1 ? calls[0].results : undefined;
-  return {
+  const results = calls.find((call) => call.results !== undefined)?.results;
+
+  if (results && calls.length !== 1) {
+    return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+  }
+
+  return Effect.succeed({
     physicalCallId,
     attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
-  };
+  });
 }
 
 export type Update = Data.TaggedEnum.Value<Event, "Started" | "Replied">;
@@ -80,15 +84,15 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
   batches?: Batches<P>,
   policy = Context.get(rpc.annotations, Requirements).retry,
 ) {
-  const initial = Duration.toMillis(policy?.initialDelay ?? 0);
-  const cap = Duration.toMillis(policy?.maxDelay ?? Duration.infinity);
+  const initial = Duration.toMillis(policy.initialDelay ?? 0);
+  const cap = Duration.toMillis(policy.maxDelay ?? Duration.infinity);
   const results: Report[] = [];
   type Pending = { call: Call; index: number };
 
   // Schedule.exponential starts with the initial delay before attempt two.
   // Group by duration, not ordinal: capped retries and fresh work may be ready together.
   const delay = ({ call: { wait, attempt } }: Pending) =>
-    wait && attempt > 1 ? Math.min(cap, initial * (policy?.multiplier ?? 2) ** (attempt - 2)) : 0;
+    wait && attempt > 1 ? Math.min(cap, initial * (policy.multiplier ?? 2) ** (attempt - 2)) : 0;
 
   const started: OnStart | undefined =
     progress &&
@@ -115,7 +119,7 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
       const { attempt, reply } = report;
 
       const retry =
-        attempt < (policy?.maxAttempts ?? 1) && (!reply || Predicate.isTagged(reply, "Failure"));
+        attempt < policy.maxAttempts && (!reply || Predicate.isTagged(reply, "Failure"));
 
       if (retry) {
         remaining.push({ call: { ...call, attempt: attempt + 1, wait: true }, index });
@@ -217,7 +221,8 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(rpcs: RpcGro
           return [];
         }
 
-        const input = yield* Schema.decodeEffect(rpc.payloadSchema)(payload(physicalCallId, calls));
+        const request = yield* payload(physicalCallId, calls);
+        const input = yield* Schema.decodeEffect(rpc.payloadSchema)(request);
 
         const startedAt = yield* Clock.currentTimeMillis;
 

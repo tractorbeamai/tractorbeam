@@ -12,6 +12,23 @@ const Traces = Inbox.make("Traces", {
   schema: Schema.Struct({ id: Schema.String, details: Schema.Struct({ text: Schema.String }) }),
 });
 
+it("prompts cannot borrow references from a different input with the same function name", () => {
+  const options = { input: Traces.schema, output: Schema.Struct({ answer: Schema.Int }) };
+  let saved: ReturnType<typeof Ai.prompt>;
+
+  Ai.generateObject("Detect", {
+    ...options,
+    prompt: (t) => {
+      saved = Ai.prompt`${t.details.text}`;
+      return saved;
+    },
+  });
+
+  expect(() => Ai.generateObject("Detect", { ...options, prompt: () => saved })).toThrow(
+    /belong to Detect/,
+  );
+});
+
 it.effect("two traces with the same text share one embedding", () =>
   Effect.gen(function* () {
     const inputs: string[] = [];

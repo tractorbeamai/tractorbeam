@@ -7,13 +7,9 @@ import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import * as Struct from "effect/Struct";
 
-export type Fields = Record<string, Schema.Schema<unknown>>;
+import { type Children, type Fields, mapField } from "./value.ts";
 
-type Children<S> = S extends { readonly fields: infer F extends Fields }
-  ? F
-  : S extends { readonly tag: "_tag"; readonly cases: infer Cases }
-    ? { readonly _tag: Schema.Schema<keyof Cases & string> }
-    : never;
+export type { Fields };
 
 export type Columns<N extends string, F extends Fields, P extends string[] = []> = {
   readonly [K in keyof F & string]: Expression<F[K]["Type"], N, F[K]> & {
@@ -309,27 +305,16 @@ function schemasOf<P extends Selection<string>>(fields: P) {
   ) as Selected<P>;
 }
 
-export function columns<R extends string, F extends Fields>(
+function columns<R extends string, F extends Fields>(
   relation: R,
   fields: F,
   prefix: string[] = [],
 ) {
+  const make = (schema: Schema.Schema<unknown>, path: string[]) =>
+    expression(relation, schema, { path });
+
   return Object.fromEntries(
-    Object.entries(fields).map(([key, schema]) => {
-      const path = [...prefix, key];
-      const ref = expression(relation, schema, { path });
-
-      if ("fields" in schema) {
-        Object.assign(ref, columns(relation, schema.fields as Fields, path));
-      } else if ("cases" in schema && "tag" in schema && schema.tag === "_tag") {
-        Object.assign(
-          ref,
-          columns(relation, { _tag: Schema.Literals(Object.keys(schema.cases as Fields)) }, path),
-        );
-      }
-
-      return [key, ref];
-    }),
+    Object.entries(fields).map(([key, schema]) => [key, mapField(schema, make, [...prefix, key])]),
   ) as Columns<R, F>;
 }
 
