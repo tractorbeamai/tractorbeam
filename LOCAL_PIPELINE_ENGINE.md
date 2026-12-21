@@ -76,7 +76,7 @@ const results =
 
 `Resource.make(name, { demand })` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or maps input fields with `Inference.require({ tokens: "estimatedTokens" })`. A worker never acquires a resource inside `run`.
 
-One running local engine represents one deployment. Supply `resource.layer(...policies)` to that engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same demand schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
+Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same demand schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
 
 The queue projects and validates demand for every input in a wave before it publishes any jobs. It checks capacity again at grant time and charges only the inputs it dispatches.
 

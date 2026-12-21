@@ -68,7 +68,7 @@ For a custom rule, `Resource.policy` builds a query over the proposed inputs (`c
 
 Suppose a review backfill and a live trace classifier use the same model account. With eight slots, six requests from the backfill leave two for the classifier. The pipelines still keep separate inputs, answers and retry histories.
 
-A resource belongs to a deployment. Locally, one running engine is one deployment. Import the same `Inference` declaration in both implementations and provide one engine to both pipelines. For example, if `Extract` and `Classify` are their only handlers:
+A deployment is the engine and its storage. Import the same `Inference` declaration in both implementations and provide one engine to both pipelines. For example, if `Extract` and `Classify` are their only handlers:
 
 ```ts
 const Live = Layer.merge(ProductReviews.layer, TraceAnalytics.layer).pipe(
