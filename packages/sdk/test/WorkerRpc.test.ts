@@ -324,6 +324,50 @@ it.effect("a Web handler hosts an implemented pipeline without a control client"
   }),
 );
 
+it.effect("a defective HTTP handler leaves an unrelated request in flight", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+
+    const healthy = Fn.make("Healthy", {
+      input: Schema.String,
+      output: Schema.String,
+      run: (text) =>
+        Effect.gen(function* () {
+          yield* Deferred.succeed(started, undefined);
+          yield* Deferred.await(release);
+          return text;
+        }),
+    });
+
+    const broken = Fn.make("Broken", {
+      input: Schema.String,
+      output: Schema.String,
+      run: () => Effect.die("handler defect"),
+    });
+
+    const worker = Worker.make(healthy, broken);
+    const serve = yield* WorkerHttp.toWebHandler(worker);
+
+    const client = yield* RpcClient.make(worker[Rpcs]).pipe(
+      Effect.provide(
+        WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" }).pipe(
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
+    );
+
+    const pending = yield* Effect.forkChild(client.Healthy({ ...assignmentIds(), inputs: ["ok"] }));
+    yield* Deferred.await(started);
+    const failure = yield* Effect.exit(client.Broken({ ...assignmentIds(), inputs: ["bad"] }));
+    yield* Deferred.succeed(release, undefined);
+    const result = yield* Fiber.join(pending);
+    expect(Exit.isFailure(failure)).toBe(true);
+    expect(result).toEqual([Result.succeed("ok")]);
+  }),
+);
+
 it.effect("HTTP preserves ordered attempts and reports item and batch failures per input", () =>
   Effect.gen(function* () {
     const batch = assignmentIds(2);

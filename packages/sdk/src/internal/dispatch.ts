@@ -242,10 +242,11 @@ export const make = Effect.fnUntraced(function* <R extends Rpc.Any>(
             (replies) => replies.length === calls.length,
             () => Rejected.make({ reason: "WrongResultCount" }),
           ),
-          // A disconnected worker may have executed the call. Only the engine
-          // can authorize another attempt. Protocol errors must surface instead.
+          // HTTP DecodeError means reading the body failed. RPC parsing happens
+          // afterwards, so malformed replies still surface as protocol errors.
           Effect.catchTag("RpcClientError", (error) =>
-            Predicate.isTagged(error.reason, "HttpError") && error.reason.kind === "TransportError"
+            Predicate.isTagged(error.reason, "HttpError") &&
+            (error.reason.kind === "TransportError" || error.reason.kind === "DecodeError")
               ? Effect.undefined
               : Effect.fail(error),
           ),

@@ -27,7 +27,10 @@ const serve = Effect.fnUntraced(function* <R extends Rpc.Any, E, Services>(
     Layer.merge(worker[Worker.Handlers], RpcSerialization.layerJson),
   );
 
-  return yield* RpcServer.toHttpEffect(worker[Worker.Rpcs]).pipe(Effect.provideContext(services));
+  // A handler defect must fail only its own request on the engine's shared client.
+  return yield* RpcServer.toHttpEffect(worker[Worker.Rpcs], { disableFatalDefects: true }).pipe(
+    Effect.provideContext(services),
+  );
 });
 
 // Mount behind the host's authentication boundary. Only the engine or a

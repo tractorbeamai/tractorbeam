@@ -28,6 +28,10 @@ import { Storage, table, Transaction } from "../src/internal/storage.ts";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
+const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" }).pipe(
+  Layer.provide(FetchHttpClient.layer),
+);
+
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
 });
@@ -63,11 +67,7 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
     });
 
     const serve = yield* WorkerHttp.toWebHandler(pipeline);
-    const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" });
-
-    const Engine = LocalPipelineEngine.layerSql(pipeline, Protocol).pipe(
-      Layer.provide(FetchHttpClient.layer),
-    );
+    const Engine = LocalPipelineEngine.layerSql(pipeline, Protocol);
 
     let sent = 0;
 
@@ -98,6 +98,126 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
     expect(attempts.map((execution) => execution.attempts[0].attempt)).toEqual([1, 2]);
     expect(attempts[0]!.attempts[0].logicalCallId).toBe(attempts[1]!.attempts[0].logicalCallId);
     expect(attempts[0]!.physicalCallId).not.toBe(attempts[1]!.physicalCallId);
+  }).pipe(Effect.provide(Sql)),
+);
+
+for (const reply of ["dropped body", "invalid JSON"]) {
+  it.effect(
+    `HTTP delivery retries a lost acknowledgement but rejects malformed replies: ${reply}`,
+    () =>
+      Effect.gen(function* () {
+        const ids: string[] = [];
+
+        const sink = Outbox.make("Sink", {
+          query: Query.from(Requests).select((r) => r),
+          retry: { maxAttempts: 2, initialDelay: 0 },
+          to: ({ deliveryId }) =>
+            Effect.sync(() => {
+              ids.push(deliveryId);
+            }),
+        });
+
+        const pipeline = Pipeline.make("Notify", {
+          inboxes: [Requests],
+          functions: [],
+          outboxes: [sink],
+        });
+
+        const serve = yield* WorkerHttp.toWebHandler(pipeline);
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const insert = service.evaluate(Requests.insert([a]), { id: "one" });
+
+          if (reply === "invalid JSON") {
+            const failure = yield* Effect.flip(insert);
+
+            expect(failure).toMatchObject({
+              cause: { _tag: "RpcClientError", reason: { _tag: "RpcClientDefect" } },
+            });
+
+            expect(ids).toHaveLength(1);
+            return;
+          }
+
+          yield* insert;
+          expect(ids).toHaveLength(2);
+          expect(ids[1]).toBe(ids[0]);
+        }).pipe(
+          Effect.provide(LocalPipelineEngine.layerSql(pipeline, Protocol)),
+          Effect.provideService(FetchHttpClient.Fetch, (url, init) =>
+            serve(new Request(url, init)).then((response) => {
+              if (ids.length !== 1) {
+                return response;
+              }
+
+              if (reply === "invalid JSON") {
+                return new Response("{", { headers: response.headers });
+              }
+
+              return new Response(
+                new ReadableStream({
+                  pull(controller) {
+                    controller.error(new Error("Disconnected after headers"));
+                  },
+                }),
+                { headers: response.headers },
+              );
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(Sql)),
+  );
+}
+
+it.effect("HTTP timeouts exhaust the attempt budget and leave the outcome indeterminate", () =>
+  Effect.gen(function* () {
+    const first = yield* Deferred.make<void>();
+    const second = yield* Deferred.make<void>();
+    const attempts: number[] = [];
+
+    const slow = Fn.make("Slow", {
+      input: Schema.String,
+      output: Schema.String,
+      timeout: "1 second",
+      retry: { maxAttempts: 2 },
+      run: () =>
+        Effect.gen(function* () {
+          const execution = yield* Execution;
+          attempts.push(execution.attempts[0].attempt);
+          yield* Deferred.succeed(attempts.length === 1 ? first : second, undefined);
+          return yield* Effect.never;
+        }),
+    });
+
+    const results = View.make("Results", {
+      query: Query.from(Requests).select((r) => ({ text: slow.call(r.text) })),
+    });
+
+    const pipeline = Pipeline.make("Timeout", {
+      inboxes: [Requests],
+      functions: [slow],
+      views: [results],
+      outboxes: [],
+    });
+
+    const serve = yield* WorkerHttp.toWebHandler(pipeline);
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      const evaluation = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
+      yield* Deferred.await(first);
+      yield* TestClock.adjust(1000);
+      yield* Deferred.await(second);
+      yield* TestClock.adjust(1000);
+      yield* evaluation;
+      const calls = yield* service.evaluate(Query.from(slow.logicalCalls).select((r) => r));
+      expect(calls.map((call) => call.status)).toEqual([{ _tag: "Indeterminate" }]);
+      expect(attempts).toEqual([1, 2]);
+    }).pipe(
+      Effect.provide(LocalPipelineEngine.layerSql(pipeline, Protocol)),
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
+    );
   }).pipe(Effect.provide(Sql)),
 );
 
@@ -208,9 +328,16 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
   }).pipe(Effect.provide(Sql));
 });
 
-for (const interrupted of ["parent", "child", "rejected child"]) {
+for (const [transport, interrupted] of [
+  ["local", "parent"],
+  ["local", "child"],
+  ["local", "rejected child"],
+  ["HTTP", "parent"],
+  ["HTTP", "child"],
+  ["HTTP", "rejected child"],
+] as const) {
   it.effect(
-    `reopening a nested call reuses its first result and backs off only the unfinished call: ${interrupted}`,
+    `${transport}: reopening a nested call reuses its first result and backs off only the unfinished call: ${interrupted}`,
     () =>
       Effect.gen(function* () {
         const started = yield* Deferred.make<void>();
@@ -289,7 +416,15 @@ for (const interrupted of ["parent", "child", "rejected child"]) {
           functions: [first, last, parent],
         });
 
-        const Engine = LocalPipelineEngine.layerSql(pipeline);
+        const serve = transport === "HTTP" ? yield* WorkerHttp.toWebHandler(pipeline) : undefined;
+
+        const Engine = serve
+          ? LocalPipelineEngine.layerSql(pipeline, Protocol).pipe(
+              Layer.provide(
+                Layer.succeed(FetchHttpClient.Fetch, (url, init) => serve(new Request(url, init))),
+              ),
+            )
+          : LocalPipelineEngine.layerSql(pipeline);
 
         const calls = Query.from(parent.logicalCalls).select((r) => ({
           id: r.logicalCallId,
