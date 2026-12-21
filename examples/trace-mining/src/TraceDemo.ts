@@ -14,7 +14,7 @@ import {
   TopFailures,
   TraceMining,
   Traces,
-} from "./TraceMining.ts";
+} from "./TraceMining";
 
 // Replace these two provider layers to run the same pipeline against real models.
 const calls = new Map<string, number>();

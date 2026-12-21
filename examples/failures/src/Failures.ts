@@ -25,7 +25,7 @@ const Reason = Schema.Literals(["timeout", "other"]);
 class Model extends Context.Service<
   Model,
   { classify: (message: string) => Promise<typeof Reason.Type> }
->()("@tractorbeam/examples/failures/Failures/Model") {}
+>()("@tractorbeam/example-failures/Failures/Model") {}
 
 const Classify = Fn.make("Classify", {
   input: Schema.String,

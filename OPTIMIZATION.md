@@ -1,6 +1,6 @@
 # Planning expensive continuous queries
 
-At 10 completed traces per second, one extra inference per trace means 864,000 more model inputs per day. A user deciding whether to deploy [TraceMining](examples/trace-mining/TraceMining.ts) needs to know which stages drive that cost and how the bill changes if they add another consumer.
+At 10 completed traces per second, one extra inference per trace means 864,000 more model inputs per day. A user deciding whether to deploy [TraceMining](examples/trace-mining/src/TraceMining.ts) needs to know which stages drive that cost and how the bill changes if they add another consumer.
 
 LocalPipelineEngine evaluates snapshots, shares function work by key and publishes changes. It does not estimate costs, optimize inference or maintain an incremental top-k index. The opportunities below describe a target for physical planners. See [ENGINE.md](ENGINE.md) for the execution contract.
 

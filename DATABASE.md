@@ -108,7 +108,7 @@ TODO: At the DataFusion boundary, lower `SchemaRepresentation` directly to Arrow
 
 ## An outbox records history before scheduling
 
-For [Investigations](examples/analytics/Analytics.ts#L88), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
+For [Investigations](examples/analytics/src/Analytics.ts#L88), the connector selects changes to publish. In a single transaction, compare the consumer checkpoint with the expected predecessor, insert each obligation with its immutable signed payload, and advance the checkpoint. A crash before commit replays the frame. A crash after commit finds the advanced checkpoint. An empty frame can still advance progress. A retraction in a later frame is a new fact and cannot delete the original obligation.
 
 ```sql
 CREATE VIEW outstanding AS

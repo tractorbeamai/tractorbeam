@@ -8,7 +8,7 @@ Import `Ai` from `@tractorbeam/sdk`. The prompt and output schema define a [func
 
 ## Generate a structured answer
 
-The [trace analyzer](../../examples/trace-mining/TraceMining.ts) uses the same pattern for several questions. Its `analyze` helper takes a function name, two schemas and an instruction:
+The [trace analyzer](../../examples/trace-mining/src/TraceMining.ts) uses the same pattern for several questions. Its `analyze` helper takes a function name, two schemas and an instruction:
 
 ```ts
 return Ai.generateObject(name, {
@@ -67,7 +67,7 @@ Read `logicalCalls` for the input and final outcome. To see whether an earlier t
 
 ## Embed text for search
 
-If a dashboard needs labels and a search index needs vectors, ask for embeddings only in the query that feeds search. `Ai.embed` defines a function that takes a string and returns a vector of numbers. The [trace mining example](../../examples/trace-mining/TraceMining.ts) keeps each finding but shares the vector for a repeated category:
+If a dashboard needs labels and a search index needs vectors, ask for embeddings only in the query that feeds search. `Ai.embed` defines a function that takes a string and returns a vector of numbers. The [trace mining example](../../examples/trace-mining/src/TraceMining.ts) keeps each finding but shares the vector for a repeated category:
 
 ```ts
 const Embed = Ai.embed("Embed", inference);

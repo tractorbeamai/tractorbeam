@@ -121,7 +121,7 @@ const failures = Query.from(AnalyzeTrace.logicalCalls)
   .select((c) => ({ error: c.status.error }));
 ```
 
-Filtering with `eq(c.status._tag, "Succeeded")` lets you select `c.status.value` instead. See [Analytics](../../examples/analytics/Analytics.ts) for `AnalyzeTrace`.
+Filtering with `eq(c.status._tag, "Succeeded")` lets you select `c.status.value` instead. See [Analytics](../../examples/analytics/src/Analytics.ts) for `AnalyzeTrace`.
 
 Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. Use `extend` to name a computed value before testing it.
 
@@ -146,7 +146,7 @@ const serious = Query.from(Suspicious)
   .select((t) => ({ traceId: t.traceId, quote: t.failure.evidence }));
 ```
 
-Each element produces a row with the original columns and the element, including its nested fields and schema. An empty array produces no rows. Two identical findings produce two rows before filtering. See [TraceMining](../../examples/trace-mining/TraceMining.ts) for `Suspicious`.
+Each element produces a row with the original columns and the element, including its nested fields and schema. An empty array produces no rows. Two identical findings produce two rows before filtering. See [TraceMining](../../examples/trace-mining/src/TraceMining.ts) for `Suspicious`.
 
 Chaining `unnest` on two independent arrays pairs every element of the first with every element of the second. For example, two findings and three tags give six rows, not one tag per finding.
 

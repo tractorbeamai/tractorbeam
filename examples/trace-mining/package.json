@@ -1,0 +1,21 @@
+{
+  "name": "@tractorbeam/example-trace-mining",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Mines agent traces for recurring failures with shared inference.",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev": "tsx src/TraceDemo.ts",
+    "lint": "oxlint --type-aware --quiet ."
+  },
+  "dependencies": {
+    "@tractorbeam/sdk": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:"
+  }
+}

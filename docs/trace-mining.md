@@ -10,17 +10,17 @@ From the repository root with Node 26.15.1 and pnpm installed, run:
 
 ```sh
 pnpm install
-node examples/trace-mining/TraceDemo.ts
+pnpm --filter @tractorbeam/example-trace-mining dev
 ```
 
-The [demo](../examples/trace-mining/TraceDemo.ts) sends 20 synthetic transcripts to the in-memory engine, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
+The [demo](../examples/trace-mining/src/TraceDemo.ts) sends 20 synthetic transcripts to the in-memory engine, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
 
 | Model | Category             | Tool  | Findings | Traces |
 | ----- | -------------------- | ----- | -------: | -----: |
 | alpha | Ignored tool failure | shell |        8 |      4 |
 | beta  | Ignored tool failure | shell |        6 |      3 |
 
-The ranking accounts for seven of the twenty sessions. Did the other thirteen go well? Follow the queries in [TraceMining.ts](../examples/trace-mining/TraceMining.ts) to see which sessions we skipped, which ones the detectors cleared and which one we couldn't analyze.
+The ranking accounts for seven of the twenty sessions. Did the other thirteen go well? Follow the queries in [TraceMining.ts](../examples/trace-mining/src/TraceMining.ts) to see which sessions we skipped, which ones the detectors cleared and which one we couldn't analyze.
 
 ## Skip short traces before inference
 
@@ -135,7 +135,7 @@ How much work did those seven sessions take to find? Counting the rows in the ra
 | `Canonicalize` | 2 | Two distinct root causes |
 | `Embed` | 1 | One shared label |
 
-That's **70 language-model inputs and one embedding input**. These counters measure work, not dollars or billed tokens. The token counts on `Traces` describe the original agent sessions. To try real inference, replace the `LanguageModel` and `EmbeddingModel` layers in [TraceDemo.ts](../examples/trace-mining/TraceDemo.ts). Different answers can change both the ranking and the amount of downstream work.
+That's **70 language-model inputs and one embedding input**. These counters measure work, not dollars or billed tokens. The token counts on `Traces` describe the original agent sessions. To try real inference, replace the `LanguageModel` and `EmbeddingModel` layers in [TraceDemo.ts](../examples/trace-mining/src/TraceDemo.ts). Different answers can change both the ranking and the amount of downstream work.
 
 ## Price the next change
 

@@ -22,7 +22,7 @@ import {
   Deliveries,
   Investigations,
   Model,
-} from "../../../examples/analytics/Analytics.ts";
+} from "../../../examples/analytics/src/Analytics.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as Storage from "../src/internal/storage.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";

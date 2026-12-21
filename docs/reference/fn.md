@@ -30,7 +30,7 @@ const Classify = Fn.make("Classify", {
 });
 ```
 
-Providing `run` here gives you `Classify.Live`, an Effect RPC handler layer. Supply any services `run` uses, such as the model in the [failure dashboard](../../examples/failures/Failures.ts). The worker supplies the execution context and scope.
+Providing `run` here gives you `Classify.Live`, an Effect RPC handler layer. Supply any services `run` uses, such as the model in the [failure dashboard](../../examples/failures/src/Failures.ts). The worker supplies the execution context and scope.
 
 If only the worker needs your model client, you can share the declaration with query authors without importing the client. Omit `run` and pass a handler or implementation options to `toLayer` where the worker runs:
 
@@ -83,7 +83,7 @@ export const reasons = Query.from(Failures).select((f) => ({
 
 `F.call(arg)` takes an input expression, which can be a whole row, and returns an output expression. The engine requests work only when evaluation reaches the call. Filters and untaken branches can avoid it. Here a trace appears in `reasons` only if `Classify` succeeds.
 
-To find out how many traces a failure affects without running the classifier, use `F.memoKey(arg)`. It returns a branded string expression for the same key without requesting `F`. Join it to `F.logicalCalls.memoKey` as in [trace coverage](../../examples/trace-mining/TraceMining.ts).
+To find out how many traces a failure affects without running the classifier, use `F.memoKey(arg)`. It returns a branded string expression for the same key without requesting `F`. Join it to `F.logicalCalls.memoKey` as in [trace coverage](../../examples/trace-mining/src/TraceMining.ts).
 
 ## Call children and use `Fn.all`
 

@@ -12,9 +12,9 @@ import {
   Embeddings,
   EmbeddingsLive,
   Investigations,
-} from "../../../../examples/analytics/Analytics.ts";
+} from "../../../../examples/analytics/src/Analytics.ts";
 
-export { AgentAnalytics, ModelTest } from "../../../../examples/analytics/Analytics.ts";
+export { AgentAnalytics, ModelTest } from "../../../../examples/analytics/src/Analytics.ts";
 
 const encode = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 

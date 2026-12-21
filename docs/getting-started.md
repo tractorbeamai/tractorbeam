@@ -180,4 +180,4 @@ Run `node examples/First.ts` twice. The second run prints the same totals **with
 
 ## Next steps
 
-Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/Failures.ts) also delivers changes to an outbox. Run it with `node examples/failures/Failures.ts`.
+Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/src/Failures.ts) also delivers changes to an outbox. Run it with `pnpm --filter @tractorbeam/example-failures dev`.

@@ -12,7 +12,7 @@ import {
   LocalInbox,
   ModelTest,
   Analyses,
-} from "./Analytics.ts";
+} from "./Analytics";
 
 const filename = process.argv[2];
 

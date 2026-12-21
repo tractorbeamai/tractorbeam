@@ -6,13 +6,13 @@ Consider a support team that reviews rescheduled appointments. If an assistant t
 
 There are two questions here. What did the assistant promise? Which appointments are still booked? A model can read the conversation once to answer the first question. For the second, you can write a query over the booking records. As those records change, Tractorbeam tells you which replies to add to the queue and which to remove.
 
-Run the [offline tour audit](../examples/tour-audit/TourDemo.ts) from the repository root after `pnpm install`. It uses a fixed model response and needs no API key.
+Run the [offline tour audit](../examples/tour-audit/src/TourDemo.ts) from the repository root after `pnpm install`. It uses a fixed model response and needs no API key.
 
 ```sh
-node examples/tour-audit/TourDemo.ts
+pnpm --filter @tractorbeam/example-tour-audit dev
 ```
 
-The [audit](../examples/tour-audit/TourAudit.ts) reads the assistant's promise once. Four booking records arrive, one at a time. Watch what happens to turn 6 of `tour-17`:
+The [audit](../examples/tour-audit/src/TourAudit.ts) reads the assistant's promise once. Four booking records arrive, one at a time. Watch what happens to turn 6 of `tour-17`:
 
 | Booking record             | Review queue                                   |
 | -------------------------- | ---------------------------------------------- |
@@ -29,7 +29,7 @@ The scenario comes from a [course trace and reviewer note](https://github.com/ai
 
 To see how to apply those changes in your own application, let's build a smaller dashboard that shows the number of active bookings. We'll use the same rule as the audit to decide which bookings count. A sender might retry an old delivery, so we need the latest revision from the booking system even when it isn't the last message we received.
 
-Put the TypeScript snippets below in `examples/tour-audit/Changes.ts` in order. They reuse the demo's `Tours` inbox.
+Put the TypeScript snippets below in `examples/tour-audit/src/Changes.ts` in order. They reuse the demo's `Tours` inbox.
 
 ```ts
 import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/sdk";
@@ -120,7 +120,7 @@ const demo = Effect.gen(function* () {
 await Effect.runPromise(demo.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Schedule))));
 ```
 
-Run `node examples/tour-audit/Changes.ts`. One `Remove` subtracts **one copy**, leaving one booking:
+Run `node examples/tour-audit/src/Changes.ts`. One `Remove` subtracts **one copy**, leaving one booking:
 
 ```text
 [ { _tag: 'Remove', row: { status: 'booked' } } ] 1

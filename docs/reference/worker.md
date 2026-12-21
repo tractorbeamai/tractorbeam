@@ -12,7 +12,7 @@ To choose [where to run a worker](../concepts/engines-and-workers.md), first che
 
 The experimental assignment queue keeps state in memory. Restarting its host loses queued and running work. Neither the queue nor the HTTP handler authenticates callers. Keep both behind your own access controls.
 
-The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/Failures.ts).
+The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/src/Failures.ts).
 
 ## Make a worker
 

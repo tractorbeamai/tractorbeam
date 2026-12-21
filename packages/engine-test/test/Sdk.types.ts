@@ -8,7 +8,7 @@ import {
   AnalyzeTrace,
   FailedTraces,
   type Model,
-} from "../../../examples/analytics/Analytics.ts";
+} from "../../../examples/analytics/src/Analytics.ts";
 
 const worker: Worker.Worker<never, Model> = AnalyticsWorker;
 const Local = LocalPipelineEngine.layerMemory(worker);

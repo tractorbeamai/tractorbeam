@@ -6,7 +6,7 @@ In this guide you'll connect your model client to a Tractorbeam function called 
 
 ## Connect a function that returns a promise
 
-Run `node examples/failures/Failures.ts` from the repository root after `pnpm install`. The [dashboard](../examples/failures/Failures.ts) uses a local function with the same contract as a model client: `classify(message: string): Promise<"timeout" | "other">`.
+Run `pnpm --filter @tractorbeam/example-failures dev` from the repository root after `pnpm install`. The [dashboard](../examples/failures/src/Failures.ts) uses a local function with the same contract as a model client: `classify(message: string): Promise<"timeout" | "other">`.
 
 Look for the two `classify` lines in the output. There are three traces, but `a` and `c` both say `Request timed out`. The classifier only sees the message, so it can answer once for both traces.
 

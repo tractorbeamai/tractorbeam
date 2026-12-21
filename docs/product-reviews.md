@@ -2,7 +2,7 @@
 
 Which complaints deserve a closer look before you redesign a product? Buyers may praise battery life in one review and criticize it in another. Look for that disagreement on several products, then read what people were doing when the battery lasted or ran out.
 
-The [demo](../examples/product-reviews/ReviewDemo.ts) starts with four Amazon reviews per product from [Minqing Hu and Bing Liu's dataset](https://www.cs.uic.edu/~liub/FBS/sentiment-analysis.html#datasets). The [reader](../examples/product-reviews/Amazon.ts) strips out the researchers' annotations. You can see which features the model discovers from the reviews alone and compare its answers with the original annotations.
+The [demo](../examples/product-reviews/src/ReviewDemo.ts) starts with four Amazon reviews per product from [Minqing Hu and Bing Liu's dataset](https://www.cs.uic.edu/~liub/FBS/sentiment-analysis.html#datasets). The [reader](../examples/product-reviews/src/Amazon.ts) strips out the researchers' annotations. You can see which features the model discovers from the reviews alone and compare its answers with the original annotations.
 
 ## Run a sample with OpenAI
 
@@ -17,7 +17,7 @@ pnpm install
 data=$(mktemp -d)
 curl -fsSL https://www.cs.uic.edu/~liub/FBS/CustomerReviewData.zip -o "$data/reviews.zip"
 unzip -q "$data/reviews.zip" -d "$data"
-REVIEWS_DIRECTORY="$data/customer review data" node examples/product-reviews/ReviewDemo.ts
+REVIEWS_DIRECTORY="$data/customer review data" pnpm --filter @tractorbeam/example-product-reviews dev
 ```
 
 The demo evaluates `Reviews.insert(reviews)` once and waits for processing to finish before reading results. Check the call counts for `ReadReview` and `EmbedLabel`. These count distinct inputs, not HTTP requests. Effect AI can batch several labels into one request, and a review can take up to three attempts. If a model call fails permanently, the demo stops before printing a partial report.
@@ -26,7 +26,7 @@ The demo evaluates `Reviews.insert(reviews)` once and waits for processing to fi
 
 The sample may produce no shared disagreements. When a theme qualifies, each count comes with a sentence and a review ID. Check the model's quote and interpretation against the original. For example, in the full dataset, `Nikon coolpix 4300:24` identifies the 24th review in the Nikon file. It says battery life “seems to be on the short side but adequate for most situations.” A negative label alone misses that qualification.
 
-The [pipeline](../examples/product-reviews/ProductReviews.ts) counts each review once per theme and sentiment. A mixed review can count on both sides. `SharedTradeoffs` requires both sentiments and at least two distinct reviews **within each of at least two products**. Praise for one product and complaints about another won't qualify. `Evidence` keeps every supporting sentence for the qualifying products.
+The [pipeline](../examples/product-reviews/src/ProductReviews.ts) counts each review once per theme and sentiment. A mixed review can count on both sides. `SharedTradeoffs` requires both sentiments and at least two distinct reviews **within each of at least two products**. Praise for one product and complaints about another won't qualify. `Evidence` keeps every supporting sentence for the qualifying products.
 
 ## Resolve new names without rereading old reviews
 

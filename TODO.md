@@ -2,7 +2,7 @@
 
 ## Run inference on real traces
 
-- [ ] [P1] Run the [flagship](examples/trace-mining/TraceMining.ts) with live inference, persistent state and a real destination so users can adapt it to their own traces.
+- [ ] [P1] Run the [flagship](examples/trace-mining/src/TraceMining.ts) with live inference, persistent state and a real destination so users can adapt it to their own traces.
 - [ ] [P1] Support direct TypeScript ingestion, webhooks and OTLP so applications can submit completed traces with minimal setup.
 
 ## Explain work and measure cost
@@ -43,7 +43,7 @@
 
 ## Make pipeline results trustworthy
 
-- [x] [P0] Create the [flagship agent analytics example](examples/trace-mining/TraceMining.ts) to show how continuous queries share expensive inference.
+- [x] [P0] Create the [flagship agent analytics example](examples/trace-mining/src/TraceMining.ts) to show how continuous queries share expensive inference.
 - [x] [P0] Add typed array expansion and deterministic top-k queries to rank recurring failures as traces arrive.
 - [x] [P0] Enforce local retries and timeouts so transient failures have a bounded recovery path.
 - [x] [P0] Expose a tagged logical call status to distinguish typed failures, unknown outcomes and successful results.

@@ -14,11 +14,11 @@ Suppose you're importing a page of traces. Give the page a batch ID you can reco
 
 Within the same pipeline and inbox, the first accepted batch wins. A new ID for the same page could count its traces twice. Conversely, changing the data under an existing ID won't correct a mistake. To do that, [send a new revision](changes.md) in a new batch.
 
-Try the [dashboard](../examples/failures/Failures.ts) with a fresh SQLite file after `pnpm install`:
+Try the [dashboard](../examples/failures/src/Failures.ts) with a fresh SQLite file after `pnpm install`:
 
 ```sh
-node examples/failures/Failures.ts recovery.db
-node examples/failures/Failures.ts recovery.db
+pnpm --filter @tractorbeam/example-failures dev recovery.db
+pnpm --filter @tractorbeam/example-failures dev recovery.db
 ```
 
 The first run sends `page-1` twice. The second run sends both pages again after a restart. Compare the totals: both runs count three failures. Only the first prints `classify` and `deliver`. SQLite kept the results and the record of successful deliveries, so neither the classifier nor the destination had to do that work again.

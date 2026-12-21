@@ -1,0 +1,21 @@
+{
+  "name": "@tractorbeam/example-tour-audit",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Audits tour bookings as they change.",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev": "tsx src/TourDemo.ts",
+    "lint": "oxlint --type-aware --quiet ."
+  },
+  "dependencies": {
+    "@tractorbeam/sdk": "workspace:*",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:"
+  }
+}

@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 
-import { amazon } from "./Amazon.ts";
+import { amazon } from "./Amazon";
 import {
   ModelCalls,
   ProductReviews,
@@ -15,7 +15,7 @@ import {
   Sentiment,
   SharedTradeoffs,
   Themes,
-} from "./ProductReviews.ts";
+} from "./ProductReviews";
 
 const directory = Config.String("REVIEWS_DIRECTORY").pipe(
   Config.withDefault("customer review data"),

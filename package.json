@@ -10,8 +10,7 @@
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet oxfmt.config.ts oxlint.config.ts",
     "fmt": "oxfmt .",
-    "format": "oxfmt --check .",
-    "demo": "pnpm --filter @tractorbeam/examples demo"
+    "format": "oxfmt --check ."
   },
   "devDependencies": {
     "@effect/tsgo": "catalog:",

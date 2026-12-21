@@ -87,7 +87,7 @@ Both delays accept Effect `Duration.Input` values. SQLite preserves the attempt 
 
 ## Inspect deliveries
 
-If the [dashboard](../../examples/failures/Failures.ts) is behind, check whether the latest totals are waiting for an earlier write. Start with one row per delivery:
+If the [dashboard](../../examples/failures/src/Failures.ts) is behind, check whether the latest totals are waiting for an earlier write. Start with one row per delivery:
 
 ```ts
 const deliveries = Query.from(Metrics.deliveries).select((d) => d);

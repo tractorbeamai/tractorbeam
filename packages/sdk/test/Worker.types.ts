@@ -13,7 +13,7 @@ import {
   EmbedTrace,
   EmbeddingsLive,
   type Model,
-} from "../../../examples/analytics/Analytics.ts";
+} from "../../../examples/analytics/src/Analytics.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 

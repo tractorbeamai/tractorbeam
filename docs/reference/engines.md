@@ -10,7 +10,7 @@ Choose where your [workers](../concepts/engines-and-workers.md) need to run and 
 
 ## Choose local storage
 
-Both layers take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/Failures.ts):
+Both layers take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";

@@ -5,7 +5,7 @@ import {
   AgentAnalytics,
   EmbeddingsLive,
   type Model,
-} from "../../../examples/analytics/Analytics.ts";
+} from "../../../examples/analytics/src/Analytics.ts";
 
 // @ts-expect-error EmbedTrace is declared but has no local implementation.
 LocalPipelineEngine.layerMemory(AgentAnalytics);

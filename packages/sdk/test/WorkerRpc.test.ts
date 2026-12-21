@@ -28,7 +28,7 @@ import {
   EmbeddingsLive,
   Investigations,
   Model,
-} from "../../../examples/analytics/Analytics.ts";
+} from "../../../examples/analytics/src/Analytics.ts";
 import { Requirements } from "../src/internal/fn.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";

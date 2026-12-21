@@ -11,7 +11,7 @@
 
 Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerMemory(worker)))`. `LocalPipelineEngine.layerSql` additionally requires `SqlClient`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
-With Node 26, run `pnpm install` and `pnpm demo` for an in-memory run. Run `pnpm demo analytics.db` twice to reopen a file. The [demo](examples/analytics/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
+With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
 Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
 
@@ -34,7 +34,7 @@ Memory and SQLite keep every call in one queryable history, so finite queries, i
 
 ## Run one pipeline in three placements
 
-The [E2E runner](packages/sdk/test/e2e/Analytics.ts) feeds webhook deliveries into the [analytics example](examples/analytics/Analytics.ts). Replaying the first page adds nothing. Three failed traces share two classifications. Only the two slow traces produce embeddings. The runner prints each outbox delivery, then the materialized analyses, embeddings and classification attempts.
+The [E2E runner](packages/sdk/test/e2e/Analytics.ts) feeds webhook deliveries into the [analytics example](examples/analytics/src/Analytics.ts). Replaying the first page adds nothing. Three failed traces share two classifications. Only the two slow traces produce embeddings. The runner prints each outbox delivery, then the materialized analyses, embeddings and classification attempts.
 
 | From the workspace root | Where the handlers run |
 | --- | --- |

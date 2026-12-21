@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import { github, Triage, Work } from "../../../examples/github-triage/Triage.ts";
+import { github, Triage, Work } from "../../../examples/github-triage/src/Triage.ts";
 
 it.effect("GitHub edits produce distinct refresh inputs and only the function reads GitHub", () => {
   const reads: string[] = [];

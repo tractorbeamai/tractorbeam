@@ -5,7 +5,7 @@ import type * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 
-import { EmbedTrace } from "../../../examples/analytics/Analytics.ts";
+import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
 import * as Assignments from "../src/internal/assignments.ts";
 import { Resources } from "../src/internal/fn.ts";
 import * as Resource from "../src/internal/resource.ts";

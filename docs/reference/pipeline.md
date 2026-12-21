@@ -12,7 +12,7 @@ The engine can accept a failure before the classifier has answered. Which [progr
 
 ## Declare a pipeline
 
-`Pipeline.make` returns an Effect service. Building its layer registers the pipeline with an engine, and `yield*` gives you the running pipeline. The examples use the [failure dashboard](../../examples/failures/Failures.ts).
+`Pipeline.make` returns an Effect service. Building its layer registers the pipeline with an engine, and `yield*` gives you the running pipeline. The examples use the [failure dashboard](../../examples/failures/src/Failures.ts).
 
 ```ts
 const Analytics = Pipeline.make("Analytics", {

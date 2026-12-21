@@ -34,10 +34,6 @@
       "cache": false,
       "passThroughEnv": ["FUZZ_RUNS", "FUZZ_SEED"]
     },
-    "demo": {
-      "cache": false,
-      "interactive": false
-    },
     "//#check": {},
     "//#lint": {},
     "//#format": {

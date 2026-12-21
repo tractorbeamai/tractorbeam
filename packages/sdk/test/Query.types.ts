@@ -26,8 +26,8 @@ import {
   Model,
   Traces,
   withAnalysis,
-} from "../../../examples/analytics/Analytics.ts";
-import { Suspicious } from "../../../examples/trace-mining/TraceMining.ts";
+} from "../../../examples/analytics/src/Analytics.ts";
+import { Suspicious } from "../../../examples/trace-mining/src/TraceMining.ts";
 
 const flagged = Query.from(Suspicious);
 const collected = flagged.aggregate((r) => ({ rows: Query.arrayAgg(Query.distinct(r)) }));

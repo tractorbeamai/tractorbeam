@@ -4,7 +4,7 @@ import type * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { analysisRows, Deliveries, Telemetry } from "../../../examples/analytics/Analytics.ts";
+import { analysisRows, Deliveries, Telemetry } from "../../../examples/analytics/src/Analytics.ts";
 
 // @ts-expect-error Missing telemetry connection.
 Deliveries.Live satisfies Layer.Layer<"Inbox/Deliveries">;

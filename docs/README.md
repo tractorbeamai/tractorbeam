@@ -38,18 +38,18 @@ Conversation ──► Read the promise once ──┐
 Booking updates ──► Latest status by ID ─┘
 ```
 
-Run the [tour audit](../examples/tour-audit/TourDemo.ts) from the repository root with Node.js 26.15.1 and pnpm 12.28.0. It uses a simulated model and needs no API key.
+Run the [tour audit](../examples/tour-audit/src/TourDemo.ts) from the repository root with Node.js 26.15.1 and pnpm 12.28.0. It uses a simulated model and needs no API key.
 
 ```sh
 pnpm install
-node examples/tour-audit/TourDemo.ts
+pnpm --filter @tractorbeam/example-tour-audit dev
 ```
 
 Watch the reply enter the review queue when both bookings are active and leave when the original is canceled. Four booking updates, **one model call**.
 
 ### Give the model just the conversation
 
-The [tour audit](../examples/tour-audit/TourAudit.ts) gets both booking IDs from the application. It asks the model one question: did the assistant claim to have moved an existing appointment?
+The [tour audit](../examples/tour-audit/src/TourAudit.ts) gets both booking IDs from the application. It asks the model one question: did the assistant claim to have moved an existing appointment?
 
 ```ts
 const claims = Query.from(Turns)

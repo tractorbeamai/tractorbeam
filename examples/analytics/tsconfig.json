@@ -4,6 +4,5 @@
     "@tractorbeam/typescript-config/effect",
     "@tractorbeam/typescript-config/strictest"
   ],
-  "compilerOptions": { "erasableSyntaxOnly": true },
-  "include": ["**/*.ts"]
+  "include": ["src"]
 }

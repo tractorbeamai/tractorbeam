@@ -58,7 +58,7 @@ export class Model extends Context.Service<
   {
     classify: (text: string) => Effect.Effect<typeof Analysis.Type, typeof AnalysisError.Type>;
   }
->()("@tractorbeam/examples/analytics/Analytics/Model") {}
+>()("@tractorbeam/example-analytics/Analytics/Model") {}
 
 export const AnalyzeTrace = Fn.make("AnalyzeTrace", {
   input: Schema.String,

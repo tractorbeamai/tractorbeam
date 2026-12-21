@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import { AwaitingEvidence, TourAudit, Tours, Turns } from "./TourAudit.ts";
+import { AwaitingEvidence, TourAudit, Tours, Turns } from "./TourAudit";
 
 // A fixed response for this synthetic conversation. Replace this layer
 // with a provider's LanguageModel layer to evaluate your own turns.

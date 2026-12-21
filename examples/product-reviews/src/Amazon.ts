@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import type { Reviews } from "./ProductReviews.ts";
+import type { Reviews } from "./ProductReviews";
 
 // Hu and Liu's Customer Review Data (2004). Each [t] starts a new review;
 // the feature annotations precede the sentence they describe.

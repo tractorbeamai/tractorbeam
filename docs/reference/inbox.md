@@ -51,7 +51,7 @@ Using `row.traceId` as the batch ID works here because there's only one event pe
 
 If the source depends on where you deploy, omit `from`. `Inbox.make` returns the same service with a `layer(stream)` function so you can supply the stream later. A stream failure surfaces as `InboxError`, with the inbox name.
 
-Run `node examples/analytics/Demo.ts` from the repository root to see a [local stream](../../examples/analytics/Demo.ts) feed a pipeline. Pass a SQLite filename as the first argument to keep the results.
+Run `pnpm --filter @tractorbeam/example-analytics dev` from the repository root to see a [local stream](../../examples/analytics/src/Demo.ts) feed a pipeline. Pass a SQLite filename as the first argument to keep the results.
 
 ## Receive webhooks
 
@@ -92,13 +92,13 @@ const TelemetryLive = Layer.succeed(Telemetry, {
 const DeliveriesLive = Deliveries.Live.pipe(Layer.provide(TelemetryLive));
 ```
 
-Decode the bytes with a [Fn](fn.md) in a query. Set `deterministic: true` when decoding the same delivery always gives the same answer and is safe to repeat. [examples/analytics/Analytics.ts](../../examples/analytics/Analytics.ts) decodes traces this way.
+Decode the bytes with a [Fn](fn.md) in a query. Set `deterministic: true` when decoding the same delivery always gives the same answer and is safe to repeat. [examples/analytics/src/Analytics.ts](../../examples/analytics/src/Analytics.ts) decodes traces this way.
 
 If several endpoints share the inbox, include the endpoint in your batch ID so two providers can safely use the same delivery ID.
 
 ## Follow GitHub issues
 
-The [triage example](../../examples/github-triage/Triage.ts) uses `@tractorbeam/connect-github` to keep an open issue backlog. `GitHub.make("Work")` names the connection. Supply a `deliveries` stream and a `getIssue(nodeId)` Effect for that account.
+The [triage example](../../examples/github-triage/src/Triage.ts) uses `@tractorbeam/connect-github` to keep an open issue backlog. `GitHub.make("Work")` names the connection. Supply a `deliveries` stream and a `getIssue(nodeId)` Effect for that account.
 
 ```ts
 const Work = GitHub.make("Work");

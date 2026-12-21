@@ -9,7 +9,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/analytics/Analytics.ts";
+import { DecodeTrace, Deliveries, Telemetry } from "../../../examples/analytics/src/Analytics.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
 const assignment = <A>(input: A) =>

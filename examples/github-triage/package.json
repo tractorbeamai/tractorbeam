@@ -1,17 +1,14 @@
 {
-  "name": "@tractorbeam/examples",
+  "name": "@tractorbeam/example-github-triage",
   "version": "0.0.0",
   "private": true,
+  "description": "Triages GitHub issues from webhooks.",
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
-    "lint": "oxlint --type-aware --quiet .",
-    "demo": "node analytics/Demo.ts"
+    "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
-    "@effect/ai-openai": "catalog:",
-    "@effect/platform-node": "catalog:",
-    "@effect/sql-sqlite-node": "catalog:",
     "@tractorbeam/connect-github": "workspace:*",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"

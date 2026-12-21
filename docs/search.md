@@ -10,14 +10,14 @@ Your query decides which revision customers should see. If you wanted to read th
 
 Tractorbeam works out which rows changed. You provide the code that writes those changes to the index.
 
-The [example](../examples/search/Search.ts) uses SQLite full-text search so you can try it without running a search service.
+The [example](../examples/search/src/Search.ts) uses SQLite full-text search so you can try it without running a search service.
 
 ## Search after each edit
 
 After `pnpm install`, run this from the repository root with Node.js 26.15.1:
 
 ```sh
-node examples/search/Search.ts
+pnpm --filter @tractorbeam/example-search dev
 ```
 
 The program inserts one revision at a time. By default, `evaluate` waits for delivery to the index, so both searches reflect the latest change.
