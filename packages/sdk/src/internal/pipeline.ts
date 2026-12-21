@@ -46,7 +46,7 @@ export type LogicalPlan = {
 };
 
 export type Statement = Query<Fields> | Inbox.Insert;
-export type Evaluation<A, E = ReadError> = { readonly await: Effect.Effect<A, E> };
+export type Evaluation<A, E = ReadError> = Effect.Effect<A, E>;
 export type InsertEvaluation = Evaluation<void, EngineError> & { readonly id: string };
 
 /**

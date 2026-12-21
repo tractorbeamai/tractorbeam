@@ -487,9 +487,7 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         }
       });
 
-      const fiber = yield* Effect.forkIn(run, scope);
-
-      return { await: Fiber.join(fiber) };
+      return yield* Effect.forkIn(run, scope);
     });
 
     type Write = { outbox: string; delivery: Delivery; report?: Dispatch.Update };
@@ -927,12 +925,12 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         accepted = { id: acceptedId, since };
       }
 
-      return { id: accepted.id, await: awaitThrough(accepted.since) };
+      return Object.assign(awaitThrough(accepted.since), { id: accepted.id });
     });
 
     return {
       send: (inbox, id, rows) => withWriterLock(send(inbox, id, rows)),
-      submit: (query) => withWriterLock(submit(query)),
+      submit: (query) => Effect.map(withWriterLock(submit(query)), Fiber.join),
       snapshot: (id) => {
         const relation = views.get(id);
         return relation === undefined

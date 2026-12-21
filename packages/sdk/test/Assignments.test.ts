@@ -106,7 +106,7 @@ it.effect.prop(
         );
 
         yield* client.Complete({ token: grant.token, exit });
-        yield* evaluation.await;
+        yield* evaluation;
         const completed = yield* service.evaluate(physical);
 
         expect(completed).toEqual([

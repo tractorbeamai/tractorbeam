@@ -72,14 +72,18 @@ it.effect(
     return Effect.gen(function* () {
       const service = yield* pipeline;
       const first = yield* service.evaluate(Requests.insert([a]), { id: "first", wait: false });
-      yield* service.evaluate(Requests.insert([b]), { id: "second", wait: false });
+
+      yield* service
+        .evaluate(Requests.insert([b]), { id: "second", wait: false })
+        .pipe(Effect.asVoid);
+
       yield* Deferred.await(started);
       yield* Deferred.succeed(allowFirst, undefined);
       yield* service.snapshot(texts).pipe(Effect.repeat({ until: (s) => s.rows.length === 2 }));
-      const wait = yield* Effect.forkChild(first.await, { startImmediately: true });
+      const wait = yield* Effect.forkChild(first, { startImmediately: true });
       expect(wait.pollUnsafe()).toBeUndefined();
       yield* Deferred.succeed(release, undefined);
-      yield* first.await;
+      yield* first;
       const snapshot = yield* service.snapshot(embeddings);
       expect(snapshot.rows).toHaveLength(2);
       expect(calls).toBe(1);
@@ -372,7 +376,7 @@ it.effect("a malformed batch reply fails processing without retrying the handler
       wait: false,
     });
 
-    const failure = yield* Effect.flip(evaluation.await);
+    const failure = yield* Effect.flip(evaluation);
 
     expect(failure).toMatchObject({ _tag: "EngineError", cause: { reason: "WrongResultCount" } });
 

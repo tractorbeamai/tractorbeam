@@ -34,9 +34,9 @@ The pipeline name identifies both the service and its state within an engine. Us
 
 Each query describes its operations through `from`, `steps` and `select`. `query.schema` describes one output row after projection and narrowing. `Schema.toRepresentation(Schema.toCodecIso(query.schema))` exposes structural fields and tags while keeping a number parsed from text numeric. Keep the codec to check narrowed cases and reconstruct native values. The [schema properties](packages/sdk/test/LogicalPlan.test.ts) exercise these guarantees.
 
-`Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation` whose `await` effect yields the same result. Only inserts require an `id` option and expose an evaluation ID.
+`Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation`, an Effect that waits for that execution each time you yield it. Only inserts require an `id` option and expose an evaluation ID.
 
-For an insert, `wait: false` returns after the engine commits the batch. The default wait or `evaluation.await` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range.
+For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range.
 
 Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Waits for earlier batches are unaffected.
 

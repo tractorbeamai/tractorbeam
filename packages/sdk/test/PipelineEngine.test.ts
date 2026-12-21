@@ -69,6 +69,7 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
   const Stats = Pipeline.make("Stats", { inboxes: [Counts], functions: [], outboxes: [] });
   const query = Query.from(Counts).select((row) => row);
   const writes: unknown[] = [];
+  const waits: string[] = [];
 
   const engine = PipelineEngine.makeUnsafe({
     register: (plan) =>
@@ -76,9 +77,14 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
         send: (inbox, id, rows) =>
           Effect.sync(() => {
             writes.push([plan.name, inbox, id, rows]);
-            return { id: "first", await: Effect.void };
+
+            const wait = Effect.sync(() => {
+              waits.push(id);
+            });
+
+            return Object.assign(wait, { id: "first" });
           }),
-        submit: () => Effect.succeed({ await: Effect.succeed([{ count: 7, id: 1 }]) }),
+        submit: () => Effect.succeed(Effect.succeed([{ count: 7, id: 1 }])),
         snapshot: () => Effect.succeed({ cursor: "first", rows: [{ count: "7", id: 1 }] }),
         subscribe: () => Stream.empty,
       } satisfies Pipeline.Encoded),
@@ -94,10 +100,11 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
     expect(invalid._tag).toBe("EngineError");
     yield* stats.evaluate(Counts.insert([{ count: 7, id: 1 }]), { id: "a" });
     expect(writes).toEqual([["Stats", "Counts", "a", [{ count: 7, id: 1 }]]]);
+    expect(waits).toEqual(["a"]);
     const rows = yield* stats.evaluate(query);
     expect(rows).toEqual([{ count: 7, id: 1 }]);
     const handle = yield* stats.evaluate(query, { wait: false });
-    const later = yield* handle.await;
+    const later = yield* handle;
     expect(later).toEqual(rows);
     const mismatch = yield* stats.snapshot(View.make("Totals", { query })).pipe(Effect.flip);
     expect(mismatch._tag).toBe("SchemaError");

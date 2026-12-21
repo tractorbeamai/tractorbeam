@@ -44,7 +44,7 @@ Suppose a review queue accepts an item, but the worker never receives confirmati
 
 Store the ID and apply the changes in one destination transaction. If you save the ID first and crash before adding the item, you could skip it on retry. If you add the item first and crash before saving the ID, you could add it twice. With both writes in one transaction, you can safely acknowledge a previously recorded ID without applying its changes again.
 
-By default, `evaluate` waits through automatic delivery retries. If you inserted with `wait: false`, run `yield* evaluation.await` to wait for the same work. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Failed` means the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
+By default, `evaluate` waits through automatic delivery retries. If you inserted with `wait: false`, run `yield* evaluation` to wait for the same work. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Failed` means the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
 
 In that case, waits covering the failed delivery fail with `Outbox.Undeliverable` as the cause. Use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
 

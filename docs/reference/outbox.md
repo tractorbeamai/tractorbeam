@@ -93,7 +93,7 @@ If the [dashboard](../../examples/failures/Failures.ts) is behind, check whether
 const deliveries = Query.from(Metrics.deliveries).select((d) => d);
 ```
 
-Inside `program`, [insert the batch with `wait: false`](pipeline.md#insert-a-batch) and run `yield* analytics.evaluate(deliveries)` before `yield* evaluation.await`. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
+Inside `program`, [insert the batch with `wait: false`](pipeline.md#insert-a-batch) and run `yield* analytics.evaluate(deliveries)` before `yield* evaluation`. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
 
 | Tag | What it means |
 | --- | --- |
@@ -120,7 +120,7 @@ The rows follow the [function history format](fn.md#see-what-happened-to-each-in
 
 ## Failed deliveries
 
-When a delivery exhausts its attempts, the wait for the batch that produced it fails, as do waits for later batches. This applies both to `evaluate` with the default `wait: true` and to `evaluation.await` with `wait: false`. Inspect `EngineError.cause` to identify the delivery:
+When a delivery exhausts its attempts, the wait for the batch that produced it fails, as do waits for later batches. This applies both to `evaluate` with the default `wait: true` and to `yield* evaluation` with `wait: false`. Inspect `EngineError.cause` to identify the delivery:
 
 ```ts
 const stoppedOutbox = (error: { cause: unknown }) =>

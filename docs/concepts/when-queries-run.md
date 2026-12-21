@@ -32,7 +32,7 @@ A snapshot returns the rows available now. It doesn't wait for a model to answer
 > 2. **Classify** the new messages. Readers can still see the previous count.
 > 3. **Publish** each updated count as answers become available.
 
-For a live dashboard, it's often fine to show the current count immediately and [follow changes](time-and-changing-data.md) as the remaining answers arrive. For an end-of-day report, you may need to know that the pipeline finished processing the day's last batch. [Evaluating the insert](../reference/pipeline.md#evaluate) waits for that by default. If you passed `wait: false`, run `yield* evaluation.await` before taking the snapshot.
+For a live dashboard, it's often fine to show the current count immediately and [follow changes](time-and-changing-data.md) as the remaining answers arrive. For an end-of-day report, you may need to know that the pipeline finished processing the day's last batch. [Evaluating the insert](../reference/pipeline.md#evaluate) waits for that by default. If you passed `wait: false`, run `yield* evaluation` before taking the snapshot.
 
 Even then, a classifier that exhausted its retries won't contribute a row. If the report needs to account for every session, [check the outcomes](../trace-mining.md#account-for-the-missing-trace) alongside the count.
 

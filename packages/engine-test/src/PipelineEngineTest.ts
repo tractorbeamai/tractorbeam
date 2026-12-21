@@ -272,7 +272,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       );
 
       const evaluation = yield* service.evaluate(query, { wait: false });
-      const reading = yield* Effect.forkChild(evaluation.await);
+      const reading = yield* Effect.forkChild(evaluation);
 
       // Committing each attempt can yield to the SQL driver before the
       // next backoff starts. Advance through those sleeps as they register.
@@ -330,7 +330,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         const service = yield* pipeline;
         yield* service.evaluate(Requests.insert([a]), { id: "1" });
         const evaluation = yield* service.evaluate(query, { wait: false });
-        const reading = yield* Effect.forkChild(evaluation.await);
+        const reading = yield* Effect.forkChild(evaluation);
         const initial = yield* Queue.take(started);
         expect(initial).toBe(1);
         yield* TestClock.adjust(50);
@@ -988,7 +988,7 @@ export function durability<R, E, SE>(
       const original = yield* Effect.gen(function* () {
         const service = yield* pipeline;
         const first = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
-        yield* first.await;
+        yield* first;
         expect(deliveries).toHaveLength(1);
         return first.id;
       }).pipe(Effect.provide(live));
@@ -996,7 +996,7 @@ export function durability<R, E, SE>(
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
         const retry = yield* service.evaluate(Requests.insert([b]), { id: "one", wait: false });
-        yield* retry.await;
+        yield* retry;
         expect(retry.id).toBe(original);
         const reopened = yield* service.snapshot(scores);
         expect(reopened.rows).toEqual([{ id: "a", score: 1 }]);

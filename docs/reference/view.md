@@ -32,7 +32,7 @@ const WithViews = Pipeline.make("WithViews", {
 
 ## Read a view
 
-`snapshot` returns the rows available now. If you [insert a failure](pipeline.md#insert-a-batch) with `wait: false`, it might be missing because `Classify` hasn't answered yet. To include processing through that batch, run `yield* evaluation.await` first or use the default `wait: true` when inserting.
+`snapshot` returns the rows available now. If you [insert a failure](pipeline.md#insert-a-batch) with `wait: false`, it might be missing because `Classify` hasn't answered yet. To include processing through that batch, run `yield* evaluation` first or use the default `wait: true` when inserting.
 
 ```ts
 const readTimeouts = Effect.gen(function* () {

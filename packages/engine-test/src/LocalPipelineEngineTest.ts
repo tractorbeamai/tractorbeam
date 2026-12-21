@@ -110,7 +110,7 @@ function suite<E, R, SE>(
             { id: "jobs", wait: false },
           );
 
-          const waiting = yield* Effect.forkChild(evaluation.await);
+          const waiting = yield* Effect.forkChild(evaluation);
           const delivered = yield* Deferred.await(healthy);
           expect(delivered).toBe(2);
           expect(calls).toBe(failures + 1);
@@ -172,7 +172,7 @@ function suite<E, R, SE>(
             wait: false,
           });
 
-          const failure = yield* Effect.flip(evaluation.await);
+          const failure = yield* Effect.flip(evaluation);
           const delivered = yield* Queue.take(mirrored);
           expect(Schema.is(Outbox.Undeliverable)(failure.cause)).toBe(true);
           expect(failure.cause).toMatchObject(terminal());
@@ -202,7 +202,7 @@ function suite<E, R, SE>(
           wait: false,
         });
 
-        const waiting = yield* evaluation.await.pipe(Effect.flip, Effect.forkChild);
+        const waiting = yield* evaluation.pipe(Effect.flip, Effect.forkChild);
         const delivered = yield* Queue.take(mirrored);
         expect(delivered).toBe(1);
 
@@ -303,7 +303,7 @@ function suite<E, R, SE>(
         const append = (service: Pipeline.Service, item: (typeof appends)[number]) =>
           Effect.gen(function* () {
             const evaluation = yield* service.evaluate(item.insert, { id: item.id, wait: false });
-            const waiting = yield* Effect.forkChild(evaluation.await);
+            const waiting = yield* Effect.forkChild(evaluation);
 
             yield* TestClock.adjust("1 second").pipe(
               Effect.repeat({ until: () => waiting.pollUnsafe() !== undefined }),

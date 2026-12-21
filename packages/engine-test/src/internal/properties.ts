@@ -267,11 +267,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           });
 
           yield* Deferred.succeed(release, undefined);
-          yield* first.await;
+          yield* first;
           yield* service.evaluate(source.insert([]), { id: "one" });
           expect(delivered).toEqual(Array(copies).fill(2));
           yield* Deferred.succeed(later, undefined);
-          yield* next.await;
+          yield* next;
           expect(delivered).toEqual([...Array(copies).fill(2), 4]);
         }).pipe(Effect.provide(engine(pipeline)));
       }),
@@ -463,10 +463,10 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
           if (!inFlight) {
             yield* Deferred.succeed(release, undefined);
-            yield* first.await;
+            yield* first;
           }
 
-          yield* insert(2, false);
+          yield* Effect.asVoid(insert(2, false));
           const empty = yield* service.snapshot(results);
           expect(empty.rows).toEqual([]);
           const again = yield* insert(3, true);
@@ -475,11 +475,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
             yield* Deferred.succeed(release, undefined);
           }
 
-          yield* again.await;
+          yield* again;
           const reused = yield* service.snapshot(results);
           expect(reused.rows).toEqual([{ answer: 1 }]);
           const fresh = yield* insert(4, true, `${observation}!`);
-          yield* fresh.await;
+          yield* fresh;
           const updated = yield* service.snapshot(results);
           expect(updated.rows).toEqual([{ answer: 2 }]);
           expect(runs).toBe(2);
@@ -545,11 +545,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(during.rows).toEqual([{ status: Running.make({}) }]);
           yield* service.evaluate(source.insert([]), { id: "unrelated" });
           const next = yield* service.evaluate(live.insert([{ value }]), { id: "2", wait: false });
-          const waiting = yield* next.await.pipe(Effect.forkChild);
+          const waiting = yield* next.pipe(Effect.forkChild);
           yield* Effect.yieldNow;
           expect(waiting.pollUnsafe()).toBeUndefined();
           yield* Deferred.succeed(release, undefined);
-          const rows = yield* evaluation.await;
+          const rows = yield* evaluation;
           yield* Fiber.join(waiting);
           const snapshot = yield* service.snapshot(Results);
           expect(multiset(snapshot.rows)).toEqual(multiset([{ value }]));
@@ -684,9 +684,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const accepted = yield* service.snapshot(Raw);
           expect(multiset(accepted.rows)).toEqual(multiset([...rows, { value }]));
           yield* Deferred.succeed(release, undefined);
-          yield* next.await;
-          const pinned = yield* evaluation.await;
+          yield* next;
+          const pinned = yield* evaluation;
           expect(multiset(pinned)).toEqual(multiset(rows));
+          const repeated = yield* evaluation;
+          expect(multiset(repeated)).toEqual(multiset(pinned));
           const after = yield* service.snapshot(Results);
           expect(multiset(after.rows)).toEqual(multiset(accepted.rows));
           expect(multiset(calls)).toEqual(multiset([value]));

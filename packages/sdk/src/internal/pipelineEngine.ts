@@ -62,12 +62,8 @@ function makeEvaluate(impl: Pipeline.Encoded) {
       );
     }
 
-    return Effect.map(impl.submit(statement), (evaluation) => ({
-      await: Effect.flatMap(
-        evaluation.await,
-        statement.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect),
-      ),
-    }));
+    const decode = statement.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);
+    return Effect.map(impl.submit(statement), (evaluation) => Effect.flatMap(evaluation, decode));
   }
 
   function evaluate(
@@ -103,9 +99,7 @@ function makeEvaluate(impl: Pipeline.Encoded) {
     ReadError
   > {
     const started = start(statement, options?.id);
-    return options?.wait === false
-      ? started
-      : Effect.flatMap(started, (evaluation) => evaluation.await);
+    return options?.wait === false ? started : Effect.flatten(started);
   }
 
   return evaluate;

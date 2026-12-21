@@ -7,7 +7,7 @@ The engine can accept a failure before the classifier has answered. Which [progr
 | Question | What to check |
 | --- | --- |
 | Did the engine accept the input? | Evaluate the insert with `wait: false` to return as soon as the input commits. |
-| Has processing caught up? | Evaluate the insert with the default `wait: true`, or run `yield* evaluation.await` if you chose `wait: false`. |
+| Has processing caught up? | Evaluate the insert with the default `wait: true`, or run `yield* evaluation` if you chose `wait: false`. |
 | Did every call succeed? | Inspect [function outcomes](fn.md#inspect-missing-results). A successful wait can include failed calls. |
 
 ## Declare a pipeline
@@ -76,10 +76,12 @@ const program = Effect.gen(function* () {
 
 | Statement | `wait: true` (default) | `wait: false` |
 | --- | --- | --- |
-| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls and deliveries. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation.await` waits for processing and returns `void`. |
-| `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation.await` returns the rows. |
+| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls and deliveries. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
+| `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation` returns the rows. |
 
-Only inserts require an `id` option, and only their evaluations expose `evaluation.id`. You can await an evaluation repeatedly within the engine's scope.
+Only inserts require an `id` option, and only their evaluations expose `evaluation.id`.
+
+An evaluation is an Effect that waits for work you've already started. Within the engine's scope, you can `yield*` the same evaluation as many times as you need. For example, if more failures arrive while you're reading a report, yielding the evaluation again gives you the same report. To include the new failures, run `yield* analytics.evaluate(totals)` again.
 
 #### Insert a batch
 
@@ -102,7 +104,7 @@ Within one pipeline and inbox, the first valid submission of a batch ID wins.
 | You need to correct an accepted batch. | Append a new revision with a new ID. Reusing the old ID with different valid rows ignores the new rows. |
 | The engine rejected invalid input with `EngineError`. | Fix the rows and try again. Validation doesn't consume a new ID. |
 
-If you insert A and then B, A can finish while B is running. B waits for both. This boundary is the same whether you wait immediately or later with `yield* evaluation.await`.
+If you insert A and then B, A can finish while B is running. B waits for both. This boundary is the same whether you wait immediately or later with `yield* evaluation`.
 
 A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls.
 
@@ -116,7 +118,7 @@ Evaluating a query captures the inbox rows present when you start. New arrivals 
 const evaluateTotals = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const evaluation = yield* analytics.evaluate(totals, { wait: false });
-  return yield* evaluation.await;
+  return yield* evaluation;
 });
 ```
 
@@ -163,10 +165,8 @@ import * as Stream from "effect/Stream";
 const firstChange = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const start = yield* analytics.snapshot(Totals);
-  yield* analytics.evaluate(Failures.insert([{ traceId: "d", message: "Disk full" }]), {
-    id: "page-3",
-    wait: false,
-  });
+  const batch = Failures.insert([{ traceId: "d", message: "Disk full" }]);
+  yield* analytics.evaluate(batch, { id: "page-3", wait: false }).pipe(Effect.asVoid);
   return yield* analytics.subscribe(Totals, start.cursor).pipe(
     Stream.filter((frame) => frame.changes.length > 0),
     Stream.take(1),

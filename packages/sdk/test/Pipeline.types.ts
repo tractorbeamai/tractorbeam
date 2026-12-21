@@ -33,8 +33,8 @@ result satisfies Pipeline.Evaluation<Rows>;
 declare const accepted: Effect.Success<typeof write>;
 declare const pending: Effect.Success<typeof read>;
 accepted.id satisfies string;
-accepted.await satisfies Effect.Effect<void, PipelineEngine.EngineError>;
-pending.await satisfies Effect.Effect<Rows, PipelineEngine.EngineError | Schema.SchemaError>;
+accepted satisfies Effect.Effect<void, PipelineEngine.EngineError>;
+pending satisfies Effect.Effect<Rows, PipelineEngine.EngineError | Schema.SchemaError>;
 
 // @ts-expect-error Queries have no durable batch ID.
 pending.id satisfies string;
