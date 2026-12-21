@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Worker } from "@tractorbeam/sdk";
+import { Fn, Resource, Worker } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -12,11 +12,9 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Assignments from "../src/internal/assignments.ts";
-import { Resources } from "../src/internal/fn.ts";
 import { RpcId } from "../src/internal/procedure.ts";
-import * as Resource from "../src/internal/resource.ts";
 import { exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
-import { concurrency, Inference, tokenBucket } from "./scheduling.ts";
+import { Inference } from "./scheduling.ts";
 
 const Item = Schema.Struct({ id: Schema.Int, tokens: Schema.Finite, group: Schema.String });
 const maxAttempts = 2;
@@ -24,7 +22,7 @@ const maxAttempts = 2;
 const Job = Fn.make("Job", {
   input: Item,
   output: Schema.Int,
-  [Resources]: [Inference],
+  resources: [Inference],
   retry: { maxAttempts },
   batch: { maxSize: 3, maxWait: "1 second", key: ["group"] },
   run: (items) => Effect.succeed(items.map((item) => Result.succeed(item.id * 10))),
@@ -96,7 +94,10 @@ it.effect.prop(
 
       const queue = yield* Assignments.makeMemory(Worker.make(Job)).pipe(
         Effect.provide(
-          Inference.layer(Resource.all(concurrency(limit), tokenBucket({ capacity, refillMs }))),
+          Inference.layer(
+            Resource.maxConcurrency(limit),
+            Resource.tokenBucket({ limit: capacity, window: refillMs, tokens: (d) => d.tokens }),
+          ),
         ),
       );
 

@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, Pipeline, Query, View, Worker, WorkerHttp } from "@tractorbeam/sdk";
+import { Fn, Inbox, Pipeline, Query, Resource, View, Worker, WorkerHttp } from "@tractorbeam/sdk";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -16,9 +16,8 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as Assignments from "../src/internal/assignments.ts";
-import { Resources } from "../src/internal/fn.ts";
+import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
-import * as Resource from "../src/internal/resource.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
 import { Client } from "../src/internal/worker.ts";
 import { exitCodec, InvalidCompletion, StaleAssignment } from "../src/internal/workerProtocol.ts";
@@ -26,8 +25,6 @@ import {
   EmbeddingsLive,
   Inference,
   InferenceLive,
-  concurrency,
-  tokenBucket,
   FairShare,
   FairShareLive,
   DocumentLock,
@@ -116,7 +113,7 @@ it.effect.prop(
             calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
           },
         ]);
-      }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(queue.engine))));
+      }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(layerAssignments(queue.dispatch)))));
     }),
 );
 
@@ -166,7 +163,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       expect(rows).toEqual([{ id: 5 }]);
       expect(attempts).toEqual(Array(3).fill({ attempt: 1 }));
-    }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(queue.engine))));
+    }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(layerAssignments(queue.dispatch)))));
   }),
 );
 
@@ -227,12 +224,16 @@ it.effect(
     Effect.gen(function* () {
       const retrying = EmbeddingsLive.definition.toLayer({
         retry: { maxAttempts: 2 },
-        [Resources]: [Inference.require({ tokens: "estimatedTokens" })],
+        resources: [Inference.require({ tokens: "estimatedTokens" })],
         run: ({ text }) => Effect.succeed([text.length]),
       });
 
       const queue = yield* Assignments.makeMemory(Worker.make(retrying)).pipe(
-        Effect.provide(Inference.layer(tokenBucket({ capacity: 1, refillMs: 80_000 }))),
+        Effect.provide(
+          Inference.layer(
+            Resource.tokenBucket({ limit: 1, window: 80_000, tokens: (d) => d.tokens }),
+          ),
+        ),
       );
 
       const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(
@@ -374,14 +375,9 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
 
 it.effect("the queue validates the whole wave before evaluating any demand", () =>
   Effect.gen(function* () {
-    const observed: number[] = [];
-
     const queue = yield* makeQueue.pipe(
       Effect.provide(
-        Inference.layer(({ demands }) => {
-          observed.push(demands[0].tokens);
-          return { status: "impossible" };
-        }),
+        Inference.layer(Resource.tokenBucket({ limit: 1, window: 1000, tokens: (d) => d.tokens })),
       ),
     );
 
@@ -390,30 +386,31 @@ it.effect("the queue validates the whole wave before evaluating any demand", () 
     );
 
     expect(failure._tag).toBe("SchemaError");
-    expect(observed).toEqual([]);
   }),
 );
 
 it.effect("one decoded estimate can supply two demand fields", () =>
   Effect.gen(function* () {
-    const quota = Resource.make(
-      "Quota",
-      Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
-    );
+    const quota = Resource.make("Quota", {
+      demand: Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
+    });
 
     const fn = Fn.make("Count", {
       input: Schema.Struct({ estimate: Schema.FiniteFromString }),
       output: Schema.Finite,
-      [Resources]: [quota.require({ tokens: "estimate", bytes: "estimate" })],
+      resources: [quota.require({ tokens: "estimate", bytes: "estimate" })],
       run: ({ estimate }) => Effect.succeed(estimate),
     });
 
     const queue = yield* Assignments.makeMemory(Worker.make(fn)).pipe(
       Effect.provide(
-        quota.layer(({ demands }) => {
-          expect(demands).toEqual([{ tokens: 7, bytes: 7 }]);
-          return { status: "impossible" };
-        }),
+        quota.layer(
+          Resource.policy(({ candidate }) =>
+            Query.from(candidate).select(({ demand }) => ({
+              fits: Query.or(Query.lt(demand.tokens, 7), Query.lt(demand.bytes, 7)),
+            })),
+          ),
+        ),
       ),
     );
 
@@ -427,7 +424,7 @@ it.effect("a shared budget requires a single resource declaration", () =>
     const other = Fn.make("Other", {
       input: Schema.String,
       output: Schema.String,
-      [Resources]: [Resource.make("Inference")],
+      resources: [Resource.make("Inference")],
       run: Effect.succeed,
     });
 
@@ -445,7 +442,7 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
     const other = Fn.make("Other", {
       input: Schema.Struct({ tokens: Schema.Finite }),
       output: Schema.String,
-      [Resources]: [Inference],
+      resources: [Inference],
       run: () => Effect.succeed("x"),
     });
 
@@ -455,10 +452,11 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
       Effect.provide(
         Inference.layer(
           Resource.all(
-            concurrency(1),
-            tokenBucket({
-              capacity: 4,
-              refillMs: 1034,
+            Resource.maxConcurrency(1),
+            Resource.tokenBucket({
+              limit: 4,
+              window: 1034,
+              tokens: (d) => d.tokens,
             }),
           ),
         ),
@@ -498,9 +496,10 @@ it.effect(
       const queue = yield* Assignments.makeMemory(worker).pipe(
         Effect.provide(
           Inference.layer(
-            tokenBucket({
-              capacity: 2,
-              refillMs: 1000,
+            Resource.tokenBucket({
+              limit: 2,
+              window: 1000,
+              tokens: (d) => d.tokens,
             }),
           ),
         ),
@@ -531,23 +530,26 @@ it.effect(
   "hard limits override preference, and withdrawal never releases an active slot early",
   () =>
     Effect.gen(function* () {
-      const pool = Resource.make("Pool", Schema.Struct({ tokens: Schema.Finite }));
+      const pool = Resource.make("Pool", { demand: Schema.Struct({ tokens: Schema.Finite }) });
 
       const single = Fn.make("Single", {
         input: Schema.Struct({ tokens: Schema.Finite }),
         output: Schema.Finite,
-        [Resources]: [pool, Inference],
+        resources: [pool, Inference],
         run: ({ tokens }) => Effect.succeed(tokens),
       });
 
       const queue = yield* Assignments.makeMemory(Worker.make(single)).pipe(
         Effect.provide(
           Layer.merge(
-            Inference.layer(concurrency(1)),
-            pool.layer(({ demands }) =>
-              demands[0].tokens < 5
-                ? { status: "ready", preference: demands[0].tokens }
-                : { status: "waiting" },
+            Inference.layer(Resource.maxConcurrency(1)),
+            pool.layer(
+              Resource.policy(({ candidate }) =>
+                Query.from(candidate).select(({ demand }) => ({
+                  eligible: Query.lt(demand.tokens, 5),
+                  score: demand.tokens,
+                })),
+              ),
             ),
           ),
         ),
@@ -589,7 +591,7 @@ it.effect("a custom selector cannot bypass eligibility and sleeps until the exac
     const fn = Fn.make("Render", {
       input: Schema.String,
       output: Schema.String,
-      [Resources]: [GPU],
+      resources: [GPU],
       run: Effect.succeed,
     });
 
@@ -597,8 +599,12 @@ it.effect("a custom selector cannot bypass eligibility and sleeps until the exac
 
     const queue = yield* Assignments.makeMemory(Worker.make(fn)).pipe(
       Effect.provide(
-        GPU.layer(({ now }) =>
-          now >= 713 ? { status: "ready" } : { status: "waiting", recheckAt: 713 },
+        GPU.layer(
+          Resource.policy(({ clock }) =>
+            Query.from(clock).select(({ now }) => ({
+              readyAt: Query.greatest(now, 713),
+            })),
+          ),
         ),
       ),
       Effect.provideService(Scheduler.Scheduler, {
@@ -630,7 +636,7 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
     let first = true;
 
     const queue = yield* Assignments.makeMemory(worker).pipe(
-      Effect.provide(Inference.layer(concurrency(1))),
+      Effect.provide(Inference.layer(Resource.maxConcurrency(1))),
       Effect.provideService(Scheduler.Scheduler, {
         select: Effect.fnUntraced(function* (state: Scheduler.State) {
           const selected = yield* Scheduler.fifo.select(state);
@@ -665,9 +671,15 @@ it.effect("a window closing during selection lets the next eligible batch run", 
   Effect.gen(function* () {
     const queue = yield* Assignments.makeMemory(worker).pipe(
       Effect.provide(
-        Inference.layer(({ demands, now }) => ({
-          status: demands[0].tokens === 2 || now < 50 ? "ready" : "waiting",
-        })),
+        Inference.layer(
+          Resource.policy(({ candidate, clock }) =>
+            Query.from(clock)
+              .crossJoin(candidate)
+              .select(({ left, right }) => ({
+                eligible: Query.or(Query.eq(right.demand.tokens, 2), Query.lt(left.now, 50)),
+              })),
+          ),
+        ),
       ),
       Effect.provideService(Scheduler.Scheduler, {
         select: (state) => Scheduler.fifo.select(state).pipe(Effect.delay(50)),
@@ -687,11 +699,41 @@ it.effect("a window closing during selection lets the next eligible batch run", 
   }),
 );
 
+it.effect("the sliding window counts each batch once, even after completion", () =>
+  Effect.gen(function* () {
+    const queue = yield* makeQueue.pipe(
+      Effect.provide(Inference.layer(Resource.maxRequests(2, "1 second"))),
+    );
+
+    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+
+    for (const text of ["a", "b"]) {
+      const batch = yield* queue.run("EmbedTrace", [row(text), row("xy")]).pipe(Effect.forkChild);
+      const grant = yield* engine.Acquire();
+      yield* report(grant.token, [1, 2]).pipe(Effect.flatMap(engine.Complete));
+      yield* Fiber.join(batch);
+      yield* TestClock.adjust(100);
+    }
+
+    const next = yield* queue.run("EmbedTrace", [row("c")]).pipe(Effect.forkChild);
+    const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
+    yield* TestClock.adjust(799);
+    expect(waiting.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust(1);
+    const grant = yield* Fiber.join(waiting);
+    yield* report(grant.token, [1]).pipe(Effect.flatMap(engine.Complete));
+    yield* Fiber.join(next);
+  }),
+);
+
 it.effect("a batch consumes one slot and every logical token", () =>
   Effect.gen(function* () {
     const queue = yield* makeQueue.pipe(
       Effect.provide(
-        Inference.layer(Resource.all(concurrency(2), tokenBucket({ capacity: 4, refillMs: 1000 }))),
+        Inference.layer(
+          Resource.maxConcurrency(2),
+          Resource.tokenBucket({ limit: 4, window: 1000, tokens: (d) => d.tokens }),
+        ),
       ),
     );
 
@@ -725,7 +767,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
         prefix: Schema.String,
       }),
       output: Schema.String,
-      [Resources]: [FairShare, DocumentLock, PromptCache],
+      resources: [FairShare, DocumentLock, PromptCache],
       run: (r) => Effect.succeed(r.documentId),
     });
 

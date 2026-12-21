@@ -42,7 +42,7 @@ The [E2E runner](packages/sdk/test/e2e/Analytics.ts) feeds webhook deliveries in
 | `pnpm --filter @tractorbeam/sdk customer` | A separate Node process runs [Slot.ts](packages/sdk/test/e2e/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
 | `pnpm --filter @tractorbeam/sdk managed` | The [host](packages/sdk/test/e2e/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
 
-Both HTTP examples use one `Assignments.makeMemory(worker)` instance. Provide `queue.engine` to the pipeline and `queue.layer` to the control RPC server. The engine schedules function calls and outbox deliveries. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier. They simulate placement locally and do not deploy to a cloud.
+Both HTTP examples use one `Assignments.makeMemory(worker)` instance. Provide `layerAssignments(queue.dispatch)` to the pipeline and `queue.layer` to the control RPC server. The engine schedules function calls and outbox deliveries. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier. They simulate placement locally and do not deploy to a cloud.
 
 ## Placement stays in the engine
 
@@ -50,7 +50,7 @@ The engine forms a physical batch, reserves capacity and records the ordered map
 
 ### A worker can only acquire work that fits the shared budget
 
-The [in-memory assignment queue](packages/sdk/src/internal/assignments.ts) shares the [example quota](packages/sdk/test/scheduling.ts) across every function and worker slot using the same resource in one queue. Declare `[Resources]: [Inference]` on the implementation when its input has a numeric `tokens` field. Use `Inference.require({ tokens: "estimatedTokens" })` to rename it. A slot-only resource like `Resource.make("GPU")` needs no fields. Compute estimates upstream in a deterministic Fn. Only trusted engine layers run policy code. Direct snapshot dispatch rejects resource requirements because it has no shared admission queue.
+The [in-memory assignment queue](packages/sdk/src/internal/assignments.ts) shares the [example quota](packages/sdk/test/scheduling.ts) across functions and worker slots in one queue. Both local engines start 16 scoped slots when any implementation declares `resources`. Otherwise they dispatch directly. SQLite persists pipeline state, but quota history lasts only for the lifetime of the engine layer.
 
 ```ts
 import { Worker } from "@tractorbeam/sdk";
@@ -74,43 +74,36 @@ const results =
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
-`Resource.make(name, demand?)` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Omit it for a slot-only resource. A function implementation names its resources or maps input fields with `require`. A worker never acquires a resource inside `run`.
+`Resource.make(name, { demand })` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or maps input fields with `Inference.require({ tokens: "estimatedTokens" })`. A worker never acquires a resource inside `run`.
 
-Supply `resource.layer(policy)` when constructing the queue. Functions that spend the same budget must reuse one resource declaration. They can map different input fields to the same demand schema. The queue rejects duplicate requirements on one function and separate declarations that claim the same name.
+Supply `resource.layer(...policies)` when constructing the queue. Functions that spend the same budget must reuse one resource declaration. They can map different input fields to the same demand schema. The queue rejects duplicate requirements on one function and separate declarations that claim the same name.
 
-The queue projects and validates the demand for every input in a wave before it publishes any jobs. A policy receives only the demands in the proposed batch, the current time and a `read` function for the accounting tables. The queue checks capacity again at grant time and charges only the inputs it dispatches.
+The queue projects and validates demand for every input in a wave before it publishes any jobs. It checks capacity again at grant time and charges only the inputs it dispatches.
 
 ### The in-memory prototype queries the engine's accounting rows
 
-Each resource provides three typed inputs to `Query.from`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
+Each policy builds a query over five inputs. `candidate` contains the proposed batch and `clock` holds one observation of `now`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
 
 ```ts
-const occupancy = Query.from(Inference.active).aggregate((a) => ({
-  slots: count(distinct(a.grant)),
-}));
-const usage = Query.from(Inference.admitted)
-  .groupBy((a) => ({ grant: a.grant, at: a.at }))
-  .aggregate((a) => ({ tokens: sum(a.demand.tokens) }));
-
-const cumulative = Query.from(usage).select((u) => ({
-  grant: u.grant,
-  spent: sum(u.tokens).over({ orderBy: u.grant }),
-}));
+const concurrency = Resource.policy(({ active }) => {
+  const occupancy = Query.from(active).aggregate((a) => ({
+    slots: Query.count(Query.distinct(a.grant)),
+  }));
+  return Query.from(occupancy).select((r) => ({ eligible: Query.lt(r.slots, 8) }));
+});
 ```
 
-`read` evaluates a plan against this resource's snapshot and caches it for the selection. It cannot dispatch a Fn. The [hosted policy design](DATABASE.md#resource-policies-as-query-plans) describes how a query could replace the callback.
-
-The [examples](packages/sdk/test/scheduling.ts) count physical slots, replay token usage in grant order, prefer the least recently served tenant, lock documents and prefer recently requested prefixes. Fairness and cache warmth are soft preferences. A document lock lasts only as long as the grant. The prototype scans history; a production engine can maintain grouped results incrementally. The token balance still requires an ordered calculation in trusted policy code.
+The queue caches decisions independent of `candidate` and `clock` for one selection. The [built-in policies](packages/sdk/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine scans history; a [hosted engine](DATABASE.md#resource-policies-as-query-plans) could maintain grouped results incrementally.
 
 ### The scheduler selects one batch per free slot
 
 `Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`, which returns every resource's `Evaluation` for that batch combined by `Resource.combine`. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs are local to the queue. Combine only distinct entries from one closed wave with equal batch keys, up to `maxSize`. The [HTTP test](packages/sdk/test/Assignments.test.ts) exercises the same contract as an in-process slot.
 
-The scheduler compares alternatives. Each resource sees the typed demands of one batch, occupied slots, committed usage and the same clock observation. Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO picks the highest total preference, breaking ties by queue order.
+Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
 
 Only the engine can admit work. If another acquisition, completion or withdrawal changed the snapshot while selection or encoding suspended, it selects again. It checks hard constraints at commit time and records the claim and charges together before dispatch. A custom selector cannot override a capacity or eligibility veto.
 
-For outside-TI, supply time as data. When a policy depends on time, emit `{ recheckAt }` with the next absolute timestamp. The engine waits for a queue change, lease expiry or the earliest future deadline it observed while evaluating candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
+For outside-TI, supply time as data. A policy emits `readyAt` as an absolute timestamp. The latest bound for a candidate becomes its `recheckAt`. The engine waits for a queue change, lease expiry or the earliest future deadline across candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
 
 Each grant occupies a slot and charges usage. Resuming after a reported suspension continues the same attempt. A worker renews every 10 seconds. The grant expires after 30 seconds without renewal or at the execution deadline, whichever comes first. Expiry leaves the result unknown. Even a graceful shutdown can follow an external side effect, so the engine never refunds an authorization. A retry requires remaining budget, fresh admission, a new physical ID and a new token. Repeating an identical completion report is free. An invalid count or codec returns `InvalidCompletion` without settling the claim. Withdrawal stops renewals. An active slot stays reserved until completion or expiry.
 

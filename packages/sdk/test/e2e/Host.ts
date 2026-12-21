@@ -6,6 +6,7 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
 import * as Assignments from "../../src/internal/assignments.ts";
+import { layerAssignments } from "../../src/internal/localPipelineEngine.ts";
 import { AgentAnalytics, run, worker } from "./Analytics.ts";
 
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
@@ -16,7 +17,7 @@ export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R
       const services = yield* Layer.build(
         Layer.mergeAll(
           queue.layer,
-          AgentAnalytics.layer.pipe(Layer.provide(queue.engine)),
+          AgentAnalytics.layer.pipe(Layer.provide(layerAssignments(queue.dispatch))),
           RpcSerialization.layerJson,
           NodeHttpServer.layerTest,
         ),

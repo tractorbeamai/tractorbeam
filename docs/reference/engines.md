@@ -30,6 +30,43 @@ Both choices return a layer for `Analytics`. Both need `ModelLive` because the c
 
 If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`. You'll get a `PipelineEngine` layer to provide to `Analytics.layer`.
 
+## Share a quota across functions
+
+If two functions use the same model account, giving each one the account's full quota can double your request rate. Declare one resource and include `resources: [Inference]` beside `run` in both implementations. Supply the limits when you build the engine so you can use different quotas in development and production.
+
+```ts
+import { Resource } from "@tractorbeam/sdk";
+import * as Schema from "effect/Schema";
+
+const Inference = Resource.make("Inference", {
+  demand: Schema.Struct({ tokens: Schema.Finite, organizationId: Schema.String }),
+});
+
+const InferenceLive = Inference.layer(
+  Resource.maxConcurrency(8),
+  Resource.maxRequests(600, "1 minute"),
+  Resource.tokenBucket({ limit: 100_000, window: "1 minute", tokens: (d) => d.tokens }),
+  Resource.fairShare((d) => d.organizationId),
+);
+```
+
+Provide `InferenceLive` to the local engine with `Layer.provide(InferenceLive)`. Each input supplies `tokens` and `organizationId`. If your input calls the estimate `estimatedTokens`, use `Inference.require({ tokens: "estimatedTokens", organizationId: "organizationId" })` in the resources array. For limits that need no input fields, use `Resource.make("GPU")`.
+
+A batch of ten inputs takes one of the eight slots and counts as one request in the trailing minute. The bucket starts full, refills continuously and charges the sum of the ten estimates when the batch starts. Completion releases the slot. It doesn't refund tokens or requests. A retry spends capacity again. These are your estimates, independent of what the provider bills.
+
+`fairShare` keeps each batch within one organization and favors the least recently served organization. `exclusive` prevents overlapping work for the same key, including duplicates within a batch. `prefixAffinity((d) => d.prefix, "1 minute")` favors batches with more recently used prefixes by proportion. All limits must pass. Earlier preferences take priority, and queue order breaks ties. Use `Resource.all(...)` to reuse a group of policies.
+
+For a custom rule, `Resource.policy` builds a query over the proposed inputs (`candidate`), queued inputs (`pending`), running inputs (`active`), all starts (`admitted`) and `clock`. Each input row has `demand`. Running and admitted rows also carry a shared batch number `grant` and start time `at`. The clock has one row with `now` in milliseconds. Return exactly one row with one or more of these columns:
+
+| Column | Effect |
+| --- | --- |
+| `fits` | False asks the engine to split the batch. A single input that cannot fit fails. |
+| `eligible` | False waits for a change. A rule that always returns false can block work indefinitely. |
+| `readyAt` | Wait until at least this absolute time in milliseconds, then check again. |
+| `score` | Prefer higher numbers among batches that can start. |
+
+Local limits apply within one engine instance. Both local engines keep quota history in memory, so restarting with SQLite restores recorded results but resets the quota. Separate instances don't coordinate limits.
+
 ## Function attempts
 
 The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one invocation. It doesn't set a deadline for the entire evaluation.

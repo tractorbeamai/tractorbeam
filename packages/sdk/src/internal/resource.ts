@@ -1,50 +1,39 @@
-import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
+import { calledFunctions, inputs } from "./evaluate.ts";
 import type { Fields, Query } from "./query.ts";
+import { Build, type Policy, type Tables } from "./resourcePolicy.ts";
 import { named } from "./service.ts";
 
-// One snapshot per resource. Demand is per computation, consumption per physical call.
-// A batch can cost one slot, one request and the sum of its inputs' tokens. GPU memory
-// may instead depend on the longest padded input. Row multiplicity measures consumers;
-// a single generic weight cannot express any of these costs reliably.
-export type State<D> = {
-  readonly demands: Arr.NonEmptyReadonlyArray<D>;
-  readonly now: number;
-  readonly read: <F extends Fields>(query: Query<F>) => readonly Schema.Struct.Type<F>[];
-};
-
-// Impossible means no future observation can admit this grouping. A temporary
-// shortage waits for a queue change or an absolute clock observation instead.
 export type Evaluation =
-  | { readonly status: "ready"; readonly preference?: number }
+  | { readonly status: "ready"; readonly scores?: readonly number[] }
   | { readonly status: "waiting"; readonly recheckAt?: number }
   | { readonly status: "impossible" };
 
-// Evaluation spends nothing. Never block inside Fn.run on a scheduling resource:
-// the worker would occupy a slot while the user sees a misleading Running state.
-// TODO: Explore Kubernetes-style reserve/unreserve across resources. Roll back partial
-// claims idempotently and expire abandoned leases. Return concurrency slots on finish,
-// but don't refund provider usage already spent. A clock or capacity change should wake
-// deferred work for rechecking, not grant permission. Distinguish impossible demands.
-export type Policy<D> = (state: State<D>) => Evaluation;
+const Decision = Schema.Struct({
+  fits: Schema.optionalKey(Schema.Boolean),
+  eligible: Schema.optionalKey(Schema.Boolean),
+  readyAt: Schema.optionalKey(Schema.Finite),
+  score: Schema.optionalKey(Schema.Finite),
+});
 
+export type Decision = typeof Decision.Type;
+export const isDecision = Schema.is(Decision);
+
+type Plan = { readonly query: Query<Fields>; readonly shared: boolean };
 export type Demand = {
   readonly rows: readonly unknown[];
-  readonly check: (
-    indices: Arr.NonEmptyReadonlyArray<number>,
-    state: Omit<State<never>, "demands">,
-  ) => Evaluation;
+  readonly plans: readonly Plan[];
 };
 
 export type Requirement<I, Id = string> = {
   readonly key: string;
   readonly fields: Readonly<Record<string, string>>;
-  readonly tables: Record<"active" | "admitted" | "pending", { readonly id: string }>;
+  readonly tables: Tables;
   readonly prepare: Effect.Effect<
     (inputs: readonly unknown[]) => Effect.Effect<Demand, Schema.SchemaError>,
     never,
@@ -53,29 +42,23 @@ export type Requirement<I, Id = string> = {
   readonly accepts?: (input: I) => void;
 };
 
-export function make<N extends string, F extends Schema.Struct.Fields = {}>(
+export function make<N extends string, F extends Fields = {}>(
   name: N,
-  demand?: Schema.Struct<F>,
+  options?: { readonly demand: Schema.Struct<F> },
 ) {
   type D = Schema.Struct<F>["Type"];
   type Id = `Resource/${N}`;
-  const service = named<Policy<D>>()("Resource", name);
-  // Assignments reads each resource's usage tables under its service key.
-  const key = service.key as `@tractorbeam/sdk/${Id}`;
-  const schema = Schema.Struct((demand?.fields ?? {}) as F);
+  const service = named<readonly Plan[]>()("Resource", name);
+  const key = service.key;
+  const schema = options?.demand ?? Schema.Struct({} as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
-  // Each logical input contributes a row. A grant groups the rows charged
-  // together, including a fresh charge when the engine redelivers a batch.
-  const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand: schema });
 
   const tables = {
-    active: { kind: "table", id: `${key}/active`, schema: grant } as const,
-    admitted: { kind: "table", id: `${key}/admitted`, schema: grant } as const,
-    pending: {
-      kind: "table",
-      id: `${key}/pending`,
-      schema: Schema.Struct({ demand: schema }),
-    } as const,
+    active: { id: `${key}/active` },
+    admitted: { id: `${key}/admitted` },
+    pending: { id: `${key}/pending` },
+    candidate: { id: `${key}/candidate` },
+    clock: { id: `${key}/clock` },
   };
 
   const decode = schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);
@@ -85,71 +68,82 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
       key,
       fields,
       tables,
-      prepare: Effect.map(service, (policy) => (inputs) => {
+      prepare: Effect.map(service, (plans) => (inputs) => {
         const rows = inputs.map((input) =>
           Rec.map(fields, (field) =>
             Predicate.hasProperty(input, field) ? input[field] : undefined,
           ),
         );
 
-        return Effect.map(decode(rows), (demands) => ({
-          rows: demands,
-          check: (indices, state) =>
-            policy({ ...state, demands: Arr.map(indices, (index) => demands[index]!) }),
-        }));
+        return Effect.map(decode(rows), (rows) => ({ rows, plans }));
       }),
     };
   }
 
-  return Object.assign(service, {
+  function layer(...policies: readonly Policy<F>[]) {
+    const plans = policies
+      .flatMap((p) => p[Build](schema.fields, tables))
+      .map((query) => {
+        const sources = inputs(query);
+        const columns = Object.keys(query.schema.fields);
+
+        if (!columns.length || columns.some((c) => !Object.hasOwn(Decision.fields, c))) {
+          throw new Error(`Invalid decision columns for ${name}: ${columns.join(", ")}`);
+        }
+
+        if (
+          calledFunctions(query).length ||
+          !sources.isSubsetOf(new Set(Object.values(tables).map((t) => t.id)))
+        ) {
+          throw new Error(`Policies for ${name} can only read this resource's relations`);
+        }
+
+        return {
+          query,
+          shared: !sources.has(tables.candidate.id) && !sources.has(tables.clock.id),
+        };
+      });
+
+    return Layer.succeed(service, plans);
+  }
+
+  return {
     demand: schema,
-    ...tables,
+    layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
-    layer: (policy: Policy<D>) => Layer.succeed(service, policy),
     require: <const M extends { [K in keyof D]: string }>(mapping: M) =>
       requirement<{ [K in keyof D as M[K]]: D[K] }>(mapping),
-  });
+  };
 }
 
-// Compose facts, not winners. With room for one call each, quota can prefer A while
-// a tenant budget prefers B. Intersecting those choices stalls both feasible calls.
-// Any impossible wins; otherwise any waiting wins with the earliest future recheck;
-// otherwise ready with summed preference. Stops reading at the first impossible.
-// TODO: Compare aging vs. fair share when warm-prefix preference starves cold tenants.
-export function combine(evaluations: Iterable<Evaluation>, now: number): Evaluation {
-  let waiting = false;
-  let deadline = Infinity;
-  let preference = 0;
+// A time bound is a necessary condition, not permission. Recheck all constraints
+// at the latest bound or on a new queue revision, whichever happens first.
+export function combine(decisions: Iterable<Decision>, now: number): Evaluation {
+  let eligible = true;
+  let deadline = now;
+  const scores: number[] = [];
 
-  for (const result of evaluations) {
-    if (result.status === "impossible") {
-      return result;
+  for (const { fits, eligible: allowed, readyAt, score } of decisions) {
+    if (fits === false) {
+      return { status: "impossible" };
     }
 
-    if (result.status === "waiting") {
-      waiting = true;
+    if (allowed === false) {
+      eligible = false;
+    }
 
-      if (result.recheckAt !== undefined && result.recheckAt > now) {
-        deadline = Math.min(deadline, result.recheckAt);
-      }
-    } else {
-      preference += result.preference ?? 0;
+    if (readyAt !== undefined) {
+      deadline = Math.max(deadline, readyAt);
+    }
+
+    if (score !== undefined) {
+      scores.push(score);
     }
   }
 
-  if (!waiting) {
-    return { status: "ready", preference };
+  if (deadline > now) {
+    return { status: "waiting", recheckAt: deadline };
   }
 
-  return Number.isFinite(deadline)
-    ? { status: "waiting", recheckAt: deadline }
-    : { status: "waiting" };
-}
-
-export function all<D>(...policies: readonly Policy<D>[]): Policy<D> {
-  return (state) =>
-    combine(
-      policies.values().map((policy) => policy(state)),
-      state.now,
-    );
+  return eligible ? { status: "ready", scores } : { status: "waiting" };
 }

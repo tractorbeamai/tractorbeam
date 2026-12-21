@@ -7,7 +7,6 @@ import * as Schema from "effect/Schema";
 
 import { type Evaluation, invoke } from "./evaluation.ts";
 import * as Procedure from "./procedure.ts";
-import { Resources } from "./procedure.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
 import { encode, project } from "./value.ts";
@@ -62,9 +61,8 @@ export function validateRetry(name: string, retry: NonNullable<ExecutionOptions[
 }
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
-export { Resources };
 type Resources<I, Id extends string> = {
-  readonly [Resources]?: readonly Requirement<NoInfer<I>, Id>[];
+  readonly resources?: readonly Requirement<NoInfer<I>, Id>[];
 };
 type Single<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
@@ -314,7 +312,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     // scoped acquisition and idle teardown. Separate warm-worker placement from local reuse.
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
-    const { deterministic = false, batch, timeout, retry, [Resources]: resources } = handler;
+    const { deterministic = false, batch, timeout, retry, resources } = handler;
 
     if (retry) {
       validateRetry(name, retry);

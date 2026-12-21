@@ -1,4 +1,4 @@
-import { Fn, Worker } from "@tractorbeam/sdk";
+import { Fn, Query, Resource, Worker } from "@tractorbeam/sdk";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
@@ -7,8 +7,6 @@ import type * as Types from "effect/Types";
 
 import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
 import * as Assignments from "../src/internal/assignments.ts";
-import { Resources } from "../src/internal/fn.ts";
-import * as Resource from "../src/internal/resource.ts";
 import { Handlers } from "../src/internal/worker.ts";
 import { Inference } from "./scheduling.ts";
 
@@ -18,24 +16,47 @@ const Count = Fn.make("Count", {
 });
 
 const run = () => Effect.succeed(1);
-Count.toLayer({ [Resources]: [Inference], run });
+Count.toLayer({ resources: [Inference], run });
 // @ts-expect-error Token demand is numeric.
-Count.toLayer({ [Resources]: [Inference.require({ tokens: "text" })], run });
+Count.toLayer({ resources: [Inference.require({ tokens: "text" })], run });
 // @ts-expect-error Missing field.
-Count.toLayer({ [Resources]: [Inference.require({ tokens: "missing" })], run });
+Count.toLayer({ resources: [Inference.require({ tokens: "missing" })], run });
 // @ts-expect-error No implicit tokens field on a string.
-EmbedTrace.toLayer({ [Resources]: [Inference], run: () => Effect.succeed([1]) });
+EmbedTrace.toLayer({ resources: [Inference], run: () => Effect.succeed([1]) });
 
 class Model extends Context.Service<Model, number>()(
   "@tractorbeam/sdk/test/Scheduling.types/Model",
 ) {}
 const gpu = Resource.make("GPU");
-const count = Count.toLayer({ [Resources]: [Inference], run: () => Model });
+const count = Count.toLayer({ resources: [Inference], run: () => Model });
+
+const limits = Resource.all<typeof Inference.demand.fields>(
+  Resource.maxConcurrency(8),
+  Resource.tokenBucket({ limit: 10, window: "1 second", tokens: (d) => d.tokens }),
+);
+
+Inference.layer(limits);
+// @ts-expect-error Missing tokens.
+gpu.layer(limits);
+// @ts-expect-error Unknown demand property.
+Inference.layer(Resource.fairShare((d) => d.organizationId));
+
+Inference.layer(
+  // @ts-expect-error A score must be numeric.
+  Resource.policy(({ clock }) => Query.from(clock).select((t) => ({ score: Query.gt(t.now, 0) }))),
+);
+
+Inference.layer(
+  Resource.policy(({ clock }) =>
+    // @ts-expect-error Reject misspelled columns even alongside a valid one.
+    Query.from(clock).select((t) => ({ score: t.now, fit: Query.gt(t.now, 0) })),
+  ),
+);
 
 const render = Fn.make("Render", {
   input: Schema.String,
   output: Schema.String,
-  [Resources]: [gpu],
+  resources: [gpu],
   run: Effect.succeed,
 });
 

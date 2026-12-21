@@ -3,6 +3,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Order from "effect/Order";
 
 import type * as Resource from "./resource.ts";
 import { project } from "./value.ts";
@@ -61,6 +62,8 @@ export function validate(pending: ReadonlyMap<number, Computation>, { calls }: P
   }
 }
 
+const compareScores = Order.Array(Order.Number);
+
 // Strict FIFO stops at the first incompatible key. This finite queue is already closed,
 // so flush a partial batch immediately. TODO: Bound waiting by maxWait on live streams.
 // Compare FIFO against tenant fairness, prefix affinity and heterogeneous GPU placement.
@@ -70,7 +73,7 @@ export const fifo: Policy = {
   select: ({ pending, evaluate }) =>
     Effect.sync(() => {
       let best: PhysicalCall | undefined;
-      let high = -Infinity;
+      let high: readonly number[] | undefined;
 
       for (let i = 0; i < pending.length;) {
         const first = pending[i]!;
@@ -91,8 +94,11 @@ export const fifo: Policy = {
           evaluation = evaluate({ calls });
         }
 
-        if (evaluation.status === "ready" && (evaluation.preference ?? 0) > high) {
-          high = evaluation.preference ?? 0;
+        if (
+          evaluation.status === "ready" &&
+          (!high || compareScores(evaluation.scores ?? [], high) > 0)
+        ) {
+          high = evaluation.scores ?? [];
           best = { calls };
         }
 

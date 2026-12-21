@@ -38,9 +38,9 @@ export { properties } from "./internal/properties.ts";
 
 /** Builds a fresh engine for a worker, with backend dependencies supplied. */
 export interface Engine<Error> {
-  <E, Services>(
-    worker: Worker.Worker<E, Services>,
-  ): Layer.Layer<PipelineEngine, Error | E, Services>;
+  <E, Services, Resources extends string>(
+    worker: Worker.Worker<E, Services, Resources>,
+  ): Layer.Layer<PipelineEngine, Error | E, Services | Resources>;
 }
 
 // A snapshot has no implicit order. Compare rows as multisets.

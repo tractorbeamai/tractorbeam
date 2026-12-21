@@ -32,11 +32,11 @@ export type PrivateMembers = Private<
   | Extract<keyof typeof Engine, "makeUnsafe" | "PipelineEngine">
   | Extract<keyof typeof LocalPipelineEngine, "layerAssignments">
   | Extract<keyof typeof Query, "expression" | "columns" | "ExpressionTypeId">
-  | Extract<keyof typeof import("@tractorbeam/sdk"), "Scheduler" | "Resource" | "WorkerProtocol">
+  | Extract<keyof typeof import("@tractorbeam/sdk"), "Scheduler" | "WorkerProtocol">
 >;
 // @ts-expect-error The engine's row encoding is private.
 export type Encoded = Pipeline.Encoded;
-// @ts-expect-error Policies are not an SDK subpath.
+// @ts-expect-error Scheduler selection stays private.
 export type Scheduler = typeof import("@tractorbeam/sdk/Scheduler");
 // @ts-expect-error The package blocks direct imports of internal modules.
 export type Protocol = typeof import("@tractorbeam/sdk/internal/workerProtocol");

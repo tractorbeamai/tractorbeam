@@ -8,6 +8,7 @@ export * as Pipeline from "./Pipeline.ts";
 export * as Worker from "./Worker.ts";
 export * as WorkerHttp from "./WorkerHttp.ts";
 export * as Query from "./Query.ts";
+export * as Resource from "./Resource.ts";
 export {
   add,
   and,

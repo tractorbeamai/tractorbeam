@@ -63,21 +63,13 @@ These requirements cover durable ingress, distributed execution and recovery acr
 
 ## Resource policies as query plans
 
-The [assignment prototype](LOCAL_PIPELINE_ENGINE.md) evaluates a callback. For hosted execution, the deployment constructs a query plan once from symbolic inputs. The engine receives the plan and never executes the customer's builder. The builder receives `{ call, pending, active, admitted, clock }` scoped to the resource. `call` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. A policy may use pure relational operators; evaluating it must never dispatch a Fn or spend capacity.
+The deployment constructs each [resource policy](packages/sdk/src/internal/resourcePolicy.ts) once from symbolic inputs. A hosted engine receives the plan and never executes the customer's builder. The builder receives `{ candidate, pending, active, admitted, clock }` scoped to the resource. `candidate` projects the proposed physical call to one demand per logical input, preserving duplicates. It has no durable candidate ID. `clock` contains one row with `now` in milliseconds. All inputs describe the same observation. Evaluating a policy must never dispatch a Fn or spend capacity.
 
 ### One policy answers one question about one physical call
 
-Return exactly one row per evaluation, even when the policy reads an empty history. `status` is required. A query can omit `preference` and `recheckAt`; the engine treats missing columns as zero and null respectively.
+Return exactly one row with at least one [decision column](docs/reference/engines.md#share-a-quota-across-functions), even over empty history. Surface malformed results as configuration errors without issuing a grant.
 
-| Status | Meaning | Scheduler action |
-| --- | --- | --- |
-| `ready` | The grouping fits this resource now. | Add its finite preference to the score, with higher scores first. |
-| `waiting` | A change in observed facts could make this grouping fit. | Leave it queued. A future `recheckAt` requests another observation at that absolute time. |
-| `impossible` | This grouping cannot fit under the deployed policy, regardless of time or other calls. | Split an unissued batch. Reject an impossible singleton as `Unschedulable`. |
-
-Only `ready` contributes preference. Only `waiting` contributes a wakeup. Null or elapsed deadlines add no timer. A plan returning no rows, multiple rows, an unknown status or malformed values is an engine configuration error. Surface the error without issuing a grant. Never interpret a missing row as permission, a permanent rejection of the input or an indefinite wait.
-
-`Resource.all` and requirements across resources use the same rule: any `impossible` wins; otherwise any `waiting` wins with the earliest future wakeup; otherwise return `ready` with summed preference. FIFO breaks ties. A waiting policy cannot hide a permanent veto. An expired timer cannot grant permission. The engine rechecks all hard constraints and commits the grant and charges together.
+`Resource.all` and requirements across resources use the same rule. Any `fits: false` makes the grouping impossible. Split it or reject an impossible singleton as `Unschedulable`. Otherwise wait if any `eligible` is false or any `readyAt` lies in the future. Use the latest lower bound for each candidate and the earliest of those deadlines across candidates. Compare ready candidates by descending `score` in declaration order, then FIFO. The engine rechecks all hard constraints and commits the grant and charges together.
 
 For example, with one slot left, two independently evaluated batches can both be `ready`. Only one may commit. The second must observe the first grant before it can proceed. A batch too large for the bucket is `impossible` even when every slot is occupied; a batch that fits a full bucket but exceeds its current balance is `waiting`.
 

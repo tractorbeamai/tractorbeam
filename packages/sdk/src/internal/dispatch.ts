@@ -21,6 +21,8 @@ import { EngineError } from "./pipelineEngine.ts";
 import { schedule, Scheduler } from "./scheduler.ts";
 import { type PhysicalRpc, Rejected, type Results } from "./workerProtocol.ts";
 
+export const concurrency = 16;
+
 export type Started = {
   physicalCallId: string;
   attempt: number;
@@ -162,11 +164,11 @@ export const retry = Effect.fnUntraced(function* <P extends Rpc.Any, E>(
           );
 
           yield* Effect.forEach(assignments, ({ calls }) => send(calls.map((i) => ready[i]!)), {
-            concurrency: 16,
+            concurrency,
             discard: true,
           });
         }),
-      { concurrency: 16, discard: true },
+      { concurrency, discard: true },
     );
 
   yield* round(calls.map((call, index) => ({ call, index })));

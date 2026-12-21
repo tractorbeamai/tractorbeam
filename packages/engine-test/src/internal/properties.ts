@@ -23,14 +23,7 @@ export type Engine<R = never, E = PipelineEngine.EngineError> = <P extends Imple
   pipeline: P & {
     layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
   },
-) => Layer.Layer<
-  Id,
-  E,
-  | R
-  | (ReturnType<typeof Worker.from<P>> extends Worker.Worker<unknown, infer Services>
-      ? Services
-      : never)
->;
+) => Layer.Layer<Id, E, R | Worker.LocalRequirements<P>>;
 
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 

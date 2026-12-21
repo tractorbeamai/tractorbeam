@@ -13,7 +13,7 @@ import * as WorkerProtocol from "./workerProtocol.ts";
 export const Rpcs = Symbol.for("@tractorbeam/sdk/Worker/Rpcs");
 export const Handlers = Symbol.for("@tractorbeam/sdk/Worker/Handlers");
 
-export type Worker<R extends Rpc.Any, E, Services, Id = unknown> = {
+export type Worker<R extends Rpc.Any, E, Services, Id = string> = {
   readonly [Rpcs]: RpcGroup.RpcGroup<R>;
   readonly [Handlers]: Layer.Layer<Rpc.ToHandler<R>, E, Services>;
   readonly [Resources]: ReadonlyMap<string, readonly Requirement<never, Id>[]>;
@@ -29,7 +29,7 @@ export type Implemented<R extends Rpc.Any = WorkerProtocol.Procedure> = {
   readonly outboxes: readonly Implementation<R>[];
 };
 
-export type AnyWorker<E, Services, R extends Rpc.Any = WorkerProtocol.Procedure, Id = unknown> = {
+export type AnyWorker<E, Services, R extends Rpc.Any = WorkerProtocol.Procedure, Id = string> = {
   readonly [Rpcs]: RpcGroup.Any & { readonly requests: ReadonlyMap<string, R> };
   readonly [Handlers]: Layer.Layer<never, E, Services>;
   readonly [Resources]: Worker<R, E, Services, Id>[typeof Resources];
@@ -50,6 +50,11 @@ export type From<S extends Source> =
       ? { rpc: R; handlers: Layer.Layer<never, E, Services>; resources: Id }
       : never;
 
+/** Services needed to run handlers and enforce their resource policies in one engine. */
+export type LocalRequirements<S extends Source> =
+  | Layer.Services<From<S>["handlers"]>
+  | From<S>["resources"];
+
 export function make<const T extends readonly Implementation[]>(
   ...implementations: T
 ): Worker<
@@ -61,7 +66,7 @@ export function make<const T extends readonly Implementation[]>(
 
 export function make(
   ...implementations: readonly Implementation[]
-): AnyWorker<unknown, unknown, Rpc.Any> {
+): AnyWorker<unknown, unknown, Rpc.Any, unknown> {
   const layers = implementations.map((i) => ("Live" in i ? i.Live : i));
   const rpcs = RpcGroup.make(...layers.map((layer) => layer[RpcId]));
 
@@ -83,21 +88,28 @@ export class Client extends Context.Service<Client>()("@tractorbeam/sdk/internal
   static readonly layer = Layer.effect(this)(this.make);
 }
 
+export const slot = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure>(
+  engine: WorkerProtocol.Client,
+  group: RpcGroup.RpcGroup<R>,
+) {
+  const invoke = yield* RpcTest.makeClient(group, { flatten: true });
+
+  const run = WorkerProtocol.take(engine, group, invoke).pipe(
+    Effect.catchTag("StaleAssignment", () => Effect.void),
+    Effect.forever,
+  );
+
+  return { run };
+});
+
 // One outbound slot. Keep both clients and the handler layer alive across takes.
 const runWorker = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure, E, Services>(
   worker: Worker<R, E, Services>,
 ) {
   const engine = yield* Client;
   const handlers = yield* Layer.build(worker[Handlers]);
-
-  const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true }).pipe(
-    Effect.provideContext(handlers),
-  );
-
-  return yield* WorkerProtocol.take(engine, worker[Rpcs], invoke).pipe(
-    Effect.catchTag("StaleAssignment", () => Effect.void),
-    Effect.forever,
-  );
+  const { run } = yield* slot(engine, worker[Rpcs]).pipe(Effect.provideContext(handlers));
+  return yield* run;
 }, Effect.scoped);
 
 export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
@@ -113,6 +125,6 @@ export function from<S extends Source>(
   From<S>["resources"]
 >;
 
-export function from(source: Source): AnyWorker<unknown, unknown, Rpc.Any> {
+export function from(source: Source): AnyWorker<unknown, unknown, Rpc.Any, unknown> {
   return Rpcs in source ? source : make(...source.functions, ...source.outboxes);
 }

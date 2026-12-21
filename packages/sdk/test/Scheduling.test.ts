@@ -22,21 +22,24 @@ it.effect("the scheduler rejects invalid selections before dispatch", () =>
   }),
 );
 
-it("composed policies keep the earliest future wakeup and permanent vetoes", () => {
-  const state: Resource.State<number> = { now: 10, demands: [1], read: () => [] };
+it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =>
+  Effect.gen(function* () {
+    const scores = [
+      [1, 100],
+      [2, 0],
+      [2, 1],
+      [2, 1],
+    ];
 
-  const blocked = Resource.all(
-    () => ({ status: "waiting", recheckAt: 35 }),
-    () => ({ status: "waiting", recheckAt: 11 }),
-    () => ({ status: "waiting", recheckAt: 9 }),
-  );
+    const selected = yield* Scheduler.fifo.select({
+      pending: scores.map((_, id) => ({ id, wave: 0, maxSize: 1 })),
+      now: 0,
+      evaluate: ({ calls }) => ({ status: "ready", scores: scores[calls[0]]! }),
+    });
 
-  expect(blocked(state)).toEqual({ status: "waiting", recheckAt: 11 });
-
-  expect(Resource.all(blocked, () => ({ status: "impossible" }))(state)).toEqual({
-    status: "impossible",
-  });
-});
+    expect(selected?.calls).toEqual([2]);
+  }),
+);
 
 const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
@@ -74,69 +77,31 @@ it.effect.prop(
     }),
 );
 
-// Integer preferences keep sums exact, so any grouping must agree with the model.
-// A narrow clock makes deadlines equal to `now` common. A negative `at` omits the field.
-const evaluation = Arbitrary.all({
-  status: Arbitrary.schema(Schema.Literals(["ready", "waiting", "impossible"])),
-  at: between(-1, 3),
-  preference: between(-9, 9),
-}).pipe(
-  Arbitrary.map(({ status, at, preference }): Resource.Evaluation => {
-    if (status === "impossible" || at < 0) {
-      return { status };
-    }
-
-    return status === "ready" ? { status, preference } : { status, recheckAt: at };
-  }),
-);
-
-function compose(evaluations: readonly Resource.Evaluation[], now: number) {
-  if (evaluations.some((e) => e.status === "impossible")) {
-    return { status: "impossible" };
-  }
-
-  if (evaluations.some((e) => e.status === "waiting")) {
-    const deadlines = evaluations.flatMap((e) =>
-      e.status === "waiting" && e.recheckAt !== undefined && e.recheckAt > now ? [e.recheckAt] : [],
-    );
-
-    return { status: "waiting", ...(deadlines.length && { recheckAt: Math.min(...deadlines) }) };
-  }
-
-  return {
-    status: "ready",
-    preference: evaluations.reduce(
-      (total, e) => total + (e.status === "ready" ? (e.preference ?? 0) : 0),
-      0,
-    ),
-  };
-}
-
 it.prop(
-  "composed policies agree with the documented rule however they are nested",
+  "permanent vetoes dominate waits, and all time bounds must elapse",
   {
-    evaluations: Arbitrary.array(evaluation, { maxLength: 8 }),
+    decisions: Schema.Array(
+      Schema.Struct({
+        fits: Schema.optionalKey(Schema.Boolean),
+        eligible: Schema.optionalKey(Schema.Boolean),
+        readyAt: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 }))),
+        score: Schema.optionalKey(Schema.Int),
+      }),
+    ),
     now: between(0, 3),
-    split: between(0, 8),
   },
-  ({ evaluations, now, split }) => {
-    const policies = evaluations.map(
-      (e): Resource.Policy<number> =>
-        () =>
-          e,
-    );
+  ({ decisions, now }) => {
+    const result = Resource.combine(decisions, now);
+    const deadline = Math.max(...decisions.map((d) => d.readyAt ?? 0));
 
-    const state: Resource.State<number> = { now, demands: [1], read: () => [] };
-
-    const nested = Resource.all(
-      Resource.all(...policies.slice(0, split)),
-      Resource.all(...policies.slice(split)),
-    );
-
-    const expected = compose(evaluations, now);
-
-    expect(Resource.all(...policies)(state)).toEqual(expected);
-    expect(Resource.all(...policies.toReversed())(state)).toEqual(expected);
-    expect(nested(state)).toEqual(expected);
+    if (decisions.some((d) => d.fits === false)) {
+      expect(result).toEqual({ status: "impossible" });
+    } else if (deadline > now) {
+      expect(result).toEqual({ status: "waiting", recheckAt: deadline });
+    } else if (decisions.some((d) => d.eligible === false)) {
+      expect(result).toEqual({ status: "waiting" });
+    } else {
+      expect(result).toEqual({ status: "ready", scores: decisions.flatMap((d) => d.score ?? []) });
+    }
   },
 );

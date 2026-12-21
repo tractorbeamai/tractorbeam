@@ -17,7 +17,6 @@ import * as Schema from "effect/Schema";
 import * as Dispatch from "./dispatch.ts";
 import { evaluate } from "./evaluate.ts";
 import { Requirements } from "./fn.ts";
-import * as LocalPipelineEngine from "./localPipelineEngine.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { Resources } from "./procedure.ts";
 import type { Fields, Query } from "./query.ts";
@@ -77,7 +76,11 @@ type Claim = {
 function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: Iterable<Job>) {
   const grants = new Set(Array.from(active, ({ grant }) => grant));
   const queued = Array.from(pending);
-  const readers = new Map<Budget, Resource.State<unknown>["read"]>();
+
+  const readers = new Map<
+    Budget,
+    (demand: Resource.Demand, items: readonly Item[], now: number) => Resource.Decision[]
+  >();
 
   for (const budget of budgets) {
     const admitted = budget.history.slice();
@@ -93,38 +96,50 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
       ],
     ]);
 
-    // Cache only within this revision. All candidates see the same committed
-    // grants, and policy reads cannot dispatch a Fn to admit another Fn.
-    const cache = new Map<Query<Fields>, readonly unknown[]>();
+    // FIFO can shrink a batch in place. Only plans independent of both the
+    // proposed rows and the commit clock can share results for this revision.
+    const cache = new Map<Query<Fields>, Resource.Decision>();
 
-    readers.set(budget, <F extends Fields>(query: Query<F>) => {
-      const cached = cache.get(query);
+    readers.set(budget, ({ rows, plans }, items, now) => {
+      sources.set(
+        budget.tables.candidate.id,
+        items.map(({ index }) => ({ demand: rows[index] })),
+      );
 
-      if (cached) {
-        return cached as readonly Schema.Struct.Type<F>[];
-      }
+      sources.set(budget.tables.clock.id, [{ now }]);
+      return plans.map(({ query, shared }) => {
+        const cached = cache.get(query);
 
-      const result = evaluate(query, sources, () => {
-        throw new Error("Resource queries cannot invoke functions");
+        if (cached) {
+          return cached;
+        }
+
+        const result = evaluate(query, sources, () => {
+          throw new Error("Resource queries cannot invoke functions");
+        });
+
+        const decision = result[0];
+
+        if (result.length !== 1 || !Resource.isDecision(decision)) {
+          throw new Error("A resource policy must return exactly one valid decision");
+        }
+
+        if (shared) {
+          cache.set(query, decision);
+        }
+
+        return decision;
       });
-
-      const decode = query.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownSync);
-      const rows = decode(result);
-      cache.set(query, rows);
-      return rows;
     });
   }
 
-  return ({ owner, items }: Pick<Claim, "owner" | "items">, now: number) => {
-    // Scheduler.validate guarantees that all indices belong to the same wave.
-    const indices = Arr.map(items, (item) => item.index);
-    return Resource.combine(
+  return ({ owner, items }: Pick<Claim, "owner" | "items">, now: number) =>
+    Resource.combine(
       owner.demands
         .entries()
-        .map(([budget, demand]) => demand.check(indices, { read: readers.get(budget)!, now })),
+        .flatMap(([budget, demand]) => readers.get(budget)!(demand, items, now)),
       now,
     );
-  };
 }
 
 // Only a waiting evaluation asks for another observation.
@@ -480,7 +495,12 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
 
       const item = { ...call, index };
 
-      if (check({ owner, items: [item] }, now).status === "impossible") {
+      const evaluation = yield* Effect.try({
+        try: () => check({ owner, items: [item] }, now),
+        catch: (cause) => EngineError.make({ cause }),
+      });
+
+      if (evaluation.status === "impossible") {
         return yield* Unschedulable.make({ tag: rpc._tag, index });
       }
 
@@ -571,5 +591,5 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
     submit(rpc, calls, started).pipe(EngineError.refail),
   );
 
-  return { layer, run, engine: LocalPipelineEngine.layerAssignments(dispatch) };
+  return { layer, run, dispatch };
 });

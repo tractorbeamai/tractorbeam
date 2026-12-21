@@ -13,6 +13,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
+import * as Assignments from "./assignments.ts";
 import * as Dispatch from "./dispatch.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Execution from "./execution.ts";
@@ -22,12 +23,14 @@ import * as Outbox from "./outbox.ts";
 import type { Delivery } from "./outbox.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
+import { Resources } from "./procedure.ts";
 import { Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
 import * as SqlStorage from "./sqlStorage.ts";
 import { layerMemory as memory, Storage, type Table, Transaction } from "./storage.ts";
 import { encode } from "./value.ts";
 import * as Worker from "./worker.ts";
+import type { Procedure } from "./workerProtocol.ts";
 
 type History = Execution.History & { deliveries: Map<string, readonly Delivery[]> };
 
@@ -51,16 +54,12 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
     pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
     },
-  ): Layer.Layer<
-    Id,
-    E | PipelineEngine.EngineError,
-    R | Layer.Services<Worker.From<P>["handlers"]>
-  >;
-  function local<Err, Services>(
-    worker: Worker.AnyWorker<Err, Services>,
-  ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err, R | Services>;
+  ): Layer.Layer<Id, E | PipelineEngine.EngineError, R | Worker.LocalRequirements<P>>;
+  function local<Err, Services, ResourceId extends string>(
+    worker: Worker.AnyWorker<Err, Services, Procedure, ResourceId>,
+  ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err, R | Services | ResourceId>;
 
-  function local<S extends Worker.Source, Id, Err, Services>(
+  function local<S extends Worker.Source<Procedure>, Id, Err, Services>(
     source: S & (Worker.AnyWorker<Err, Services> | { layer: Layer.Layer<Id, Err, Services> }),
     protocol?: Layer.Layer<RpcClient.Protocol, Err, Services>,
   ) {
@@ -75,7 +74,9 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
       PipelineEngine.PipelineEngine,
       Effect.gen(function* () {
         const invoke = yield* client;
-        const dispatch = yield* Dispatch.make(rpcs, invoke);
+        const dispatch = worker[Resources].values().some((rs) => rs.length)
+          ? yield* localDispatch(worker)
+          : yield* Dispatch.make(rpcs, invoke);
         return yield* make(dispatch);
       }),
     ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], storage]));
@@ -85,6 +86,34 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
 
   return local;
 }
+
+const localDispatch = Effect.fnUntraced(function* <R extends Procedure, E, S, Id extends string>(
+  worker: Worker.Worker<R, E, S, Id>,
+) {
+  const group = worker[Worker.Rpcs];
+
+  const queue = yield* Assignments.makeMemory(worker);
+  const control = yield* Layer.build(queue.layer);
+
+  const client = yield* RpcTest.makeClient(Assignments.Control).pipe(
+    Effect.provideContext(control),
+  );
+
+  const { run } = yield* Worker.slot(client, group);
+
+  const workers = yield* Effect.raceAllFirst(Effect.replicate(run, Dispatch.concurrency)).pipe(
+    Effect.forkScoped,
+  );
+
+  // A failed slot stops the pool. Fail pending and future submissions rather
+  // than waiting for a grant from a worker that can no longer acquire it.
+  const stopped = Fiber.join(workers).pipe(Effect.catchCause(error));
+  const { lookup, execute } = queue.dispatch;
+  return {
+    lookup,
+    execute: (...args: Parameters<typeof execute>) => Effect.raceFirst(execute(...args), stopped),
+  };
+});
 
 /** @internal */
 export const layerAssignments = (dispatch: ReturnType<typeof Dispatch.from>) =>
