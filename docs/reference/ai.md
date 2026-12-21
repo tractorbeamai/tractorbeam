@@ -79,4 +79,6 @@ const searchable = Query.from(Failures)
 
 Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
 
-Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. Switching the model service alone won't replace recorded vectors. Give the function a new name when you switch models and rebuild the index so all its vectors come from the same model.
+Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. `Ai.embed` takes only the text as input, so switching the model service leaves the function name and input unchanged. Tractorbeam can still reuse a vector from the previous model for the same text.
+
+When you switch embedding models, give the function a new name and rebuild the index so all its vectors come from the same model.

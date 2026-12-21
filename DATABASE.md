@@ -95,7 +95,7 @@ TODO: Verify assignment identity and authorization independently of RPC request 
 
 ## Tractorbeam's database owns the operator graph and storage
 
-Only the [Tractorbeam adapter](packages/sdk/src/internal/tractorbeam/zSet.ts) interprets signed weights. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. `LocalPipelineEngine` instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
+The [ZSet tests](packages/sdk/test/ZSet.test.ts) show how to translate signed weights into changes. Consolidate equal rows before emitting changes. A weight of −2 becomes two removals. `LocalPipelineEngine` instead matches individual rows by value. Both strategies must preserve the same observable duplicates.
 
 Keep [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3355)'s `crates/database` as the execution substrate. The SDK boundary can change without replacing the Rust graph, circuit, Z-sets or SlateDB store. These are integration targets, not guarantees the branch already implements.
 
