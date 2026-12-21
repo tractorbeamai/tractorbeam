@@ -15,7 +15,6 @@ import * as Assignments from "../src/internal/assignments.ts";
 import { Resources } from "../src/internal/fn.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as Resource from "../src/internal/resource.ts";
-import { Rpcs } from "../src/internal/worker.ts";
 import { exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
 import { concurrency, Inference, tokenBucket } from "./scheduling.ts";
 
@@ -95,7 +94,7 @@ it.effect.prop(
       const log: string[] = [];
       const fail = (message: string) => expect.fail(`${message}\n\nSimulation:\n${log.join("\n")}`);
 
-      const queue = yield* Assignments.makeMemory(Worker.make(Job)[Rpcs]).pipe(
+      const queue = yield* Assignments.makeMemory(Worker.make(Job)).pipe(
         Effect.provide(
           Inference.layer(Resource.all(concurrency(limit), tokenBucket({ capacity, refillMs }))),
         ),

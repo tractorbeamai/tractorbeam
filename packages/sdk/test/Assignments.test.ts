@@ -20,7 +20,7 @@ import { Resources } from "../src/internal/fn.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as Resource from "../src/internal/resource.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
-import { Client, Rpcs } from "../src/internal/worker.ts";
+import { Client } from "../src/internal/worker.ts";
 import { exitCodec, InvalidCompletion, StaleAssignment } from "../src/internal/workerProtocol.ts";
 import {
   EmbeddingsLive,
@@ -37,7 +37,7 @@ import {
 } from "./scheduling.ts";
 
 const worker = Worker.make(EmbeddingsLive);
-const makeQueue = Assignments.makeMemory(worker[Rpcs]);
+const makeQueue = Assignments.makeMemory(worker);
 const required: Effect.Services<typeof makeQueue> = "Resource/Inference";
 required satisfies "Resource/Inference";
 const row = (text: string) => ({ text, estimatedTokens: Math.ceil(text.length / 4) });
@@ -63,7 +63,7 @@ it.effect.prop(
         outboxes: [],
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(echo)[Rpcs]);
+      const queue = yield* Assignments.makeMemory(Worker.make(echo));
 
       const client = yield* RpcTest.makeClient(Assignments.Control).pipe(
         Effect.provide(queue.layer),
@@ -146,7 +146,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
     });
 
     const hosted = Worker.make(parent, child);
-    const queue = yield* Assignments.makeMemory(hosted[Rpcs]);
+    const queue = yield* Assignments.makeMemory(hosted);
     const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
     yield* Worker.run(hosted).pipe(Effect.provideService(Client, client), Effect.forkChild);
 
@@ -211,7 +211,7 @@ it.effect(
         run: ({ text }) => Effect.succeed([text.length]),
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(retrying)[Rpcs]).pipe(
+      const queue = yield* Assignments.makeMemory(Worker.make(retrying)).pipe(
         Effect.provide(Inference.layer(tokenBucket({ capacity: 1, refillMs: 80_000 }))),
       );
 
@@ -292,7 +292,7 @@ it.effect("a timeout starts at admission and ends a renewed claim without anothe
       run: ({ text }) => Effect.succeed([text.length]),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(timed)[Rpcs]);
+    const queue = yield* Assignments.makeMemory(Worker.make(timed));
     const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
     const wave = yield* queue.run("EmbedTrace", [row("one")]).pipe(Effect.flip, Effect.forkChild);
     yield* TestClock.adjust(3000);
@@ -319,7 +319,7 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
       run: (items) => Effect.succeed(items.map(Result.succeed)),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(fn)[Rpcs]);
+    const queue = yield* Assignments.makeMemory(Worker.make(fn));
     const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
     const wave = yield* queue.run("Lookup", ["a", "b", "c"]).pipe(Effect.forkChild);
     const first = yield* engine.Acquire();
@@ -352,6 +352,74 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
   }),
 );
 
+it.effect("the queue validates the whole wave before evaluating any demand", () =>
+  Effect.gen(function* () {
+    const observed: number[] = [];
+
+    const queue = yield* makeQueue.pipe(
+      Effect.provide(
+        Inference.layer(({ demands }) => {
+          observed.push(demands[0].tokens);
+          return { status: "impossible" };
+        }),
+      ),
+    );
+
+    const failure = yield* Effect.flip(
+      queue.run("EmbedTrace", [row("valid"), { text: "bad", estimatedTokens: NaN }]),
+    );
+
+    expect(failure._tag).toBe("SchemaError");
+    expect(observed).toEqual([]);
+  }),
+);
+
+it.effect("one decoded estimate can supply two demand fields", () =>
+  Effect.gen(function* () {
+    const quota = Resource.make(
+      "Quota",
+      Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
+    );
+
+    const fn = Fn.make("Count", {
+      input: Schema.Struct({ estimate: Schema.FiniteFromString }),
+      output: Schema.Finite,
+      [Resources]: [quota.require({ tokens: "estimate", bytes: "estimate" })],
+      run: ({ estimate }) => Effect.succeed(estimate),
+    });
+
+    const queue = yield* Assignments.makeMemory(Worker.make(fn)).pipe(
+      Effect.provide(
+        quota.layer(({ demands }) => {
+          expect(demands).toEqual([{ tokens: 7, bytes: 7 }]);
+          return { status: "impossible" };
+        }),
+      ),
+    );
+
+    const failure = yield* Effect.flip(queue.run("Count", [{ estimate: 7 }]));
+    expect(failure._tag).toBe("Unschedulable");
+  }),
+);
+
+it.effect("a shared budget requires a single resource declaration", () =>
+  Effect.gen(function* () {
+    const other = Fn.make("Other", {
+      input: Schema.String,
+      output: Schema.String,
+      [Resources]: [Resource.make("Inference")],
+      run: Effect.succeed,
+    });
+
+    const setup = Assignments.makeMemory(Worker.make(EmbeddingsLive, other));
+    const exit = yield* Effect.exit(setup.pipe(Effect.provide(InferenceLive)));
+
+    expect(Exit.isFailure(exit) && exit.cause.toString()).toContain(
+      "Conflicting resource declarations",
+    );
+  }),
+);
+
 it.effect("two slots cannot overdraw a shared budget or refund tokens on completion", () =>
   Effect.gen(function* () {
     const other = Fn.make("Other", {
@@ -363,7 +431,7 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
 
     const both = Worker.make(EmbeddingsLive, other);
 
-    const queue = yield* Assignments.makeMemory(both[Rpcs]).pipe(
+    const queue = yield* Assignments.makeMemory(both).pipe(
       Effect.provide(
         Inference.layer(
           Resource.all(
@@ -407,7 +475,7 @@ it.effect(
   "oversized batches split before admission and impossible single inputs fail the wave",
   () =>
     Effect.gen(function* () {
-      const queue = yield* Assignments.makeMemory(worker[Rpcs]).pipe(
+      const queue = yield* Assignments.makeMemory(worker).pipe(
         Effect.provide(
           Inference.layer(
             tokenBucket({
@@ -452,7 +520,7 @@ it.effect(
         run: ({ tokens }) => Effect.succeed(tokens),
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(single)[Rpcs]).pipe(
+      const queue = yield* Assignments.makeMemory(Worker.make(single)).pipe(
         Effect.provide(
           Layer.merge(
             Inference.layer(concurrency(1)),
@@ -507,7 +575,7 @@ it.effect("a custom selector cannot bypass eligibility and sleeps until the exac
 
     const observations: number[] = [];
 
-    const queue = yield* Assignments.makeMemory(Worker.make(fn)[Rpcs]).pipe(
+    const queue = yield* Assignments.makeMemory(Worker.make(fn)).pipe(
       Effect.provide(
         GPU.layer(({ now }) =>
           now >= 713 ? { status: "ready" } : { status: "waiting", recheckAt: 713 },
@@ -541,7 +609,7 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
     const resume = yield* Deferred.make<void>();
     let first = true;
 
-    const queue = yield* Assignments.makeMemory(worker[Rpcs]).pipe(
+    const queue = yield* Assignments.makeMemory(worker).pipe(
       Effect.provide(Inference.layer(concurrency(1))),
       Effect.provideService(Scheduler.Scheduler, {
         select: Effect.fnUntraced(function* (state: Scheduler.State) {
@@ -575,7 +643,7 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
 
 it.effect("a window closing during selection lets the next eligible batch run", () =>
   Effect.gen(function* () {
-    const queue = yield* Assignments.makeMemory(worker[Rpcs]).pipe(
+    const queue = yield* Assignments.makeMemory(worker).pipe(
       Effect.provide(
         Inference.layer(({ demands, now }) => ({
           status: demands[0].tokens === 2 || now < 50 ? "ready" : "waiting",
@@ -641,7 +709,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
       run: (r) => Effect.succeed(r.documentId),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(task)[Rpcs]).pipe(
+    const queue = yield* Assignments.makeMemory(Worker.make(task)).pipe(
       Effect.provide([FairShareLive, DocumentLockLive, PromptCacheLive]),
     );
 

@@ -1,6 +1,7 @@
-import type * as Arr from "effect/Array";
-import type * as Context from "effect/Context";
+import * as Arr from "effect/Array";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
@@ -32,11 +33,24 @@ export type Evaluation =
 // deferred work for rechecking, not grant permission. Distinguish impossible demands.
 export type Policy<D> = (state: State<D>) => Evaluation;
 
-// The input constraint checks field compatibility without running a customer
-// callback in the engine. Only field names and the service key travel with Fn.
+export type Prepared = {
+  readonly demands: readonly unknown[];
+  readonly check: (
+    indices: Arr.NonEmptyReadonlyArray<number>,
+    state: Omit<State<never>, "demands">,
+  ) => Evaluation;
+};
+
+export type Binding = {
+  readonly key: string;
+  readonly tables: Record<"active" | "admitted" | "pending", { readonly id: string }>;
+  readonly prepare: (inputs: readonly unknown[]) => Effect.Effect<Prepared, Schema.SchemaError>;
+};
+
 export type Requirement<I, Id extends string = string> = {
-  readonly resource: Context.Key<Id, Policy<never>>;
+  readonly key: string;
   readonly fields: Readonly<Record<string, string>>;
+  readonly setup: Effect.Effect<Binding, never, Id>;
   readonly accepts?: (input: I) => void;
 };
 
@@ -55,13 +69,7 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
   // together, including a fresh charge when the engine redelivers a batch.
   const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand: schema });
 
-  const requirement: Requirement<keyof D extends never ? unknown : D, Id> = {
-    resource: service,
-    fields,
-  };
-
-  return Object.assign(service, {
-    demand: schema,
+  const tables = {
     active: { kind: "table", id: `${key}/active`, schema: grant } as const,
     admitted: { kind: "table", id: `${key}/admitted`, schema: grant } as const,
     pending: {
@@ -69,14 +77,41 @@ export function make<N extends string, F extends Schema.Struct.Fields = {}>(
       id: `${key}/pending`,
       schema: Schema.Struct({ demand: schema }),
     } as const,
-    ...requirement,
+  };
+
+  const decode = schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);
+
+  function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
+    return {
+      key,
+      fields,
+      setup: Effect.map(service, (policy) => ({
+        key,
+        tables,
+        prepare(inputs) {
+          const rows = inputs.map((input) =>
+            Rec.map(fields, (field) =>
+              Predicate.hasProperty(input, field) ? input[field] : undefined,
+            ),
+          );
+
+          return Effect.map(decode(rows), (demands) => ({
+            demands,
+            check: (indices, state) =>
+              policy({ ...state, demands: Arr.map(indices, (index) => demands[index]!) }),
+          }));
+        },
+      })),
+    };
+  }
+
+  return Object.assign(service, {
+    demand: schema,
+    ...tables,
+    ...requirement<keyof D extends never ? unknown : D>(fields),
     layer: (policy: Policy<D>) => Layer.succeed(service, policy),
-    require: <const M extends { [K in keyof D]: string }>(
-      mapping: M,
-    ): Requirement<{ [K in keyof D as M[K]]: D[K] }, Id> => ({
-      resource: service,
-      fields: mapping,
-    }),
+    require: <const M extends { [K in keyof D]: string }>(mapping: M) =>
+      requirement<{ [K in keyof D as M[K]]: D[K] }>(mapping),
   });
 }
 

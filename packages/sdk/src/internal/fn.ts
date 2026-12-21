@@ -1,7 +1,7 @@
 import type * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -18,7 +18,7 @@ type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never
 export const Requirements = Context.Reference<
   ExecutionOptions & {
     readonly deterministic: boolean;
-    readonly resources?: readonly Requirement<never>[];
+    readonly resources?: readonly Pick<Requirement<never>, "key" | "fields">[];
     readonly batch?:
       | {
           readonly maxSize: number;
@@ -59,9 +59,6 @@ type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
 export const Resources = Symbol.for("@tractorbeam/sdk/Fn/Resources");
 type Resources<I, Id extends string> = {
   readonly [Resources]?: readonly Requirement<NoInfer<I>, Id>[];
-};
-type Scheduled<Id extends string> = {
-  readonly [Procedure.RpcId]: { readonly resourceIds?: Id };
 };
 type Single<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
@@ -209,7 +206,16 @@ export type Implementation<
   O extends Schema.Top,
   E extends Schema.Top,
   R,
-> = Procedure.Implementation<Fn<N, I, O, E>, PhysicalRpc<N, I, O["Type"], E["Type"]>, R>;
+> = Bound<N, I, O, E, R, string>;
+
+type Bound<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+  R,
+  Id extends string,
+> = Procedure.Implementation<Fn<N, I, O, E>, PhysicalRpc<N, I, O["Type"], E["Type"]>, R, Id>;
 
 export interface ToLayer<
   N extends string,
@@ -219,13 +225,13 @@ export interface ToLayer<
 > {
   <R>(
     implementation: Run<I["Type"], O["Type"], E["Type"], R>,
-  ): Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<never>;
+  ): Bound<N, I, O, E, Exclude<R, Evaluation>, never>;
   <R, Id extends string = never>(
     implementation: Batched<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, R> & Scheduled<Id>;
+  ): Bound<N, I, O, E, R, Id>;
   <R, Id extends string = never>(
     implementation: Single<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<Id>;
+  ): Bound<N, I, O, E, Exclude<R, Evaluation>, Id>;
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
@@ -265,6 +271,13 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     },
   );
 
+  function toLayer<R>(
+    implementation: Run<I, O["Type"], E, R>,
+  ): Bound<N, S, O, Schema.Schema<E>, Exclude<R, Evaluation>, never>;
+  function toLayer<R, Id extends string>(
+    implementation: Single<I, O["Type"], E, R, Id> | Batched<I, O["Type"], E, R, Id>,
+  ): Bound<N, S, O, Schema.Schema<E>, R, Id>;
+
   function toLayer<R>(implementation: Run<I, O["Type"], E, R> | Handler<I, O["Type"], E, R>) {
     const handler = typeof implementation === "function" ? { run: implementation } : implementation;
 
@@ -281,12 +294,17 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     const rpc = definition[Procedure.RpcId].annotate(Requirements, {
       deterministic,
       batch,
-      ...(resources && { resources }),
+      ...(resources && { resources: resources.map(({ key, fields }) => ({ key, fields })) }),
       ...(timeout !== undefined && { timeout }),
       ...(retry && { retry }),
     });
 
-    return Procedure.toLayer(definition, rpc, handler);
+    return Procedure.toLayer(
+      definition,
+      rpc,
+      handler,
+      Effect.forEach(resources ?? [], (resource) => resource.setup, { concurrency: 1 }),
+    );
   }
 
   return definition;
@@ -302,7 +320,7 @@ export function make<
 >(
   name: N,
   options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
-): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R> & Scheduled<Id> };
+): Fn<N, I, O, E> & { readonly Live: Bound<N, I, O, E, R, Id> };
 export function make<
   N extends string,
   I extends Schema.Top,
@@ -314,7 +332,7 @@ export function make<
   name: N,
   options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
 ): Fn<N, I, O, E> & {
-  readonly Live: Implementation<N, I, O, E, Exclude<R, Evaluation>> & Scheduled<Id>;
+  readonly Live: Bound<N, I, O, E, Exclude<R, Evaluation>, Id>;
 };
 export function make<
   N extends string,

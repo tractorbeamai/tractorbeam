@@ -6,13 +6,12 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
 import * as Assignments from "../../src/internal/assignments.ts";
-import { Rpcs } from "../../src/internal/worker.ts";
 import { AgentAnalytics, run, worker } from "./Analytics.ts";
 
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
   return Effect.scoped(
     Effect.gen(function* () {
-      const queue = yield* Assignments.makeMemory(worker[Rpcs]);
+      const queue = yield* Assignments.makeMemory(worker);
 
       const services = yield* Layer.build(
         Layer.mergeAll(

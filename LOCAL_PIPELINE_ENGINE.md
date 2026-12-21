@@ -42,7 +42,7 @@ The [E2E runner](packages/sdk/test/e2e/Analytics.ts) feeds webhook deliveries in
 | `pnpm --filter @tractorbeam/sdk customer` | A separate Node process runs [Slot.ts](packages/sdk/test/e2e/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
 | `pnpm --filter @tractorbeam/sdk managed` | The [host](packages/sdk/test/e2e/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
 
-Both HTTP examples use one `Assignments.makeMemory(worker[Rpcs])` instance. Provide `queue.engine` to the pipeline and `queue.layer` to the control RPC server. The engine schedules function calls and outbox deliveries. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier. They simulate placement locally and do not deploy to a cloud.
+Both HTTP examples use one `Assignments.makeMemory(worker)` instance. Provide `queue.engine` to the pipeline and `queue.layer` to the control RPC server. The engine schedules function calls and outbox deliveries. The worker supplies the model Layer. The examples use loopback HTTP without authentication, in-memory state and a deterministic classifier. They simulate placement locally and do not deploy to a cloud.
 
 ## Placement stays in the engine
 
@@ -57,11 +57,10 @@ import { Worker } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 
 import * as Assignments from "./packages/sdk/src/internal/assignments.ts";
-import { Rpcs } from "./packages/sdk/src/internal/worker.ts";
 import { EmbeddingsLive, InferenceLive } from "./packages/sdk/test/scheduling.ts";
 
 const worker = Worker.make(EmbeddingsLive);
-const queue = yield * Assignments.makeMemory(worker[Rpcs]).pipe(Effect.provide(InferenceLive));
+const queue = yield * Assignments.makeMemory(worker).pipe(Effect.provide(InferenceLive));
 
 // Serve Assignments.Control with queue.layer. Each connected Worker.run(worker)
 // provides one slot. The engine submits work and gets one Result per input.
@@ -77,7 +76,9 @@ const results =
 
 `Resource.make(name, demand?)` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Omit it for a slot-only resource. A function implementation names its resources or maps input fields with `require`. A worker never acquires a resource inside `run`.
 
-`resource.layer(policy)` provides the policy as a Layer. The deployment provides it explicitly; a resource has no inline policy and no `Live`. Today a policy is a trusted callback, `({ demands, now, read }) => Evaluation`, as the [prototype section](#the-in-memory-prototype-queries-the-engines-accounting-rows) describes.
+Supply `resource.layer(policy)` when constructing the queue. Functions that spend the same budget must reuse one resource declaration. They can map different input fields to the same demand schema. The queue rejects duplicate requirements on one function and separate declarations that claim the same name.
+
+The queue projects and validates the demand for every input in a wave before it publishes any jobs. A policy receives only the demands in the proposed batch, the current time and a `read` function for the accounting tables. The queue checks capacity again at grant time and charges only the inputs it dispatches.
 
 ### The in-memory prototype queries the engine's accounting rows
 

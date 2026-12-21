@@ -10,10 +10,8 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
-import type * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schema from "effect/Schema";
 
 import * as Dispatch from "./dispatch.ts";
@@ -21,9 +19,11 @@ import { evaluate } from "./evaluate.ts";
 import { Requirements } from "./fn.ts";
 import * as LocalPipelineEngine from "./localPipelineEngine.ts";
 import { EngineError } from "./pipelineEngine.ts";
+import { Setup } from "./procedure.ts";
 import type { Fields, Query } from "./query.ts";
 import * as Resource from "./resource.ts";
 import * as Scheduler from "./scheduler.ts";
+import { Rpcs, type Worker } from "./worker.ts";
 import {
   Control,
   exitCodec,
@@ -38,12 +38,8 @@ export { Control };
 type Input<R> = Rpc.Payload<R> extends { inputs: readonly (infer I)[] } ? I : never;
 type Output<R> =
   Rpc.Success<R> extends readonly (infer O)[] ? Extract<O, Result.Result<unknown, unknown>> : never;
-type Resources<R> = R extends { readonly resourceIds?: string }
-  ? Extract<R["resourceIds"], string>
-  : never;
 type Budget = {
-  key: string;
-  policy: Resource.Policy<unknown>;
+  tables: Resource.Binding["tables"];
   history: Array<{ grant: number; at: number; demand: unknown }>;
 };
 type Wave = {
@@ -65,7 +61,7 @@ type Phase = Data.TaggedEnum<{
 const Phase = Data.taggedEnum<Phase>();
 const isOpen = Phase.$is("Open");
 type Rejection = Cause.Cause<Rpc.Error<Procedure> | Schema.SchemaError>;
-type Item = Dispatch.Call & { index: number; demands: Map<Budget, unknown> };
+type Item = Dispatch.Call & { index: number; prepared: ReadonlyMap<Budget, Resource.Prepared> };
 type Job = { entry: Scheduler.Computation; owner: Wave; item: Item };
 type Claim = {
   grant: number;
@@ -86,13 +82,13 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
     const admitted = budget.history.slice();
 
     const sources = new Map<string, readonly unknown[]>([
-      [`${budget.key}/active`, admitted.filter((row) => grants.has(row.grant))],
-      [`${budget.key}/admitted`, admitted],
+      [budget.tables.active.id, admitted.filter((row) => grants.has(row.grant))],
+      [budget.tables.admitted.id, admitted],
       [
-        `${budget.key}/pending`,
+        budget.tables.pending.id,
         queued
-          .filter((item) => item.demands.has(budget))
-          .map((item) => ({ demand: item.demands.get(budget) })),
+          .filter((item) => item.prepared.has(budget))
+          .map((item) => ({ demand: item.prepared.get(budget)!.demands[item.index] })),
       ],
     ]);
 
@@ -119,21 +115,14 @@ function snapshot(budgets: Iterable<Budget>, active: Iterable<Claim>, pending: I
   }
 
   return (items: Claim["items"], now: number) => {
-    const charges = new Map(
-      Array.from(items[0].demands.keys(), (budget) => [
-        budget,
-        Arr.map(items, (item) => item.demands.get(budget)),
-      ]),
-    );
-
-    const evaluation = Resource.combine(
-      charges
+    // Scheduler.validate guarantees that all indices belong to the same wave.
+    const indices = Arr.map(items, (item) => item.index);
+    return Resource.combine(
+      items[0].prepared
         .entries()
-        .map(([budget, demands]) => budget.policy({ read: readers.get(budget)!, now, demands })),
+        .map(([budget, prepared]) => prepared.check(indices, { read: readers.get(budget)!, now })),
       now,
     );
-
-    return { evaluation, charges };
   };
 }
 
@@ -154,32 +143,29 @@ const lifetime = 3 * renewAfterMs;
 // Then compare effect/cluster's MessageStorage and Sharding for leases and
 // redelivery. Keep resource admission and batching here.
 // Retain receipts and usage only for the required retry and accounting windows.
-export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
-  group: RpcGroup.RpcGroup<R>,
-) {
+export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id extends string>({
+  [Rpcs]: group,
+  [Setup]: setup,
+}: Pick<Worker<R, never, never, Id>, typeof Rpcs | typeof Setup>) {
   const scheduler = yield* Scheduler.Scheduler;
-  const context = yield* Effect.context<Resources<R>>();
+  const bindings = yield* setup;
   const budgets = new Map<string, Budget>();
 
-  for (const rpc of group.requests.values()) {
+  for (const resources of bindings.values()) {
     const seen = new Set<string>();
 
-    for (const { resource } of Context.get(rpc.annotations, Requirements).resources ?? []) {
-      if (seen.has(resource.key)) {
-        return yield* Effect.die("Duplicate resource requirement");
+    for (const { key, tables } of resources) {
+      if (seen.has(key)) {
+        return yield* Effect.die(`Duplicate resource requirement: ${key}`);
       }
 
-      seen.add(resource.key);
+      seen.add(key);
+      const budget = budgets.get(key);
 
-      if (!budgets.has(resource.key)) {
-        // RPC annotations erase the function-specific demand and service types.
-        const policy = Context.getUnsafe(context, resource);
-
-        budgets.set(resource.key, {
-          key: resource.key,
-          policy: policy as Resource.Policy<unknown>,
-          history: [],
-        });
+      if (!budget) {
+        budgets.set(key, { tables, history: [] });
+      } else if (budget.tables !== tables) {
+        return yield* Effect.die(`Conflicting resource declarations: ${key}`);
       }
     }
   }
@@ -274,7 +260,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
           now,
           pending: Array.from(entries.values()),
           evaluate: (call) => {
-            const { evaluation } = check(batch(call), now);
+            const evaluation = check(batch(call), now);
             deadline = Math.min(deadline, recheckAt(evaluation));
             return evaluation;
           },
@@ -309,7 +295,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
             continue;
           }
 
-          const { evaluation, charges } = check(items, at);
+          const evaluation = check(items, at);
 
           if (evaluation.status === "ready") {
             const token = SecureRandom.uuidV4Unsafe();
@@ -331,9 +317,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
               expires: at + Math.min(lifetime, owner.timeoutMs),
             });
 
-            for (const [budget, demands] of charges) {
-              for (const demand of demands) {
-                budget.history.push({ grant, at, demand });
+            for (const [budget, { demands }] of items[0].prepared) {
+              for (const { index } of items) {
+                budget.history.push({ grant, at, demand: demands[index] });
               }
             }
 
@@ -349,7 +335,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
           // A time window may have closed during selection. Let another
           // eligible batch run instead of sleeping on this one's deadline.
-          if (at !== now && check(items, now).evaluation.status === "ready") {
+          if (at !== now && check(items, now).status === "ready") {
             continue;
           }
 
@@ -428,7 +414,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
     calls: readonly Dispatch.Call[],
     started?: Dispatch.OnStart,
   ) {
-    const { batch, resources, timeout } = Context.get(rpc.annotations, Requirements);
+    const { batch, timeout } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
 
     if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
@@ -451,6 +437,18 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
       results: [],
     };
 
+    const prepared = new Map<Budget, Resource.Prepared>();
+    const resources = bindings.get(rpc._tag)!;
+
+    if (resources.length) {
+      const inputs = calls.map((call) => call.input);
+
+      for (const resource of resources) {
+        const demand = yield* resource.prepare(inputs);
+        prepared.set(budgets.get(resource.key)!, demand);
+      }
+    }
+
     const jobs: Job[] = [];
     const now = yield* Clock.currentTimeMillis;
     const wave = next;
@@ -458,14 +456,6 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
 
     for (const [index, call] of calls.entries()) {
       const { input } = call;
-      const demands = new Map<Budget, unknown>();
-
-      for (const { resource, fields } of resources ?? []) {
-        demands.set(
-          budgets.get(resource.key)!,
-          Rec.map(fields, (field) => Reflect.get(input as object, field)),
-        );
-      }
 
       const entry = {
         id: next++,
@@ -474,9 +464,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure>(
         batchKey: batch?.key && project(input, batch.key),
       };
 
-      const item = { ...call, index, demands };
+      const item = { ...call, index, prepared };
 
-      if (check([item], now).evaluation.status === "impossible") {
+      if (check([item], now).status === "impossible") {
         return yield* Unschedulable.make({ tag: rpc._tag, index });
       }
 

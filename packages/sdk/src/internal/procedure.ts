@@ -11,6 +11,7 @@ import type * as Scope from "effect/Scope";
 import { Execution } from "../Execution.ts";
 import * as Evaluation from "./evaluation.ts";
 import type { Handler } from "./fn.ts";
+import type { Binding } from "./resource.ts";
 import {
   executionFields,
   type PhysicalRpc,
@@ -57,6 +58,7 @@ export function delivery<const N extends string, I, E>(
 }
 
 export const RpcId = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
+export const Setup = Symbol.for("@tractorbeam/sdk/Procedure/Setup");
 
 export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
   never,
@@ -65,25 +67,30 @@ export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
 > & {
   readonly definition: D;
   readonly [RpcId]: P;
+  readonly [Setup]: Effect.Effect<readonly Binding[], never, string>;
 };
 
 export type Member<D> = (D & { readonly [RpcId]: Rpc.Any }) | AnyImplementation<D>;
 
-export type Implementation<D, P extends Rpc.Any, R> = Layer.Layer<
+export type Implementation<D, P extends Rpc.Any, R, Id extends string = never> = Layer.Layer<
   Rpc.Handler<P["_tag"]>,
   never,
   Exclude<Exclude<R, Execution>, Scope.Scope>
 > & {
   readonly definition: D;
   readonly [RpcId]: P;
+  readonly [Setup]: Effect.Effect<readonly Binding[], never, Id>;
 };
 
-export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
+export function toLayer<D, N extends string, I extends Schema.Top, O, E, R, Id extends string>(
   definition: D,
   rpc: PhysicalRpc<N, I, O, E>,
   handler: Handler<I["Type"], O, E, R>,
-): Implementation<D, PhysicalRpc<N, I, O, E>, R> {
-  return layer(definition, rpc, (assignment) => Effect.scoped(executeBatch(handler, assignment)));
+  setup: Effect.Effect<readonly Binding[], never, Id>,
+): Implementation<D, PhysicalRpc<N, I, O, E>, R, Id> {
+  return layer(definition, rpc, setup, (assignment) =>
+    Effect.scoped(executeBatch(handler, assignment)),
+  );
 }
 
 export function writerLayer<D, N extends string, I, E, R>(
@@ -91,7 +98,7 @@ export function writerLayer<D, N extends string, I, E, R>(
   rpc: ReturnType<typeof delivery<N, I, E>>,
   write: (input: I) => Effect.Effect<void, E, R>,
 ) {
-  return layer(definition, rpc, ({ inputs, ...execution }) => {
+  return layer(definition, rpc, Effect.succeed([]), ({ inputs, ...execution }) => {
     if (inputs.length !== 1 || execution.attempts.length !== 1) {
       return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
     }
@@ -105,9 +112,10 @@ export function writerLayer<D, N extends string, I, E, R>(
   });
 }
 
-function layer<D, P extends Rpc.Any, R>(
+function layer<D, P extends Rpc.Any, R, Id extends string>(
   definition: D,
   rpc: P,
+  setup: Effect.Effect<readonly Binding[], never, Id>,
   execute: (assignment: Rpc.Payload<P>) => Effect.Effect<Rpc.Success<P>, Rejected, R>,
 ) {
   // Specialize RpcGroup's union lookup to this single, non-streaming procedure.
@@ -121,6 +129,7 @@ function layer<D, P extends Rpc.Any, R>(
   return Object.assign(group.toLayerHandler(rpc._tag, execute), {
     definition,
     [RpcId]: rpc,
+    [Setup]: setup,
   });
 }
 
