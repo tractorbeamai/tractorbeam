@@ -139,13 +139,13 @@ The SDK is private to this repository. Run examples from a checkout. The local e
 | Capability | Status |
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
-| Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Work in memory and with SQLite |
-| Batch deduplication by ID and shared function calls by key | Work in memory and with SQLite |
-| `evaluate`, `snapshot` and `subscribe` | Work in memory and with SQLite |
+| Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Supported by both local storage options |
+| Batch deduplication by ID and shared function calls by key | Last as long as you keep the pipeline's history |
+| `evaluate`, `snapshot` and `subscribe` | Supported by both local storage options |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
-| Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
-| Send calls directly to an HTTP worker (`WorkerHttp.layerProtocol`) | Works with in-memory or SQLite storage. Protect the worker endpoint. |
-| Poll for work over HTTP (`Worker.run`) | Experimental. Protect the assignment queue. Restarting its host loses its history. |
+| [Reopening a named pipeline](reference/engines.md#storage-and-recovery) | Requires persistent storage and one local writer per pipeline |
+| [Shared resource limits](reference/engines.md#share-a-quota-across-functions) | Functions in one engine share capacity. Local quota history resets on restart. |
+| [Remote workers](reference/worker.md#current-limits) | Outbound and HTTP handlers are available. The example host runs in memory without authentication. |
 | `Fn` `timeout` and `retry` | Supported locally and remotely. [A timeout can't undo an external request.](reference/worker.md#current-limits) |
 | `batch.maxWait` | Required when declaring a batch, but workers can receive a partial batch immediately. The engine doesn't enforce the wait. |
 | Webhook inboxes | Read a stream you supply. Receiving HTTP requests and verifying signatures are not available |

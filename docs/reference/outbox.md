@@ -83,7 +83,7 @@ A custom policy replaces the default. It takes the same options as [function ret
 | `multiplier` | Positive finite factor applied to each successive delay. Defaults to `2`. |
 | `maxDelay` | Upper bound on each delay. Defaults to no cap. |
 
-Both delays accept Effect `Duration.Input` values. SQLite preserves the attempt count and resumes pending deliveries with attempts left when you reopen the pipeline.
+Both delays accept Effect `Duration.Input` values. When you [reopen a pipeline with its history](engines.md#storage-and-recovery), the engine preserves the recorded attempt count and resumes pending deliveries with attempts left.
 
 ## Inspect deliveries
 
@@ -129,4 +129,4 @@ const stoppedOutbox = (error: { cause: unknown }) =>
 
 `Outbox.Undeliverable` gives you the `outbox`, `deliveryId` and `attempts`. Look up that ID in the delivery history and check the destination's records: the write may have succeeded even if every acknowledgement was lost.
 
-Later deliveries to that outbox stay queued behind the failed one, even after reopening SQLite. Other outboxes can continue. There is no API to skip or resume a failed delivery.
+Later deliveries to that outbox stay queued behind the failed one, even after you reopen the pipeline with its history. Other outboxes can continue. There is no API to skip or resume a failed delivery.

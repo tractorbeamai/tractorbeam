@@ -2,13 +2,17 @@
 
 The **engine** keeps the data and decides which work to run. A **worker** runs your TypeScript functions and writes to your destinations. They can share a process or run on different machines. Moving a function closer to a model doesn't change the query that calls it.
 
+## What happens when work is assigned?
+
+Suppose two functions share a model account with room for one more request. Both have work waiting. If each worker checks the limit independently, both can start and exceed it. Give the functions the [same resource](../reference/engines.md#share-a-quota-across-functions) so the engine decides which request can start.
+
+An **assignment** gives a worker permission to run one physical call. That call can contain several inputs. If the worker embeds ten documents together, it occupies one slot and spends the estimated tokens for all ten. When the worker reports the results, the slot becomes available. The tokens stay spent.
+
+If the worker loses its connection after sending the request, the model may still finish and bill you. Once the assignment expires, the engine rejects a late result. A [retry](replay-and-retry.md) needs fresh capacity. Check [physical calls](../reference/fn.md#inspect-missing-results) to see which inputs ran together and whether the engine recorded a reply.
+
 ## Decide what must survive a restart
 
-When you're trying out a query, it's useful to start with a clean slate each time you run the program. The in-memory engine gives you that behavior. When the process exits, the next run has no record of the input you sent or the answers you received.
-
-Once you've paid to process a collection of documents, you probably want to keep that work. For a local pipeline, use SQLite. Reopen the same named pipeline with the same file and the engine can reuse recorded answers and resume pending work. Run one writer per pipeline and file.
-
-The engine can keep that same SQLite history when it calls a worker over HTTP. If the worker has to initiate the connection instead, use the experimental assignment queue. Its host keeps the history in memory. You can restart a worker without losing the host's records, but restarting the host loses that history.
+Restarting a worker leaves the engine's records intact. Restarting the engine raises two separate questions: can it reuse yesterday's answers, and does it remember how much of the current quota it has spent? [Check both guarantees](../reference/engines.md#storage-and-recovery) before running a backfill against a live account.
 
 ## Decide who can open a connection
 
@@ -22,9 +26,11 @@ The arrows show who opens each connection:
 >
 > **Outbound worker** → **Private model**
 
-On a platform that starts your code only when an HTTP request arrives, the engine can send work directly to your handler. For example, a Cloudflare Durable Object can store classifications in SQLite and call a private Worker whenever it needs a new answer. Only the Worker needs access to the model.
+On a platform that starts your code only when an HTTP request arrives, there's no long-running worker to ask for assignments. Run a **forwarder** in a process that can stay online. It asks the host for work, sends the input to your HTTP handler and reports the result on the handler's behalf.
 
-> **Engine** → **HTTP worker** → **Model**
+> **Forwarder** → **Assignment host**
+>
+> **Forwarder** → **HTTP worker** → **Model**
 
 In both setups you control authentication and access to the model. Protect the assignment service as well as any worker endpoint. Neither provides authentication by default.
 

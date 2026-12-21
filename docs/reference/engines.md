@@ -1,13 +1,12 @@
 # Engines
 
-Choose where your [workers](../concepts/engines-and-workers.md) need to run and what you want to keep after a restart. The local engine can run the same query in memory or with SQLite.
+The engine decides which calls can start, records their outcomes and makes those answers available to later queries. [Workers](../concepts/engines-and-workers.md) run the handlers. Choose storage based on which records you need after a restart.
 
 | If you need to… | Use | What survives a restart? |
 | --- | --- | --- |
 | Start each test with an empty pipeline | `LocalPipelineEngine.layerMemory` | Nothing. Closing the layer discards the data and recorded answers. |
 | Keep yesterday's results and resume unfinished work | `LocalPipelineEngine.layerSql` with a SQLite file | Reopen the same named pipeline in the same file to recover its history. |
-| Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history if you choose SQLite. |
-| Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the experimental host loses them. |
+| Try handlers in another process | [Remote worker examples](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the example host loses them. |
 
 ## Choose local storage
 
@@ -65,7 +64,7 @@ For a custom rule, `Resource.policy` builds a query over the proposed inputs (`c
 | `readyAt` | Wait until at least this absolute time in milliseconds, then check again. |
 | `score` | Prefer higher numbers among batches that can start. |
 
-Local limits apply within one engine instance. Both local engines keep quota history in memory, so restarting with SQLite restores recorded results but resets the quota. Separate instances don't coordinate limits.
+One engine instance shares the limits across its functions. Separate instances don't coordinate. Check [what survives a restart](#storage-and-recovery) before relying on those limits across deployments.
 
 ## Function attempts
 
@@ -74,25 +73,26 @@ The [function's timeout and retry policy](fn.md#implementation-options) applies 
 | Deployment | What to allow for |
 | --- | --- |
 | In-process worker | The timeout includes checking the reply. Blocking JavaScript can prevent the worker from stopping promptly. |
-| HTTP handler | The timeout includes the round trip to the handler. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
-| Polling worker | A call can wait indefinitely for an available worker without using an attempt. Once it starts, the timeout includes network time to return the answer. |
+| Remote worker | The timeout includes network time to return the answer. A call can wait indefinitely for an available worker without using an attempt. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
 
 For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each invocation gets its own five-second timeout.
 
 Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input.
 
-If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the same SQLite pipeline. Tractorbeam automatically retries each unfinished call that has attempts left. You don't need to resend the inputs.
+If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the pipeline with its saved history. Tractorbeam retries unfinished calls with attempts left. You don't need to resend the inputs.
 
 After the last attempt, a typed failure gives the call the `Failed` status. A missing reply leaves the call `Indeterminate`: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
 
 ## Storage and recovery
 
-When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, SQLite has saved your input by the time you get the evaluation. A worker might still be classifying it, or a destination might still be waiting for an update. Reopen the same pipeline against the same file to [resume after a crash](../recovery.md) without sending the data again.
+When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, the engine has committed your input by the time you get the evaluation. A worker might still be classifying it, or a destination might still be waiting for an update. With persistent storage, reopen the same named pipeline to [resume after a crash](../recovery.md) without sending the data again.
 
-- Recorded answers remain available. A call that started but never reported counts as an attempt. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
+- Recorded answers remain available. A recorded attempt counts even if the worker never reported back. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
 - If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.
+
+**Local quota history resets on restart**, even with persistent pipeline storage. If you spent the last token just before restarting, the engine starts with a full bucket while the provider may still count the earlier request. A crash can also interrupt recording between assigning work and saving the start, or between receiving a reply and saving the outcome. Don't rely on local limits to enforce a hard spending cap across restarts.
 
 Use one writer per pipeline and file. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
 

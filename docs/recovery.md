@@ -56,4 +56,4 @@ The original insert should finish successfully. Check both sides: your handler s
 
 ## Check your deployment
 
-These restart guarantees require SQLite. They apply whether the worker runs in the engine's process or the engine [calls it over HTTP](reference/worker.md#serve-it-over-http). The in-memory engine and the experimental assignment queue lose their history when the host exits. If your worker polls the queue, [restart the polling loop](reference/worker.md#when-a-worker-disconnects) if a disconnect stops it.
+These restart guarantees require [persistent storage](reference/engines.md#storage-and-recovery). The in-memory engine and remote example host lose state when the host exits. For [remote workers](reference/worker.md#when-a-worker-disconnects), your application also owns authentication and restarting a worker that stops after a disconnect.

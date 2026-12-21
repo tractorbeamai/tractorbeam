@@ -11,7 +11,7 @@ To decide what to do next, you need to know how far each operation got. The engi
 > 3. **The engine records the outcome.** Other queries can reuse it. A successful answer can change a view or produce a delivery.
 > 4. **The destination acknowledges the write.** Until the engine records that acknowledgement, the destination may see the same delivery again.
 
-With SQLite, the engine can reopen its records after a restart. It can't reconstruct what happened inside a remote service from a missing reply. In-memory engines lose those records when the host exits.
+[Persistent storage](../reference/engines.md#storage-and-recovery) lets the engine reopen its records after a restart. It can't reconstruct what happened inside a remote service from a missing reply. In-memory engines lose those records when the host exits.
 
 ## Retry the operation that failed
 

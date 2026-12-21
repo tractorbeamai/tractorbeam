@@ -7,7 +7,7 @@ This document defines what a pipeline can observe on any engine that accepts its
 | Question | Authority |
 | --- | --- |
 | What must stay the same across engines? | [Portable guarantees](#what-every-engine-owes-a-pipeline) below. |
-| What survives a restart in this checkout? | [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md): memory, SQLite and the experimental assignment queue. |
+| What survives a restart in this checkout? | [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md) can recover stored pipeline history. It loses outstanding assignments and quota history. |
 | How should distributed execution and recovery work? | [Tractorbeam Database design](DATABASE.md): requirements for the production target. |
 
 ## A pipeline declares the work
@@ -100,6 +100,25 @@ const slot = Worker.run(Analytics).pipe(Effect.provide(Live));
 ```
 
 For push execution, acquire `yield* WorkerHttp.toHttpEffect(Analytics)` for an Effect server or `yield* WorkerHttp.toWebHandler(Analytics)` for a Web Request handler. Keep the enclosing scope open while serving requests. The host must authenticate callers before forwarding requests. The endpoint executes physical calls; the forwarding slot owns renewal and completion.
+
+## Assignment is the engine's decision to authorize one physical call
+
+An embedding batch can spend the last available slot and the last tokens in a shared account. If the engine hands it to a worker and crashes before recording that decision, a replacement engine can spend both again. A saved inbox and a cache of completed answers cannot close that gap.
+
+The following is the contract for durable execution. It applies to in-process handlers, outbound workers and HTTP handlers, including functions without resource requirements. The [local engine](LOCAL_PIPELINE_ENGINE.md) currently keeps reservations and completion receipts in memory and records physical starts and replies separately from granting and acknowledging work.
+
+| Boundary | What the engine must commit | What a restart or a lost reply means |
+| --- | --- | --- |
+| Work becomes necessary | The logical call or delivery and its input, including any dependency that blocks it | Pending work can be derived again. It has spent no capacity. |
+| Before a worker can run | One physical call ID, ordered logical inputs and attempt numbers, authority to complete, expiry and all resource reservations together | The attempt counts. Recover the outstanding reservation before admitting competing work. Never infer that an unacknowledged assignment was unused. |
+| Before acknowledging a report | Validate current authority and input correspondence. Commit the reply, its effects on calls or deliveries, release of occupancy and a receipt together. | A repeat of the accepted report gets the same acknowledgement without executing again. A conflicting or superseded report cannot overwrite it. |
+| Authority expires without a report | Close the physical call without a known result and release occupancy once. Retain consumed demand. | Retry only with budget left, a new physical call and fresh admission. A late worker cannot change the result. |
+
+The scheduler proposes a batch. Only the engine can grant it, after rechecking that the work is still pending, the worker can run it and all resources allow it at the same observation. Never hold a storage transaction open across a worker invocation. A deployment can optimize local dispatch only if it preserves these boundaries.
+
+Keep authority private. Applications should be able to answer three questions with ordinary queries: which work is waiting and why, which physical call spent capacity, and which result did the engine accept? Use the same physical call ID in resource history and execution history. Count a batch once for concurrency and once per input for demand. Neither number establishes what a provider billed.
+
+Test the boundaries by interrupting the engine on both sides of each commit. Race two workers for the last slot, restart with a full slot and an empty token bucket, lose a completion acknowledgement, and submit a stale result after reassignment. Assert call history, capacity and observable results together. A successful replay of a suspended parent uses a new physical call within the same logical attempt. Retrying an outbox write preserves its delivery ID. Neither mechanism guarantees that an external side effect happened only once.
 
 ## Query results preserve occurrences
 

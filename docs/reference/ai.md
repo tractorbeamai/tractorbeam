@@ -47,7 +47,7 @@ If you clarify the detector's instructions, should it review all the old session
 
 Within a function, calls with the same **memo key** share the running call or its stored outcome. By default, both the whole input and the prompt template must match. Changing the instruction or the fields you insert asks a new question. Changing an input field that the prompt omits also requests a new answer.
 
-An explicit `key` leaves the template out. For example, suppose a function takes `id` and `details` and you reopen the same SQLite pipeline with a changed instruction:
+An explicit `key` leaves the template out. For example, suppose a function takes `id` and `details` and you reopen the same pipeline with a changed instruction:
 
 | `key`     | What must match          | Same input, edited prompt       |
 | --------- | ------------------------ | ------------------------------- |

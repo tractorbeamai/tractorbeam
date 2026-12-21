@@ -55,7 +55,7 @@ const FromWorker = Analytics.layer.pipe(
 );
 ```
 
-Both examples keep state in memory. To keep your results across restarts, [use SQLite](engines.md#choose-local-storage).
+Both examples keep state in memory. To keep your results across restarts, [choose persistent storage](engines.md#choose-local-storage).
 
 ## Use the running pipeline
 
@@ -177,7 +177,7 @@ const firstChange = Effect.gen(function* () {
 
 The example stops after one visible change because the stream doesn't end on its own. For a live dashboard, save each cursor with the state it represents, even for empty frames. Resume from that cursor on the same view and storage.
 
-Even if SQLite preserves your results across a restart, an old cursor may no longer be available. If the stream fails with `InvalidCursor`, replace your state with a fresh snapshot and subscribe from there.
+An engine can preserve your results across a restart without retaining every cursor. If the stream fails with `InvalidCursor`, replace your state with a fresh snapshot and subscribe from there.
 
 Net changes can cancel out: a row inserted and removed between two frames does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows. See [Changing results](../changes.md).
 
