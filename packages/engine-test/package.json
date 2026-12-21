@@ -20,6 +20,7 @@
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
+    "@anomaly/tear": "catalog:",
     "@effect/vitest": "catalog:",
     "@tractorbeam/sdk": "workspace:*",
     "@tractorbeam/testing": "workspace:*",

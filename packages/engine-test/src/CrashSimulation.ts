@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
+import { effectRuntime, type SchedStrategy, SplitMix64 } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
 import { Fn, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
 import type { Change } from "@tractorbeam/sdk/Query";
@@ -8,14 +9,15 @@ import * as Arbitrary from "effect/Arbitrary";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import type * as Fiber from "effect/Fiber";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 
 import {
   Choices,
@@ -60,10 +62,13 @@ export function suite<E, SE>(
   name: string,
   engine: Engine<SqlClient.SqlClient, E>,
   open: (filename: string) => Layer.Layer<SqlClient.SqlClient, SE>,
+  strategy: SchedStrategy,
 ) {
   it.effect.prop(
     `${name}: crashes at any commit lose no accepted input, outcome or delivery`,
     {
+      // Picks the next fiber at every yield, so a failure records the order.
+      seed: between(0, 2 ** 31 - 1),
       query: choices,
       // Enough rows for several batches, shared calls and many deliveries.
       left: rows.left({ minLength: 4, maxLength: 16 }),
@@ -76,7 +81,7 @@ export function suite<E, SE>(
       // budget runs out.
       rate: between(2, 24),
     },
-    ({ query, left, right, cuts, script, crashes: budget, rate }) =>
+    ({ seed, query, left, right, cuts, script, crashes: budget, rate }) =>
       Effect.gen(function* () {
         const c = new Choices(script);
         const generated = generate(query);
@@ -333,12 +338,6 @@ export function suite<E, SE>(
             }),
           ).pipe(Layer.provide(open(filename)));
 
-        const settle = Effect.gen(function* () {
-          for (let i = 0; i < 20; i++) {
-            yield* Effect.yieldNow;
-          }
-        });
-
         const run = (current: Life) =>
           Effect.gen(function* () {
             const service = yield* pipeline;
@@ -349,7 +348,6 @@ export function suite<E, SE>(
             const attempt = <A, Err>(effect: Effect.Effect<A, Err>) =>
               Effect.gen(function* () {
                 const exit = yield* Effect.exit(effect);
-                yield* settle;
 
                 if (Exit.isFailure(exit) && !current.crashed) {
                   fail(`Life ${current.index} failed: ${String(exit.cause)}`);
@@ -394,13 +392,10 @@ export function suite<E, SE>(
                 yield* attempt(insert(batch));
               }
 
-              for (let i = 0; waits.some((w) => w.pollUnsafe() === undefined); i++) {
-                if (i === 2000) {
-                  fail("The last life never finished its evaluations");
-                }
+              const finished = yield* Fiber.joinAll(waits).pipe(Effect.timeoutOption("1 day"));
 
-                yield* TestClock.adjust("1 second");
-                yield* settle;
+              if (Option.isNone(finished)) {
+                fail("The last life's evaluations were still waiting after a day");
               }
 
               return true;
@@ -426,8 +421,7 @@ export function suite<E, SE>(
               } else {
                 const ms = [10, 500, 1000, 5000][c.pick(4)]!;
                 log.push(`  wait ${ms}ms`);
-                yield* TestClock.adjust(ms);
-                yield* settle;
+                yield* Effect.sleep(ms);
               }
             }
 
@@ -581,9 +575,58 @@ export function suite<E, SE>(
         sometimes(declined.size > 0, "a declared failure was retried");
         sometimes(confirmed, "a resent batch returned its original evaluation");
         sometimes(resumed, "a cursor from an earlier life resumed");
-      }),
+      }).pipe(simulate(seed, strategy)),
     // The rarest states above occur in about one run in ten, so 100 runs
     // miss one with a chance of about 1 in 40,000.
     { timeout: 60_000, arbitrary: { runs: 100 } },
   );
+}
+
+// Runs a simulation on tear's Effect runtime. At every yield it picks the next
+// fiber from `seed` with `strategy`, and fibers yield every 16 operations. When
+// every fiber waits, time jumps to the next timer, so the simulation passes
+// time with `Effect.sleep` and never has to guess how long the engine needs.
+// UUIDs, `Date.now` and `Math.random` come from the seed too.
+function simulate(seed: number, strategy: SchedStrategy) {
+  return <E>(simulation: Effect.Effect<void, E, Scope.Scope>) =>
+    Effect.gen(function* () {
+      const rt = yield* Effect.acquireRelease(
+        Effect.sync(() => effectRuntime({ strategy, seedWallClockAndCrypto: true })),
+        (runtime) => Effect.sync(() => runtime.teardown()),
+      );
+
+      rt.attachTrial({ trialSeed: BigInt(seed) });
+      const picker = rt.schedController().createExplorationStepPicker(new SplitMix64(BigInt(seed)));
+      let exit: Exit.Exit<void, E> | undefined;
+
+      void rt
+        .runEffect(simulation.pipe(Effect.scoped, Effect.exit, Effect.provide(rt.layer)))
+        .then((result) => {
+          exit = result;
+        });
+
+      // The simulation's fiber sets `exit` from a callback.
+      for (;;) {
+        if (exit !== undefined) {
+          return yield* exit;
+        }
+
+        const next = rt.nextTimerNs();
+
+        if (rt.pendingWork().runnableTasks > 0) {
+          yield* Effect.promise(() => rt.settleStep(picker));
+        } else if (next !== null) {
+          yield* Effect.promise(() => rt.drain(next));
+        } else {
+          // A fiber waiting on a promise resumes once microtasks run.
+          yield* Effect.promise(() => rt.settleStep(picker));
+
+          if (exit === undefined && rt.pendingWork().runnableTasks === 0) {
+            return yield* Effect.die(
+              new Error("Every fiber waits on something that never happens"),
+            );
+          }
+        }
+      }
+    });
 }
