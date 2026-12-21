@@ -28,16 +28,16 @@ it.prop(
     ).not.toThrow();
 
     expect(() => Pipeline.make("Conflict", { ...members, functions: [fn, layer] })).toThrow(
-      "Duplicate procedure",
+      "Duplicate function or outbox name",
     );
 
     expect(() => Pipeline.make("Conflict", { ...members, outboxes: [outbox] })).toThrow(
-      "Duplicate procedure",
+      "Duplicate function or outbox name",
     );
 
     expect(() =>
       Pipeline.make("Conflict", { ...members, functions: [], outboxes: [outbox, outbox] }),
-    ).toThrow("Duplicate procedure");
+    ).toThrow("Duplicate function or outbox name");
 
     expect(() => Pipeline.make("Conflict", { ...members, inboxes: [inbox, inbox] })).toThrow(
       "Duplicate relation",

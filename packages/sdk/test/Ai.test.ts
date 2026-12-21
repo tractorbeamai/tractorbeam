@@ -1,17 +1,56 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query } from "@tractorbeam/sdk";
+import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { plan } from "../src/internal/pipeline.ts";
-
 const Traces = Inbox.make("Traces", {
   schema: Schema.Struct({ id: Schema.String, details: Schema.Struct({ text: Schema.String }) }),
 });
+
+it.effect("two traces with the same text share one embedding", () =>
+  Effect.gen(function* () {
+    const inputs: string[] = [];
+
+    const model = yield* EmbeddingModel.make({
+      embedMany: (request) =>
+        Effect.sync(() => {
+          inputs.push(...request.inputs);
+          return {
+            results: request.inputs.map(() => [0.6, -0.8]),
+            usage: { inputTokens: undefined },
+          };
+        }),
+    });
+
+    const Embed = Ai.embed("Embed");
+    const Search = Pipeline.make("Search", { inboxes: [Traces], functions: [Embed], outboxes: [] });
+
+    const rows = yield* Effect.gen(function* () {
+      const search = yield* Search;
+
+      yield* search.send(
+        Traces,
+        "one",
+        ["a", "b"].map((id) => ({ id, details: { text: "timeout" } })),
+      );
+
+      return yield* search.query(
+        Query.from(Traces).select((t) => ({ vector: Embed.call(t.details.text) })),
+      );
+    }).pipe(
+      Effect.provide(LocalPipelineEngine.layerMemory(Search)),
+      Effect.provideService(EmbeddingModel.EmbeddingModel, model),
+    );
+
+    expect(rows).toEqual([{ vector: [0.6, -0.8] }, { vector: [0.6, -0.8] }]);
+    expect(inputs).toEqual(["timeout"]);
+  }),
+);
 
 it.effect.prop(
   "a changed prompt reuses a stored answer only with an explicit input key",
@@ -56,14 +95,6 @@ it.effect.prop(
           inboxes: [Traces],
           functions: [detect],
           outboxes: [],
-        });
-
-        const planned = plan(pipeline.id, pipeline).functions[0];
-        expect(Schema.is(Ai.GenerateObject)(planned)).toBe(true);
-
-        expect(planned?.config).toEqual({
-          strings: ["", ":", ` ${instruction}`],
-          paths: [reverse ? ["id"] : ["details", "text"], ["details", "text"]],
         });
 
         return Effect.gen(function* () {

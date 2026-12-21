@@ -98,7 +98,7 @@ Start with [continuous computation](concepts/continuous-computation.md) to see h
 
 - [Queries and results](concepts/queries-and-results.md): What does each row represent?
 - [Functions and shared work](concepts/functions-and-shared-work.md): When can two inputs use the same answer?
-- [Views and demand](concepts/views-and-demand.md): Which results should be ready before anyone asks?
+- [When queries run](concepts/when-queries-run.md): Which results should be ready before anyone asks?
 - [Time and changing data](concepts/time-and-changing-data.md): Which version wins when events arrive late?
 - [Replay and retry](concepts/replay-and-retry.md): Why can a function run twice even when nothing failed?
 - [Execution and recovery](concepts/execution-and-recovery.md): What can you safely retry?

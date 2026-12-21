@@ -23,6 +23,8 @@ const query = FailedTraces.select((row) => row);
 
 type Private<A extends never> = A;
 export type PrivateMembers = Private<
+  | Extract<keyof typeof import("@tractorbeam/sdk/Ai"), "GenerateObject" | "Embed">
+  | Extract<keyof typeof AnalyzeTrace, "_tag" | "config">
   | Extract<keyof typeof query, "from" | "steps" | "select">
   | Extract<keyof typeof AgentAnalytics, "logicalPlan">
   | Extract<keyof typeof AnalyzeTrace.Live, "rpc">

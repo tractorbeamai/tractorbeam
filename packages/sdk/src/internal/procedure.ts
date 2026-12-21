@@ -41,7 +41,7 @@ export function procedure<const N extends string, I extends Schema.Top, O, E>(
   });
 }
 
-export const ProcedureRpc = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
+export const RpcId = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
 
 export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
   never,
@@ -49,10 +49,10 @@ export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
   object | string | symbol
 > & {
   readonly definition: D;
-  readonly [ProcedureRpc]: P;
+  readonly [RpcId]: P;
 };
 
-export type Member<D> = (D & { readonly [ProcedureRpc]: Rpc.Any }) | AnyImplementation<D>;
+export type Member<D> = (D & { readonly [RpcId]: Rpc.Any }) | AnyImplementation<D>;
 
 export type Implementation<D, P extends Rpc.Any, R> = Layer.Layer<
   Rpc.Handler<P["_tag"]>,
@@ -60,7 +60,7 @@ export type Implementation<D, P extends Rpc.Any, R> = Layer.Layer<
   Exclude<Exclude<R, Execution>, Scope.Scope>
 > & {
   readonly definition: D;
-  readonly [ProcedureRpc]: P;
+  readonly [RpcId]: P;
 };
 
 export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
@@ -81,7 +81,7 @@ export function toLayer<D, N extends string, I extends Schema.Top, O, E, R>(
 
   return Object.assign(group.toLayerHandler(rpc._tag, execute), {
     definition,
-    [ProcedureRpc]: rpc,
+    [RpcId]: rpc,
   });
 }
 

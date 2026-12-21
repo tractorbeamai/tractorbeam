@@ -32,8 +32,8 @@ const Analytics = Pipeline.make("Analytics", {
 
 List every declaration, including functions used only in one-off queries or nested calls. If the pipeline won't start, check where it failed:
 
-- **At declaration**, `Pipeline.make` throws if two procedures (functions and outboxes) share a name or two relations (inboxes, views and function history tables) share a name.
-- **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. A missing worker procedure is a defect, even for an unused declaration.
+- **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and function history tables must have unique names within the second. A duplicate in either set throws an error.
+- **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. If the worker lacks an implementation for a function or outbox, registration fails with a defect even if no query uses it yet.
 
 The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, receipts or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
 

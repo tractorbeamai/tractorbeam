@@ -8,7 +8,7 @@ import {
   Plan,
   type Fields,
   type Query,
-  type Reduction,
+  type AggregateNode,
   type Node,
   type RelationPlan,
 } from "./query.ts";
@@ -53,8 +53,8 @@ export function inputs(source: Query<Fields> | RelationPlan): Set<string> {
   return names;
 }
 
-function accumulator(metric: Reduction) {
-  const seen = metric.distinct ? new Set<string>() : undefined;
+function accumulator(aggregate: AggregateNode) {
+  const seen = aggregate.distinct ? new Set<string>() : undefined;
   let count = 0;
   let total = 0;
 
@@ -68,18 +68,18 @@ function accumulator(metric: Reduction) {
 
       const n = value as number;
 
-      if (metric.op === "min") {
+      if (aggregate.op === "min") {
         total = count ? Math.min(total, n) : n;
-      } else if (metric.op === "max") {
+      } else if (aggregate.op === "max") {
         total = count ? Math.max(total, n) : n;
-      } else if (metric.op !== "count") {
+      } else if (aggregate.op !== "count") {
         total += n;
       }
 
       count++;
     }
 
-    if (metric.op === "count") {
+    if (aggregate.op === "count") {
       return count;
     }
 
@@ -87,7 +87,7 @@ function accumulator(metric: Reduction) {
       return null;
     }
 
-    return metric.op === "avg" ? total / count : total;
+    return aggregate.op === "avg" ? total / count : total;
   };
 }
 
@@ -361,7 +361,7 @@ export function evaluate(
       });
     } else if ("groupBy" in step) {
       const keys = Object.entries(step.groupBy);
-      const metrics = Object.entries(step.aggregate);
+      const aggregates = Object.entries(step.aggregate);
       const groups = new Map<string, { key: Record<string, unknown>; members: unknown[][] }>();
 
       // The empty global group has an identity even when no input survived.
@@ -374,7 +374,7 @@ export function evaluate(
           keys.map(([name, node]) => [name, read(node, row, original)]),
         );
 
-        const values = metrics.map(([, metric]) => read(metric.value, row, original));
+        const values = aggregates.map(([, aggregate]) => read(aggregate.value, row, original));
 
         if (Object.values(key).includes(pending) || values.includes(pending)) {
           continue;
@@ -388,8 +388,8 @@ export function evaluate(
 
       rows = Array.from(groups.values(), ({ key, members }) => {
         const result = Object.fromEntries(
-          metrics.map(([name, metric], i) => {
-            const advance = accumulator(metric);
+          aggregates.map(([name, aggregate], i) => {
+            const advance = accumulator(aggregate);
             let value = advance(null);
 
             for (const member of members) {

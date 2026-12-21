@@ -23,7 +23,7 @@ import {
   Investigations,
   Model,
 } from "../../../examples/analytics/Analytics.ts";
-import { ProcedureRpc } from "../src/internal/procedure.ts";
+import { RpcId } from "../src/internal/procedure.ts";
 import * as Storage from "../src/internal/storage.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
@@ -168,7 +168,7 @@ it.effect("a worker runs attempts with fresh execution context without an engine
     ]);
 
     const malformed = yield* Effect.flip(
-      Schema.decodeUnknownEffect(AnalyzeTrace[ProcedureRpc].payloadSchema)({
+      Schema.decodeUnknownEffect(AnalyzeTrace[RpcId].payloadSchema)({
         inputs: [42],
         physicalCallId: firstId,
         attempts: [{ logicalCallId, attempt: 1 }],

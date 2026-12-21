@@ -47,7 +47,7 @@ export type Node =
         | "when";
       readonly args: readonly Node[];
     }
-  | { readonly window: Reduction; readonly orderBy: Node; readonly partitionBy?: Node }
+  | { readonly window: AggregateNode; readonly orderBy: Node; readonly partitionBy?: Node }
   | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
 
@@ -69,14 +69,14 @@ export function expression<S extends Schema.Schema<unknown>, R extends string>(
 
 type Scalar = string | number | boolean;
 
-export type Reduction = {
+export type AggregateNode = {
   readonly op: "count" | "sum" | "min" | "max" | "avg";
   readonly value: Node;
   readonly distinct: boolean;
 };
-const ReductionId = Symbol.for("@tractorbeam/sdk/Query/Reduction");
+const AggregateTypeId = Symbol.for("@tractorbeam/sdk/Query/Aggregate");
 type Aggregate<R extends string> = {
-  readonly [ReductionId]: Reduction;
+  readonly [AggregateTypeId]: AggregateNode;
   readonly relation?: R | undefined;
   readonly schema: Schema.Schema<unknown>;
 };
@@ -87,22 +87,22 @@ export function distinct<A, R extends string>(value: Expression<A, R>) {
 
 type Argument<A, R extends string> = Expression<A, R> | { distinct: Expression<A, R> };
 
-function reduce<R extends string, S extends Schema.Schema<unknown>>(
-  op: Reduction["op"],
+function aggregate<R extends string, S extends Schema.Schema<unknown>>(
+  op: AggregateNode["op"],
   arg: Argument<unknown, R> | undefined,
   schema: S,
 ) {
   const value =
     arg && (ExpressionTypeId in arg ? arg[ExpressionTypeId] : arg.distinct[ExpressionTypeId]);
 
-  const reduction: Reduction = {
+  const node: AggregateNode = {
     op,
     value: value?.node ?? { literal: 1 },
     distinct: arg !== undefined && !(ExpressionTypeId in arg),
   };
 
   return {
-    [ReductionId]: reduction,
+    [AggregateTypeId]: node,
     relation: value?.relation,
     schema,
     // ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW. Require a total order per partition.
@@ -114,7 +114,7 @@ function reduce<R extends string, S extends Schema.Schema<unknown>>(
       partitionBy?: Expression<unknown, N>;
     }) =>
       expression<S, R | N>(orderBy[ExpressionTypeId].relation, schema, {
-        window: reduction,
+        window: node,
         orderBy: orderBy[ExpressionTypeId].node,
         ...(partitionBy && { partitionBy: partitionBy[ExpressionTypeId].node }),
       }),
@@ -122,12 +122,12 @@ function reduce<R extends string, S extends Schema.Schema<unknown>>(
 }
 
 export function count<R extends string = never>(arg?: Argument<unknown, R>) {
-  return reduce("count", arg, Schema.Int);
+  return aggregate("count", arg, Schema.Int);
 }
 
 function numeric(op: "sum" | "min" | "max" | "avg") {
   return <R extends string>(arg: Argument<number | null, R>) =>
-    reduce(op, arg, Schema.NullOr(Schema.Finite));
+    aggregate(op, arg, Schema.NullOr(Schema.Finite));
 }
 
 export const sum = numeric("sum");
@@ -492,7 +492,7 @@ type Step =
   | { readonly select: Projection }
   | { readonly distinct: true }
   | { readonly join: Join; readonly right: RelationPlan; readonly on: Node }
-  | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, Reduction>> }
+  | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, AggregateNode>> }
   | { readonly extend: Projection }
   | { readonly unnest: Node; readonly as: string }
   | {
@@ -656,13 +656,13 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       aggregate: <const A extends Record<string, Aggregate<R>>>(
         build: (row: C) => A & Partial<Record<keyof G, never>>,
       ) => {
-        const metrics: A = build(this.#row);
+        const aggregates: A = build(this.#row);
 
-        const aggregate = Rec.map(metrics, (m) => m[ReductionId]);
+        const aggregate = Rec.map(aggregates, (m) => m[AggregateTypeId]);
 
         const fields = Object.fromEntries([
           ...Object.entries(group).map(([k, v]) => [k, v[ExpressionTypeId].schema]),
-          ...Object.entries(metrics).map(([k, m]) => [k, m.schema]),
+          ...Object.entries(aggregates).map(([k, m]) => [k, m.schema]),
         ]) as Selected<G> & { [K in keyof A]: A[K]["schema"] };
 
         const row = columns(this.#from, fields);

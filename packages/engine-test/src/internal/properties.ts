@@ -13,15 +13,24 @@ import * as Stream from "effect/Stream";
 
 import { multiset } from "./rows.ts";
 
+export type Implemented = Extract<Parameters<typeof Worker.run>[0], { functions: unknown }>;
+
 /**
  * Builds a backend's engine for any pipeline, as `LocalPipelineEngine.layerMemory` does. `R` is
  * the durable storage the engine needs, which outlives an engine restart.
  */
-export type Engine<R = never, E = PipelineEngine.EngineError> = <P extends Worker.Implemented, Id>(
+export type Engine<R = never, E = PipelineEngine.EngineError> = <P extends Implemented, Id>(
   pipeline: P & {
     layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
   },
-) => Layer.Layer<Id, E, R | Layer.Services<Worker.Dependencies<P>>>;
+) => Layer.Layer<
+  Id,
+  E,
+  | R
+  | (ReturnType<typeof Worker.from<P>> extends Worker.Worker<unknown, infer Services>
+      ? Services
+      : never)
+>;
 
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 

@@ -16,7 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as Assignments from "../src/internal/assignments.ts";
 import { Resources } from "../src/internal/fn.ts";
-import { ProcedureRpc } from "../src/internal/procedure.ts";
+import { RpcId } from "../src/internal/procedure.ts";
 import * as Resource from "../src/internal/resource.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
 import { Client, Rpcs } from "../src/internal/worker.ts";
@@ -74,7 +74,7 @@ it.effect.prop(
         const grant = yield* client.Acquire();
 
         const payload = yield* Schema.decodeEffect(
-          Schema.toCodecJson(echo.Live[ProcedureRpc].payloadSchema),
+          Schema.toCodecJson(echo.Live[RpcId].payloadSchema),
         )(grant.payload);
 
         const physical = Query.from(echo.physicalCalls).select((r) => ({
@@ -88,7 +88,7 @@ it.effect.prop(
 
         expect(running).toEqual([{ id: payload.physicalCallId, status: "running" }]);
 
-        const exit = yield* Schema.encodeEffect(exitCodec(echo.Live[ProcedureRpc]))(
+        const exit = yield* Schema.encodeEffect(exitCodec(echo.Live[RpcId]))(
           Exit.succeed([Result.succeed(value)]),
         );
 
@@ -174,7 +174,7 @@ it.effect("a real worker processes a closed wave through the engine control RPCs
 const report = (token: string, sizes: number[]) =>
   Effect.gen(function* () {
     const reply = Exit.succeed(sizes.map((n) => Result.succeed([n])));
-    const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive[ProcedureRpc]))(reply);
+    const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive[RpcId]))(reply);
 
     return { token, exit };
   });
@@ -228,7 +228,7 @@ it.effect(
       yield* TestClock.adjust(1);
       const second = yield* Fiber.join(waiting);
       expect(second.token).not.toBe(first.token);
-      const decode = Schema.decodeUnknownEffect(retrying[ProcedureRpc].payloadSchema);
+      const decode = Schema.decodeUnknownEffect(retrying[RpcId].payloadSchema);
       const original = yield* decode(first.payload);
       const replacement = yield* decode(second.payload);
       expect(original.attempts[0].attempt).toBe(1);
@@ -301,7 +301,7 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
     const wave = yield* queue.run("Lookup", ["a", "b", "c"]).pipe(Effect.forkChild);
     const first = yield* engine.Acquire();
-    const encode = Schema.encodeEffect(exitCodec(fn[ProcedureRpc]));
+    const encode = Schema.encodeEffect(exitCodec(fn[RpcId]));
     const initial = [Result.succeed("ok"), Result.fail("busy"), Result.succeed("done")];
     yield* engine.Complete({ token: first.token, exit: yield* encode(Exit.succeed(initial)) });
     const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
@@ -310,9 +310,7 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     yield* TestClock.adjust(1);
     const second = yield* Fiber.join(waiting);
 
-    const original = yield* Schema.decodeUnknownEffect(fn[ProcedureRpc].payloadSchema)(
-      first.payload,
-    );
+    const original = yield* Schema.decodeUnknownEffect(fn[RpcId].payloadSchema)(first.payload);
 
     expect(second.payload).toMatchObject({
       inputs: ["b"],
@@ -374,7 +372,7 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
     const second = yield* Fiber.join(waiting);
     expect(second.tag).toBe("Other");
     const reply = Exit.succeed([Result.succeed("x")]);
-    const exit = yield* Schema.encodeEffect(exitCodec(other[ProcedureRpc]))(reply);
+    const exit = yield* Schema.encodeEffect(exitCodec(other[RpcId]))(reply);
     yield* engine.Complete({ token: second.token, exit });
     const otherResults = yield* Fiber.join(otherWave);
     const results = yield* Fiber.join(wave);
@@ -466,7 +464,7 @@ it.effect(
       const renewal = yield* Effect.result(engine.Renew(first));
       expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
       const reply = Exit.succeed([Result.succeed(3)]);
-      const exit = yield* Schema.encodeEffect(exitCodec(single[ProcedureRpc]))(reply);
+      const exit = yield* Schema.encodeEffect(exitCodec(single[RpcId]))(reply);
       yield* engine.Complete({ token: first.token, exit });
       const next = yield* Fiber.join(waiting);
       expect(next.payload).toMatchObject({ inputs: [{ tokens: 2 }] });
@@ -644,7 +642,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     expect(third.payload).toMatchObject({ inputs: [inputs[1]] });
 
     const exit = yield* Exit.succeed([Result.succeed("locked")]).pipe(
-      Schema.encodeEffect(exitCodec(task[ProcedureRpc])),
+      Schema.encodeEffect(exitCodec(task[RpcId])),
     );
 
     yield* engine.Complete({ token: first.token, exit });

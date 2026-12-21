@@ -38,8 +38,9 @@
 ### Architecture and engineering
 
 - Prefer fewer concepts over fewer methods. Simplicity means ease of understanding.
-- New abstractions must earn their place.
-- Prefer qualifying existing domain entities over introducing new nouns.
+- Before naming a new concept, give an example where confusing it with an existing one would change a result, cause an unexpected cost or lead someone to make the wrong decision.
+- Use the same term in the SDK, docs and implementation. Prefer familiar TypeScript, Effect, SQL and application vocabulary. Qualify different representations of one concept, such as `Aggregate` and `AggregateNode`.
+- Export a type when applications need to name it. Types that only help implement or infer a public signature belong inside the package.
 - Keep one way to accomplish each operation unless multiple ways represent genuine product features.
 - Keep physical representations, serialization and backend-specific machinery below the SDK.
 - Separate execution retry, transport retry and delivery retry.

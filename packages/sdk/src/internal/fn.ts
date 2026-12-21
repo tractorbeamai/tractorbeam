@@ -16,7 +16,7 @@ export { all } from "./evaluation.ts";
 type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never;
 
 export const Requirements = Context.Reference<
-  Execution & {
+  ExecutionOptions & {
     readonly deterministic: boolean;
     readonly resources?: readonly Requirement<never>[];
     readonly batch?:
@@ -29,7 +29,7 @@ export const Requirements = Context.Reference<
   }
 >("@tractorbeam/sdk/Fn/Requirements", { defaultValue: () => ({ deterministic: false }) });
 
-export type Execution = {
+export type ExecutionOptions = {
   /** Set only when rerunning is safe and every input sharing a key gives the same value or typed failure. Defaults to false. */
   readonly deterministic?: boolean;
   readonly timeout?: Duration.Input;
@@ -48,11 +48,11 @@ type Resources<I, Id extends string> = {
   readonly [Resources]?: readonly Requirement<NoInfer<I>, Id>[];
 };
 type Scheduled<Id extends string> = {
-  readonly [Procedure.ProcedureRpc]: { readonly resourceIds?: Id };
+  readonly [Procedure.RpcId]: { readonly resourceIds?: Id };
 };
-type Single<I, O, E, R, Id extends string = string> = Execution &
+type Single<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
-type Batched<I, O, E, R, Id extends string = string> = Execution &
+type Batched<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & {
     readonly batch: {
       readonly maxSize: number;
@@ -64,12 +64,13 @@ type Batched<I, O, E, R, Id extends string = string> = Execution &
   };
 export type Handler<I, O, E, R = never> = Single<I, O, E, R> | Batched<I, O, E, R>;
 
+export const Operation = Symbol.for("@tractorbeam/sdk/Fn/Operation");
+
 export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema.Top> = {
   input: I;
   output: O;
   error?: E;
-  _tag?: string;
-  config?: Schema.JsonObject;
+  [Operation]?: { readonly name: string; readonly config?: Schema.JsonObject };
   // Equal keys within this function must designate interchangeable inputs.
   // Explicit keys omit static configuration. An empty projection gives one key for all rows.
   key?: "input" | Key<NoInfer<I["Type"]>>;
@@ -153,8 +154,7 @@ interface Contract<
   readonly input: I;
   readonly output: O;
   readonly error: E;
-  readonly _tag: string;
-  readonly config?: Schema.JsonObject;
+  readonly [Operation]: Options<I, O, E>[typeof Operation];
   readonly key: "input" | readonly string[] | undefined;
 }
 
@@ -174,7 +174,7 @@ export interface Fn<
   extends Contract<N, I, O, E>, ReturnType<typeof relations<N, I, O, E>> {
   /** Calling a child can replay the enclosing handler. Keep direct I/O in leaf functions. */
   (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation>;
-  readonly [Procedure.ProcedureRpc]: PhysicalRpc<N, I, O["Type"], E["Type"]>;
+  readonly [Procedure.RpcId]: PhysicalRpc<N, I, O["Type"], E["Type"]>;
   readonly toLayer: ToLayer<N, I, O, E>;
   readonly key: "input" | Key<I["Type"]> | undefined;
   readonly memoKey: <R extends string>(
@@ -231,8 +231,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       input,
       output,
       error,
-      _tag: options._tag ?? "Fn",
-      ...(options.config && { config: options.config }),
+      [Operation]: options[Operation],
       ...relations(name, input, output, error),
       key,
       memoKey: <R extends string>(arg: Expression<I, R>) =>
@@ -241,7 +240,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
           argument: arg[ExpressionTypeId].node,
         }),
       call,
-      [Procedure.ProcedureRpc]: Procedure.procedure(name, { input, output, error }),
+      [Procedure.RpcId]: Procedure.procedure(name, { input, output, error }),
       toLayer,
     },
   );
@@ -266,7 +265,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
     }
 
-    const rpc = definition[Procedure.ProcedureRpc].annotate(Requirements, {
+    const rpc = definition[Procedure.RpcId].annotate(Requirements, {
       deterministic,
       batch,
       ...(resources && { resources }),

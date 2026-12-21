@@ -6,7 +6,6 @@ import {
   desc,
   distinct,
   eq,
-  Fn,
   gt,
   Inbox,
   isFailure,
@@ -17,9 +16,7 @@ import {
   Query,
   View,
 } from "@tractorbeam/sdk";
-import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as Console from "effect/Console";
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 // The exporter sends one complete transcript, including tool calls and results.
@@ -117,20 +114,7 @@ const Canonicalize = analyze(
   "Give this cause a short reusable failure label. Omit filenames, identifiers and tool names.",
 );
 
-const Embed = Fn.make("Embed", {
-  input: Schema.String,
-  output: Schema.Array(Schema.Finite),
-  error: Schema.Literal("InferenceFailed"),
-  ...Ai.Embed.make({}),
-  ...inference,
-  run: (text) =>
-    EmbeddingModel.EmbeddingModel.use((model) => model.embed(text)).pipe(
-      Effect.mapBoth({
-        onSuccess: (response) => response.vector,
-        onFailure: () => "InferenceFailed" as const,
-      }),
-    ),
-});
+const Embed = Ai.embed("Embed", inference);
 
 const Candidates = View.make("Candidates", {
   query: Query.from(Traces)

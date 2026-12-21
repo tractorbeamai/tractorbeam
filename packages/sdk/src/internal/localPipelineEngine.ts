@@ -315,8 +315,10 @@ const make = Effect.fnUntraced(function* (worker: ReturnType<typeof Dispatch.fro
         throw new Error(`Unknown function: ${functionId}`);
       }
 
-      if (fn.key === undefined && (!Predicate.isTagged(fn, "Fn") || fn.config)) {
-        return encode([functionId, fn._tag, fn.config, arg]);
+      const operation = fn[Fn.Operation];
+
+      if (fn.key === undefined && operation) {
+        return encode([functionId, operation.name, operation.config, arg]);
       }
 
       return encode([functionId, fn.key && fn.key !== "input" ? project(arg, fn.key) : arg]);

@@ -26,7 +26,7 @@ This is also why reusing an answer can save money even when the engine reads the
 
 ## Decide how people will use the result
 
-A support team opening a queue needs the current rows. A reporting system might need a notification whenever a row enters or leaves. Both can use the same query. A [view](views-and-demand.md) keeps the rows available to read. An [outbox](../reference/outbox.md) delivers the changes.
+A support team opening a queue needs the current rows. A reporting system might need a notification whenever a row enters or leaves. Both can use the same query. A [view](when-queries-run.md) keeps the rows available to read. An [outbox](../reference/outbox.md) delivers the changes.
 
 ## What can you infer from a missing record?
 

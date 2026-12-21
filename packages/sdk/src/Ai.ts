@@ -1,24 +1,27 @@
+import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import * as Fn from "./Fn.ts";
+import * as Fn from "./internal/fn.ts";
 import * as Query from "./internal/query.ts";
 
-export const GenerateObject = Schema.TaggedStruct("Ai.GenerateObject", {
-  config: Schema.Struct({
-    strings: Schema.Array(Schema.String),
-    paths: Schema.String.pipe(Schema.Array, Schema.Array),
-  }).check(
-    Schema.makeFilter(
-      ({ strings, paths }) =>
-        strings.length === paths.length + 1 ||
-        "Expected one more text segment than input references",
-    ),
-  ),
-});
-
-export const Embed = Schema.TaggedStruct("Ai.Embed", {});
+export function embed<const N extends string>(name: N, options: Fn.ExecutionOptions = {}) {
+  return Fn.make(name, {
+    ...options,
+    input: Schema.String,
+    output: Schema.Array(Schema.Finite),
+    error: Schema.Literal("InferenceFailed"),
+    [Fn.Operation]: { name: "Ai.Embed" },
+    run: (text) =>
+      EmbeddingModel.EmbeddingModel.use((model) => model.embed(text)).pipe(
+        Effect.mapBoth({
+          onSuccess: (response) => response.vector,
+          onFailure: () => "InferenceFailed" as const,
+        }),
+      ),
+  });
+}
 
 type Ref = {
   readonly [Query.ExpressionTypeId]: {
@@ -54,7 +57,7 @@ export function generateObject<
   O extends Schema.Codec<Record<string, unknown>>,
 >(
   name: N,
-  options: Fn.Execution &
+  options: Fn.ExecutionOptions &
     Pick<Fn.Options<I, O, never>, "input" | "output" | "key"> & {
       prompt: (input: Input<I>) => ReturnType<typeof prompt>;
     },
@@ -85,7 +88,7 @@ export function generateObject<
     ...policy,
     input,
     output,
-    ...GenerateObject.make({ config: { strings, paths } }),
+    [Fn.Operation]: { name: "Ai.GenerateObject", config: { strings, paths } },
     error: Schema.Literal("InferenceFailed"),
     run: (value) =>
       Effect.gen(function* () {

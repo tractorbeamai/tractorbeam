@@ -30,7 +30,7 @@ import {
   Model,
 } from "../../../examples/analytics/Analytics.ts";
 import { Requirements } from "../src/internal/fn.ts";
-import { ProcedureRpc } from "../src/internal/procedure.ts";
+import { RpcId } from "../src/internal/procedure.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
@@ -116,22 +116,22 @@ it.effect(
       const jobs = [
         {
           tag: "DecodeTrace",
-          payload: yield* Schema.encodeEffect(
-            Schema.toCodecJson(DecodeTrace[ProcedureRpc].payloadSchema),
-          )({
-            ...assignmentIds(),
-            inputs: [
-              {
-                endpoint: "traces",
-                id: "e",
-                offset: 9007199254740993n,
-                event: "trace",
-                body: new TextEncoder().encode(
-                  '{"id":"a","status":"failed","durationMs":5,"messages":"x"}',
-                ),
-              },
-            ] as const,
-          }),
+          payload: yield* Schema.encodeEffect(Schema.toCodecJson(DecodeTrace[RpcId].payloadSchema))(
+            {
+              ...assignmentIds(),
+              inputs: [
+                {
+                  endpoint: "traces",
+                  id: "e",
+                  offset: 9007199254740993n,
+                  event: "trace",
+                  body: new TextEncoder().encode(
+                    '{"id":"a","status":"failed","durationMs":5,"messages":"x"}',
+                  ),
+                },
+              ] as const,
+            },
+          ),
         },
         { tag: "AnalyzeTrace", payload: { ...assignmentIds(), inputs: ["x"] as const } },
         { tag: "AnalyzeTrace", payload: { ...assignmentIds(2), inputs: ["x", "y"] as const } },
@@ -441,9 +441,9 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
             Effect.gen(function* () {
               expect(report.token).toBe("forward");
 
-              const exit = yield* Schema.decodeEffect(
-                WorkerProtocol.exitCodec(embed[ProcedureRpc]),
-              )(report.exit).pipe(Effect.orDie);
+              const exit = yield* Schema.decodeEffect(WorkerProtocol.exitCodec(embed[RpcId]))(
+                report.exit,
+              ).pipe(Effect.orDie);
 
               expect(exit).toEqual(Exit.succeed([Result.succeed([5]), Result.succeed([1])]));
             }),
@@ -544,7 +544,7 @@ it.effect("workers reject incompatible structural batch keys before invoking use
 
 it.effect("a partial response cannot silently shift the logical result mapping", () =>
   Effect.gen(function* () {
-    const group = RpcGroup.make(EmbedTrace[ProcedureRpc]);
+    const group = RpcGroup.make(EmbedTrace[RpcId]);
     const client = yield* RpcTest.makeClient(group);
 
     const failure = yield* Effect.flip(

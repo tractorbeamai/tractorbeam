@@ -32,7 +32,7 @@ export class Undeliverable extends Schema.TaggedError<Undeliverable>(
 
 // The logical declaration and its physical procedure, without a writer.
 export interface Outbox<N extends string, P extends Fields, F extends Fields> {
-  readonly [Procedure.ProcedureRpc]: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;
+  readonly [Procedure.RpcId]: PhysicalRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>;
   readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
   readonly schema: Schema.Struct<P> | Schema.Struct<F>;
@@ -47,7 +47,7 @@ export type Implementation<
   P extends Fields,
   F extends Fields,
   R,
-> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>[typeof Procedure.ProcedureRpc], R>;
+> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>[typeof Procedure.RpcId], R>;
 
 // Any declaration or implementation a pipeline can list.
 export type Any = Procedure.Member<{
@@ -68,13 +68,13 @@ function declare<N extends string, P extends Fields, F extends Fields>(
 
   const definition: Outbox<N, P, F> = {
     id: name,
-    [Procedure.ProcedureRpc]: Procedure.procedure(name, {
+    [Procedure.RpcId]: Procedure.procedure(name, {
       input,
       output: Schema.Void,
       error: OutboxError,
     }),
     toLayer: (to) =>
-      Procedure.toLayer(definition, definition[Procedure.ProcedureRpc], {
+      Procedure.toLayer(definition, definition[Procedure.RpcId], {
         run: (delivery: Delivery<P>) =>
           to(delivery).pipe(
             Effect.mapError((cause) =>

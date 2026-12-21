@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { Operation } from "../src/internal/fn.ts";
 import { plan } from "../src/internal/pipeline.ts";
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
@@ -27,7 +28,7 @@ it("exposes the same logical contract with or without an implementation", () => 
     expect(pipeline.functions).toStrictEqual([
       {
         id: Parse.id,
-        _tag: "Fn",
+        [Operation]: undefined,
         input: Parse.input,
         output: Parse.output,
         error: BadTrace,

@@ -4,7 +4,7 @@ Keep a search index in sync with a collection of documents by writing a query fo
 
 Suppose you change your returns policy. The guide now says “Paid returns,” but an earlier edit that says “Free returns” arrives a few seconds later. Customers searching for `free` shouldn't find an offer you've withdrawn.
 
-Your query decides which revision customers should see. If you wanted to read the current documents inside Tractorbeam, you could use a [view](concepts/views-and-demand.md). Here you want to update a separate index, so you'll attach an [outbox](reference/outbox.md) to the query.
+Your query decides which revision customers should see. If you wanted to read the current documents inside Tractorbeam, you could use a [view](concepts/when-queries-run.md). Here you want to update a separate index, so you'll attach an [outbox](reference/outbox.md) to the query.
 
 > **Revisions** → **Current documents** → **Outbox** → **Search index**
 
@@ -91,4 +91,4 @@ If you clear the index but keep the pipeline, Tractorbeam still has a record of 
 
 The example uses keyword search and makes no model calls. For semantic search, you might want a vector for every page. Remember when the guide and FAQ both said “Free returns”? You need two search results, but you only need to embed that text once.
 
-Pass the current text and model version to an [embedding function](reference/ai.md#mark-an-embedding-function). Keep the document ID alongside the vector, outside the function's input. That lets the two pages share the embedding while you can still edit or delete each page independently.
+Pass the current text to an [embedding function](reference/ai.md#embed-text-for-search). Keep the document ID alongside the vector, outside the function's input. That lets the two pages share the embedding while you can still edit or delete each page independently.

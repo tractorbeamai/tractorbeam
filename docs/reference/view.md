@@ -2,7 +2,7 @@
 
 When someone opens a dashboard, you may want to show the failures you've already classified while the latest messages are still being processed. A **view** gives a [query](query.md) result a name and asks the engine to keep it current. You can read the available rows immediately and subscribe to changes as more answers arrive.
 
-That choice affects [how much work you pay for](../concepts/views-and-demand.md). The engine runs the functions a registered view needs even when nobody reads it. For an occasional read, [run the query directly](pipeline.md#query). To deliver changes to another system, use an [outbox](outbox.md).
+That choice affects [how much work you pay for](../concepts/when-queries-run.md). The engine runs the functions a registered view needs even when nobody reads it. For an occasional read, [run the query directly](pipeline.md#query). To deliver changes to another system, use an [outbox](outbox.md).
 
 ## Declare a view
 

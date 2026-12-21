@@ -13,7 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as Assignments from "../src/internal/assignments.ts";
 import { Resources } from "../src/internal/fn.ts";
-import { ProcedureRpc } from "../src/internal/procedure.ts";
+import { RpcId } from "../src/internal/procedure.ts";
 import * as Resource from "../src/internal/resource.ts";
 import { Rpcs } from "../src/internal/worker.ts";
 import { exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
@@ -127,9 +127,9 @@ it.effect.prop(
       });
 
       const reply = (values: readonly number[]) =>
-        Schema.encodeEffect(exitCodec(Job[ProcedureRpc]))(
-          Exit.succeed(values.map(Result.succeed)),
-        ).pipe(Effect.orDie);
+        Schema.encodeEffect(exitCodec(Job[RpcId]))(Exit.succeed(values.map(Result.succeed))).pipe(
+          Effect.orDie,
+        );
 
       const correct = (grant: Grant) => reply(grant.payload.inputs.map((input) => input.id * 10));
 
@@ -401,7 +401,7 @@ it.effect.prop(
             } else if (kind === 5) {
               const exit = yield* Rejected.make({ reason: "InvalidBatch" }).pipe(
                 Exit.fail,
-                Schema.encodeEffect(exitCodec(Job[ProcedureRpc])),
+                Schema.encodeEffect(exitCodec(Job[RpcId])),
                 Effect.orDie,
               );
 

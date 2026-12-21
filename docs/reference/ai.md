@@ -63,16 +63,18 @@ A missing answer is different from `detected: false`. A successful negative answ
 
 Read `.logicalCalls` for the input and outcome or `.attempts` for individual tries. `Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too. [Reading history](fn.md#inspect-missing-results) does not request another inference.
 
-## Mark an embedding function
+## Embed text for search
 
-If a dashboard needs labels and a search index needs vectors, ask for embeddings only in the query that feeds search. The [trace mining example](../../examples/trace-mining/TraceMining.ts) keeps each finding but shares the vector for a repeated category:
+If a dashboard needs labels and a search index needs vectors, ask for embeddings only in the query that feeds search. `Ai.embed` defines a function that takes a string and returns a vector of numbers. The [trace mining example](../../examples/trace-mining/TraceMining.ts) keeps each finding but shares the vector for a repeated category:
 
 ```ts
+const Embed = Ai.embed("Embed", inference);
+
 const searchable = Query.from(Failures)
   .extend((f) => ({ embedding: Embed.call(f.category) }))
   .select((f) => f);
 ```
 
-Spread `...Ai.Embed.make({})` into `Fn.make` to mark the function as an embedding function. You still supply the model and decide where to write the vectors. The example's `Embed` handler calls Effect's `EmbeddingModel` service, returns `response.vector` and maps typed errors to `"InferenceFailed"`.
+Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
 
-Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. When switching models, [version the input](../models.md#decide-when-to-ask-again) so you don't mix vectors from different models.
+Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. Switching the model service alone won't replace recorded vectors. Give the function a new name when you switch models and rebuild the index so all its vectors come from the same model.

@@ -12,7 +12,7 @@ To choose [where to run a worker](../concepts/engines-and-workers.md), first che
 
 The experimental assignment queue keeps state in memory. Restarting its host loses queued and running work. Neither the queue nor the HTTP handler authenticates callers. Keep both behind your own access controls.
 
-Each implementation becomes an Effect RPC procedure with its own schemas. The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/Failures.ts).
+The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/Failures.ts).
 
 ## Make a worker
 
@@ -22,11 +22,11 @@ Give `Worker.make` the implementations the worker will run, either `toLayer` res
 const worker = Worker.make(Classify, Metrics);
 ```
 
-If every member of the pipeline has an implementation, `Worker.from(Analytics)` makes the same worker. Procedure names must be unique.
+If the pipeline includes implementations for all its functions and outboxes, `Worker.from(Analytics)` makes the same worker. Give each function and outbox a unique name so the worker knows which implementation to run.
 
-Assemble the worker before providing dependencies. It needs the procedure names and schemas to match incoming requests to handlers. `Layer.provide` and `Layer.merge` return ordinary layers without that information.
+Assemble the worker before providing dependencies. `Worker.make` needs the names and schemas on the original implementations. `Layer.provide` and `Layer.merge` return ordinary layers without that information.
 
-**Can you split procedures across workers?** A dedicated HTTP endpoint can host just one procedure, such as `Worker.make(EmbedLive)`. A local engine needs every registered procedure. The outbound queue doesn't check which procedures each worker supports, so every worker polling that queue must be able to handle any of them.
+**Can different workers run different functions?** A dedicated HTTP endpoint can run just one function, such as `Worker.make(EmbedLive)`. A local engine needs implementations for every function and outbox in the pipeline. Workers that poll the same queue can receive any assignment, so each of them needs the full set of implementations too.
 
 ## Run it in the engine's process
 
@@ -46,7 +46,7 @@ Run `pnpm --filter @tractorbeam/sdk local` from the workspace root to try an in-
 An outbound worker connects to the engine and polls for work, so it needs no listening port. Give it the URL of the engine's assignment queue. `WorkerHttp.layer` supplies the `Worker.Client` that talks to the queue, and `ModelLive` supplies the service the classifier needs:
 
 ```ts
-const slot = (url: string) =>
+const runWorker = (url: string) =>
   Worker.run(Analytics).pipe(Effect.provide(Layer.merge(ModelLive, WorkerHttp.layer({ url }))));
 ```
 

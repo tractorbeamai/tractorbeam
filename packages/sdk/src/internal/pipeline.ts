@@ -7,7 +7,7 @@ import * as Struct from "effect/Struct";
 import type * as Inbox from "../Inbox.ts";
 import type * as Outbox from "../Outbox.ts";
 import type { View } from "../View.ts";
-import type * as Fn from "./fn.ts";
+import * as Fn from "./fn.ts";
 import {
   PipelineEngine,
   type EngineError,
@@ -115,8 +115,7 @@ export function plan(name: string, members: Members) {
         "input",
         "output",
         "error",
-        "_tag",
-        "config",
+        Fn.Operation,
         "key",
         "logicalCalls",
         "physicalCalls",
@@ -131,7 +130,7 @@ export function plan(name: string, members: Members) {
     }),
   };
 
-  unique("procedure", [...logicalPlan.functions, ...logicalPlan.outboxes]);
+  unique("function or outbox name", [...logicalPlan.functions, ...logicalPlan.outboxes]);
 
   unique("relation", [
     ...logicalPlan.inboxes,

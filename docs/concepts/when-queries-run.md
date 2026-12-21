@@ -1,6 +1,8 @@
-# Views and demand
+# When queries run
 
-A view keeps the answer to a query ready before anyone asks for it. That choice determines when your pipeline starts work, including work you pay for.
+Defining a query doesn't run it. You can write a query that classifies every message in your inbox without making a single model call.
+
+When you run the query once, Tractorbeam computes an answer using the data available when you ask. If you register a view or an outbox, Tractorbeam keeps computing the result as new data arrives, even when nobody is reading it.
 
 ## Who needs the answer, and when?
 
@@ -11,8 +13,6 @@ An analyst running a monthly report can wait for it to finish. A support team op
 | Run a report once | `query` | When you ask |
 | Open a dashboard with results ready | A view | As the pipeline processes data, even with no readers |
 | Update another system | An outbox | As the pipeline processes data, even with no readers |
-
-Tractorbeam calls the need for a result **demand**. When you run a query once, you ask for an answer based on the input available at that point. A view or an outbox makes a standing request: keep computing this result as new data arrives. Simply storing the query in a TypeScript variable does neither.
 
 This matters when you import historical data. If you've registered a view that classifies every message, sending a year's worth of messages can start a year's worth of classifications before you ever open the dashboard. Check which rows reach the model before starting the import.
 

@@ -182,7 +182,9 @@ export function from<R extends Rpc.Any>(
   // Registration checks every declaration, so a miss is a deployment mistake.
   const lookup = (name: string) => {
     const rpc = rpcs.requests.get(name) as PhysicalRpc | undefined;
-    return rpc ? Effect.succeed(rpc) : Effect.die(`Missing worker procedure: ${name}`);
+    return rpc
+      ? Effect.succeed(rpc)
+      : Effect.die(`Missing implementation for function or outbox: ${name}`);
   };
 
   const execute = Effect.fnUntraced(function* (

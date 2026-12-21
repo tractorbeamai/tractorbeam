@@ -6,7 +6,7 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 
-import { ProcedureRpc, type AnyImplementation } from "./procedure.ts";
+import { RpcId, type AnyImplementation } from "./procedure.ts";
 import * as WorkerProtocol from "./workerProtocol.ts";
 
 export const Rpcs = Symbol.for("@tractorbeam/sdk/Worker/Rpcs");
@@ -36,7 +36,7 @@ export type Source<R extends Rpc.Any = Rpc.Any> = Implemented<R> | AnyWorker<unk
 
 type Procedures<S extends Source> =
   S extends Implemented<Rpc.Any>
-    ? Live<S["functions" | "outboxes"][number]>[typeof ProcedureRpc]
+    ? Live<S["functions" | "outboxes"][number]>[typeof RpcId]
     : S extends { [Rpcs]: { readonly requests: ReadonlyMap<string, infer R extends Rpc.Any> } }
       ? R
       : never;
@@ -49,17 +49,17 @@ export type Dependencies<S extends Source> =
 
 export function make<const T extends readonly Implementation[]>(
   ...implementations: T
-): Worker<Live<T[number]>[typeof ProcedureRpc], never, Layer.Services<Live<T[number]>>>;
+): Worker<Live<T[number]>[typeof RpcId], never, Layer.Services<Live<T[number]>>>;
 
 export function make(...implementations: readonly Implementation[]): {
   [Rpcs]: RpcGroup.Any;
   [Handlers]: Layer.Any;
 } {
   const layers = implementations.map((i) => ("Live" in i ? i.Live : i));
-  const rpcs = RpcGroup.make(...layers.map((layer) => layer[ProcedureRpc]));
+  const rpcs = RpcGroup.make(...layers.map((layer) => layer[RpcId]));
 
   if (rpcs.requests.size !== implementations.length) {
-    throw new Error("Worker procedure names must be unique");
+    throw new Error("Functions and outboxes must have unique names");
   }
 
   return { [Rpcs]: rpcs, [Handlers]: Layer.mergeAll(Layer.empty, ...layers) };

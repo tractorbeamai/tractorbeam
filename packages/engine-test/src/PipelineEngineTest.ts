@@ -33,7 +33,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import type { Engine as PipelineLayer } from "./internal/properties.ts";
+import type { Engine as PipelineLayer, Implemented } from "./internal/properties.ts";
 import { apply, encode as canonical } from "./internal/rows.ts";
 
 export { properties } from "./internal/properties.ts";
@@ -162,7 +162,7 @@ const current = Query.from(Events)
  * outcomes, never batch composition, frame grouping or row order.
  */
 export function suite<E>(name: string, engine: Engine<E>) {
-  function layer<P extends Worker.Implemented, Id>(
+  function layer<P extends Implemented, Id>(
     pipeline: P & { layer: Layer.Layer<Id, EngineError, PipelineEngine> },
   ) {
     return pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))));
