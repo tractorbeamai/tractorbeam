@@ -317,7 +317,38 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
-  examples/cloudflare:
+  examples/cloudflare-do:
+    dependencies:
+      '@alchemy.run/cloudflare':
+        specifier: 2.0.0-beta.88
+        version: 2.0.0-beta.88(patch_hash=0ecaaeab970d03ad90981405504906c47e63000da43074b272137aee927eaa2d)(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+      '@effect/sql-sqlite-do':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
+      '@tractorbeam/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
+      alchemy:
+        specifier: 2.0.0-beta.88
+        version: 2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: 5.20261217.1
+        version: 5.20261217.1
+      '@effect/platform-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.12
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+
+  examples/cloudflare-push-workers:
     dependencies:
       '@alchemy.run/cloudflare':
         specifier: 2.0.0-beta.88

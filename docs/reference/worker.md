@@ -8,7 +8,7 @@ To choose [where to run a worker](../concepts/engines-and-workers.md), first che
 | --- | --- | --- |
 | One process with restart recovery | [In the engine's process](#run-it-in-the-engines-process) with SQLite | Keep the database and run one writer. |
 | Outbound connections only | [A separate process](#run-it-in-another-process) that polls for work | Authenticate access to the queue and restart the polling loop if it exits. |
-| A platform that starts code on request | [An HTTP handler](#serve-it-over-http) | Authenticate requests and run a forwarder to send assignments to the handler. |
+| A platform that starts code on request | [An HTTP handler](#serve-it-over-http) | Give the engine access to the handler and authenticate requests. |
 
 The experimental assignment queue keeps state in memory. Restarting its host loses queued and running work. Neither the queue nor the HTTP handler authenticates callers. Keep both behind your own access controls.
 
@@ -56,7 +56,18 @@ To try this locally, run `pnpm --filter @tractorbeam/sdk customer` from the work
 
 ## Serve it over HTTP
 
-If your platform starts a handler only when a request arrives, expose the worker as an HTTP endpoint. You'll also need a [forwarder](../concepts/engines-and-workers.md#decide-who-can-open-a-connection) that can stay online to request work and call your endpoint. Starting the HTTP server alone won't send it work.
+If your platform starts a handler only when a request arrives, give the engine the worker's URL. Pass `WorkerHttp.layerProtocol` as the second argument to `layerMemory` or `layerSql`. The engine sends calls directly to that endpoint, so you provide the model where the worker runs.
+
+```ts
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+
+const protocol = WorkerHttp.layerProtocol({ url: "http://localhost:3000" });
+const Engine = LocalPipelineEngine.layerMemory(Analytics, protocol).pipe(
+  Layer.provide(FetchHttpClient.layer),
+);
+```
+
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) uses a service binding to reach a private Worker from a Durable Object.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 
@@ -79,7 +90,7 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-You can restart a worker while the host keeps its history. Restarting the experimental host loses that history, including batch IDs and recorded answers. If you need [restart recovery](../recovery.md), run the worker locally with SQLite.
+If you need [restart recovery](../recovery.md), use SQLite with an in-process worker or a direct HTTP connection. The experimental assignment queue loses batch IDs and recorded answers when its host exits.
 
 ### When a worker disconnects
 

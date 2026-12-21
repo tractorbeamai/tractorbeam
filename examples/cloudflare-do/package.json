@@ -1,5 +1,5 @@
 {
-  "name": "@tractorbeam/example-cloudflare",
+  "name": "@tractorbeam/example-cloudflare-do",
   "version": "0.0.0",
   "private": true,
   "description": "Deploys a Tractorbeam pipeline to a Cloudflare Durable Object with Alchemy.",

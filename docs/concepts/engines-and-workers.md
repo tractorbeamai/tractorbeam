@@ -8,7 +8,7 @@ When you're trying out a query, it's useful to start with a clean slate each tim
 
 Once you've paid to process a collection of documents, you probably want to keep that work. For a local pipeline, use SQLite. Reopen the same named pipeline with the same file and the engine can reuse recorded answers and resume pending work. Run one writer per pipeline and file.
 
-If your code has to run elsewhere, the experimental assignment queue lets a worker ask a host for work. The host keeps track of which calls it has handed out and which answers have come back. It stores those records in memory. You can restart a worker without losing the host's records, but restarting the host loses that history. The [remote queue](../reference/engines.md) doesn't currently offer SQLite recovery.
+The engine can keep that same SQLite history when it calls a worker over HTTP. If the worker has to initiate the connection instead, use the experimental assignment queue. Its host keeps the history in memory. You can restart a worker without losing the host's records, but restarting the host loses that history.
 
 ## Decide who can open a connection
 
@@ -22,11 +22,9 @@ The arrows show who opens each connection:
 >
 > **Outbound worker** → **Private model**
 
-On a platform that starts your code only when an HTTP request arrives, there's no long-running worker to ask for assignments. Run a **forwarder** in a process that can stay online. It asks the host for work, sends the input to your HTTP handler and reports the result on the handler's behalf.
+On a platform that starts your code only when an HTTP request arrives, the engine can send work directly to your handler. For example, a Cloudflare Durable Object can store classifications in SQLite and call a private Worker whenever it needs a new answer. Only the Worker needs access to the model.
 
-> **Forwarder** → **Assignment host**
->
-> **Forwarder** → **HTTP worker** → **Model**
+> **Engine** → **HTTP worker** → **Model**
 
 In both setups you control authentication and access to the model. Protect the assignment service as well as any worker endpoint. Neither provides authentication by default.
 

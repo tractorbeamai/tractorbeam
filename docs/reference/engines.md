@@ -6,7 +6,8 @@ Choose where your [workers](../concepts/engines-and-workers.md) need to run and 
 | --- | --- | --- |
 | Start each test with an empty pipeline | `LocalPipelineEngine.layerMemory` | Nothing. Closing the layer discards the data and recorded answers. |
 | Keep yesterday's results and resume unfinished work | `LocalPipelineEngine.layerSql` with a SQLite file | Reopen the same named pipeline in the same file to recover its history. |
-| Run handlers in another process | [Remote workers](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the experimental host loses them. |
+| Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history if you choose SQLite. |
+| Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the experimental host loses them. |
 
 ## Choose local storage
 
@@ -36,7 +37,8 @@ The [function's timeout and retry policy](fn.md#implementation-options) applies 
 | Deployment | What to allow for |
 | --- | --- |
 | In-process worker | The timeout includes checking the reply. Blocking JavaScript can prevent the worker from stopping promptly. |
-| Remote worker | The timeout includes network time to return the answer. A call can wait indefinitely for an available worker without using an attempt. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
+| HTTP handler | The timeout includes the round trip to the handler. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
+| Polling worker | A call can wait indefinitely for an available worker without using an attempt. Once it starts, the timeout includes network time to return the answer. |
 
 For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each invocation gets its own five-second timeout.
 

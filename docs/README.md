@@ -144,8 +144,8 @@ The SDK is private to this repository. Run examples from a checkout. The local e
 | `evaluate`, `snapshot` and `subscribe` | Work in memory and with SQLite |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
 | Reopening a named pipeline from a SQLite file | Works, with one writer per pipeline |
-| Workers over Effect RPC, outbound (`Worker.run`) or push (`WorkerHttp.toWebHandler`) | Works over loopback HTTP, without authentication |
-| Remote workers | Experimental. Restarting the host loses its history. |
+| Send calls directly to an HTTP worker (`WorkerHttp.layerProtocol`) | Works with in-memory or SQLite storage. Protect the worker endpoint. |
+| Poll for work over HTTP (`Worker.run`) | Experimental. Protect the assignment queue. Restarting its host loses its history. |
 | `Fn` `timeout` and `retry` | Supported locally and remotely. [A timeout can't undo an external request.](reference/worker.md#current-limits) |
 | `batch.maxWait` | Required when declaring a batch, but workers can receive a partial batch immediately. The engine doesn't enforce the wait. |
 | Webhook inboxes | Read a stream you supply. Receiving HTTP requests and verifying signatures are not available |

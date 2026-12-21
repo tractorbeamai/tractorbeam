@@ -1,6 +1,6 @@
-# Deploy a pipeline to Cloudflare
+# Run a pipeline in a Cloudflare Durable Object
 
-This example deploys a Tractorbeam pipeline to Cloudflare with [Alchemy](https://alchemy.run). It classifies the tool errors an agent harness reports with Thinking Machines' Inkling 2 Small on Workers AI, and keeps a running count of causes per tool. Each distinct error message is classified once. That stays true across batches, retries, redeploys and restarts, so you pay for one classification per distinct message, even when the same timeout shows up in thousands of traces.
+This example uses Workers AI to classify tool errors from agent traces and keeps a running count of causes per tool. One Durable Object runs the pipeline, calls the model and stores the answers in SQLite. When the same timeout appears in thousands of traces, each failure contributes to the count, but the object can reuse the first recorded classification across batches and restarts.
 
 The [pipeline](src/Triage.ts) is ordinary Tractorbeam code with no Cloudflare imports. Only the [Durable Object](src/TriageObject.ts) that runs it knows where it is deployed.
 
@@ -19,13 +19,13 @@ The arrows show who opens each connection.
 
 ## Deploy it
 
-You need a Cloudflare account on the Workers Paid plan, which Inkling requires.
+You need a Cloudflare account on the Workers Paid plan for Thinking Machines' Inkling 2 Small. The example API accepts unauthenticated requests that can incur model charges. Restrict access before exposing it to other callers.
 
 From the workspace root:
 
 ```sh
 pnpm install
-cd examples/cloudflare
+cd examples/cloudflare-do
 pnpm alchemy profile edit --add Cloudflare   # sign in once
 pnpm alchemy deploy
 ```
@@ -49,7 +49,7 @@ curl "$URL/causes"
 # [{"tool":"http","cause":"timeout","failures":2},{"tool":"fs","cause":"permission","failures":1}]
 ```
 
-That batch makes two model calls, because the two timeouts share a message. Sending `page-1` again waits for that batch without counting or classifying anything twice. A new batch ID with a message seen before reuses the recorded answer.
+On an empty database, that batch makes two model calls if both succeed on the first attempt, because the two timeouts share a message. Sending `page-1` again waits for the same batch without counting its rows twice. A new batch ID with a message seen before reuses the recorded answer. If the model finishes but the object loses the reply, a retry can incur another charge.
 
 `GET /unclassified` lists messages whose classification failed after three attempts. They're missing from `/causes`, so check this list before trusting the totals.
 
