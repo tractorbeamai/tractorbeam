@@ -4,11 +4,16 @@ packages:
   - examples
   - packages/*
 
+allowBuilds:
+  onnxruntime-node: false
+  protobufjs: false
+
 catalog:
   "@effect/platform-node": 4.2.1
   "@effect/sql-sqlite-node": 4.2.1
   "@effect/tsgo": 0.70.0
   "@effect/vitest": 4.2.1
+  "@huggingface/transformers": 3.8.1
   "@tractorbeam/oxfmt-config": 0.3.0
   "@tractorbeam/oxlint-config": 0.13.0
   "@tractorbeam/typescript-config": 0.8.0

@@ -9,7 +9,9 @@
     "demo": "node analytics/Demo.ts"
   },
   "dependencies": {
+    "@effect/platform-node": "catalog:",
     "@effect/sql-sqlite-node": "catalog:",
+    "@huggingface/transformers": "catalog:",
     "@tractorbeam/connect-github": "workspace:*",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
