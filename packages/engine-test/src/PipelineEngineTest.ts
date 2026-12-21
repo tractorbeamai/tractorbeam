@@ -506,6 +506,79 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }).pipe(Effect.provide(layer(pipeline)));
   });
 
+  it.effect(`${name}: equal groups share an array input regardless of arrival order`, () => {
+    const vectors = Inbox.make("Vectors", {
+      schema: Schema.Struct({ group: Schema.String, vector: Schema.Array(Schema.Finite) }),
+    });
+
+    const collection = Schema.Array(vectors.schema.fields.vector);
+
+    const collect = Fn.make("Collect", {
+      input: collection,
+      output: collection,
+      run: (values) => Effect.succeed(values),
+    });
+
+    const grouped = Query.from(vectors)
+      .groupBy((r) => ({ group: r.group }))
+      .aggregate((r) => ({
+        values: Query.arrayAgg(r.vector),
+        unique: Query.arrayAgg(distinct(r.vector)),
+      }));
+
+    const groups = Query.from(grouped).select((g) => ({
+      values: collect.call(g.values),
+      unique: g.unique,
+    }));
+
+    const pipeline = Pipeline.make("Collections", {
+      inboxes: [vectors],
+      functions: [collect],
+      outboxes: [],
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+
+      const empty = yield* service.evaluate(
+        Query.from(vectors).aggregate((v) => ({ all: Query.arrayAgg(v) })),
+      );
+
+      expect(empty).toEqual([{ all: [] }]);
+      const x = [3, 4];
+      const y = [0, -2];
+
+      yield* service.evaluate(vectors.insert([x, y, y].map((vector) => ({ group: "a", vector }))), {
+        id: "first",
+      });
+
+      yield* service.evaluate(vectors.insert([y, y, x].map((vector) => ({ group: "b", vector }))), {
+        id: "second",
+      });
+
+      const result = yield* service.evaluate(groups);
+      expect(result).toHaveLength(2);
+      expect(result[0]).toEqual(result[1]);
+      expectRows(result[0]!.values, [x, y, y]);
+      expectRows(result[0]!.unique, [x, y]);
+
+      const calls = yield* service.evaluate(
+        Query.from(collect.logicalCalls).select((c) => ({ input: c.input })),
+      );
+
+      expect(calls).toHaveLength(1);
+
+      const pairs = Query.from(vectors)
+        .join(vectors, (a, b) => Query.lt(Query.cosineSimilarity(a.vector, b.vector), 0))
+        .select(({ left, right }) => ({
+          score: Query.cosineSimilarity(left.vector, right.vector),
+        }));
+
+      const scores = yield* service.evaluate(pairs);
+      expect(scores).toEqual(Array.from({ length: 16 }, () => ({ score: -0.8 })));
+    }).pipe(Effect.provide(layer(pipeline)));
+  });
+
   it.effect(`${name}: nested joins resolve both inputs and preserve row multiplicity`, () => {
     const history = View.make("History", {
       query: Query.from(Events).select((e) => ({ id: e.id, cost: e.at })),

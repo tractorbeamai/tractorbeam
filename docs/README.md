@@ -111,6 +111,7 @@ Start with [continuous computation](concepts/continuous-computation.md) to see h
 | Can I use my existing model client? | [Connect a TypeScript classifier](models.md) and inspect a failed request. |
 | Will a new prompt rerun yesterday's work? | [Compare model and prompt changes](models.md#decide-when-to-ask-again) before a backfill. |
 | Can I afford to analyze every session? | [Mine 20 agent traces](trace-mining.md) and account for every model input, including retries. |
+| Which features divide buyers across products? | [Compare product reviews](product-reviews.md) and trace each count back to the original reviews. |
 | Can customers still find a deleted document? | [Keep a search index up to date](search.md) through edits, late arrivals and deletions. |
 | Can a late event undo a correction? | [Follow booking changes](changes.md) from a snapshot to a live count. |
 | What runs again after a failure? | [Extract text from scanned pages](functions.md) and trace a retry through two documents. |

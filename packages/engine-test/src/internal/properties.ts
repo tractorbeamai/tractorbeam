@@ -63,6 +63,10 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
       const running = Query.from(events).select((r) => ({
         at: r.at,
+        prefix: Query.arrayAgg(Query.distinct(r.value)).over({
+          partitionBy: r.group,
+          orderBy: r.at,
+        }),
         count: Query.count(Query.distinct(r.value)).over({ partitionBy: r.group, orderBy: r.at }),
         total: Query.sum(Query.distinct(r.value)).over({ partitionBy: r.group, orderBy: r.at }),
       }));
@@ -70,18 +74,20 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
       const rows = items.map((item, at) => ({ ...item, at }));
 
       const expected = rows.map(({ at, group }) => {
-        const values = new Set(
+        const prefix = new Set(
           rows
             .slice(0, at + 1)
             .filter((r) => r.group === group)
-            .map((r) => r.value)
-            .filter((value) => value !== null),
+            .map((r) => r.value),
         );
+
+        const values = [...prefix].filter((value) => value !== null);
 
         return {
           at,
-          count: values.size,
-          total: values.size ? [...values].reduce<number>((a, b) => a + b, 0) : null,
+          prefix: [...prefix],
+          count: values.length,
+          total: values.length ? values.reduce<number>((a, b) => a + b, 0) : null,
         };
       });
 

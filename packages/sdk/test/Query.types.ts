@@ -30,6 +30,16 @@ import {
 import { Suspicious } from "../../../examples/trace-mining/TraceMining.ts";
 
 const flagged = Query.from(Suspicious);
+const collected = flagged.aggregate((r) => ({ rows: Query.arrayAgg(Query.distinct(r)) }));
+
+Query.from(collected)
+  .unnest((r) => ({ row: r.rows }))
+  .select((r) => ({ id: r.row.traceId }));
+
+// @ts-expect-error A string is not a vector.
+flagged.select((r) => ({ score: Query.cosineSimilarity(r.traceId, r.traceId) }));
+// @ts-expect-error Arrays of records aren't numeric vectors.
+Query.from(collected).select((r) => ({ score: Query.cosineSimilarity(r.rows, r.rows) }));
 // @ts-expect-error A scalar cannot produce element rows.
 flagged.unnest((t) => ({ item: t.traceId }));
 // @ts-expect-error Unnest cannot shadow an input column.

@@ -11,10 +11,12 @@ export * as Query from "./Query.ts";
 export {
   add,
   and,
+  arrayAgg,
   asc,
   avg,
   ceil,
   coalesce,
+  cosineSimilarity,
   count,
   desc,
   distinct,

@@ -191,6 +191,9 @@ settings:
 
 catalogs:
   default:
+    '@effect/ai-openai':
+      specifier: 4.2.1
+      version: 4.2.1
     '@effect/platform-node':
       specifier: 4.2.1
       version: 4.2.1
@@ -285,6 +288,12 @@ importers:
 
   examples:
     dependencies:
+      '@effect/ai-openai':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
+      '@effect/platform-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)(redis@6.4.0)
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
@@ -426,6 +435,11 @@ packages:
 
   '@cacheable/utils@2.5.0':
     resolution: {integrity: sha512-buipgOVDkkPXNR5+xBpDw7Zk2n1EvU7qBJCNUcL7rhQ//kfpOXPAvQ511Os0vpLYJ1pZnvudNytkQt2hst3wqA==}
+
+  '@effect/ai-openai@4.2.1':
+    resolution: {integrity: sha512-+BIQrddpazg6lvS96MJ8jVYq832vHi3hVriRQQmXyi2IHFkkVQBl7aHe7avYFOke06YNDqglqCa9JvIDnBUnVA==}
+    peerDependencies:
+      effect: ^4.2.1
 
   '@effect/platform-node-shared@4.2.1':
     resolution: {integrity: sha512-c2dtjIuXQZ9O5NfizsFnV5ecIDGx/AekcS8dMXT1WVAf+hreBypVyYnpWYjkKqCxaJUqBfFkByJWsm8yruzsMQ==}
@@ -2135,6 +2149,10 @@ snapshots:
     dependencies:
       hashery: 1.5.1
       keyv: 5.6.0
+
+  '@effect/ai-openai@4.2.1(effect@4.2.1)':
+    dependencies:
+      effect: 4.2.1
 
   '@effect/platform-node-shared@4.2.1(effect@4.2.1)':
     dependencies:

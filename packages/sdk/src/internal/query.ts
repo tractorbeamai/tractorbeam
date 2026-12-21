@@ -43,6 +43,7 @@ export type Node =
         | "div"
         | "greatest"
         | "ceil"
+        | "cosineSimilarity"
         | "coalesce"
         | "when";
       readonly args: readonly Node[];
@@ -70,7 +71,7 @@ export function expression<S extends Schema.Schema<unknown>, R extends string>(
 type Scalar = string | number | boolean;
 
 export type AggregateNode = {
-  readonly op: "count" | "sum" | "min" | "max" | "avg";
+  readonly op: "count" | "sum" | "min" | "max" | "avg" | "arrayAgg";
   readonly value: Node;
   readonly distinct: boolean;
 };
@@ -81,7 +82,9 @@ type Aggregate<R extends string> = {
   readonly schema: Schema.Schema<unknown>;
 };
 
-export function distinct<A, R extends string>(value: Expression<A, R>) {
+export function distinct<A, R extends string, S extends Schema.Schema<A> = Schema.Schema<A>>(
+  value: Expression<A, R, S>,
+) {
   return { distinct: value };
 }
 
@@ -123,6 +126,13 @@ function aggregate<R extends string, S extends Schema.Schema<unknown>>(
 
 export function count<R extends string = never>(arg?: Argument<unknown, R>) {
   return aggregate("count", arg, Schema.Int);
+}
+
+export function arrayAgg<R extends string, S extends Schema.Top>(
+  arg: Expression<unknown, R, S> | { distinct: Expression<unknown, R, S> },
+) {
+  const value = ExpressionTypeId in arg ? arg : arg.distinct;
+  return aggregate("arrayAgg", arg, Schema.Array(value[ExpressionTypeId].schema));
 }
 
 function numeric(op: "sum" | "min" | "max" | "avg") {
@@ -190,6 +200,16 @@ export const sub = binary("sub", Schema.Finite);
 export const mul = binary("mul", Schema.Finite);
 export const div = binary("div", Schema.Finite);
 export const greatest = binary("greatest", Schema.Finite);
+
+export function cosineSimilarity<R extends string>(
+  left: Expression<readonly number[], R>,
+  right: Expression<readonly number[], NoInfer<R>>,
+) {
+  return expression(left[ExpressionTypeId].relation, Schema.Finite, {
+    op: "cosineSimilarity",
+    args: [left[ExpressionTypeId].node, right[ExpressionTypeId].node],
+  });
+}
 
 export function ceil<R extends string>(value: Expression<number, R>) {
   return expression(value[ExpressionTypeId].relation, Schema.Finite, {

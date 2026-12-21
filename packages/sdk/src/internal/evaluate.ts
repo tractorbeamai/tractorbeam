@@ -1,4 +1,5 @@
 import * as Option from "effect/Option";
+import * as Order from "effect/Order";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -55,6 +56,27 @@ export function inputs(source: Query<Fields> | RelationPlan): Set<string> {
 
 function accumulator(aggregate: AggregateNode) {
   const seen = aggregate.distinct ? new Set<string>() : undefined;
+
+  // Window prefixes follow the explicit window order. Each row keeps its own snapshot.
+  if (aggregate.op === "arrayAgg") {
+    let prefix: unknown[] = [];
+
+    return (value: unknown) => {
+      if (seen) {
+        const key = encode(value);
+
+        if (seen.has(key)) {
+          return prefix;
+        }
+
+        seen.add(key);
+      }
+
+      prefix = [...prefix, value];
+      return prefix;
+    };
+  }
+
   let count = 0;
   let total = 0;
 
@@ -91,6 +113,18 @@ function accumulator(aggregate: AggregateNode) {
   };
 }
 
+// Scale before multiplying so even extreme finite vectors have a usable norm.
+function scaleVector(vector: readonly number[]) {
+  const scale = vector.reduce((max, n) => Math.max(max, Math.abs(n)), 0);
+
+  if (!scale || !Number.isFinite(scale)) {
+    throw new RangeError("cosineSimilarity needs finite nonzero vectors");
+  }
+
+  const values = vector.map((n) => n / scale);
+  return { values, squared: values.reduce((sum, n) => sum + n * n, 0) };
+}
+
 // Evaluate a snapshot. A missing outcome withholds the row, while a null field
 // remains ordinary data. Looking up a call never invokes the handler.
 export function evaluate(
@@ -108,6 +142,20 @@ export function evaluate(
   }
 
   const windows = new Map<Node, Map<unknown, unknown>>();
+  // A similarity join compares each input vector with many other rows.
+  const vectors = new WeakMap<readonly number[], ReturnType<typeof scaleVector>>();
+
+  function scaled(vector: readonly number[]) {
+    const cached = vectors.get(vector);
+
+    if (cached) {
+      return cached;
+    }
+
+    const result = scaleVector(vector);
+    vectors.set(vector, result);
+    return result;
+  }
 
   function read(node: Node, row: unknown, original: unknown): unknown {
     if ("path" in node) {
@@ -245,6 +293,22 @@ export function evaluate(
         return Math.max(a, b);
       case "ceil":
         return Math.ceil(a);
+      case "cosineSimilarity": {
+        const left = scaled(args[0] as number[]);
+        const right = scaled(args[1] as number[]);
+
+        if (left.values.length !== right.values.length) {
+          throw new RangeError("cosineSimilarity needs vectors of equal length");
+        }
+
+        let dot = 0;
+
+        for (let i = 0; i < left.values.length; i++) {
+          dot += left.values[i]! * right.values[i]!;
+        }
+
+        return dot / Math.sqrt(left.squared * right.squared);
+      }
       case "isNotNull":
         return a != null;
       case "isNull":
@@ -389,6 +453,18 @@ export function evaluate(
       rows = Array.from(groups.values(), ({ key, members }) => {
         const result = Object.fromEntries(
           aggregates.map(([name, aggregate], i) => {
+            if (aggregate.op === "arrayAgg") {
+              // A group's traversal order must not affect downstream memo keys.
+              const entries = members.map((m) => [encode(m[i]), m[i]] as const);
+              entries.sort(([a], [b]) => Order.String(a, b));
+
+              const values = aggregate.distinct
+                ? [...new Map(entries).values()]
+                : entries.map(([, v]) => v);
+
+              return [name, values];
+            }
+
             const advance = accumulator(aggregate);
             let value = advance(null);
 
