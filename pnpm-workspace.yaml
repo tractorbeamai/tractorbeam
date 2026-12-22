@@ -1,6 +1,7 @@
 configDependencies:
   "@tractorbeam/pnpm-plugin-tractorbeam-defaults": ^0.4.0
 packages:
+  - deploy/*
   - examples/*
   - packages/*
   - scripts
