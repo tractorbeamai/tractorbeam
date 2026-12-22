@@ -1,3 +1,20 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+import type { Fields, Query as Definition } from "./internal/query.ts";
+
+/** Keep the input schema beside a query builder so the CLI can decode its flags. */
+export function parameterized<
+  P extends Record<string, Schema.Codec<unknown, string>>,
+  F extends Fields,
+>(fields: P, build: (input: Schema.Struct.Type<P>) => Definition<F>) {
+  const decode = Schema.decodeUnknownEffect(Schema.Struct(fields));
+  return Object.assign(build, {
+    parameters: Object.keys(fields),
+    decode: (values: unknown) => Effect.map(decode(values), build),
+  });
+}
+
 export {
   from,
   Change,

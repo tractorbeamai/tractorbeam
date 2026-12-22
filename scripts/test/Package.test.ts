@@ -33,10 +33,10 @@ function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = 
 }
 
 // One run of the starter, with the number of requests it sent to each provider.
-function lookup(name: string, env: NodeJS.ProcessEnv = {}) {
+function command(args: string[], env: NodeJS.ProcessEnv = {}) {
   fs.writeFileSync(providerLog, "");
 
-  const result = run("npx", ["tractorbeam", "run", name], {
+  const result = run("npx", ["tractorbeam", ...args], {
     REDUCTO_API_KEY: "test",
     OPENAI_API_KEY: "test",
     NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
@@ -51,6 +51,10 @@ function lookup(name: string, env: NodeJS.ProcessEnv = {}) {
     parses: requests.filter((host) => host === "platform.reducto.ai").length,
     extractions: requests.filter((host) => host === "api.openai.com").length,
   };
+}
+
+function lookup(name: string, env: NodeJS.ProcessEnv = {}) {
+  return command(["run", name], env);
 }
 
 function forget() {
@@ -210,19 +214,54 @@ it("answers a second question in a new process without paying again", () => {
   // Two of the three pages have the same text. They share an extraction, and
   // each still appears as its own match.
   expect(first).toMatchObject({ parses: 3, extractions: 2 });
-  expect(first.stdout).toContain("New extraction attempts: 2");
+  expect(first.stderr).toContain("Physical calls started: 5");
   expect(first.stdout).toContain("Pages mentioning Solar Turbines: 2");
   expect(first.stdout).toMatch(/Brand · \S+CM20250506-c118a-5d3cb#page=61\n/);
   expect(first.stdout).toMatch(/Brand · \S+CM20220311-3557f-0e839#page=1\n/);
 
   const second = lookup("Chevron");
   expect(second).toMatchObject({ status: 0, parses: 0, extractions: 0 });
-  expect(second.stdout).toContain("New extraction attempts: 0");
+  expect(second.stderr).toContain("Physical calls started: 0");
   expect(second.stdout).toMatch(/Company · \S+CM20250506-c118a-5d3cb#page=9\n/);
 
   const absent = lookup("Komatsu");
   expect(absent).toMatchObject({ status: 0, parses: 0, extractions: 0 });
   expect(absent.stdout).toContain("Pages mentioning Komatsu: 0");
+});
+
+it("plans and inspects without credentials and runs just the named query", () => {
+  forget();
+  const noKeys = { OPENAI_API_KEY: undefined, REDUCTO_API_KEY: undefined };
+  const args = ["lookup", "--name", "Solar Turbines"];
+  const empty = command(["plan"], noKeys);
+  expect(empty).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+  expect(empty.stdout).toContain("No functions executed");
+  expect(command(["query", "lookup"]).status).toBe(1);
+  expect(command(["plan", "missing"]).status).toBe(1);
+  expect(lookup("Chevron").status).toBe(0);
+  const planned = command(["plan", ...args], noKeys);
+  expect(planned).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+  expect(planned.stdout).toMatch(/'Extract'\s+│ 2\s+│ 0\s+│ 0\s+│ 0 /);
+  const history = command(["inspect"], noKeys);
+  expect(history).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+  expect(history.stdout).toContain("ReadPage");
+  const result = command(["query", ...args]);
+  expect(result).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+  expect(result.stdout).toContain("page: 61");
+  expect(result.stdout).not.toContain("Pages mentioning");
+
+  const library = path.join(app, "src/Library.ts");
+  const original = fs.readFileSync(library, "utf8");
+
+  try {
+    fs.writeFileSync(library, original.replace("one sentence", "two sentences"));
+    const edited = command(["plan"], noKeys);
+    expect(edited).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+    expect(edited.stdout).toMatch(/'ReadPage'\s+│ 3\s+│ 0\s+│ 0\s+│ 0 /);
+    expect(edited.stdout).toMatch(/'Extract'\s+│ 0\s+│ 0\s+│ 0\s+│ 2 /);
+  } finally {
+    fs.writeFileSync(library, original);
+  }
 });
 
 it("builds the README's second index from recorded answers", () => {

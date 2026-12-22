@@ -106,7 +106,11 @@
       },
       {
         "name": "local-engine",
-        "patterns": ["packages/pipelines/src/internal/localPipelineEngine.ts"],
+        "patterns": [
+          "packages/pipelines/src/internal/localPipelineEngine.ts",
+          "packages/pipelines/src/internal/preview.ts",
+          "packages/pipelines/src/internal/cli.ts",
+        ],
       },
       { "name": "pipelines-internal", "patterns": ["packages/pipelines/src/internal/**"] },
       { "name": "pipelines", "patterns": ["packages/pipelines/**"] },

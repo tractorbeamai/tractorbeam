@@ -30,6 +30,8 @@ import * as PhysicalCall from "./physicalCall.ts";
 import { type PhysicalRpc, Rejected, type Procedure } from "./physicalRpc.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
+import * as Preview from "./preview.ts";
+import type { Fields, Query } from "./query.ts";
 import * as RegisteredPipeline from "./registeredPipeline.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
 import * as Revision from "./revision.ts";
@@ -101,6 +103,8 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
   return local;
 }
 
+export const Entry = Symbol.for("@tractorbeam/pipelines/LocalPipelineEngine/Entry");
+
 /**
  * Runs a program against one pipeline with everything it needs: `storage` holds
  * the pipeline's state, and `providers` supplies the services that its functions,
@@ -111,9 +115,12 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
  * `tractorbeam run`, or run it yourself.
  */
 export function run<P extends Worker.Implemented, Id, StorageError, ProvidersError, A, E, R>(
-  pipeline: P & {
-    layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
-  },
+  pipeline: P &
+    Context.Key<Id, Pipeline.Service> &
+    Required<Pipeline.Members> & {
+      readonly id: string;
+      layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
+    },
   options: {
     readonly storage: Layer.Layer<SqlClient.SqlClient, StorageError>;
     // Inferring from the pipeline and program alone reports a missing service here.
@@ -129,8 +136,27 @@ export function run<P extends Worker.Implemented, Id, StorageError, ProvidersErr
   const Live = Layer.provideMerge(engine, options.providers);
 
   // TypeScript can't subtract generic services. The options above require each one.
-  // oxlint-disable-next-line effecttsgo/strict-effect-provide -- This is the application's entry point.
-  return Effect.provide(program, Live) as Effect.Effect<A, E | Layer.Error<typeof Live>>;
+  /* oxlint-disable effecttsgo/strict-effect-provide -- Each command is a separate application entry point. */
+  const application = Effect.provide(program, Live) as Effect.Effect<
+    A,
+    E | Layer.Error<typeof Live>
+  >;
+
+  // Each CLI command runs only its own effect. Planning never provides the live engine.
+  return Object.assign(application, {
+    [Entry]: {
+      queries: pipeline.queries,
+      plan: (query?: Query<Fields>) =>
+        Effect.provide(Preview.plan(pipeline, query), options.storage),
+      inspect: Effect.provide(Preview.inspect(pipeline), options.storage),
+      query: (query: Query<Fields>) =>
+        Effect.provide(
+          Effect.flatMap(Effect.service(pipeline), (service) => service.evaluate(query)),
+          Live,
+        ),
+    },
+  });
+  /* oxlint-enable effecttsgo/strict-effect-provide */
 }
 
 /** @internal */

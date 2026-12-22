@@ -31,8 +31,6 @@ export default LocalPipelineEngine.run(
   Effect.gen(function* () {
     const library = yield* Library;
     const name = process.argv[2] ?? "Solar Turbines";
-    const attempts = Query.from(Extract.physicalCalls).select((c) => ({ id: c.physicalCallId }));
-    const before = yield* library.evaluate(attempts);
 
     for (const { url, pages } of documents) {
       for (const page of pages) {
@@ -40,8 +38,8 @@ export default LocalPipelineEngine.run(
       }
     }
 
-    const after = yield* library.evaluate(attempts);
-    yield* Console.log(`New extraction attempts: ${after.length - before.length}`);
+    const entities = yield* library.evaluate(directory);
+    const matches = yield* library.evaluate(lookup({ name }));
 
     const downloads = yield* library.evaluate(
       Query.from(ReadPage.logicalCalls).select((c) => ({ status: c.status })),
@@ -66,9 +64,7 @@ export default LocalPipelineEngine.run(
       );
     }
 
-    const entities = yield* library.evaluate(directory);
     yield* Console.table(entities);
-    const matches = yield* library.evaluate(lookup(name));
     yield* Console.log(`Pages mentioning ${name}: ${matches.length}`);
     const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
 

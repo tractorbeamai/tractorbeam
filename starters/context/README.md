@@ -33,10 +33,14 @@ npx tractorbeam run "Solar Turbines"
 ## Ask a second question
 
 ```sh
-npx tractorbeam run Chevron
+npx tractorbeam plan lookup --name Chevron
+npx tractorbeam query lookup --name Chevron
+npx tractorbeam inspect
 ```
 
-This run prints `New extraction attempts: 0`. The parsed text and the model's answers are already in `context.db`, so a new question costs nothing.
+After a successful first run, `plan` shows `0` under `required` for both functions. `query` prints the matching rows, including the full page text, and reports `Physical calls started: 0`. `inspect` shows the calls recorded across runs. Neither `plan` nor `inspect` needs provider keys.
+
+Try changing the prompt in [`src/Library.ts`](src/Library.ts), then run `npx tractorbeam plan` again. Look at `Extract` to see how many distinct texts need new answers. Undo the edit before running `query` or `run` unless you want to pay for those calls. The plan only sees pages already in the database. It can't predict pages that `run` will insert.
 
 Pick any other name from the directory. `lookup` matches the exact name and doesn't resolve aliases. The model classifies each page separately, so one name can appear as a company on one page and a brand on another.
 
@@ -57,7 +61,7 @@ In [`tractorbeam.run.ts`](tractorbeam.run.ts), import `topics` from `./src/Libra
 yield * Console.table(yield * library.evaluate(topics));
 ```
 
-Run any lookup again. You get a new index and still no new extraction attempts, because the query reads answers you already have. To separate a name's roles, add `kind: m.kind` to the keys that `directory` groups by.
+Run `npx tractorbeam run Chevron` again. You get a new index and still no new extraction attempts, because the query reads answers you already have. To separate a name's roles, add `kind: m.kind` to the keys that `directory` groups by.
 
 ## Add a page
 
@@ -69,7 +73,7 @@ Add a page number or another public PDF to `documents` in [`tractorbeam.run.ts`]
 
 ## Tell a failure from an empty result
 
-`Pages mentioning Chevron: 0` means every page was read and none of them named it. If Reducto or OpenAI failed on any page, the program stops before the lookup, prints the calls that didn't finish and exits with an error. A failed call stays recorded, so fix the cause, move `context.db` aside and run again.
+`Pages mentioning Chevron: 0` from `run` means every page was read and none of them named it. If Reducto or OpenAI failed on any page, the program prints the calls that didn't finish and exits with an error instead of printing matches. The `query` command skips that check, so use `inspect` to investigate missing results. A failed call stays recorded, so fix the cause, move `context.db` aside and run again.
 
 If a key is missing, the program names the variable and stops before it creates `context.db` or contacts a provider.
 

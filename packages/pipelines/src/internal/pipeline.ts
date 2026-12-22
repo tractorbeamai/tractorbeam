@@ -20,16 +20,29 @@ import {
 import type { Fields, Query } from "./query.ts";
 import { named } from "./service.ts";
 
+export type Queries = Readonly<
+  Record<
+    string,
+    | Query<Fields>
+    | {
+        readonly parameters: readonly string[];
+        readonly decode: (values: unknown) => Effect.Effect<Query<Fields>, Schema.SchemaError>;
+      }
+  >
+>;
+
 export type Members<
   Inboxes extends readonly Inbox.Any[] = readonly Inbox.Any[],
   Functions extends readonly Fn.Any[] = readonly Fn.Any[],
   Views extends readonly View<Fields>[] = readonly View<Fields>[],
   Outboxes extends readonly Outbox.Any[] = readonly Outbox.Any[],
+  Named extends Queries = Queries,
 > = {
   readonly inboxes?: Inboxes;
   readonly functions?: Functions;
   readonly views?: Views;
   readonly outboxes?: Outboxes;
+  readonly queries?: Named;
 };
 
 // Only logical data crosses into the engine. Even inline handlers belong to
@@ -90,7 +103,7 @@ function unique(kind: string, members: readonly { readonly id: string }[]) {
   }
 }
 
-export function plan(name: string, members: Required<Members>) {
+export function plan(name: string, members: Required<Omit<Members, "queries">>) {
   const logicalPlan: LogicalPlan = {
     name,
     inboxes: members.inboxes.map(({ id, schema }) => ({ id, schema })),
@@ -129,11 +142,12 @@ export function make<
   const Functions extends readonly Fn.Any[] = readonly [],
   const Views extends readonly View<Fields>[] = readonly [],
   const Outboxes extends readonly Outbox.Any[] = readonly [],
->(name: N, members: Members<Inboxes, Functions, Views, Outboxes>) {
-  const { inboxes = [], functions = [], views = [], outboxes = [] } = members;
+  const Named extends Queries = {},
+>(name: N, members: Members<Inboxes, Functions, Views, Outboxes, Named>) {
+  const { inboxes = [], functions = [], views = [], outboxes = [], queries = {} } = members;
 
   // An omitted list infers as its default, `readonly []`.
-  const lists = { inboxes, functions, views, outboxes } as Required<typeof members>;
+  const lists = { inboxes, functions, views, outboxes, queries } as Required<typeof members>;
   const logicalPlan = plan(name, lists);
   const service = named<Service>()("Pipeline", name);
 

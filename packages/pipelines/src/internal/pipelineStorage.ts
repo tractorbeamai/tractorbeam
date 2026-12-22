@@ -90,15 +90,9 @@ const inOrder = (a: { sequence: number }, b: { sequence: number }) => a.sequence
 // Keeps a "/" inside a name from reading as a separator.
 const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2F");
 
-/**
- * Everything one pipeline has recorded, in the engine's terms. Each write lands
- * whole, with the calls, view versions and deliveries that follow from it.
- */
-export const make = Effect.fnUntraced(function* (
-  pipeline: Pipeline.LogicalPlan,
-  db: Database["Service"],
-  retry: (id: string) => Retry,
-) {
+// Planning needs the same relations as registration, without installing them or
+// recovering work from a previous run.
+const layout = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
   // TODO: Check plan compatibility and migrate retained state on upgrades.
   // Deployment revisions must not reset receipts or pending deliveries.
   const name = (kind: string, ...id: readonly string[]) =>
@@ -348,6 +342,70 @@ export const make = Effect.fnUntraced(function* (
 
   // Each query after the ones it reads.
   const queries = [...order.pipe(Graph.topo(), Graph.values)];
+
+  const finite = Effect.fnUntraced(function* (query: Query<Fields>) {
+    const unknown = calledFunctions(query).find((id) => !functions.has(id));
+
+    if (unknown !== undefined) {
+      return yield* error(`Unknown function: ${unknown}`);
+    }
+
+    const missing = [...inputs(query)].find((id) => !sources.has(id));
+
+    if (missing !== undefined) {
+      return yield* error(`Unknown input: ${missing}`);
+    }
+
+    return install("finite", { id: "", query });
+  });
+
+  return {
+    clock,
+    receipts,
+    received,
+    functions,
+    outboxes,
+    history,
+    answers,
+    finite,
+    views,
+    plans,
+    queries,
+  };
+});
+
+export const describe = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan) {
+  const { history, plans, views, finite } = yield* layout(pipeline);
+
+  const tables = new Map(
+    Array.from(history, ([name, { table, physicalCalls }]) => [name, { table, physicalCalls }]),
+  );
+
+  return { history: tables, plans, views, finite };
+});
+
+/**
+ * Everything one pipeline has recorded, in the engine's terms. Each write lands
+ * whole, with the calls, view versions and deliveries that follow from it.
+ */
+export const make = Effect.fnUntraced(function* (
+  pipeline: Pipeline.LogicalPlan,
+  db: Database["Service"],
+  retry: (id: string) => Retry,
+) {
+  const {
+    clock,
+    receipts,
+    received,
+    functions,
+    outboxes,
+    history,
+    answers,
+    finite,
+    views,
+    plans,
+    queries,
+  } = yield* layout(pipeline);
 
   yield* db.define(
     clock,
@@ -690,20 +748,9 @@ export const make = Effect.fnUntraced(function* (
   // or the calls it needs first, whether it created any of them, and the error
   // that will never let them finish, if there is one.
   const read = Effect.fnUntraced(function* (query: Query<Fields>) {
-    const unknown = calledFunctions(query).find((id) => !functions.has(id));
-
-    if (unknown !== undefined) {
-      return yield* error(`Unknown function: ${unknown}`);
-    }
-
-    const missing = [...inputs(query)].find((id) => !sources.has(id));
-
-    if (missing !== undefined) {
-      return yield* error(`Unknown input: ${missing}`);
-    }
-
+    const target = yield* finite(query);
     const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
-    const progress = yield* db.read(install("finite", { id: "", query }), through(position));
+    const progress = yield* db.read(target, through(position));
 
     const resume = Effect.gen(function* () {
       const { rows, needs } = yield* progress;

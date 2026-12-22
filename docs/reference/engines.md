@@ -59,6 +59,30 @@ The command needs Node.js 24 or later, which runs TypeScript files without a bui
 
 A failed function call doesn't fail the program, because the pipeline [records it](fn.md#inspect-missing-results). Check for calls that didn't succeed and fail the program yourself if you want a nonzero exit code.
 
+### Plan a change and run one query
+
+The [context starter](../../starters/context/src/Library.ts) lists `queries: { directory, lookup }` in `Pipeline.make`. A view keeps its result current. A named query only asks for work when you evaluate it. You can still evaluate a query without giving it a name.
+
+```sh
+npx tractorbeam query
+npx tractorbeam plan
+npx tractorbeam plan lookup --name "Solar Turbines"
+npx tractorbeam query lookup --name "Solar Turbines"
+npx tractorbeam inspect
+```
+
+`query` lists names. `query lookup` evaluates the same query as `library.evaluate(lookup({ name: "Solar Turbines" }))`. `Query.parameterized` takes a record of Effect schemas and a function that builds the query. Each field becomes a required string flag. Use `Schema.NumberFromString` to decode a numeric flag.
+
+`plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. `inspect` shows stored outcomes and physical call counts across runs.
+
+Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
+
+### Observe a local run
+
+Wrap the Effect returned by `LocalPipelineEngine.run` with `program.pipe(Pipeline.onEvent(Effect.log))` to see physical calls start and finish. Keep observers short: the engine waits for them before continuing. `yield* program.pipe(Pipeline.withReport)` returns `{ value, report }`. `report.functions` counts starts and worker replies by function across the whole run. A retry can produce a failed reply and then a successful one for the same logical call.
+
+Inside a local handler, `yield* model.consume({ tokens: actualTokens })` reports consumption using the resource's demand schema. `report.consumption` holds those observations by physical call ID for this run only. An absent observation means usage is unknown. Reporting usage doesn't change reservations or persist consumption in SQLite.
+
 ## Choose local storage
 
 `LocalPipelineEngine.run` builds a layer for you. Build one yourself when your application already builds its own, when several pipelines share an engine or when functions run in a separate worker.
