@@ -152,7 +152,7 @@ export const EmbedBatch = Embed.toLayer({
 A batch handler receives a nonempty readonly array and must return one `Result` per input in order.
 
 - `maxSize` is an upper bound, not a target. Use a positive safe integer.
-- `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input.
+- `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input. Calls from different inserts can share a batch if they're ready at the same time.
 - `batch.key` lists top-level input fields that must match for calls to travel together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
 
 Batch handlers can serve as children but cannot request children. Each answer must depend only on its own input: retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.

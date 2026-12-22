@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { OutboxError, Status } from "../Outbox.ts";
 import { Outcome } from "./physicalCall.ts";
 import { Change, type Fields, from, type Query } from "./query.ts";
+import { ParentSpan } from "./workerProtocol.ts";
 
 export function Delivery(query: Query<Fields>) {
   return Schema.Struct({
@@ -13,6 +14,8 @@ export function Delivery(query: Query<Fields>) {
     deliveryId: Schema.String,
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
     attempt: Schema.Int,
+    readyAt: Schema.Finite,
+    trace: Schema.UndefinedOr(ParentSpan),
     status: Status,
   });
 }
@@ -22,6 +25,8 @@ export type Delivery = {
   readonly deliveryId: string;
   readonly changes: readonly Change<unknown>[];
   readonly attempt: number;
+  readonly readyAt: number;
+  readonly trace: typeof ParentSpan.Type | undefined;
   readonly status: Status;
 };
 

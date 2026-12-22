@@ -43,6 +43,8 @@ function queued(logicalCallId: string): LogicalCall.LogicalCall {
     memoKey: logicalCallId,
     since: undefined,
     attempt: 0,
+    readyAt: 0,
+    trace: undefined,
     status: { _tag: "Queued" },
   };
 }
@@ -72,7 +74,8 @@ it.effect.prop(
       yield* db.define(logicalCalls, physicalCalls);
       const logicalCallId = uuid(0);
       let call = queued(logicalCallId);
-      let budget = initial;
+      let retry = { maxAttempts: initial, initialDelay: 100 };
+      let readyAt = 0;
 
       // Every child settles at once, so only the parent is ever unsettled.
       const unsettled = { calls: new Map([[logicalCallId, call]]), requests: new Map() };
@@ -93,7 +96,7 @@ it.effect.prop(
           return "Suspended";
         }
 
-        if (attempt < budget) {
+        if (attempt < retry.maxAttempts) {
           return "Retrying";
         }
 
@@ -102,28 +105,34 @@ it.effect.prop(
 
       for (const [step, move] of moves.entries()) {
         if (LogicalCall.settled(call)) {
-          expect(LogicalCall.recover(call, undefined, budget)).toBe(call);
+          expect(LogicalCall.recover(call, undefined, retry, step)).toBe(call);
           expect(LogicalCall.abandon(call, unsettled.requests, new Set())).toBe(call);
           expect(() => LogicalCall.start(call)).toThrow(/Cannot start/);
           expect(() => LogicalCall.stop(call, unreachable)).toThrow(/Cannot stop/);
-          expect(() => LogicalCall.settle(call, undefined, budget)).toThrow(/Cannot settle/);
+          expect(() => LogicalCall.settle(call, undefined, retry, step)).toThrow(/Cannot settle/);
           continue;
         }
 
         if (move.type === "restart") {
-          budget = move.budget;
+          retry = { ...retry, maxAttempts: move.budget };
           const last = finishedCalls.at(-1);
 
           call = LogicalCall.recover(
             call,
             last && { reply: PhysicalCall.replyOf(last, last.calls[0]) },
-            budget,
+            retry,
+            step,
           );
 
           expect(call.status._tag).toBe(reopened());
+
+          if (reopened() === "Retrying") {
+            readyAt = step + 100 * 2 ** (attempt - 1);
+          }
+
           expect(call.attempt).toBe(attempt);
         } else if (call.status._tag === "Stopped") {
-          expect(LogicalCall.next(call, { maxAttempts: budget }, unsettled)).toBeUndefined();
+          expect(LogicalCall.next(call, unsettled)).toBeUndefined();
         } else if (move.type === "stop") {
           call = LogicalCall.stop(call, unreachable);
           expect(call.status).toEqual({ _tag: "Stopped", reason: "unreachable" });
@@ -134,13 +143,8 @@ it.effect.prop(
             attempt++;
           }
 
-          const pending = LogicalCall.next(
-            call,
-            { maxAttempts: budget, initialDelay: 100 },
-            unsettled,
-          )!;
-
-          expect(pending.delay).toBe(replay ? 0 : [0, 100, 200][attempt - 1]);
+          const pending = LogicalCall.next(call, unsettled)!;
+          expect(pending.readyAt).toBe(readyAt);
 
           const next = yield* Replay.prepare(pending, functions, edges, (edge) =>
             Effect.succeed(children.get(edge.childLogicalCallId)!),
@@ -150,7 +154,7 @@ it.effect.prop(
 
           // Resuming a suspension continues an attempt that already started.
           if (!replay) {
-            expect(attempt).toBeLessThanOrEqual(budget);
+            expect(attempt).toBeLessThanOrEqual(retry.maxAttempts);
           }
 
           const physicalCallId = uuid(step);
@@ -181,13 +185,17 @@ it.effect.prop(
             ended = "lost";
             call = LogicalCall.stop(call, unreachable);
           } else {
-            call = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, 0), budget);
+            call = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, 0), retry, step + 1);
 
             if (move.type === "success") {
               expect(call.status).toEqual({ _tag: "Succeeded", value: step });
             } else {
               ended = move.type;
               expect(call.status._tag).toBe(reopened());
+
+              if (reopened() === "Retrying") {
+                readyAt = step + 1 + 100 * 2 ** (attempt - 1);
+              }
             }
           }
 
@@ -214,7 +222,7 @@ it.effect.prop(
 
             edges.push(...added);
             unsettled.requests.set(logicalCallId, edges);
-            expect(LogicalCall.next(call, { maxAttempts: budget }, unsettled)).toBeDefined();
+            expect(LogicalCall.next(call, unsettled)).toBeDefined();
             expect(LogicalCall.abandon(call, unsettled.requests, new Set())).toBe(call);
 
             const lost = new Set([child.logicalCallId]);
@@ -256,13 +264,13 @@ it("a shared physical call retries only the input with budget left", () => {
 
   const finishedCalls: PhysicalCall.PhysicalCall[] = [];
 
-  const budget = Context.get(rpc.annotations, Fn.Requirements).retry.maxAttempts;
+  const { retry } = Context.get(rpc.annotations, Fn.Requirements);
   let pending = [...calls.values()];
   let batch = 0;
 
   while (Arr.isArrayNonEmpty(pending)) {
     const items = Arr.map(pending, (call) =>
-      LogicalCall.next(call, { maxAttempts: budget }, { calls, requests: new Map() })!,
+      LogicalCall.next(call, { calls, requests: new Map() })!,
     );
 
     const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
@@ -276,7 +284,7 @@ it("a shared physical call retries only the input with budget left", () => {
 
     for (const [index, { logicalCallId }] of finished.calls.entries()) {
       const call = LogicalCall.start(calls.get(logicalCallId)!);
-      const next = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, index), budget);
+      const next = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, index), retry, batch + 1);
       calls.set(logicalCallId, next);
 
       if (LogicalCall.Status.guards.Retrying(next.status)) {

@@ -1,7 +1,9 @@
+import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Function from "effect/Function";
 import * as Graph from "effect/Graph";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
@@ -445,6 +447,21 @@ export const make = Effect.fnUntraced(function* (
     const last = (yield* tx.get(clock, "")) ?? { position: 0, sequence: 0 };
     let { sequence } = last;
 
+    const span = yield* Effect.option(Effect.currentSpan);
+
+    // What every call and delivery that this transition creates starts with.
+    const fresh = {
+      attempt: 0,
+      readyAt: yield* Clock.currentTimeMillis,
+      trace: Option.getOrUndefined(
+        Option.map(span, ({ traceId, spanId, sampled }) => ({
+          traceId,
+          spanId,
+          sampled,
+        })),
+      ),
+    };
+
     const save = (call: LogicalCall.LogicalCall) =>
       tx.put(recorded.get(call.functionId)!.table, call);
 
@@ -466,7 +483,7 @@ export const make = Effect.fnUntraced(function* (
           memoKey: key,
           since,
           logicalCallId: SecureRandom.uuidV4Unsafe(),
-          attempt: 0,
+          ...fresh,
           status: LogicalCall.queued,
         });
       }
@@ -574,7 +591,7 @@ export const make = Effect.fnUntraced(function* (
         const delivery: Delivery = {
           deliveryId: SecureRandom.uuidV4Unsafe(),
           sequence: sequence++,
-          attempt: 0,
+          ...fresh,
           changes,
           status: DeliveryStatus.cases.Queued.make({}),
         };
@@ -633,8 +650,8 @@ export const make = Effect.fnUntraced(function* (
     return { calls: new Map(found), requests };
   });
 
-  // The attempts that can start now or after their delay, by function or
-  // outbox. An outbox has at most one, since it delivers in order.
+  // The attempts that can start once their time comes, by function or outbox.
+  // An outbox has at most one, since it delivers in order.
   const ready = Effect.fnUntraced(function* (awaited: ReadonlySet<string>) {
     const work = yield* needed(awaited);
     const attempts = new Map<string, LogicalCall.Attempt[]>();
@@ -647,7 +664,7 @@ export const make = Effect.fnUntraced(function* (
 
     for (const call of work.calls.values()) {
       const { functionId, logicalCallId } = call;
-      const next = LogicalCall.next(call, retry(functionId), work);
+      const next = LogicalCall.next(call, work);
 
       if (next) {
         const requests = work.requests.get(logicalCallId) ?? [];
@@ -657,7 +674,7 @@ export const make = Effect.fnUntraced(function* (
     }
 
     for (const [outbox, [head]] of yield* unacknowledged(db)) {
-      const attempt = head && LogicalCall.next(head, retry(outbox), work);
+      const attempt = head && LogicalCall.next(head, work);
 
       if (attempt) {
         attempts.set(outbox, [attempt]);
@@ -811,15 +828,13 @@ export const make = Effect.fnUntraced(function* (
         }
 
         const last = yield* endings(tx);
+        const now = yield* Clock.currentTimeMillis;
 
         const resume = <W extends LogicalCall.LogicalCall | Delivery>(
           work: W,
           id: string,
           owner: string,
-        ) =>
-          waiting.has(id)
-            ? work
-            : LogicalCall.recover(work, last.get(id), retry(owner).maxAttempts);
+        ) => (waiting.has(id) ? work : LogicalCall.recover(work, last.get(id), retry(owner), now));
 
         const updates = [...calls.values()].flatMap((call) => {
           const next = resume(call, call.logicalCallId, call.functionId);
@@ -870,7 +885,6 @@ export const make = Effect.fnUntraced(function* (
         yield* land(alongside);
         const tx = yield* Transaction;
         const { functionId: id, physicalCallId } = running;
-        const { maxAttempts } = retry(id);
         const ids = running.calls.map(({ logicalCallId }) => logicalCallId);
         const known = destinations.has(id) ? Outbox.diagnostic(outcome) : outcome;
         yield* tx.put(physicalTables.get(id)!.table, PhysicalCall.finish(running, known, at));
@@ -887,7 +901,7 @@ export const make = Effect.fnUntraced(function* (
           id,
           ids,
           (work, index) =>
-            LogicalCall.settle(work, PhysicalCall.replyAt(known, index), maxAttempts),
+            LogicalCall.settle(work, PhysicalCall.replyAt(known, index), retry(id), at),
           { physicalCallId, replies },
         );
       }),

@@ -411,6 +411,53 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
   }),
 );
 
+it.effect("calls from separate inserts share a batch that continues the first insert's trace", () =>
+  Effect.gen(function* () {
+    const fn = Fn.make("Lookup", {
+      input: Schema.String,
+      output: Schema.String,
+      batch: { maxSize: 3, maxWait: 0 },
+      run: (items) => Effect.succeed(items.map(Result.succeed)),
+    });
+
+    const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ key: Schema.String }) });
+
+    const pipeline = Pipeline.make("Shared", {
+      inboxes: [jobs],
+      functions: [fn],
+      outboxes: [],
+      views: [
+        View.make("Values", {
+          query: Query.from(jobs).select((row) => ({ value: fn.call(row.key) })),
+        }),
+      ],
+    });
+
+    const host = yield* Layer.build(
+      pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(fn)))),
+    );
+
+    const service = yield* pipeline.pipe(Effect.provideContext(host));
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
+
+    const insert = (key: string) =>
+      Effect.gen(function* () {
+        const { traceId } = yield* Effect.currentSpan;
+        const evaluation = yield* service.evaluate(jobs.insert([{ key }]), {
+          id: key,
+          wait: false,
+        });
+        return { traceId, evaluation };
+      }).pipe(Effect.withSpan(key));
+
+    const { traceId } = yield* insert("a");
+    yield* insert("b");
+    const grant = yield* engine.Acquire();
+    expect(grant.payload).toMatchObject({ inputs: ["a", "b"] });
+    expect(grant.parent?.traceId).toBe(traceId);
+  }),
+);
+
 it.effect("the queue validates the whole wave before evaluating any demand", () =>
   Effect.gen(function* () {
     const queue = yield* makeQueue.pipe(
@@ -452,7 +499,9 @@ it.effect("one decoded estimate can supply two demand fields", () =>
       ),
     );
 
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
     const wave = yield* queue.submit(fn, [{ estimate: 7 }]);
+    yield* engine.Acquire().pipe(Effect.forkChild);
     const failure = yield* Effect.flip(wave.done);
     expect(failure).toMatchObject({ _tag: "EngineError", cause: { _tag: "Unschedulable" } });
   }),
@@ -539,7 +588,7 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
 );
 
 it.effect(
-  "oversized batches split before admission and impossible single inputs fail the wave",
+  "oversized batches split before admission and only an impossible single input stops",
   () =>
     Effect.gen(function* () {
       const queue = yield* Assignments.makeMemory(worker).pipe(
@@ -557,12 +606,13 @@ it.effect(
       const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
       const oversized = yield* queue.submit(embed, [row("a"), row("123456789")]);
+      const fits = yield* engine.Acquire();
+      expect(fits.payload).toMatchObject({ inputs: [row("a")] });
       const impossible = yield* Effect.flip(oversized.done);
-
-      expect(impossible).toMatchObject({
-        _tag: "EngineError",
-        cause: Unschedulable.make({ tag: "EmbedTrace", index: 1 }),
-      });
+      expect(impossible).toMatchObject({ _tag: "EngineError" });
+      expect(impossible.cause).toBeInstanceOf(Unschedulable);
+      yield* report(fits.token, [1]).pipe(Effect.flatMap(engine.Complete));
+      yield* TestClock.adjust(500);
 
       const wave = yield* queue.submit(embed, [row("12345"), row("x")]);
       const first = yield* engine.Acquire();

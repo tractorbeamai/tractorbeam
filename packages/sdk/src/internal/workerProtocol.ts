@@ -83,6 +83,12 @@ export type Procedure = PhysicalRpc<any>;
 
 const Token = Schema.NonEmptyString;
 
+export const ParentSpan = Schema.Struct({
+  traceId: Schema.String,
+  spanId: Schema.String,
+  sampled: Schema.Boolean,
+});
+
 // Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
 // creates its own request ID and headers. An assignment always needs a reply.
 // TODO: Authenticate the worker before granting access to inputs.
@@ -94,9 +100,7 @@ export const Control = RpcGroup.make(
       tag: Schema.String,
       payload: Schema.Json,
       // The span that requested this execution, when the engine traced it.
-      parent: Schema.optional(
-        Schema.Struct({ traceId: Schema.String, spanId: Schema.String, sampled: Schema.Boolean }),
-      ),
+      parent: Schema.optional(ParentSpan),
     }),
   }),
   Rpc.make("Renew", { payload: { token: Token }, error: StaleAssignment }),

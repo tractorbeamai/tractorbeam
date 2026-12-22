@@ -7,7 +7,6 @@ import * as Resource from "./resource.ts";
 
 export type Demand = {
   pipeline: string;
-  index: number;
   demands: ReadonlyMap<Budget, Resource.Demand>;
 };
 
@@ -22,14 +21,14 @@ const weigh = (storage: EngineStorage, active: readonly string[], pending: reado
   Effect.fnUntraced(function* (items: Arr.NonEmptyReadonlyArray<Demand>, now: number) {
     const decisions: Resource.Decision[] = [];
 
-    for (const [budget, { plans, rows }] of items[0].demands) {
+    for (const [budget, { plans }] of items[0].demands) {
       const observation = {
         active,
         now,
-        candidate: items.map(({ index }) => rows[index]),
-        pending: pending.flatMap(({ demands, index }) => {
+        candidate: items.map(({ demands }) => demands.get(budget)!.row),
+        pending: pending.flatMap(({ demands }) => {
           const demand = demands.get(budget);
-          return demand ? [demand.rows[index]] : [];
+          return demand ? [demand.row] : [];
         }),
       };
 
@@ -86,11 +85,11 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
     }
   }
 
-  const prepare = Effect.fnUntraced(function* (tag: string, inputs: readonly unknown[]) {
+  const prepare = Effect.fnUntraced(function* (tag: string, input: unknown) {
     const demands = new Map<Budget, Resource.Demand>();
 
     for (const [budget, prepare] of requirements.get(tag)!) {
-      const demand = yield* prepare(inputs);
+      const demand = yield* prepare(input);
       demands.set(budget, demand);
     }
 
@@ -107,15 +106,15 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
     const { pipeline, demands } = items[0];
 
     return new Map(
-      Array.from(demands, ([{ key }, { rows }]): [string, readonly Charge[]] => [
-        key,
-        items.map(({ index }, member) => ({
+      Array.from(demands.keys(), (budget): [string, readonly Charge[]] => [
+        budget.key,
+        items.map(({ demands }, member) => ({
           grant,
           member,
           at,
           pipeline,
           physicalCallId,
-          demand: rows[index],
+          demand: demands.get(budget)!.row,
         })),
       ]),
     );

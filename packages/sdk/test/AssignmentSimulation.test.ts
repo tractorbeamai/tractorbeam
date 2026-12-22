@@ -468,8 +468,10 @@ it.effect.prop(
 
           if (error._tag !== "EngineError") {
             fail(String(error));
-          } else if (wave.inputs.some((input) => input.tokens > capacity)) {
-            expect(error.cause, log.join("\n")).toBeInstanceOf(Unschedulable);
+          } else if (
+            Schema.is(Unschedulable)(error.cause) &&
+            wave.inputs.some((input) => input.tokens > capacity)
+          ) {
             reached.unschedulable = true;
           } else {
             expect(error.cause, log.join("\n")).toBeInstanceOf(Rejected);
