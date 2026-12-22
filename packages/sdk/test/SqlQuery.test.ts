@@ -10,6 +10,8 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction, view } from "../src/internal/database.ts";
+import { Plan } from "../src/internal/query.ts";
+import { Build, relations, tokenBucket } from "../src/internal/resourcePolicy.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { compile } from "../src/internal/sqlite/query.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
@@ -119,6 +121,80 @@ const vectors = Schema.Struct({
 const items = table("items", Row, { key: (row) => String(row.id) });
 const points = table("points", vectors, { key: (row) => String(row.id) });
 const q = () => Query.from(items);
+
+function runInObject(query: Query.Query<any>, tables: Record<string, readonly unknown[]>) {
+  const db = new DatabaseSync(":memory:", {
+    limits: { exprDepth: 100, functionArg: 32, sqlLength: 100_000 },
+  });
+
+  try {
+    for (const [name, rows] of Object.entries(tables)) {
+      db.exec(`CREATE TABLE "${name}" (row TEXT)`);
+
+      for (const row of rows) {
+        db.prepare(`INSERT INTO "${name}" VALUES (?)`).run(stringify(row));
+      }
+    }
+
+    const sql = compile(query[Plan], {
+      relation: (name) => `"${name}"`,
+      answers: (name) => name,
+      key: (name) => ({ prefix: [name] }),
+    });
+
+    db.exec(`CREATE VIEW results AS ${sql}`);
+    return db
+      .prepare("SELECT row FROM results ORDER BY row")
+      .all()
+      .map(({ row }) => parse(String(row)));
+  } finally {
+    db.close();
+  }
+}
+
+it("computes the token bucket refill under Durable Object SQL limits", () => {
+  const demand = Schema.Struct({ tokens: Schema.Int });
+  const sources = relations("quota", demand);
+
+  const bucket = tokenBucket<typeof demand.fields>({
+    limit: 4,
+    window: 1000,
+    tokens: (d) => d.tokens,
+  });
+
+  const [query] = bucket[Build](sources);
+
+  // Three tokens spent at 1000 leave one. The next token arrives at 1250.
+  expect(
+    runInObject(query!, {
+      [sources.candidate.id]: [{ demand: { tokens: 2 } }],
+      [sources.admitted.id]: [{ grant: 1, at: 1000, demand: { tokens: 3 } }],
+    }),
+  ).toEqual([{ fits: true, readyAt: 1250 }]);
+});
+
+it("runs long predicates and arithmetic under Durable Object SQL limits", () => {
+  const query = q().select((r) => {
+    const terms = Array.from({ length: 12 }, (_, i) => Query.gt(r.id, i));
+    const sum = terms.reduce((total) => Query.add(total, 1), Query.add(r.id, 1));
+
+    return {
+      result: Query.when(Query.and(r.flag, ...terms), sum).otherwise(
+        Query.when(r.flag, Query.mul(r.x, 2)).otherwise(0),
+      ),
+    };
+  });
+
+  expect(
+    runInObject(query, {
+      items: [
+        { id: 12, flag: true, x: huge },
+        { id: 11, flag: true, x: 3 },
+        { id: 12, flag: false, x: huge },
+      ],
+    }),
+  ).toEqual([{ result: 0 }, { result: 25 }, { result: 6 }]);
+});
 
 const queries: Record<string, Query.Query<any>> = {
   "whole rows": q().select((r) => ({ r })),
