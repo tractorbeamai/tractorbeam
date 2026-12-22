@@ -491,6 +491,6 @@ it.effect.prop(
       sometimes(reached.unschedulable, "an input too large for capacity failed its wave");
     }),
   // Refused renewals and retries each occur in about one run in eight, so
-  // the property needs 200 runs.
-  { timeout: 60_000, arbitrary: { runs: 200 } },
+  // 100 runs almost never miss either.
+  { timeout: 60_000, arbitrary: { runs: 100 } },
 );

@@ -862,3 +862,40 @@ export type Output<P extends Fields, F extends Fields> =
             : never
           : never);
     };
+
+// Registration needs possible dependencies even for branches with no rows.
+// Only the database knows which calls a particular input actually demands.
+export function calledFunctions({ [Plan]: { steps, select } }: Query<Fields>) {
+  const names = new Set<string>();
+
+  function visit(value: unknown) {
+    if (value !== null && typeof value === "object") {
+      if ("call" in value && typeof value.call === "string" && "argument" in value) {
+        names.add(value.call);
+      }
+
+      for (const child of Object.values(value)) {
+        visit(child);
+      }
+    }
+  }
+
+  visit(steps);
+  visit(select);
+  return [...names];
+}
+
+export function inputs(source: Query<Fields> | RelationPlan): Set<string> {
+  const plan = Plan in source ? source[Plan] : source;
+  const names = new Set([plan.from]);
+
+  for (const step of plan.steps) {
+    if ("join" in step) {
+      for (const name of inputs(step.right)) {
+        names.add(name);
+      }
+    }
+  }
+
+  return names;
+}

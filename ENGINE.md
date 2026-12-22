@@ -84,7 +84,7 @@ Like Effect Workflow, the SDK distinguishes the backend service from the operati
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
-Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine` provides memory and SQL layers. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
+Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine` provides a layer over in-memory SQLite and one over a SQL client you supply. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
 
 ## Where the contracts belong
 
@@ -236,8 +236,8 @@ Register additional checks for the guarantees or comparisons you need:
 | Registration | What it checks |
 | --- | --- |
 | [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
-| [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention. Supply storage to exercise reopening too. |
+| [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention, reopening its storage during a run. |
 | [NestedCallSimulation.suite](packages/engine-test/src/NestedCallSimulation.ts) | Run generated graphs of nested calls under seeded fiber orders while leaves fail, time out and retry. Every call must reach the outcome its graph determines. |
-| [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against an independent SQLite evaluator. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
+| [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against SQL generated separately from the engine's compiler. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 
-The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) compare both storage options with SQL written separately from the engine's own compiler. The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.
+The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) run every suite over in-memory SQLite. Both sides of the SQL comparison run in SQLite, so the SDK also [compares the compiler with a TypeScript evaluator](packages/sdk/test/SqlQuery.test.ts). The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.

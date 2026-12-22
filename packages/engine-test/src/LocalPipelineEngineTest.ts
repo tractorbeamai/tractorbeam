@@ -28,24 +28,12 @@ const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 
 
 /**
  * Checks LocalPipelineEngine's concurrent dispatch, delivery policy and
- * full version history. With persistent storage, also reopen during a run.
+ * full version history, and reopens its storage during a run.
  */
 export function properties<E, R, SE>(
   name: string,
-  ...args: [engine: Engine<never, E>] | [engine: Engine<R, E>, storage: Layer.Layer<R, SE>]
-) {
-  if (args.length === 1) {
-    return suite(name, args[0], Layer.empty, false);
-  }
-
-  return suite(name, args[0], args[1], true);
-}
-
-function suite<E, R, SE>(
-  name: string,
   engine: Engine<R, E>,
   storage: Layer.Layer<R, SE>,
-  reopen: boolean,
 ) {
   const durable = Effect.provide(storage);
 
@@ -237,9 +225,7 @@ function suite<E, R, SE>(
       yield* Effect.gen(function* () {
         yield* exhaust.pipe(Effect.provide(engine(pipeline)));
 
-        if (reopen) {
-          yield* stopped(3).pipe(Effect.provide(engine(pipeline)));
-        }
+        yield* stopped(3).pipe(Effect.provide(engine(pipeline)));
       }).pipe(durable);
     }),
   );
@@ -341,12 +327,10 @@ function suite<E, R, SE>(
           });
 
         const Engine = engine(pipeline);
-        const lifetime = reopen ? Math.min(restart, appends.length) : 0;
+        const lifetime = Math.min(restart, appends.length);
 
         yield* Effect.gen(function* () {
-          if (reopen) {
-            yield* run(0, lifetime).pipe(Effect.provide(Engine));
-          }
+          yield* run(0, lifetime).pipe(Effect.provide(Engine));
 
           yield* Effect.gen(function* () {
             const service = yield* run(lifetime, appends.length);

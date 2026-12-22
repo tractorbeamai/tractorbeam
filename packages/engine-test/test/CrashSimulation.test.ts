@@ -6,9 +6,9 @@ const open = (filename: string) => SqliteClient.layer({ filename });
 
 // A uniform choice spreads switches evenly. PCT concentrates a few switches
 // at random depths, which finds ordering bugs that need several in a row.
-CrashSimulation.suite("sqlite, uniform order", LocalPipelineEngine.layerSql, open, "uniform");
+CrashSimulation.suite("uniform order", LocalPipelineEngine.layerSql, open, "uniform");
 
-CrashSimulation.suite("sqlite, PCT order", LocalPipelineEngine.layerSql, open, {
+CrashSimulation.suite("PCT order", LocalPipelineEngine.layerSql, open, {
   kind: "pct",
   depth: 3,
 });

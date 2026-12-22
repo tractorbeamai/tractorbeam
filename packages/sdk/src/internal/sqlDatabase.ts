@@ -1,3 +1,4 @@
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -25,8 +26,7 @@ import {
   type View,
   ViewError,
 } from "./database.ts";
-import { inputs } from "./evaluate.ts";
-import { type Fields, Plan, type Query } from "./query.ts";
+import { type Fields, inputs, Plan, type Query } from "./query.ts";
 import { compile, failure, keyText, number } from "./sqlQuery.ts";
 import { parse, stringify } from "./value.ts";
 
@@ -413,4 +413,9 @@ export const layer = Layer.effect(
         }),
     });
   }),
+);
+
+export const layerMemory = layer.pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+  Layer.orDie,
 );

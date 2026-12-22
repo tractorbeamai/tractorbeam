@@ -1,23 +1,23 @@
 # LocalPipelineEngine
 
-[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) runs a pipeline in your process. Use it when the input history fits in memory and one writer can handle the pipeline. It evaluates queries over full snapshots. State lives in [memory](packages/sdk/src/internal/database.ts), where TypeScript evaluates queries, or in [SQLite](packages/sdk/src/internal/sqlDatabase.ts), which runs them itself. Neither the storage format nor the cost of recomputing a snapshot defines the [programming model](ENGINE.md).
+[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) runs a pipeline in your process. Use it when the input history fits in memory and one writer can handle the pipeline. State lives in [SQLite](packages/sdk/src/internal/sqlDatabase.ts), which evaluates queries over full snapshots. Neither the storage format nor the cost of recomputing a snapshot defines the [programming model](ENGINE.md).
 
 ## Run locally or reopen a file
 
-| Layer | Evaluation | Lifetime and costs |
+| Layer | SQLite database | Lifetime and costs |
 | --- | --- | --- |
-| `LocalPipelineEngine.layerMemory(pipeline)` | Full snapshots, in-process worker | Tests and examples. No SQL client. Closing the layer loses all state, including receipts. |
-| `LocalPipelineEngine.layerSql(pipeline)` | Queries compiled to SQLite, through Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores rows by key and every version of each view. Polls for changes. One writer. |
+| `LocalPipelineEngine.layerMemory(pipeline)` | A new in-memory one for each engine, through Node's `node:sqlite` | Tests and examples. Closing the layer loses all state, including receipts. |
+| `LocalPipelineEngine.layerSql(pipeline)` | The one behind the `SqlClient` you provide | A file-backed SQLite client can reopen a named pipeline. One writer. |
 
 Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerMemory(worker)))`. `LocalPipelineEngine.layerSql` additionally requires `SqlClient`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
-Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both databases accept plain data, byte arrays and bigints. They retain every version of a view and poll for net differences.
+Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Rows can hold plain data, byte arrays and bigints. The database retains every version of a view and gives subscribers net differences.
 
 Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. A logical call that exhausts its attempts without a reply stays `Indeterminate` with no typed outcome.
 
-The SDK [derives a query](packages/sdk/src/internal/demand.ts) for each function call in a view or outbox, with one row for each use of the function. The database keeps these current like any view, and engine storage creates a call for each key it hasn't recorded. The [query evaluator](packages/sdk/src/internal/evaluate.ts) only looks up recorded outcomes. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
+The SDK [derives a query](packages/sdk/src/internal/demand.ts) for each function call in a view or outbox, with one row for each use of the function. The database keeps these current like any view, and engine storage creates a call for each key it hasn't recorded. [Compiled queries](packages/sdk/src/internal/sqlQuery.ts) only look up recorded outcomes. Filters and untaken branches can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
 The engine and its storage are separate modules. The engine schedules work, runs it, waits for it and blocks calls that fail to dispatch. It asks [engine storage](packages/sdk/src/internal/engineStorage.ts) to do things in those terms: accept a batch, start a physical call with its lease and charges, settle it, or renew a lease. Tables and transactions stay behind that interface. The engine never sees the call history. It asks which attempts are ready, what the inputs through a position still wait for, and which calls depend on a blocked one.
 
@@ -25,7 +25,7 @@ Each of those operations lands as one transaction. [Pipeline storage](packages/s
 
 The engine keeps no copy of stored state, and no operation loads the whole call history. Storage finds a call by its memo key and asks the database for the rest: the calls without an outcome, what those calls requested, and the deliveries without an acknowledgement. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. Each operation reads the current rows, applies the change with everything that follows from it, and writes the rows that changed. Each read decodes whole tables and evaluates the query over them, with no index or cache. This is a reference engine: it favors one obvious way to get the right answer over speed. Once an operation lands, the engine wakes waiters and schedules whatever became ready. Only state that a restart should discard stays in the process: queued work, retry timers and calls blocked by an error. Stored rows have no order, so calls and deliveries carry a sequence number.
 
-In SQLite, each inbox, function and outbox has its own tables, named `<pipeline>/<kind>/<id>`. Open the file with any SQLite client to read them:
+Each inbox, function and outbox has its own tables, named `<pipeline>/<kind>/<id>`. Open the file with any SQLite client to read them:
 
 ```sql
 SELECT row ->> '$.event.traceId', row ->> '$.event.message' FROM "Analytics/inbox/Failures";
@@ -34,9 +34,9 @@ SELECT row ->> '$.input', row ->> '$.status._tag' FROM "Analytics/calls/Classify
 
 Each table has a `key` and a `row`, which holds the row as JSON. SQLite's `->>` operator reads any field of it. Each installed query is a SQLite view named `tb_view_<n>`, and `tb_versions` holds every version of its rows. SQLite writes every number and memo key, so opening a file with a SQLite version that prints decimals differently can make calls run again.
 
-SQLite limits how deeply views can nest, and it expands a view again for each read. About 75 views that filter and project can build on each other, but only 5 that each join the previous one to itself. Past the limit, the first insert fails with "VIEWs and/or subqueries nested too deep". The memory engine has no such limit.
+SQLite limits how deeply views can nest, and it expands a view again for each read. About 75 views that filter and project can build on each other, but only 5 that each join the previous one to itself. Past the limit, the first insert fails with "VIEWs and/or subqueries nested too deep".
 
-A connection can fail after the database commits. [The SQL database](packages/sdk/src/internal/sqlDatabase.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
+A connection can fail after the database commits. [The database](packages/sdk/src/internal/sqlDatabase.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 
 Logical function calls and outbox deliveries share a [lifecycle](packages/sdk/src/internal/logicalCall.ts). Their current status and retry budget belong to the logical work. Each [physical call](packages/sdk/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
 
@@ -47,7 +47,7 @@ Logical function calls and outbox deliveries share a [lifecycle](packages/sdk/sr
 3. **Publish.** Each reply goes back through the same writer. It commits the outcome together with downstream work so the wait for an insert cannot finish between stages. For both the default wait and `yield* evaluation`, the engine checks committed calls and deliveries through the receipt's position without maintaining separate work counters. A retrying delivery keeps the wait open. An exhausted delivery fails the wait with `Outbox.Undeliverable` as the cause. Finite queries join pending calls by logical ID. A private call has no input position until an installed query needs it.
 4. **Reopen.** SQLite loads unfinished calls and unacknowledged deliveries on registration. It reuses durable answers and resumes calls with attempts left under the same logical IDs. Delivery retries keep the same ID and payload. Destinations must deduplicate because a successful write can lose its acknowledgment. An exhausted delivery still blocks the rest of its outbox after a restart.
 
-Memory and SQLite keep every call in one queryable history, so finite queries, installed views and suspended parents all reuse the same result. The [recovery test](packages/sdk/test/LocalPipelineEngineSql.test.ts) reopens a named pipeline and removes one of two copies without repeating normalization or analysis.
+The database keeps every call in one queryable history, so finite queries, installed views and suspended parents all reuse the same result. The [recovery test](packages/sdk/test/LocalPipelineEngineSql.test.ts) reopens a named pipeline and removes one of two copies without repeating normalization or analysis.
 
 ## Run one pipeline in three placements
 

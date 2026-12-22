@@ -338,7 +338,7 @@ it.effect(
       ]) {
         const failed = yield* Effect.flip(engine.evaluate(Events.insert(delta), { id: "tie" }));
 
-        expect(failed.cause).toEqual(new Error("latestBy needs a unique order"));
+        expect(failed.cause).toMatchObject({ message: "latestBy needs a unique order" });
       }
 
       yield* engine.evaluate(Events.insert([x, z]), { id: "tie" });

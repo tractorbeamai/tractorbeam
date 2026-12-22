@@ -15,7 +15,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { evaluate } from "../src/internal/evaluate.ts";
+import { evaluate } from "./evaluate.ts";
 
 const operations = Arbitrary.array(
   Arbitrary.schema(

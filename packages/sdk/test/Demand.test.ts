@@ -2,8 +2,8 @@ import { expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 
 import { demand } from "../src/internal/demand.ts";
-import { evaluate, pending } from "../src/internal/evaluate.ts";
 import { encode } from "../src/internal/value.ts";
+import { evaluate, pending } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
 
 const memoKey = (name: string, value: unknown) => encode([name, value]);

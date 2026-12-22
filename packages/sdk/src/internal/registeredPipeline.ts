@@ -86,7 +86,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
     const run = Effect.gen(function* () {
       for (;;) {
-        const { rows, waitPast } = yield* withWriterLock(step);
+        const { rows, waitPast } = yield* engine.exclusive(step);
 
         if (Option.isNone(waitPast)) {
           return rows;

@@ -43,7 +43,7 @@ For each lowering, test both laws independently. Shift the recorded inputs toget
 
 ## Production deployments need additional guarantees
 
-These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. The memory layer makes no restart guarantee. LocalPipelineEngine with a SQL database supports single-writer recovery only.
+These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. LocalPipelineEngine with a SQLite file supports single-writer recovery only, and its in-memory layer makes no restart guarantee.
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
@@ -278,12 +278,12 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 
 ### What LocalPipelineEngine implements
 
-[`Database`](packages/sdk/src/internal/database.ts) has two implementations that share only this interface. The memory version runs the [TypeScript evaluator](packages/sdk/src/internal/evaluate.ts), which defines the right answer. The SQLite version [compiles each query to SQL](packages/sdk/src/internal/sqlQuery.ts) and installs views as SQLite views. A [property test](packages/sdk/test/SqlQuery.test.ts) checks that both give the same rows or fail for the same reason. They can differ in the last digits of a sum and in how they order text outside the Basic Multilingual Plane.
+[`Database`](packages/sdk/src/internal/database.ts) has one implementation. It [compiles each query to SQL](packages/sdk/src/internal/sqlQuery.ts) and installs views as SQLite views. The tests keep a [TypeScript evaluator](packages/sdk/test/evaluate.ts) that defines the right answer. A [property test](packages/sdk/test/SqlQuery.test.ts) checks that SQLite gives the same rows or fails for the same reason. The two can differ in the last digits of a sum and in how they order text outside the Basic Multilingual Plane.
 
 | Part of the interface | LocalPipelineEngine |
 | --- | --- |
 | Transactions, lost replies, separate errors | Implemented. |
-| Tables | Implemented. In SQLite, each inbox, function and outbox has its own tables. Each holds rows as JSON under their keys. |
+| Tables | Implemented. Each inbox, function and outbox has its own tables. Each holds rows as JSON under their keys. |
 | Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |

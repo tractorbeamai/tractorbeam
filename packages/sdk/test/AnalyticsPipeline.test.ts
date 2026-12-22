@@ -24,6 +24,7 @@ import {
 } from "../../../examples/analytics/src/Analytics.ts";
 import * as Database from "../src/internal/database.ts";
 import { RpcId } from "../src/internal/procedure.ts";
+import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
 const row = { traceId: "42", category: "timeout", severity: 8 };
@@ -97,7 +98,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
       claims: [{ callId: "a", attemptId: "try1" }],
       reservations: [{ slotId: "gpu", attemptId: "try1" }],
     });
-  }).pipe(Effect.provide(Database.layerMemory)),
+  }).pipe(Effect.provide(SqlDatabase.layerMemory)),
 );
 
 it.effect(
@@ -136,7 +137,10 @@ it.effect(
         schema: Schema.Struct({ body: Schema.String, offset: Schema.BigInt }),
       };
 
-      const malformed = yield* Effect.flip(service.evaluate(incompatible));
+      const malformed = yield* Effect.flip(
+        service.evaluate({ ...query, schema: Schema.Struct({ body: Schema.Finite }) }),
+      );
+
       expect(malformed._tag).toBe("SchemaError");
       const WrongSchema = View.make("Bytes", { query: incompatible });
       const mismatch = yield* Effect.flip(service.snapshot(WrongSchema));
