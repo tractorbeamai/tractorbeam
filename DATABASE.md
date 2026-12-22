@@ -165,7 +165,7 @@ Choosing a batch, talking to workers and interpreting a reply are decisions, so 
 
 ### Demand is a relation
 
-Evaluating a view also discovers which functions to call. Today the TypeScript evaluator does that through a callback into the engine, so no database can maintain the view. **Not implemented yet:** the SDK will rewrite each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator.
+Evaluating a view also discovers which functions to call. Today the TypeScript evaluator does that through a callback into the engine, so no database can maintain the view. The SDK will rewrite each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. **The engine doesn't use this yet.** [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query, and nothing calls it outside its tests.
 
 Take `Query.from(Traces).select((t) => ({ id: t.id, category: Analyze.call(t.messages) }))`. It becomes:
 
@@ -207,6 +207,12 @@ With an explicit function `key`, several inputs can share one key. `missing` the
 - **Nested calls start in order.** In `Analyze.call(Render.call(row))`, `uses` for `Analyze` reads the join with `Render`'s answers.
 - **An unanswered row stays until the step ends.** Left-join the answers and drop unanswered rows last. A window must still count a row whose other column is waiting, and must skip a row whose own input is waiting.
 
+#### Deriving demand and joining answers are separate steps
+
+`demand` returns one `uses` query per call and leaves the view's own query alone. Inside these queries a call means "the recorded answer for this key", and a row without one waits. The TypeScript evaluator already reads calls that way, so LocalPipelineEngine needs nothing more.
+
+A database that compiles queries also has to turn each remaining call into a join with `answers`, as `analyzed` does above. TODO: write that step for Tractorbeam Database. The rules about unanswered rows apply to it.
+
 #### One transaction handles one cause
 
 The engine does this for each accepted input or worker reply:
@@ -235,7 +241,7 @@ A handler that requests a child is not query demand. The engine records that req
 
 #### Build it in LocalPipelineEngine first
 
-1. Write the rewrite as a function from query to queries. Generate queries, inputs and answers, then compare its rows and demand with the evaluator's callback.
+1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
 2. Let storage own views. It evaluates each installed query again at the end of a transaction and keeps the version. The `rows` and `publish` operations go away.
 3. Switch the engine to the four steps above. Delete the callback, the second evaluation that compares demand, and the copies of inputs that finite queries hold.
 
