@@ -40,7 +40,7 @@ const Seeded = Inbox.make("Seeded", {
   from: Stream.make({ traceId: "a", message: "Request timed out" }),
 });
 
-const Ingest = Pipeline.make("Ingest", { inboxes: [Seeded], functions: [], outboxes: [] });
+const Ingest = Pipeline.make("Ingest", { inboxes: [Seeded] });
 
 const forward = Effect.gen(function* () {
   const ingest = yield* Ingest;
@@ -107,7 +107,7 @@ The [triage example](../../examples/github-triage/src/Triage.ts) uses `@tractorb
 ```ts
 const Work = GitHub.make("Work");
 const github = GitHub.issues(Work);
-const Triage = Pipeline.make("Triage", { ...github.members, outboxes: [] });
+const Triage = Pipeline.make("Triage", github.members);
 ```
 
 Forward deliveries to `Triage.inboxes[0]` as in the stream example above. Read `github.Issues` for each issue's `id`, `title` and `state`.

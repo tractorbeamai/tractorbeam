@@ -69,8 +69,6 @@ const Booked = View.make("Booked", { query: booked });
 const Schedule = Pipeline.make("Schedule", {
   inboxes: [Tours],
   views: [Booked],
-  functions: [],
-  outboxes: [],
 });
 ```
 

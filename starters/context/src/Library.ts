@@ -51,5 +51,4 @@ export const Library = Pipeline.make("Library", {
   inboxes: [Pages],
   functions: [ReadPage, Extract],
   views: [Catalog],
-  outboxes: [],
 });

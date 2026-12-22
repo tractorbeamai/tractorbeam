@@ -23,12 +23,14 @@ const Analytics = Pipeline.make("Analytics", {
 });
 ```
 
-| Member      | Holds                                                                |
-| ----------- | -------------------------------------------------------------------- |
-| `inboxes`   | Every [Inbox](inbox.md) the pipeline accepts rows into.              |
-| `functions` | Every [Fn](fn.md) a query calls, declared or implemented.            |
-| `views`     | Optional. Every [View](view.md), including views nothing else reads. |
-| `outboxes`  | Every [Outbox](outbox.md), declared or implemented.                  |
+| Member      | Holds                                                      |
+| ----------- | ---------------------------------------------------------- |
+| `inboxes`   | Every [Inbox](inbox.md) the pipeline accepts rows into.    |
+| `functions` | Every [Fn](fn.md) a query calls, declared or implemented.  |
+| `views`     | Every [View](view.md), including views nothing else reads. |
+| `outboxes`  | Every [Outbox](outbox.md), declared or implemented.        |
+
+Leave out any list that would be empty. A pipeline that only receives rows and answers queries needs just `inboxes`.
 
 List every declaration, including functions used only in one-off queries or nested calls. If the pipeline won't start, check where it failed:
 

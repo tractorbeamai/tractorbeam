@@ -45,7 +45,6 @@ const classified = Query.from(Failures).select((f) => ({
 const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
-  outboxes: [],
 });
 
 const program = Effect.gen(function* () {
@@ -76,7 +75,7 @@ classify Request timed out
 
 Notice that defining the query doesn't run the classifier. Tractorbeam knows which inputs the classifier needs, but it doesn't need to compute anything until you ask for the result.
 
-`Analytics` is the **pipeline** that brings the inbox and function together. We're going to read the results ourselves, so we leave `outboxes` empty. You'd add an [outbox](reference/outbox.md) if you wanted to send changes to another system.
+`Analytics` is the **pipeline** that brings the inbox and function together. We're going to read the results ourselves, so we leave out `outboxes`. You'd add an [outbox](reference/outbox.md) if you wanted to send changes to another system.
 
 ### When the classifier runs
 

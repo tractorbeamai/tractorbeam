@@ -53,7 +53,6 @@ const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
   views: [Totals],
-  outboxes: [],
 });
 
 const program = Effect.gen(function* () {

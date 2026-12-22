@@ -95,7 +95,6 @@ const Library = Pipeline.make("Library", {
   inboxes: [Documents],
   functions: [ReadPage, Extract],
   views: [Texts],
-  outboxes: [],
 });
 ```
 

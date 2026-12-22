@@ -34,5 +34,4 @@ export const Triage = Pipeline.make("Triage", {
   inboxes: [Failures],
   functions: [Classify],
   views: [Causes],
-  outboxes: [],
 });

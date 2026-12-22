@@ -22,6 +22,7 @@ it("exposes the same logical contract with or without an implementation", () => 
     const pipeline = plan("ParseTraces", {
       inboxes: [],
       functions: [member],
+      views: [],
       outboxes: [],
     });
 
@@ -89,6 +90,7 @@ it.effect.prop(
       const logicalPlan = plan("Nested", {
         inboxes: [],
         functions: [fn],
+        views: [],
         outboxes: [],
       });
 

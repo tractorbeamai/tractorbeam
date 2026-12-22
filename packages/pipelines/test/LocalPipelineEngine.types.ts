@@ -1,10 +1,14 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import {
   Fn,
+  Inbox,
   LocalPipelineEngine,
+  Outbox,
   Pipeline,
   type PipelineEngine,
+  Query,
   Resource,
+  View,
   Worker,
 } from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
@@ -142,3 +146,45 @@ LocalPipelineEngine.run(
 
 // @ts-expect-error EmbedTrace is declared but has no local implementation.
 LocalPipelineEngine.run(AgentAnalytics, { storage: Storage, providers: ModelLive }, Effect.void);
+
+const Numbers = Inbox.make("Numbers", { schema: Schema.Struct({ value: Schema.Int }) });
+const numbers = Query.from(Numbers).select((n) => n);
+const Copy = View.make("Copy", { query: numbers });
+const Send = Outbox.make("Send", { query: numbers, to: () => Effect.asVoid(Model) });
+const Declared = Outbox.make("Declared", { query: numbers });
+
+const implicit = Pipeline.make("Rendering", { functions: [render] });
+const Implicit = LocalPipelineEngine.layerMemory(implicit);
+true satisfies Types.Equals<typeof Implicit, typeof Memory>;
+true satisfies Types.Equals<typeof implicit.functions, readonly [typeof render]>;
+true satisfies Types.Equals<typeof implicit.inboxes, readonly []>;
+true satisfies Types.Equals<typeof implicit.views, readonly []>;
+true satisfies Types.Equals<typeof implicit.outboxes, readonly []>;
+
+const Passive = LocalPipelineEngine.layerMemory(
+  Pipeline.make("Passive", { inboxes: [Numbers], views: [Copy] }),
+);
+
+true satisfies Types.Equals<Layer.Services<typeof Passive>, never>;
+const Empty = LocalPipelineEngine.layerMemory(Pipeline.make("Empty", {}));
+true satisfies Types.Equals<Layer.Services<typeof Empty>, never>;
+
+const Sending = LocalPipelineEngine.layerMemory(
+  Pipeline.make("Sending", { inboxes: [Numbers], outboxes: [Send] }),
+);
+
+true satisfies Types.Equals<Layer.Services<typeof Sending>, Model>;
+
+const declared = Pipeline.make("Declared", { inboxes: [Numbers], outboxes: [Declared] });
+// @ts-expect-error Omitting functions does not hide an outbox without an implementation.
+LocalPipelineEngine.layerMemory(declared);
+// @ts-expect-error A misspelled list must not look like an omitted one.
+Pipeline.make("Misspelled", { inboxes: [Numbers], function: [render] });
+// @ts-expect-error A misspelled list is rejected even when it is the only one.
+Pipeline.make("Misspelled", { outbox: [Send] });
+// @ts-expect-error An inbox is not a function.
+Pipeline.make("Misplaced", { functions: [Numbers] });
+// @ts-expect-error A function is not an outbox.
+Pipeline.make("Misplaced", { outboxes: [render] });
+// @ts-expect-error A pipeline still takes its members, even when there are none.
+Pipeline.make("Missing");

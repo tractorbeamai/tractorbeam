@@ -165,5 +165,4 @@ export const ProductReviews = Pipeline.make("ProductReviews", {
   inboxes: [Reviews],
   functions: [ReadReview, Embed, ResolveThemes],
   views: [Opinions, Vocabulary, Themes],
-  outboxes: [],
 });

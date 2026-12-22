@@ -20,11 +20,16 @@ import {
 import type { Fields, Query } from "./query.ts";
 import { named } from "./service.ts";
 
-export type Members = {
-  inboxes: readonly Inbox.Any[];
-  functions: readonly Fn.Any[];
-  views?: readonly View<Fields>[];
-  outboxes: readonly Outbox.Any[];
+export type Members<
+  Inboxes extends readonly Inbox.Any[] = readonly Inbox.Any[],
+  Functions extends readonly Fn.Any[] = readonly Fn.Any[],
+  Views extends readonly View<Fields>[] = readonly View<Fields>[],
+  Outboxes extends readonly Outbox.Any[] = readonly Outbox.Any[],
+> = {
+  readonly inboxes?: Inboxes;
+  readonly functions?: Functions;
+  readonly views?: Views;
+  readonly outboxes?: Outboxes;
 };
 
 // Only logical data crosses into the engine. Even inline handlers belong to
@@ -85,14 +90,14 @@ function unique(kind: string, members: readonly { readonly id: string }[]) {
   }
 }
 
-export function plan(name: string, members: Members) {
+export function plan(name: string, members: Required<Members>) {
   const logicalPlan: LogicalPlan = {
     name,
     inboxes: members.inboxes.map(({ id, schema }) => ({ id, schema })),
     functions: members.functions.map(
       (member) => ("definition" in member ? member.definition : member)[Fn.Logical],
     ),
-    views: (members.views ?? []).map(({ id, query }) => ({ id, query })),
+    views: members.views.map(({ id, query }) => ({ id, query })),
     outboxes: members.outboxes.map((member) =>
       Struct.pick("definition" in member ? member.definition : member, [
         "id",
@@ -116,8 +121,20 @@ export function plan(name: string, members: Members) {
   return logicalPlan;
 }
 
-export function make<const N extends string, const M extends Members>(name: N, members: M) {
-  const logicalPlan = plan(name, members);
+// Inferring each list separately rejects misspelled members, which a single
+// parameter constrained by optional properties would accept and ignore.
+export function make<
+  const N extends string,
+  const Inboxes extends readonly Inbox.Any[] = readonly [],
+  const Functions extends readonly Fn.Any[] = readonly [],
+  const Views extends readonly View<Fields>[] = readonly [],
+  const Outboxes extends readonly Outbox.Any[] = readonly [],
+>(name: N, members: Members<Inboxes, Functions, Views, Outboxes>) {
+  const { inboxes = [], functions = [], views = [], outboxes = [] } = members;
+
+  // An omitted list infers as its default, `readonly []`.
+  const lists = { inboxes, functions, views, outboxes } as Required<typeof members>;
+  const logicalPlan = plan(name, lists);
   const service = named<Service>()("Pipeline", name);
 
   const Live = Layer.effect(
@@ -125,5 +142,5 @@ export function make<const N extends string, const M extends Members>(name: N, m
     PipelineEngine.use((engine) => engine.register(logicalPlan)),
   );
 
-  return Object.assign(service, members, { id: name, layer: Live });
+  return Object.assign(service, lists, { id: name, layer: Live });
 }
