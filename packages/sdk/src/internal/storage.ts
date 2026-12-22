@@ -103,6 +103,16 @@ function codec<A>({ schema }: Table<A>) {
   return cached as Schema.Codec<readonly A[], string>;
 }
 
+// Rows as a later read returns them. JSON has no undefined, so where a schema
+// also allows null, an undefined value reads back as null.
+export const stored = Effect.fnUntraced(function* <const Rows extends readonly unknown[]>(
+  table: Table<Rows[number]>,
+  rows: Rows,
+) {
+  const payload = yield* Schema.encodeEffect(codec(table))(rows);
+  return (yield* Schema.decodeEffect(codec(table))(payload)) as Rows;
+}, DatabaseError.refail);
+
 export function make(
   read: (name: string, revision?: number) => Effect.Effect<Version | undefined, DatabaseError>,
   publish: (writes: ReadonlyMap<string, string>) => Effect.Effect<void, DatabaseError>,

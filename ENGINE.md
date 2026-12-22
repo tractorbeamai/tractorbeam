@@ -44,7 +44,7 @@ Derive completion from committed calls and deliveries in that input prefix. A re
 
 Running `pipeline.evaluate(query)` captures finite inbox inputs and returns rows. With `wait: false` the query captures its inputs when started, not when awaited. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
 
-Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending calls is valid even if inference takes twenty minutes.
+Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending calls is valid even if inference takes twenty minutes. LocalPipelineEngine first evaluates installed queries at a new pipeline's first commit, normally an insert, so registration alone starts no calls or deliveries. Until then every view is empty, including a global aggregate.
 
 ## What every engine owes a pipeline
 
@@ -233,6 +233,7 @@ Register additional checks for the guarantees or comparisons you need:
 | --- | --- |
 | [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
 | [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention. Supply storage to exercise reopening too. |
+| [NestedCallSimulation.suite](packages/engine-test/src/NestedCallSimulation.ts) | Run generated graphs of nested calls under seeded fiber orders while leaves fail, time out and retry. Every call must reach the outcome its graph determines. |
 | [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against an independent SQLite evaluator. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 
 The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) compare both storage options with SQLite because `LocalPipelineEngine` evaluates plans in TypeScript. The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.

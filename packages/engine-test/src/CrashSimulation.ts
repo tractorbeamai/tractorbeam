@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
-import { effectRuntime, type SchedStrategy, SplitMix64 } from "@anomaly/tear/host/effect";
+import type { SchedStrategy } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
 import { Fn, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
 import type { Change } from "@tractorbeam/sdk/Query";
@@ -14,7 +14,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
@@ -32,6 +31,7 @@ import {
 } from "./internal/generatedQueries.ts";
 import type { Engine } from "./internal/properties.ts";
 import { apply, encode, multiset } from "./internal/rows.ts";
+import { simulate } from "./internal/simulate.ts";
 
 const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
@@ -65,12 +65,13 @@ type Life = { readonly index: number; started: boolean; crashed: boolean; healed
 /**
  * Runs an application against an engine whose process crashes at generated
  * points: just before or just after any commit, or between commits while
- * calls and deliveries are in flight. Each restart opens the same database
- * file. When the script runs out, every fault stops in whichever process is
- * running, and that process must finish all accepted work within
- * `convergence`. The application follows the documented recovery protocol,
- * resending each batch under its ID, then checks what it can observe through
- * the SDK.
+ * calls and deliveries are in flight. A commit can also lose only its reply,
+ * as when a connection drops, in a process that keeps running. Each restart
+ * opens the same database file. When the script runs out, every fault stops in
+ * whichever process is running, and that process must finish all accepted work
+ * within `convergence`. The application follows the documented recovery
+ * protocol, resending each batch under its ID, then checks what it can observe
+ * through the SDK.
  */
 export function suite<E, SE>(
   name: string,
@@ -94,6 +95,7 @@ export function suite<E, SE>(
       swarm: Arbitrary.all({
         beforeCommit: odds,
         afterCommit: odds,
+        lostReply: odds,
         afterCall: odds,
         betweenCommits: odds,
         declined: odds,
@@ -126,6 +128,7 @@ export function suite<E, SE>(
           after: 0,
           kills: 0,
           finished: 0,
+          lostReplies: 0,
           startup: false,
           inFlight: false,
           healedRunning: false,
@@ -328,6 +331,7 @@ export function suite<E, SE>(
                   }
 
                   let after = false;
+                  let lostReply = false;
 
                   return sql
                     .withTransaction(
@@ -340,6 +344,7 @@ export function suite<E, SE>(
                           }
 
                           after = due(swarm.afterCommit);
+                          lostReply = !after && chance(swarm.lostReply);
                           return Effect.succeed(value);
                         }),
                       ),
@@ -351,6 +356,12 @@ export function suite<E, SE>(
                         if (after) {
                           stats.after++;
                           crash(`after commit ${commits - 1}`);
+                          return lost;
+                        }
+
+                        if (lostReply) {
+                          stats.lostReplies++;
+                          log.push(`  lose the reply to commit ${commits - 1}`);
                           return lost;
                         }
 
@@ -600,6 +611,7 @@ export function suite<E, SE>(
 
         sometimes(stats.before > 0, "a crash rolled back a commit");
         sometimes(stats.after > 0, "a crash lost the reply to a durable commit");
+        sometimes(stats.lostReplies > 0, "a running process lost the reply to a durable commit");
         sometimes(stats.kills > 0, "a crash stopped the process between commits");
 
         sometimes(
@@ -631,53 +643,4 @@ export function suite<E, SE>(
     // miss one with a chance of about 1 in 40,000.
     { timeout: 60_000, arbitrary: { runs: 100 } },
   );
-}
-
-// Runs a simulation on tear's Effect runtime. At every yield it picks the next
-// fiber from `seed` with `strategy`, and fibers yield every 16 operations. When
-// every fiber waits, time jumps to the next timer, so the simulation passes
-// time with `Effect.sleep` and never has to guess how long the engine needs.
-// UUIDs, `Date.now` and `Math.random` come from the seed too.
-function simulate(seed: number, strategy: SchedStrategy) {
-  return <E>(simulation: Effect.Effect<void, E, Scope.Scope>) =>
-    Effect.gen(function* () {
-      const rt = yield* Effect.acquireRelease(
-        Effect.sync(() => effectRuntime({ strategy, seedWallClockAndCrypto: true })),
-        (runtime) => Effect.sync(() => runtime.teardown()),
-      );
-
-      rt.attachTrial({ trialSeed: BigInt(seed) });
-      const picker = rt.schedController().createExplorationStepPicker(new SplitMix64(BigInt(seed)));
-      let exit: Exit.Exit<void, E> | undefined;
-
-      void rt
-        .runEffect(simulation.pipe(Effect.scoped, Effect.exit, Effect.provide(rt.layer)))
-        .then((result) => {
-          exit = result;
-        });
-
-      // The simulation's fiber sets `exit` from a callback.
-      for (;;) {
-        if (exit !== undefined) {
-          return yield* exit;
-        }
-
-        const next = rt.nextTimerNs();
-
-        if (rt.pendingWork().runnableTasks > 0) {
-          yield* Effect.promise(() => rt.settleStep(picker));
-        } else if (next !== null) {
-          yield* Effect.promise(() => rt.drain(next));
-        } else {
-          // A fiber waiting on a promise resumes once microtasks run.
-          yield* Effect.promise(() => rt.settleStep(picker));
-
-          if (exit === undefined && rt.pendingWork().runnableTasks === 0) {
-            return yield* Effect.die(
-              new Error("Every fiber waits on something that never happens"),
-            );
-          }
-        }
-      }
-    });
 }

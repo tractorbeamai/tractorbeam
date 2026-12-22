@@ -93,6 +93,102 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
     },
   );
 
+  // Storage writes JSON, which has no undefined. Reading a row back must never look like a change.
+  it.effect.prop(
+    `${name}: missing and null columns settle after one delivery and one call`,
+    {
+      kind: Arbitrary.schema(Schema.Literals(["optional", "optionalKey", "nullish"])),
+      nullable: Arbitrary.schema(Schema.Boolean),
+      shape: Arbitrary.schema(Schema.Literals(["select", "extend", "groupBy", "leftJoin"])),
+      values: Arbitrary.array(
+        Arbitrary.schema(Schema.Literals(["absent", "undefined", "null", "number"])),
+        { minLength: 1, maxLength: 4 },
+      ),
+    },
+    ({ kind, nullable, shape, values }) => {
+      const value = nullable ? Schema.NullOr(Schema.Finite) : Schema.Finite;
+
+      const field = {
+        optional: Schema.optional(value),
+        optionalKey: Schema.optionalKey(value),
+        nullish: Schema.NullishOr(value),
+      }[kind] as Schema.Schema<number | null | undefined>;
+
+      const events = Inbox.make("Events", { schema: Schema.Struct({ id: Schema.Int, field }) });
+      type Event = typeof events.schema.Type;
+
+      const cells = {
+        absent: {},
+        undefined: { field: undefined },
+        null: { field: null },
+        number: { field: 1 },
+      };
+
+      const rows = values
+        .map((cell, id) => ({ id, ...cells[cell] }) as Event)
+        .filter(Schema.is(events.schema));
+
+      const source = Query.from(events);
+
+      const query = {
+        select: () => source.select((r) => ({ id: r.id, out: r.field })),
+        extend: () =>
+          source.extend((r) => ({ out: r.field })).select((r) => ({ id: r.id, out: r.out })),
+        groupBy: () => source.groupBy((r) => ({ id: r.id, out: r.field })).aggregate(() => ({})),
+        leftJoin: () =>
+          source
+            .leftJoin(events, (l, r) => Query.eq(l.id, r.id))
+            .select((r) => ({ id: r.left.id, out: r.right.field })),
+      }[shape]();
+
+      const calls: number[] = [];
+
+      const visit = Fn.make("Visit", {
+        input: events.schema,
+        output: Schema.NullishOr(Schema.Finite),
+        run: (event) =>
+          Effect.sync(() => {
+            calls.push(event.id);
+            return event.field;
+          }),
+      });
+
+      const Visits = View.make("Visits", {
+        query: source.select((r) => ({ id: r.id, visited: visit.call(r) })),
+      });
+
+      const Rows = View.make("Rows", { query });
+      let deliveries = 0;
+
+      const Out = Outbox.make("Out", {
+        query,
+        // A change on every commit would deliver forever.
+        to: () => Effect.suspend(() => (++deliveries > 5 ? Effect.never : Effect.void)),
+      });
+
+      const pipeline = Pipeline.make("Missing", {
+        inboxes: [events],
+        functions: [visit],
+        views: [Rows, Visits],
+        outboxes: [Out],
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        yield* service.evaluate(events.insert(rows), { id: "one" });
+        yield* service.evaluate(events.insert([]), { id: "two" });
+        const snapshot = yield* service.snapshot(Rows);
+
+        expect(multiset(snapshot.rows.map((r) => ({ id: r.id, out: r.out ?? null })))).toEqual(
+          multiset(rows.map((r) => ({ id: r.id, out: r.field ?? null }))),
+        );
+
+        expect(deliveries).toBe(rows.length ? 1 : 0);
+        expect(calls.toSorted()).toEqual(rows.map((r) => r.id));
+      }).pipe(Effect.provide(engine(pipeline)));
+    },
+  );
+
   it.effect.prop(
     `${name}: nested calls share children and replay in input order without consuming retries`,
     {

@@ -21,7 +21,7 @@ import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import { Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
-import { type Table, Transaction, type Storage } from "./storage.ts";
+import { stored, type Table, Transaction, type Storage } from "./storage.ts";
 import { encode } from "./value.ts";
 
 type Engine = {
@@ -100,6 +100,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     ]),
   );
 
+  const replies = new Map<string, Table<PhysicalCall.PhysicalCall>>(
+    [...recorded, ...destinations.values()].map((table) => [table.id, table.physicalCallRows]),
+  );
+
   const deliveryTables = new Map(
     pipeline.outboxes.flatMap((outbox) =>
       [outbox.deliveries, outbox.physicalCalls].map((table) => [table.id, outbox] as const),
@@ -160,8 +164,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   // A receipt fences an input prefix. Descendants inherit the position of
   // the work that unlocked them, even when newer inputs have arrived.
-  const stored = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
-  let position = stored.rows[0] ?? 0;
+  const latest = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
+  let position = latest.rows[0] ?? 0;
 
   let changed = Deferred.makeUnsafe<void>();
 
@@ -289,6 +293,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         changed = false;
 
         for (const call of queued.values()) {
+          // A running or retrying child that a parent just requested still owns its outcome.
+          if (!Status.guards.Suspended(call.status) && !Status.guards.Queued(call.status)) {
+            continue;
+          }
+
           const indeterminate = history.dependencies
             .get(call.logicalCallId)
             ?.some(({ childLogicalCallId }) =>
@@ -347,7 +356,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         return Status.guards.Succeeded(call.status) ? call.status.value : pending;
       };
 
-      return yield* Effect.try({
+      const rows = yield* Effect.try({
         try: () =>
           evaluate(
             query,
@@ -358,6 +367,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
           ),
         catch: error,
       });
+
+      // Another query or a later comparison reads these rows back from storage.
+      const relation = results.get(query);
+      return relation ? yield* stored(relation, rows) : rows;
     });
 
     return { resolve, queued };
@@ -455,14 +468,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     rejection?: Cause.Cause<PipelineEngine.EngineError> | undefined;
     writes?: readonly Write[];
     input?: {
+      id: string;
       since: number;
       inbox: string;
       receipt: Table<typeof Receipt.Type>;
       events: readonly unknown[];
     };
-  }): Effect.Effect<Change & { commit: string }, PipelineEngine.EngineError> {
+  }): Effect.Effect<Change, PipelineEngine.EngineError> {
     return Effect.gen(function* () {
-      const commit = SecureRandom.uuidV4Unsafe();
       const history = copyHistory();
       const sources = new Map<string, readonly unknown[]>();
 
@@ -479,7 +492,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         }
 
         yield* Effect.try({ try: () => encode(input.events), catch: error });
-        sources.set(input.inbox, [...previous, ...input.events]);
+        const events = yield* stored(received.get(input.inbox)!, input.events);
+        sources.set(input.inbox, [...previous, ...events]);
       }
 
       if (physicalCall) {
@@ -575,9 +589,9 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
         // An input always advances the position.
         if (input) {
-          const { since } = input;
+          const { id, since } = input;
           yield* tx.replace(cursor, [since]);
-          yield* tx.insert(input.receipt, { id: commit, since });
+          yield* tx.insert(input.receipt, { id, since });
           yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
         }
 
@@ -631,14 +645,13 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         yield* schedule();
       });
 
-      return { commit, write, install };
+      return { write, install };
     }).pipe(PipelineEngine.EngineError.refail);
   }
 
   const publish = Effect.fnUntraced(function* (changes: Parameters<typeof prepare>[0]) {
     const change = yield* prepare(changes);
     yield* engine.commit(change);
-    return change.commit;
   });
 
   function block(ids: readonly string[], cause: Cause.Cause<PipelineEngine.EngineError>) {
@@ -701,32 +714,34 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
       return prepare({ physicalCall, updates });
     },
-    settle(running: PhysicalCall.Running, outcome: PhysicalCall.Outcome, at: number) {
+    settle: Effect.fnUntraced(function* (
+      running: PhysicalCall.Running,
+      outcome: PhysicalCall.Outcome,
+      at: number,
+    ) {
       const id = running.functionId;
       const budget = retry(id).maxAttempts;
       const rejection = PhysicalCall.Outcome.$is("Rejected")(outcome) ? outcome.cause : undefined;
 
       const outbox = destinations.has(id);
 
-      const physicalCall = PhysicalCall.finish(
-        running,
-        outbox ? Outbox.diagnostic(outcome) : outcome,
-        at,
-      );
+      const [physicalCall] = yield* stored(replies.get(id)!, [
+        PhysicalCall.finish(running, outbox ? Outbox.diagnostic(outcome) : outcome, at),
+      ]);
 
       if (outbox) {
         const row = head(id)!;
         const member = physicalCall.calls[0];
 
         if (member.logicalCallId !== row.deliveryId) {
-          throw new Error(`Cannot settle delivery ${row.deliveryId}`);
+          return yield* Effect.die(new Error(`Cannot settle delivery ${row.deliveryId}`));
         }
 
         const delivery = rejection
           ? LogicalCall.reject(row)
           : LogicalCall.settle(row, member.reply, budget);
 
-        return prepare({ physicalCall, rejection, writes: [{ outbox: id, delivery }] });
+        return yield* prepare({ physicalCall, rejection, writes: [{ outbox: id, delivery }] });
       }
 
       const updates = physicalCall.calls.map(({ logicalCallId, reply }) => {
@@ -734,8 +749,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         return rejection ? LogicalCall.reject(call) : LogicalCall.settle(call, reply, budget);
       });
 
-      return prepare({ physicalCall, updates, rejection });
-    },
+      return yield* prepare({ physicalCall, updates, rejection });
+    }, PipelineEngine.EngineError.refail),
     block,
   };
 
@@ -896,9 +911,9 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
     if (!accepted) {
       const since = position + 1;
-      const acceptedId = yield* publish({ input: { since, inbox, receipt: table, events } });
+      accepted = { id: SecureRandom.uuidV4Unsafe(), since };
+      yield* publish({ input: { ...accepted, inbox, receipt: table, events } });
       position = since;
-      accepted = { id: acceptedId, since };
     }
 
     return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), engine.stopped), {
@@ -928,5 +943,5 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     },
   } satisfies Pipeline.Encoded;
 
-  return { ...registration, operations };
+  return { ...registration, plan: pipeline, operations };
 });

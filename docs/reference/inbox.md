@@ -18,6 +18,8 @@ const Failures = Inbox.make("Failures", {
 
 Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engine also recognizes Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
 
+An optional field you leave out stays absent when a query selects it. If a field accepts both `undefined` and `null`, the engine stores `undefined` as `null`, so queries and functions see `null`.
+
 ## Choose a batch ID
 
 If you lose the reply to an insert, can you reconstruct the ID you used? A stable source ID lets you safely retry without counting the same failure twice. Within a pipeline and inbox, the first accepted batch wins.

@@ -13,7 +13,7 @@ import {
   type Node,
   type RelationPlan,
 } from "./query.ts";
-import { encode, readPath } from "./value.ts";
+import { encode, hasPath, readPath } from "./value.ts";
 
 export const pending = Symbol("pending");
 
@@ -332,6 +332,15 @@ export function evaluate(
     }
   }
 
+  // An absent optional field stays absent under its new name.
+  const project = (
+    fields: Readonly<Record<string, Node>>,
+    { row, original }: { row: unknown; original: unknown },
+  ) =>
+    Object.entries(fields)
+      .filter(([, node]) => !("path" in node) || hasPath(row, node.path))
+      .map(([name, node]) => [name, read(node, row, original)] as const);
+
   let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
@@ -418,7 +427,13 @@ export function evaluate(
           const row = { left: item.row, right: other };
 
           if (read(step.on, row, row) === true) {
-            matches.push({ row, original: row });
+            // A left join's columns are nullable, not optional.
+            const joined =
+              step.join === "left"
+                ? { ...row, right: Rec.map(empty, (_, key) => readPath(other, [key]) ?? null) }
+                : row;
+
+            matches.push({ row: joined, original: joined });
           }
         }
 
@@ -434,19 +449,16 @@ export function evaluate(
         return matches;
       });
     } else if ("groupBy" in step) {
-      const keys = Object.entries(step.groupBy);
       const aggregates = Object.entries(step.aggregate);
       const groups = new Map<string, { key: Record<string, unknown>; members: unknown[][] }>();
 
       // The empty global group has an identity even when no input survived.
-      if (!keys.length) {
+      if (!Object.keys(step.groupBy).length) {
         groups.set(encode({}), { key: {}, members: [] });
       }
 
       for (const { row, original } of rows) {
-        const key = Object.fromEntries(
-          keys.map(([name, node]) => [name, read(node, row, original)]),
-        );
+        const key = Object.fromEntries(project(step.groupBy, { row, original }));
 
         const values = aggregates.map(([, aggregate]) => read(aggregate.value, row, original));
 
@@ -525,9 +537,7 @@ export function evaluate(
       const fields = "extend" in step ? step.extend : step.select;
 
       rows = rows.flatMap((item) => {
-        const values = Object.entries(fields).map(
-          ([k, n]) => [k, read(n, item.row, item.original)] as const,
-        );
+        const values = project(fields, item);
 
         if (values.some(([, v]) => v === pending)) {
           return [];

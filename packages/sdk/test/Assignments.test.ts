@@ -112,7 +112,8 @@ it.effect.prop(
           {
             id: payload.physicalCallId,
             status: "completed",
-            calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
+            // Storage writes -0 as 0.
+            calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value + 0)) }],
           },
         ]);
       }).pipe(

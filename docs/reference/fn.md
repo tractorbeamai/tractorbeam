@@ -130,6 +130,8 @@ The engine retries only declared failures and unknown results with budget left. 
 
 Handler defects and protocol errors stop the affected calls until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
 
+An answer can also make a view or outbox query fail, for example when the query divides by a score of zero. The engine reports an `EngineError` and stops the calls that returned the answer. Other calls and pipelines keep running. Handle the value in the query with [`when`](query.md#scalar-operators) or a filter before reopening the pipeline.
+
 ## When to declare a function deterministic
 
 Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing, retries or which calls the engine records.

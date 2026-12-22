@@ -35,7 +35,7 @@ List every declaration, including functions used only in one-off queries or nest
 - **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and history tables for functions and outboxes must have unique names within the second. A duplicate in either set throws an error.
 - **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. If the worker lacks an implementation for a function or outbox, registration fails with a defect even if no query uses it yet.
 
-The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, batch history or outcomes. Building the layer again against the same storage reopens the pipeline with that name.
+The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, batch history or outcomes. Building the layer again against the same storage reopens the pipeline with that name. If one engine provides the same declaration to several parts of your application, they share one running pipeline. Building a different declaration under a name the engine is already running fails with a defect.
 
 ## Provide an engine
 
@@ -142,6 +142,8 @@ analytics.snapshot(view): Effect<{ cursor: string; rows }, EngineError | SchemaE
 ```
 
 Use `snapshot` to show a dashboard immediately, even while classification is running. It reads the available rows of a registered [view](view.md) without calling any function or waiting for pending work. A snapshot just after an insert with `wait: false` can omit messages still awaiting classification.
+
+On a new pipeline, every view is empty until the engine accepts the first insert into any of its inboxes. This includes a view that counts all rows: its snapshot has no rows at first, then always has one. To get a count of zero before any data arrives, evaluate the query directly.
 
 The engine looks up the view by name. An unknown name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.evaluate(totals)` to evaluate a query directly.
 
