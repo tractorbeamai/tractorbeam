@@ -124,9 +124,74 @@ This example uses one ordered lane per partition, with unique sequence numbers p
 
 The runtime selects a batch. In a short transaction it rechecks authorization, live demand or outstanding identity, eligibility, and capacity, then writes claims and reservations. Use authoritative transactional reads here: an eventual view alone can be stale. After commit, workers run outside the transaction. Another transaction checks the attempt token, releases reservations and writes the outcome or receipt. Retryable failures record an attempt and next eligible time without writing a terminal result. The next circuit step sees these writes. There is no recursive `Fix` around external work.
 
-## Three operations at the database boundary
+## The engine decides, the database remembers
 
-`LocalPipelineEngine` maps queries to relation identifiers. Every stored relation is a `Table`: an identifier and the schema whose JSON codec stores its rows. Each function's calls and each outbox's deliveries get their own table, typed by that function's or query's schemas. Its [internal storage](packages/sdk/src/internal/storage.ts) builds `commit`, `snapshot` and `subscribe` from reads of immutable versions and atomic publication of complete relations. SQL wraps the entire commit in a transaction. Memory and SQL share query evaluation, scheduling and dispatch.
+The engine and the database meet at one small interface. The engine decides what a reply means, which batch to run next and when to stop. The database stores rows, answers queries, keeps installed views current and says whether a transaction landed. It knows nothing about functions, retries or workers.
+
+```ts
+interface Storage {
+  // Tables and views, once per registration. Each table names its primary key.
+  define(...definitions: readonly (Table<any> | View<any>)[]): Effect<void, DatabaseError>;
+  // Runs `body` as one transaction. Fails with Conflict if a concurrent write changed what it read.
+  transaction<A, E>(body: Effect<A, E, Transaction>): Effect<A, E | DatabaseError | Conflict>;
+  get<A>(table: Table<A>, key: string): Effect<A | undefined, DatabaseError>;
+  query<F>(query: Query<F>): Effect<readonly Row<F>[], DatabaseError>;
+  // One view's rows with a cursor, then its net changes after that cursor.
+  snapshot<F>(view: View<F>): Effect<Snapshot<F>, DatabaseError>;
+  subscribe<F>(view: View<F>, after: string): Stream<Frame<F>, DatabaseError | InvalidCursor>;
+}
+
+interface Transaction {
+  get<A>(table: Table<A>, key: string): Effect<A | undefined, DatabaseError>;
+  query<F>(query: Query<F>): Effect<readonly Row<F>[], DatabaseError>;
+  // Writes one row under its primary key and returns it as a later read will.
+  put<A>(table: Table<A>, row: A): Effect<A, DatabaseError | SchemaError>;
+  delete<A>(table: Table<A>, key: string): Effect<void, DatabaseError>;
+}
+```
+
+### What each side can rely on
+
+- **A transaction reads its own writes.** Queries inside it see staged rows, encoded and decoded as storage will return them. The engine never needs to know how a row is stored.
+- **A transaction reports what happened.** If the connection drops during a commit, storage finds out whether the transaction landed. If it can't tell, it refuses further writes until it reopens.
+- **Bad data and an unavailable database fail differently.** A row its table can't encode is a `SchemaError`. The engine can reject the answer that produced it. A `DatabaseError` says nothing about the answer.
+- **Reads name what they need.** The engine asks for unfinished calls, a call by its memo key or a lease by its token. It never loads a table to find a row. The database chooses the index.
+- **Rows have no order.** Where order matters, as it does for deliveries to one outbox, the row carries an explicit sequence number.
+- **No query runs a handler.** The database reads recorded answers. It never calls a function to find one.
+
+### What stays in the engine
+
+Choosing a batch, talking to workers and interpreting a reply are decisions, so they stay above this interface. So do calls blocked by an error: reopening a pipeline is meant to clear them. Resource limits cross it. The database computes usage from recorded grants, and the engine decides whether to admit more work.
+
+### View maintenance needs demand as a relation
+
+Evaluating a view also discovers which functions to call. In TypeScript, the evaluator does this through a callback into the engine, so the database can't run it. Before views can move, each call in a query must become two relations: the inputs the query demands, and a join against recorded answers. The engine reads new demand like any other query and writes one row per new call. The view and its changes then follow from ordinary incremental maintenance.
+
+### What LocalPipelineEngine implements
+
+[`Storage`](packages/sdk/src/internal/storage.ts) has a memory and a SQL implementation. Both evaluate queries in TypeScript.
+
+| Part of the interface | LocalPipelineEngine |
+| --- | --- |
+| Transactions, lost replies, separate errors | Implemented. |
+| Writes and reads by key, queries for lookups | Not yet. It reads and replaces whole tables. |
+| Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
+| Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
+| Installed views | Not yet. The engine evaluates every view on every step and replaces its rows. |
+| Change notifications | `subscribe` polls. The engine wakes its own waiters. |
+
+### Tractorbeam's database already has these operations
+
+Keep the interface to what [Constellation #3355](https://github.com/tractorbeamai/constellation/pull/3355) can serve directly:
+
+| Interface | `packages/database/src/database.ts` in #3355 |
+| --- | --- |
+| `define` | `put` on a connection |
+| `transaction`, `Conflict` | `commit`, which fails with `Conflict` on a serialization failure |
+| `get`, `delete` | The same names on its `Transaction` |
+| `put` | `insert` for a new key, `replace` for an existing one |
+| `query` | `query` on a closed operator. It returns a Z-set, so expand weights into rows. |
+| `subscribe` | `subscribe` with `from`, which resumes at a commit |
 
 A #3355 engine should implement `PipelineEngine` directly, lower queries to operators and let the database maintain them. Extend Rust only for a guarantee that needs the database's transaction or publication boundary and makes sense without Tractorbeam. Paths starting with `src/` or `tests/` below are relative to `crates/database` in that branch.
 
