@@ -9,7 +9,59 @@ The engine decides which calls can start, records their outcomes and makes those
 | Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history with persistent storage. |
 | Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the in-memory example host loses them. |
 
+## Run a program
+
+Put a pipeline, its storage, its providers and the code that uses it in `tractorbeam.run.ts`. With `Analytics`, `Failures`, `Totals` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
+
+```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
+import * as Effect from "effect/Effect";
+
+export default LocalPipelineEngine.run(
+  Analytics,
+  {
+    storage: SqliteClient.layer({ filename: "analytics.db" }),
+    providers: ModelLive,
+  },
+  Effect.gen(function* () {
+    const analytics = yield* Analytics;
+    const batch = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
+    yield* analytics.evaluate(batch, { id: "page-1" });
+    return yield* analytics.snapshot(Totals);
+  }),
+);
+```
+
+Then run it from the same directory:
+
+```sh
+npx tractorbeam run
+```
+
+| Option | What to supply |
+| --- | --- |
+| `storage` | A layer for the `SqlClient` that holds the pipeline's state. Use the filename `:memory:` to start empty each time. Functions can't see this client. |
+| `providers` | One layer with every service that your functions, outboxes, resource limits and program need. Combine several with `Layer.mergeAll`, and give each its own dependencies, such as an HTTP client. Pass `Layer.empty` if nothing needs a service. |
+
+If a service is missing, TypeScript reports the error on `providers` and names the service.
+
+`run` returns an ordinary Effect with the type of your program's result and every way it can fail. Importing the file doesn't open the database, contact a provider or resume unfinished work. Those start when you run the Effect, and everything closes when the program ends. To run it from a test or another program, import it and pass it to `Effect.runPromise`.
+
+### The `tractorbeam run` command
+
+The command needs Node.js 24 or later, which runs TypeScript files without a build step. It looks for `tractorbeam.run.ts` in the current directory and runs its default export.
+
+- It loads `.env` from the same directory first. A variable that's already set in your shell keeps its value.
+- Arguments after `run` reach the program as `process.argv.slice(2)`. Put `--` before an argument that starts with a dash: `npx tractorbeam run -- --all`.
+- If the program returns a value, the command prints it to standard output.
+- If the program fails, the command prints the error to standard error and exits with code 1. Ctrl+C closes the database before exiting, with code 130.
+
+A failed function call doesn't fail the program, because the pipeline [records it](fn.md#inspect-missing-results). Check for calls that didn't succeed and fail the program yourself if you want a nonzero exit code.
+
 ## Choose local storage
+
+`LocalPipelineEngine.run` builds a layer for you. Build one yourself when your application already builds its own, when several pipelines share an engine or when functions run in a separate worker.
 
 Both layers take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
 

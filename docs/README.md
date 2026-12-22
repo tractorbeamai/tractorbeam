@@ -133,6 +133,7 @@ Start with [continuous computation](concepts/continuous-computation.md) to see h
 | Keep a result up to date | [View](reference/view.md) |
 | Deliver changes to another system | [Outbox](reference/outbox.md) |
 | Register declarations, send batches and read results | [Pipeline](reference/pipeline.md) |
+| Run a program from the terminal | [`tractorbeam run`](reference/engines.md#run-a-program) |
 | Choose what to keep across restarts | [Engines](reference/engines.md) |
 | Run handlers locally or over HTTP | [Worker](reference/worker.md) |
 

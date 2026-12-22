@@ -75,6 +75,8 @@ await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMem
 
 Three sessions failed, but `Classify` runs twice, because two of them have the same message. The totals still count all three.
 
+To keep the answers between runs, move the program to `tractorbeam.run.ts`, export `LocalPipelineEngine.run(...)` with a SQLite file and start it with `npx tractorbeam run`. [Getting started](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/getting-started.md#keep-state-in-sqlite) shows the change.
+
 ## Try it on real documents
 
 The [context library starter](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/context) parses public PDFs with Reducto, extracts names and topics with OpenAI and finds the page behind each one. Ask a second question and it makes no new model calls. You need your own API keys, and both providers charge for the first run.
