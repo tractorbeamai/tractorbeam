@@ -252,6 +252,7 @@ Today it does. If someone deletes a trace before `Analyze` starts, the engine st
 | Part of the interface | LocalPipelineEngine |
 | --- | --- |
 | Transactions, lost replies, separate errors | Implemented. |
+| Tables | Implemented. In SQLite, each inbox, function and outbox has its own tables, with a column for each field. |
 | Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |

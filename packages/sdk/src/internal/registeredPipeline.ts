@@ -69,6 +69,9 @@ const Receipt = Schema.Struct({
 
 const inOrder = (a: { sequence: number }, b: { sequence: number }) => a.sequence - b.sequence;
 
+// Keeps a "/" inside a name from reading as a separator.
+const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2F");
+
 const planId = ({ [Plan]: { from, steps, select } }: Query<Fields>) =>
   encode([from, steps, select]);
 
@@ -77,7 +80,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   // TODO: Check plan compatibility and migrate retained state on upgrades.
   // Deployment revisions must not reset receipts or pending deliveries.
-  const name = (kind: string, id = "") => encode([pipeline.name, kind, id]);
+  const name = (kind: string, ...id: readonly string[]) =>
+    [pipeline.name, kind, ...id].map(escape).join("/");
 
   // Every relation the engine stores, with the schema storage encodes it
   // with. A function's calls and an outbox's deliveries get their own
@@ -90,7 +94,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     },
   );
 
-  const receipts = table(name("receipts"), Receipt, {
+  const receipts = table(name("batches"), Receipt, {
     key: ({ inbox, batch }) => encode([inbox, batch]),
   });
 
@@ -107,7 +111,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         event: Schema.toType(schema),
       });
 
-      const events = table(name("input", id), row, {
+      const events = table(name("inbox", id), row, {
         key: ({ since, index }) => encode([since, index]),
       });
 
@@ -131,7 +135,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const recorded = new Map(
     pipeline.functions.map((fn) => {
-      const calls = table(name("history", fn.id), LogicalCall.LogicalCall(fn), {
+      const calls = table(name("calls", fn.id), LogicalCall.LogicalCall(fn), {
         key: (call) => call.logicalCallId,
       });
 
@@ -173,7 +177,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     ),
   ]);
 
-  db.define(
+  yield* db.define(
     clock,
     receipts,
     edges,

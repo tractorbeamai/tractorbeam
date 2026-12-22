@@ -93,8 +93,8 @@ export const close = Effect.fnUntraced(function* ({ token }: Lease, exit?: Schem
   }
 });
 
-export const make = (db: Storage["Service"]) => {
-  db.define(leases, receipts);
+export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
+  yield* db.define(leases, receipts);
 
   return {
     open: db.query(from(leases).select((lease) => lease)),
@@ -110,4 +110,4 @@ export const make = (db: Storage["Service"]) => {
       });
     }),
   };
-};
+});

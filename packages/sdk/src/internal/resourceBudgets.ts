@@ -90,7 +90,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
 
       if (!budget) {
         const table = chargeTable(key, schema);
-        db.define(table);
+        yield* db.define(table).pipe(EngineError.refail);
         budget = { tables, table, charges: db.query(from(table).select((charge) => charge)) };
         budgets.set(key, budget);
       }
