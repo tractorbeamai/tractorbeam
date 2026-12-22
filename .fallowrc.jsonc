@@ -64,8 +64,35 @@
   // Dependencies point one way: the SDK imports no other workspace code, and
   // only tests import the examples.
   "boundaries": {
+    // First match wins. Keep the SDK's private zones ahead of the package fallback.
     "zones": [
+      { "name": "sdk-tests", "patterns": ["packages/sdk/test/**"] },
       { "name": "tests", "patterns": ["packages/*/test/**"] },
+      {
+        "name": "execution",
+        "root": "packages/sdk/src/internal",
+        "patterns": [
+          "engineError.ts",
+          "evaluation.ts",
+          "execution.ts",
+          "logicalCall.ts",
+          "physicalCall.ts",
+          "physicalRpc.ts",
+          "query.ts",
+          "retry.ts",
+          "value.ts",
+        ],
+      },
+      { "name": "worker-protocol", "patterns": ["packages/sdk/src/internal/workerProtocol.ts"] },
+      { "name": "database", "patterns": ["packages/sdk/src/internal/database.ts"] },
+      { "name": "sqlite-compiler", "patterns": ["packages/sdk/src/internal/sqlite/query.ts"] },
+      { "name": "sqlite", "patterns": ["packages/sdk/src/internal/sqlite/**"] },
+      { "name": "local-engine", "patterns": ["packages/sdk/src/internal/localPipelineEngine.ts"] },
+      { "name": "sdk-internal", "patterns": ["packages/sdk/src/internal/**"] },
+      {
+        "name": "relations",
+        "patterns": ["packages/sdk/src/Inbox.ts", "packages/sdk/src/View.ts"],
+      },
       { "name": "sdk", "patterns": ["packages/sdk/**"] },
       { "name": "testing", "patterns": ["packages/testing/**"] },
       { "name": "engine-test", "patterns": ["packages/engine-test/**"] },
@@ -73,12 +100,65 @@
       { "name": "examples", "patterns": ["examples/**"] },
     ],
     "rules": [
-      { "from": "sdk", "allow": [] },
+      // Shared execution must not depend on Fn, Outbox or polling, even through types.
+      { "from": "execution", "allow": [] },
+      { "from": "worker-protocol", "allow": ["execution"] },
+      // Only the local engine selects SQLite. Only SQLite imports the compiler.
+      { "from": "database", "allow": ["execution", "sdk-internal"] },
+      { "from": "sqlite-compiler", "allow": ["execution"], "allowTypeOnly": ["sdk-internal"] },
+      { "from": "sqlite", "allow": ["sqlite-compiler", "database", "execution"] },
+      {
+        "from": "local-engine",
+        "allow": ["sqlite", "sdk-internal", "execution", "worker-protocol"],
+        "allowTypeOnly": ["database"],
+      },
+      {
+        "from": "sdk-internal",
+        "allow": ["execution", "worker-protocol", "database"],
+        "allowTypeOnly": ["relations"],
+      },
+      { "from": "relations", "allow": ["sdk-internal"], "allowTypeOnly": ["sdk", "execution"] },
+      { "from": "sdk", "allow": ["sdk-internal", "execution", "local-engine", "relations"] },
       { "from": "testing", "allow": [] },
-      { "from": "engine-test", "allow": ["sdk", "testing"] },
-      { "from": "connectors", "allow": ["sdk"] },
-      { "from": "examples", "allow": ["sdk", "connectors"] },
-      { "from": "tests", "allow": ["sdk", "testing", "engine-test", "connectors", "examples"] },
+      // Fallow follows named re-exports to their definitions, including query
+      // operators in execution and PipelineEngine types in sdk-internal.
+      {
+        "from": "engine-test",
+        "allow": ["sdk", "relations", "execution", "testing"],
+        "allowTypeOnly": ["sdk-internal"],
+      },
+      { "from": "connectors", "allow": ["sdk", "relations", "execution"] },
+      { "from": "examples", "allow": ["sdk", "relations", "execution", "connectors"] },
+      {
+        "from": "tests",
+        "allow": [
+          "sdk",
+          "relations",
+          "execution",
+          "testing",
+          "engine-test",
+          "connectors",
+          "examples",
+        ],
+      },
+      {
+        "from": "sdk-tests",
+        "allow": [
+          "sdk",
+          "relations",
+          "testing",
+          "engine-test",
+          "connectors",
+          "examples",
+          "sdk-internal",
+          "execution",
+          "worker-protocol",
+          "local-engine",
+          "database",
+          "sqlite",
+          "sqlite-compiler",
+        ],
+      },
     ],
   },
   "rules": {
