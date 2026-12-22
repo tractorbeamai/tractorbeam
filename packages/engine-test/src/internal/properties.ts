@@ -7,9 +7,11 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import type * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { multiset } from "./rows.ts";
 
@@ -372,6 +374,112 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         }).pipe(Effect.provide(engine(pipeline)));
       }),
   );
+
+  for (const outcome of ["answers", "fails"] as const) {
+    it.effect(
+      `${name}: an insert waits for a later insert's call that ${outcome} in the reply it needs`,
+      () =>
+        Effect.gen(function* () {
+          const source = Inbox.make("Source", { schema: Schema.Struct({ value: Schema.Int }) });
+          const requested = yield* Deferred.make<void>();
+          const moved = yield* Deferred.make<void>();
+          const blocked = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+
+          const hold = Effect.andThen(
+            Deferred.succeed(blocked, undefined),
+            Deferred.await(release),
+          );
+
+          const batches: string[] = [];
+
+          const next = Fn.make("Next", {
+            input: Schema.Int,
+            output: Schema.Int,
+            error: Schema.String,
+            retry: { maxAttempts: 2 },
+            batch: { maxSize: 2, maxWait: 0 },
+            run: (values) =>
+              Effect.gen(function* () {
+                const batch = values.join();
+                const again = batches.some((earlier) => earlier.includes("3"));
+                batches.push(batch);
+
+                if (batch === "1") {
+                  yield* Deferred.await(requested);
+                } else if (batch === "2,3") {
+                  yield* Deferred.await(moved);
+                } else if (again && values.includes(3)) {
+                  yield* hold;
+                }
+
+                return values.map((value) =>
+                  outcome === "fails" && value === 3 && !again
+                    ? Result.fail("busy")
+                    : Result.succeed(value + 1),
+                );
+              }),
+          });
+
+          const delivered: number[] = [];
+
+          const mirror = Outbox.make("Mirror", {
+            query: Query.from(source).select((r) => ({
+              value: next.call(next.call(next.call(r.value))),
+            })),
+            to: ({ changes }) =>
+              Effect.andThen(
+                hold,
+                Effect.sync(() => delivered.push(...changes.map(({ row }) => row.value))),
+              ),
+          });
+
+          const pipeline = Pipeline.make("SharedBatch", {
+            inboxes: [source],
+            functions: [next],
+            outboxes: [mirror],
+          });
+
+          yield* Effect.gen(function* () {
+            const service = yield* pipeline;
+
+            const first = yield* service.evaluate(source.insert([{ value: 1 }]), {
+              id: "1",
+              wait: false,
+            });
+
+            const seen = yield* Effect.forkChild(Effect.map(first, () => [...delivered]));
+
+            // The later insert requests the calls for 2 and 3 as one batch.
+            const second = yield* service.evaluate(source.insert([{ value: 2 }, { value: 3 }]), {
+              id: "2",
+              wait: false,
+            });
+
+            yield* Deferred.succeed(requested, undefined);
+
+            // The answer for 1 makes the first insert need 2, and the answer for 2 makes it need 3.
+            yield* service
+              .evaluate(Query.from(next.logicalCalls).select((c) => ({ status: c.status })))
+              .pipe(
+                Effect.repeat({
+                  until: (rows) => rows.some((r) => Predicate.isTagged(r.status, "Succeeded")),
+                }),
+              );
+
+            yield* Deferred.succeed(moved, undefined);
+            yield* Deferred.await(blocked);
+            yield* TestClock.adjust(1);
+            yield* Deferred.succeed(release, undefined);
+            const rows = yield* Fiber.join(seen);
+            expect(batches).toContain("2,3");
+            expect(rows).toContain(4);
+            yield* second;
+            expect(multiset(delivered)).toEqual(multiset([4, 5, 6]));
+          }).pipe(Effect.provide(engine(pipeline)));
+        }),
+    );
+  }
 
   it.effect.prop(
     `${name}: only the selected branch creates demand, with or without an installed view`,

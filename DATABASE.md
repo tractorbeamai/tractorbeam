@@ -237,7 +237,7 @@ The engine does this for each accepted input or worker reply:
 3. Compare each installed query's `demand` with its value before step 1. Where the count for an unfinished call grew, move that call to this cause's input position if that is earlier. This is how a wait for an earlier insert covers work that a later insert requested first.
 4. Write one delivery for each outbox whose query changed.
 
-A batch reply can answer calls from several input positions. Repeat the steps for each position, in order, inside the same transaction.
+A batch reply can answer calls from several input positions. Repeat the steps for each position, in order, inside the same transaction. If an answer at one position makes that position need another call in the same reply, record that call's outcome there too. Otherwise a wait for the earlier insert ends before its work does.
 
 A finite query uses the same rewrite over input rows up to the position where it started. `demand` gives each call a level, and a finite query settles one level before it reads the next, so it never sees a partial aggregate, join or window. Within a level, a row moves on to its next nested call without waiting for other rows. Calls have no input position, so it still copies any execution history it reads when it starts.
 
