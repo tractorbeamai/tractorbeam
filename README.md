@@ -12,6 +12,7 @@ Tractorbeam is in beta. The engine runs in one Node.js process and keeps its sta
 
 ## Start here
 
+- [Predictions starter](starters/predictions/README.md): did Caterpillar's sales forecasts hold up? Add the next annual report, see which predictions came true and check the source pages. Only the new page needs a model call.
 - [Context library starter](starters/context/README.md): read public PDFs with Reducto and OpenAI, build a directory of the names they mention and find the page behind each one. The second question makes no new model calls. You need your own API keys.
 - [Getting started](docs/getting-started.md): build a pipeline one step at a time. It needs no API key.
 - [What is Tractorbeam?](docs/README.md): the problem it solves, the concepts, guides and API reference.
@@ -22,7 +23,7 @@ Tractorbeam is in beta. The engine runs in one Node.js process and keeps its sta
 | Path | Contents |
 | --- | --- |
 | [`packages/pipelines`](packages/pipelines) | The npm package: the programming model and the local engine |
-| [`starters/context`](starters/context) | A project to copy and change |
+| [`starters`](starters) | Two projects to copy and change, with shared PDF and model clients |
 | [`docs`](docs) | Guides, concepts and reference |
 | [`ENGINE.md`](ENGINE.md) | What any engine must guarantee |
 | [`LOCAL_PIPELINE_ENGINE.md`](LOCAL_PIPELINE_ENGINE.md) | How the local engine works |

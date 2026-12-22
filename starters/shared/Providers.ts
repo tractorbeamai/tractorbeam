@@ -1,3 +1,4 @@
+import { OpenAiClient, OpenAiLanguageModel } from "@effect/ai-openai";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -77,3 +78,10 @@ export const Reducto = Layer.effect(
     return { parse };
   }),
 ).pipe(Layer.provide(FetchHttpClient.layer));
+
+const Model = OpenAiLanguageModel.layer({ model: "gpt-4o-mini", config: { store: false } }).pipe(
+  Layer.provide(OpenAiClient.layerConfig({ apiKey: Config.Redacted("OPENAI_API_KEY") })),
+  Layer.provide(FetchHttpClient.layer),
+);
+
+export const Providers = Layer.merge(Model, Reducto);

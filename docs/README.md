@@ -90,7 +90,7 @@ An empty queue alone can't tell you whether the customer has just one booking. C
 
 ## Where to start
 
-To work with real documents, copy the [context library starter](../starters/context/README.md). It reads public PDFs with your own Reducto and OpenAI keys, builds a directory of the names they mention and answers a second question without another model call.
+To work with real documents, compare [forecasts with reported results](../starters/predictions/README.md) or [find the pages behind a name](../starters/context/README.md). Both starters read public PDFs with your own Reducto and OpenAI keys and reuse the answers when you ask a second question.
 
 You can also try this programming model in a single Node.js process, without setting up a database server or connecting a model provider. In [Getting started](getting-started.md), you'll build a pipeline that counts failures across agent sessions. You'll see which messages the classifier reads, then save its work in SQLite and run the program again.
 
