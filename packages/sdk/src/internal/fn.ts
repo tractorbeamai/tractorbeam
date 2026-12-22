@@ -6,9 +6,12 @@ import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { type Evaluation, invoke } from "./evaluation.ts";
-import * as Procedure from "./procedure.ts";
+import * as FnWorker from "./fnWorker.ts";
+import { logicalCallId, physicalCallId, physicalCalls } from "./physicalCall.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
+import { validateRetry, type Retry } from "./retry.ts";
+import * as Worker from "./worker.ts";
 
 export { all } from "./evaluation.ts";
 
@@ -16,7 +19,7 @@ type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never
 
 export const Requirements = Context.Reference<
   ExecutionOptions & {
-    readonly retry: NonNullable<ExecutionOptions["retry"]>;
+    readonly retry: Retry;
     readonly deterministic: boolean;
     readonly resources?: readonly Pick<Requirement<never>, "key" | "fields">[];
     readonly batch?:
@@ -37,27 +40,8 @@ export type ExecutionOptions = {
   /** Set only when rerunning is safe and every input sharing a key gives the same value or typed failure. Defaults to false. */
   readonly deterministic?: boolean;
   readonly timeout?: Duration.Input;
-  // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
-  readonly retry?: {
-    readonly maxAttempts: number;
-    readonly initialDelay?: Duration.Input;
-    readonly maxDelay?: Duration.Input;
-    readonly multiplier?: number;
-  };
+  readonly retry?: Retry;
 };
-
-export function validateRetry(name: string, retry: NonNullable<ExecutionOptions["retry"]>) {
-  if (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1) {
-    throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
-  }
-
-  if (
-    retry.multiplier !== undefined &&
-    (!Number.isFinite(retry.multiplier) || retry.multiplier <= 0)
-  ) {
-    throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
-  }
-}
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
 type Resources<I, Id extends string> = {
@@ -107,33 +91,6 @@ export function status<O extends Schema.Top, E extends Schema.Top>(output: O, er
 export type Status<Output, Error> = ReturnType<
   typeof status<Schema.Schema<Output>, Schema.Schema<Error>>
 >["Type"];
-
-const logicalCallId = Schema.String.check(Schema.isUUID(4));
-const physicalCallId = Schema.String.check(Schema.isUUID(4));
-
-export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
-  id: Id,
-  output: O,
-  error: E,
-) {
-  return {
-    kind: "table",
-    id,
-    schema: Schema.Struct({
-      physicalCallId,
-      status: Schema.Literals(["running", "completed", "indeterminate"]),
-      authorizedAt: Schema.DateTimeUtc,
-      completedAt: Schema.Option(Schema.DateTimeUtc),
-      calls: Schema.NonEmptyArray(
-        Schema.Struct({
-          logicalCallId,
-          attempt: Schema.Int,
-          result: Schema.Option(Schema.Result(output, error)),
-        }),
-      ),
-    }),
-  } as const;
-}
 
 function relations<
   N extends string,
@@ -213,7 +170,7 @@ export interface Fn<
   /** Calling a child can replay the enclosing handler. Keep direct I/O in leaf functions. */
   (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation>;
   readonly [Logical]: Logical;
-  readonly [Procedure.RpcId]: ReturnType<typeof Procedure.procedure<N, I, O["Type"], E["Type"]>>;
+  readonly [Worker.RpcId]: ReturnType<typeof FnWorker.procedure<N, I, O["Type"], E["Type"]>>;
   readonly toLayer: ToLayer<N, I, O, E>;
   readonly key: "input" | Key<I["Type"]> | undefined;
   readonly memoKey: <R extends string>(
@@ -230,11 +187,11 @@ export type Implementation<
   R,
   Id extends string = string,
   Batch extends boolean = boolean,
-> = Procedure.Implementation<
+> = Worker.HandlerLayer<
   Fn<N, I, O, E>,
   Batch extends true
-    ? ReturnType<typeof Procedure.batch<N, I, O["Type"], E["Type"]>>
-    : Fn<N, I, O, E>[typeof Procedure.RpcId],
+    ? ReturnType<typeof FnWorker.batch<N, I, O["Type"], E["Type"]>>
+    : Fn<N, I, O, E>[typeof Worker.RpcId],
   R,
   Id
 >;
@@ -257,7 +214,7 @@ interface ToLayer<
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
-export type Any = Procedure.Member<Logical & { readonly [Logical]: Logical }>;
+export type Any = Worker.Member<Logical & { readonly [Logical]: Logical }>;
 
 function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
   name: N,
@@ -293,7 +250,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
           argument: arg[ExpressionTypeId].node,
         }),
       call,
-      [Procedure.RpcId]: Procedure.procedure(name, logical),
+      [Worker.RpcId]: FnWorker.procedure(name, logical),
       toLayer,
     },
   );
@@ -324,7 +281,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       validateRetry(name, retry);
     }
 
-    const rpc = (batch ? Procedure.batch(name, logical) : definition[Procedure.RpcId]).annotate(
+    const rpc = (batch ? FnWorker.batch(name, logical) : definition[Worker.RpcId]).annotate(
       Requirements,
       {
         deterministic,
@@ -335,7 +292,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       },
     );
 
-    return Procedure.toLayer(definition, rpc, handler, resources ?? []);
+    return FnWorker.toLayer(definition, rpc, handler, resources ?? []);
   }
 
   return definition;

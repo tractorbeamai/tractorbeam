@@ -18,6 +18,7 @@ import {
   type InvalidCursor,
 } from "./pipelineEngine.ts";
 import type { Fields, Query } from "./query.ts";
+import type { Retry } from "./retry.ts";
 import { named } from "./service.ts";
 
 export type Members = {
@@ -30,7 +31,7 @@ export type Members = {
 export type LogicalOutbox = {
   readonly id: string;
   readonly query: Query<Fields>;
-  readonly retry: NonNullable<Fn.ExecutionOptions["retry"]>;
+  readonly retry: Retry;
   readonly deliveries: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
 };

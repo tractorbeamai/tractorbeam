@@ -1,9 +1,13 @@
 import * as Effect from "effect/Effect";
+import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
-import * as Fn from "./internal/fn.ts";
+import { Execution } from "./Execution.ts";
+import { physicalCalls } from "./internal/physicalCall.ts";
 import type { LogicalOutbox } from "./internal/pipeline.ts";
-import * as Procedure from "./internal/procedure.ts";
+import { validateRetry, type Retry } from "./internal/retry.ts";
+import * as Worker from "./internal/worker.ts";
+import { executionFields, Rejected } from "./internal/workerProtocol.ts";
 import { Change, type Fields, type Output, type Query } from "./Query.ts";
 
 // A destination must deduplicate deliveryId or transact it with its write.
@@ -51,7 +55,7 @@ function relations<N extends string, P extends Fields>(name: N, query: Query<P>)
         status: Status,
       }),
     },
-    physicalCalls: Fn.physicalCalls(
+    physicalCalls: physicalCalls(
       `@tractorbeam/sdk/Outbox/${name}/physicalCalls`,
       Schema.Void,
       Schema.String,
@@ -59,11 +63,26 @@ function relations<N extends string, P extends Fields>(name: N, query: Query<P>)
   } as const;
 }
 
+function deliveryRpc<N extends string, P extends Fields>(
+  name: N,
+  input: Schema.Codec<Delivery<P>>,
+) {
+  return Rpc.make(name, {
+    payload: {
+      ...executionFields,
+      results: Schema.optionalKey(Schema.Never),
+      inputs: input.pipe(Schema.toType, Schema.NonEmptyArray),
+    },
+    success: Schema.Array(Schema.Result(Schema.Void, Schema.toType(OutboxError))),
+    error: Rejected,
+  });
+}
+
 // The logical declaration and its physical procedure, without a writer.
 export interface Outbox<N extends string, P extends Fields, F extends Fields> extends ReturnType<
   typeof relations<N, P>
 > {
-  readonly [Procedure.RpcId]: ReturnType<typeof Procedure.delivery<N, Delivery<P>, OutboxError>>;
+  readonly [Worker.RpcId]: ReturnType<typeof deliveryRpc<N, P>>;
   readonly retry: LogicalOutbox["retry"];
   readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
@@ -79,13 +98,12 @@ export type Implementation<
   P extends Fields,
   F extends Fields,
   R,
-> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>[typeof Procedure.RpcId], R>;
+> = Worker.HandlerLayer<Outbox<N, P, F>, Outbox<N, P, F>[typeof Worker.RpcId], R>;
 
 // Any declaration or implementation a pipeline can list.
-export type Any = Procedure.Member<LogicalOutbox>;
+export type Any = Worker.Member<LogicalOutbox>;
 
-type Options<P extends Fields, F extends Fields> = Output<P, F> &
-  Pick<Fn.ExecutionOptions, "retry">;
+type Options<P extends Fields, F extends Fields> = Output<P, F> & { readonly retry?: Retry };
 
 function declare<N extends string, P extends Fields, F extends Fields>(
   name: N,
@@ -99,7 +117,7 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     maxDelay: "5 minutes",
   };
 
-  Fn.validateRetry(name, retry);
+  validateRetry(name, retry);
 
   const tables = relations<N, P>(name, options.query);
 
@@ -108,19 +126,30 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     changes: tables.deliveries.schema.fields.changes,
   });
 
+  const rpc = deliveryRpc<N, P>(name, input);
+
   const definition: Outbox<N, P, F> = {
     id: name,
     retry,
     ...tables,
-    [Procedure.RpcId]: Procedure.delivery(name, input, OutboxError),
+    [Worker.RpcId]: rpc,
     toLayer: (to) =>
-      Procedure.writerLayer(definition, definition[Procedure.RpcId], (delivery) =>
-        to(delivery).pipe(
+      Worker.layer(definition, rpc, [], ({ inputs, results, ...execution }) => {
+        if (results !== undefined || inputs.length !== 1 || execution.attempts.length !== 1) {
+          return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+        }
+
+        const delivery = inputs[0];
+        return to(delivery).pipe(
           Effect.mapError((cause) =>
             OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
           ),
-        ),
-      ),
+          Effect.provideService(Execution, execution),
+          Effect.scoped,
+          Effect.result,
+          Effect.map((result) => [result]),
+        );
+      }),
     schema,
     query: options.query,
     input,

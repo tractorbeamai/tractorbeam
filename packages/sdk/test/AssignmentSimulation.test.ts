@@ -15,7 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { Unschedulable } from "../src/internal/localPipelineEngine.ts";
 import type { ReadError } from "../src/internal/pipelineEngine.ts";
-import { RpcId } from "../src/internal/procedure.ts";
+import { RpcId } from "../src/internal/worker.ts";
 import { Control, exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
 import * as Assignments from "./assignments.ts";
 import { Inference } from "./scheduling.ts";

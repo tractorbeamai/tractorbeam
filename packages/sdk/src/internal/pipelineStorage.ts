@@ -42,6 +42,7 @@ import {
   type Query,
 } from "./query.ts";
 import * as Replay from "./replay.ts";
+import type { Retry } from "./retry.ts";
 import { encode } from "./value.ts";
 
 type Reads = Pick<Database["Service"], "get" | "query">;
@@ -96,7 +97,7 @@ const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2
 export const make = Effect.fnUntraced(function* (
   pipeline: Pipeline.LogicalPlan,
   db: Database["Service"],
-  retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>,
+  retry: (id: string) => Retry,
 ) {
   // TODO: Check plan compatibility and migrate retained state on upgrades.
   // Deployment revisions must not reset receipts or pending deliveries.
@@ -641,7 +642,7 @@ export const make = Effect.fnUntraced(function* (
   // outbox. An outbox has at most one, since it delivers in order.
   const ready = Effect.fnUntraced(function* (awaited: ReadonlySet<string>) {
     const work = yield* needed(awaited);
-    const attempts = new Map<string, LogicalCall.Attempt[]>();
+    const attempts = new Map<string, PhysicalCall.Attempt[]>();
 
     const child = ({ request, childLogicalCallId }: LogicalCall.Dependency) =>
       Effect.map(
@@ -661,7 +662,7 @@ export const make = Effect.fnUntraced(function* (
     }
 
     for (const [outbox, [head]] of yield* unacknowledged(db)) {
-      const attempt = head && LogicalCall.next(head, retry(outbox), work);
+      const attempt = head && Outbox.next(head, destinations.get(outbox)!.retry);
 
       if (attempt) {
         attempts.set(outbox, [attempt]);
@@ -846,23 +847,32 @@ export const make = Effect.fnUntraced(function* (
 
         const last = yield* endings(tx);
 
-        const resume = <W extends LogicalCall.LogicalCall | Delivery>(
-          work: W,
-          id: string,
-          owner: string,
-        ) =>
-          waiting.has(id)
-            ? work
-            : LogicalCall.recover(work, last.get(id), retry(owner).maxAttempts);
-
         const updates = [...calls.values()].flatMap((call) => {
-          const next = resume(call, call.logicalCallId, call.functionId);
+          if (waiting.has(call.logicalCallId)) {
+            return [];
+          }
+
+          const next = LogicalCall.recover(
+            call,
+            last.get(call.logicalCallId),
+            retry(call.functionId).maxAttempts,
+          );
+
           return next === call ? [] : [next];
         });
 
         const writes = [...deliveries].flatMap(([outbox, rows]) =>
           rows.flatMap((row): Write[] => {
-            const delivery = resume(row, row.deliveryId, outbox);
+            if (waiting.has(row.deliveryId)) {
+              return [];
+            }
+
+            const delivery = Outbox.recover(
+              row,
+              last.get(row.deliveryId),
+              destinations.get(outbox)!.retry.maxAttempts,
+            );
+
             return delivery === row ? [] : [{ outbox, delivery }];
           }),
         );
@@ -873,25 +883,31 @@ export const make = Effect.fnUntraced(function* (
       }),
     ).pipe(EngineError.refail);
 
-  // Moves an outbox's delivery, or a function's calls, to their next status.
-  const move = Effect.fnUntraced(function* (
-    id: string,
+  const moveDelivery = Effect.fnUntraced(function* (
+    outbox: string,
+    deliveryId: string,
+    step: (row: Delivery) => Delivery,
+  ) {
+    const tx = yield* Transaction;
+    const row = (yield* tx.get(destinations.get(outbox)!.table, deliveryId))!;
+    yield* advance({ writes: [{ outbox, delivery: step(row) }] });
+  });
+
+  const moveCalls = Effect.fnUntraced(function* (
     ids: readonly string[],
-    step: <W extends LogicalCall.LogicalCall | Delivery>(work: W, index: number) => W,
+    step: (call: LogicalCall.LogicalCall) => LogicalCall.LogicalCall,
     suspended?: Parameters<typeof advance>[0]["suspended"],
   ) {
     const tx = yield* Transaction;
-    const outbox = destinations.get(id);
-
-    if (outbox) {
-      const row = (yield* tx.get(outbox.table, ids[0]!))!;
-      return yield* advance({ writes: [{ outbox: id, delivery: step(row, 0) }] });
-    }
-
     const { calls } = yield* unsettled(tx);
-    const updates = ids.map((logicalCallId, index) => step(calls.get(logicalCallId)!, index));
+    const updates = ids.map((logicalCallId) => step(calls.get(logicalCallId)!));
     return yield* advance({ updates, ...(suspended && { suspended }) });
   });
+
+  const stop = (id: string, ids: readonly string[], error: EngineError) =>
+    destinations.has(id)
+      ? moveDelivery(id, ids[0]!, (row) => Outbox.stop(row, error))
+      : moveCalls(ids, (call) => LogicalCall.stop(call, error));
 
   const finish = (
     running: PhysicalCall.Running,
@@ -904,24 +920,30 @@ export const make = Effect.fnUntraced(function* (
         yield* land(alongside);
         const tx = yield* Transaction;
         const { functionId: id, physicalCallId } = running;
-        const { maxAttempts } = retry(id);
+        const outbox = destinations.get(id);
         const ids = running.calls.map(({ logicalCallId }) => logicalCallId);
-        const known = destinations.has(id) ? Outbox.diagnostic(outcome) : outcome;
+        const known = outbox ? Outbox.diagnostic(outcome) : outcome;
         yield* tx.put(physicalTables.get(id)!.table, PhysicalCall.finish(running, known, at));
 
         if (PhysicalCall.Outcome.$is("Rejected")(known)) {
-          return yield* move(id, ids, (work) => LogicalCall.stop(work, known.error));
+          return yield* stop(id, ids, known.error);
         }
+
+        if (outbox) {
+          return yield* moveDelivery(id, ids[0]!, (row) =>
+            Outbox.settle(row, PhysicalCall.replyAt(known, 0), outbox.retry.maxAttempts),
+          );
+        }
+
+        const { maxAttempts } = retry(id);
 
         const replies = new Map(
           ids.map((logicalCallId, index) => [logicalCallId, PhysicalCall.replyAt(known, index)]),
         );
 
-        return yield* move(
-          id,
+        return yield* moveCalls(
           ids,
-          (work, index) =>
-            LogicalCall.settle(work, PhysicalCall.replyAt(known, index), maxAttempts),
+          (call) => LogicalCall.settle(call, replies.get(call.logicalCallId), maxAttempts),
           { physicalCallId, replies },
         );
       }),
@@ -960,16 +982,20 @@ export const make = Effect.fnUntraced(function* (
           const tx = yield* Transaction;
           const { functionId: id, calls } = physicalCall;
           yield* tx.put(physicalTables.get(id)!.table, physicalCall);
-          const ids = calls.map(({ logicalCallId }) => logicalCallId);
-          return yield* move(id, ids, LogicalCall.start);
+
+          if (destinations.has(id)) {
+            return yield* moveDelivery(id, calls[0].logicalCallId, Outbox.start);
+          }
+
+          return yield* moveCalls(
+            calls.map(({ logicalCallId }) => logicalCallId),
+            LogicalCall.start,
+          );
         }),
       ).pipe(EngineError.refail),
     // Records work that could not be dispatched as stopped.
     stop: (id: string, ids: readonly string[], error: EngineError) =>
-      commit(move(id, ids, (work) => LogicalCall.stop(work, error))).pipe(
-        holding(ids, error),
-        EngineError.refail,
-      ),
+      commit(stop(id, ids, error)).pipe(holding(ids, error), EngineError.refail),
     // An answer can make a view fail, such as by an overflow. Stop the call then,
     // as for a malformed reply. An unavailable database says nothing about the answer.
     settle: (

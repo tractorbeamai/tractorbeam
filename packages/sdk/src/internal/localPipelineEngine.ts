@@ -25,12 +25,10 @@ import type { Database } from "./database.ts";
 import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
-import * as LogicalCall from "./logicalCall.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
-import { Resources } from "./procedure.ts";
 import * as RegisteredPipeline from "./registeredPipeline.ts";
 import * as Resource from "./resource.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
@@ -51,7 +49,7 @@ import {
 type Pending = ResourceBudgets.Demand & {
   entry: Scheduler.Computation;
   rpc: Procedure;
-  call: LogicalCall.Attempt;
+  call: PhysicalCall.Attempt;
   parent: { traceId: string; spanId: string; sampled: boolean } | undefined;
 };
 
@@ -145,7 +143,7 @@ type Registered = Effect.Success<ReturnType<typeof RegisteredPipeline.make>>;
 const recheckAt = (evaluation: Resource.Evaluation) =>
   evaluation.status === "waiting" ? (evaluation.recheckAt ?? Infinity) : Infinity;
 
-function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<LogicalCall.Attempt>) {
+function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<PhysicalCall.Attempt>) {
   const results = calls.find((call) => call.results !== undefined)?.results;
 
   if (results && calls.length !== 1) {
@@ -219,7 +217,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const group = worker[Worker.Rpcs];
 
   const storage = yield* EngineStorage.make(
-    new Map([...worker[Resources].values()].flat().map(({ key, schema }) => [key, schema])),
+    new Map([...worker[Worker.Resources].values()].flat().map(({ key, schema }) => [key, schema])),
   );
 
   const scope = yield* Effect.scope;
@@ -246,7 +244,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     return holders.map((holder) => holder.physicalCallId);
   });
 
-  const budgets = yield* ResourceBudgets.make(storage, worker[Resources], active);
+  const budgets = yield* ResourceBudgets.make(storage, worker[Worker.Resources], active);
   const held = yield* storage.leases;
   let nextGrant = held.reduce((next, l) => Math.max(next, l.grant + 1), budgets.nextGrant);
 
@@ -305,7 +303,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const enqueueBatch = Effect.fn("Scheduling.enqueue", { captureStackTrace: false })(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly LogicalCall.Attempt[],
+    calls: readonly PhysicalCall.Attempt[],
   ) {
     const { batch } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
@@ -359,7 +357,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const schedule = Effect.fnUntraced(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly LogicalCall.Attempt[],
+    calls: readonly PhysicalCall.Attempt[],
   ) {
     const fresh = calls.filter(({ logicalCallId }) => !states.has(logicalCallId));
 
@@ -399,7 +397,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const halt = Effect.fnUntraced(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly LogicalCall.Attempt[],
+    calls: readonly PhysicalCall.Attempt[],
     error: EngineError,
   ) {
     const registered = pipelines.get(pipeline)!;

@@ -5,11 +5,11 @@ import type * as Scope from "effect/Scope";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { EngineStorage } from "./engineStorage.ts";
-import type * as Fn from "./fn.ts";
-import type * as LogicalCall from "./logicalCall.ts";
+import type * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import type { Fields, Query } from "./query.ts";
+import type { Retry } from "./retry.ts";
 import * as Revision from "./revision.ts";
 
 type Engine = {
@@ -18,14 +18,12 @@ type Engine = {
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   wake: Effect.Effect<void>;
   stopped: Effect.Effect<never, PipelineEngine.EngineError>;
-  retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
-  schedule: (id: string, calls: readonly LogicalCall.Attempt[]) => Effect.Effect<void>;
+  retry: (id: string) => Retry;
+  schedule: (id: string, calls: readonly PhysicalCall.Attempt[]) => Effect.Effect<void>;
 };
 
 export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan, engine: Engine) {
-  const retry = (id: string) => (outboxes.get(id) ?? { retry: engine.retry(id) }).retry;
-  const outboxes = new Map(pipeline.outboxes.map((outbox) => [outbox.id, outbox]));
-  const storage = yield* engine.storage.pipeline(pipeline, retry);
+  const storage = yield* engine.storage.pipeline(pipeline, engine.retry);
 
   // The calls each running finite query waits for.
   const reads = new Set<ReadonlySet<string>>();
@@ -117,7 +115,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     settle: (...args: Parameters<typeof storage.settle>) =>
       Effect.andThen(storage.settle(...args), follow),
     // The IDs of the given attempts that can still start.
-    eligible: Effect.fnUntraced(function* (id: string, calls: readonly LogicalCall.Attempt[]) {
+    eligible: Effect.fnUntraced(function* (id: string, calls: readonly PhysicalCall.Attempt[]) {
       const groups = yield* ready;
       const current = groups.get(id) ?? [];
       const attempts = new Map(current.map((call) => [call.logicalCallId, call.attempt]));

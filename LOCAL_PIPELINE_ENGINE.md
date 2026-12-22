@@ -38,7 +38,9 @@ SQLite limits how deeply views can nest, and it expands a view again for each re
 
 A connection can fail after the database commits. [The database](packages/sdk/src/internal/sqlDatabase.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 
-Logical function calls and outbox deliveries share a [lifecycle](packages/sdk/src/internal/logicalCall.ts). Their current status and retry budget belong to the logical work. One function, `close`, decides what follows when an attempt ends or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/sdk/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
+[Logical calls](packages/sdk/src/internal/logicalCall.ts) can suspend and replay on the same attempt. [Deliveries](packages/sdk/src/internal/outbox.ts) wait for an acknowledgement in order and keep the same delivery ID across retries. When the pipeline reopens, each applies its current retry budget to the last recorded attempt. With no attempts left, a declared failure gives `Failed` and a missing reply gives `Indeterminate`.
+
+Each [physical call](packages/sdk/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 
@@ -108,7 +110,7 @@ On open, the engine loads [charges, outbound leases and completion receipts](pac
 
 ### A lease gives an outbound worker the right to report one physical call
 
-`Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/procedure.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
+`Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its [RPC group](packages/sdk/src/internal/worker.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
 
 The [lease](packages/sdk/src/internal/leases.ts) gives the token holder authority to report the result. The [physical call ID](packages/sdk/src/Execution.ts) identifies the authorized run, not the right to report it. Effect RPC owns request IDs and headers for each hop. Resending a report keeps the same token and physical call ID. Retrying an outbox write starts a new physical call for the same delivery.
 

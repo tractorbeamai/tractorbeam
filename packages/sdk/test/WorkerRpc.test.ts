@@ -30,8 +30,7 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Requirements } from "../src/internal/fn.ts";
-import { RpcId } from "../src/internal/procedure.ts";
-import { Handlers, Rpcs } from "../src/internal/worker.ts";
+import { RpcId, Handlers, Rpcs } from "../src/internal/worker.ts";
 import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
@@ -680,6 +679,25 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
     });
 
     expect(sent).toEqual([Result.succeed(undefined)]);
+
+    const delivery = { deliveryId: "d2", changes: [] };
+    const rpc = Investigations[RpcId];
+
+    expect(
+      Schema.is(rpc.payloadSchema)({ ...assignmentIds(), inputs: [delivery], results: [] }),
+    ).toBe(false);
+
+    expect(
+      Schema.is(rpc.successSchema)([
+        { _tag: "Suspended", calls: [{ functionId: "Child", input: "x" }] },
+      ]),
+    ).toBe(false);
+
+    const rejectedWrite = yield* Effect.flip(
+      client.Investigations({ ...assignmentIds(2), inputs: [delivery, delivery] }),
+    );
+
+    expect(rejectedWrite).toMatchObject({ reason: "InvalidBatch" });
   }).pipe(
     Effect.provideService(Model, {
       classify: () => Effect.fail({ _tag: "RateLimited" as const }),

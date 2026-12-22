@@ -5,11 +5,44 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Fn from "./fn.ts";
-import type { Attempt } from "./logicalCall.ts";
 import type { EngineError } from "./pipelineEngine.ts";
 import { from } from "./query.ts";
-import type { Suspended } from "./workerProtocol.ts";
+import type { Suspended, Results } from "./workerProtocol.ts";
+
+export const logicalCallId = Schema.String.check(Schema.isUUID(4));
+export const physicalCallId = Schema.String.check(Schema.isUUID(4));
+
+export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
+  id: Id,
+  output: O,
+  error: E,
+) {
+  return {
+    kind: "table",
+    id,
+    schema: Schema.Struct({
+      physicalCallId,
+      status: Schema.Literals(["running", "completed", "indeterminate"]),
+      authorizedAt: Schema.DateTimeUtc,
+      completedAt: Schema.Option(Schema.DateTimeUtc),
+      calls: Schema.NonEmptyArray(
+        Schema.Struct({
+          logicalCallId,
+          attempt: Schema.Int,
+          result: Schema.Option(Schema.Result(output, error)),
+        }),
+      ),
+    }),
+  } as const;
+}
+
+export type Attempt = {
+  logicalCallId: string;
+  input: unknown;
+  attempt: number;
+  delay: number;
+  results?: typeof Results.Type;
+};
 
 export type Outcome = Data.TaggedEnum<{
   Replied: {
@@ -27,8 +60,8 @@ export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
   Outcome.$is("Replied")(outcome) ? outcome.replies[index] : undefined;
 
 // What queries see, and the function it called.
-export function PhysicalCall({ output, error }: Pick<Fn.Logical, "output" | "error">) {
-  const { schema } = Fn.physicalCalls("", Schema.toType(output), Schema.toType(error));
+export function PhysicalCall({ output, error }: { output: Schema.Top; error: Schema.Top }) {
+  const { schema } = physicalCalls("", Schema.toType(output), Schema.toType(error));
   return Schema.Struct({ functionId: Schema.String, ...schema.fields });
 }
 
