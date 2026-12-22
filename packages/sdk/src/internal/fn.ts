@@ -1,16 +1,20 @@
 import type * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
-import type * as Effect from "effect/Effect";
-import type * as Result from "effect/Result";
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { type Evaluation, invoke } from "./evaluation.ts";
+import { Execution } from "../Execution.ts";
+import { type Evaluation, invoke, run as evaluate } from "./evaluation.ts";
 import { logicalCallId, physicalCallId, physicalCalls } from "./physicalCall.ts";
-import * as Procedure from "./procedure.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
 import { type Retry, validateRetry } from "./retry.ts";
+import { project } from "./value.ts";
+import * as Worker from "./worker.ts";
+import { batchRpc, type PhysicalRpc, Rejected, Results, Suspended } from "./workerProtocol.ts";
 
 export { all } from "./evaluation.ts";
 
@@ -122,6 +126,16 @@ function relations<
   } as const;
 }
 
+function single<N extends string, I extends Schema.Top, O, E>(
+  name: N,
+  fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
+) {
+  const rpc = batchRpc(name, fn);
+  return rpc
+    .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
+    .setSuccess(Schema.Array(Schema.Union([rpc.successSchema.value, Suspended])));
+}
+
 interface Contract<
   N extends string = string,
   I extends Schema.Top = Schema.Top,
@@ -169,7 +183,7 @@ export interface Fn<
   /** Calling a child can replay the enclosing handler. Keep direct I/O in leaf functions. */
   (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation>;
   readonly [Logical]: Logical;
-  readonly [Procedure.RpcId]: ReturnType<typeof Procedure.procedure<N, I, O["Type"], E["Type"]>>;
+  readonly [Worker.RpcId]: ReturnType<typeof single<N, I, O["Type"], E["Type"]>>;
   readonly toLayer: ToLayer<N, I, O, E>;
   readonly key: "input" | Key<I["Type"]> | undefined;
   readonly memoKey: <R extends string>(
@@ -186,11 +200,11 @@ export type Implementation<
   R,
   Id extends string = string,
   Batch extends boolean = boolean,
-> = Procedure.Implementation<
+> = Worker.HandlerLayer<
   Fn<N, I, O, E>,
   Batch extends true
-    ? ReturnType<typeof Procedure.batch<N, I, O["Type"], E["Type"]>>
-    : Fn<N, I, O, E>[typeof Procedure.RpcId],
+    ? ReturnType<typeof batchRpc<N, I, O["Type"], E["Type"]>>
+    : Fn<N, I, O, E>[typeof Worker.RpcId],
   R,
   Id
 >;
@@ -213,7 +227,63 @@ interface ToLayer<
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
-export type Any = Procedure.Member<Logical & { readonly [Logical]: Logical }>;
+export type Any = Worker.Member<Logical & { readonly [Logical]: Logical }>;
+
+const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
+  handler: Handler<I, O, E, R>,
+  {
+    inputs,
+    results,
+    ...execution
+  }: Execution["Service"] & {
+    readonly results?: typeof Results.Type | undefined;
+    readonly inputs: Arr.NonEmptyReadonlyArray<I>;
+  },
+) {
+  const limit = handler.batch?.maxSize ?? 1;
+
+  if (
+    (handler.batch && results !== undefined) ||
+    !Number.isSafeInteger(limit) ||
+    inputs.length < 1 ||
+    inputs.length > limit ||
+    execution.attempts.length !== inputs.length ||
+    new Set(execution.attempts.map(({ logicalCallId }) => logicalCallId)).size !== inputs.length
+  ) {
+    return yield* Rejected.make({ reason: "InvalidBatch" });
+  }
+
+  const key = handler.batch?.key;
+
+  if (key && inputs.length > 1) {
+    const group = project(inputs[0], key);
+
+    if (inputs.slice(1).some((input) => !Equal.equals(group, project(input, key)))) {
+      return yield* Rejected.make({ reason: "InvalidBatch" });
+    }
+  }
+
+  // The engine chooses the batch. A worker must never split, reorder or
+  // wait for additional inputs.
+  const run: Effect.Effect<readonly (Result.Result<O, E> | typeof Suspended.Type)[], E, R> =
+    handler.batch
+      ? handler.run(inputs)
+      : Effect.map(evaluate(handler.run(inputs[0]), execution.physicalCallId, results), (value) => [
+          value,
+        ]);
+
+  const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
+
+  if (Result.isFailure(outcome)) {
+    return inputs.map(() => Result.fail(outcome.failure));
+  }
+
+  if (outcome.success.length !== inputs.length) {
+    return yield* Rejected.make({ reason: "WrongResultCount" });
+  }
+
+  return outcome.success;
+});
 
 function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E>(
   name: N,
@@ -249,7 +319,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
           argument: arg[ExpressionTypeId].node,
         }),
       call,
-      [Procedure.RpcId]: Procedure.procedure(name, logical),
+      [Worker.RpcId]: single(name, logical),
       toLayer,
     },
   );
@@ -280,18 +350,19 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       validateRetry(name, retry);
     }
 
-    const rpc = (batch ? Procedure.batch(name, logical) : definition[Procedure.RpcId]).annotate(
-      Requirements,
-      {
-        deterministic,
-        batch,
-        ...(resources && { resources: resources.map(({ key, fields }) => ({ key, fields })) }),
-        ...(timeout !== undefined && { timeout }),
-        retry: retry ?? defaultRetry,
-      },
-    );
+    const rpc: PhysicalRpc<N, S, O["Type"], E> = (
+      batch ? batchRpc(name, logical) : definition[Worker.RpcId]
+    ).annotate(Requirements, {
+      deterministic,
+      batch,
+      ...(resources && { resources: resources.map(({ key, fields }) => ({ key, fields })) }),
+      ...(timeout !== undefined && { timeout }),
+      retry: retry ?? defaultRetry,
+    });
 
-    return Procedure.toLayer(definition, rpc, handler, resources ?? []);
+    return Worker.handlerLayer(definition, rpc, resources ?? [], (assignment) =>
+      Effect.scoped(executeBatch(handler, assignment)),
+    );
   }
 
   return definition;

@@ -5,13 +5,62 @@ import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
+import type * as Scope from "effect/Scope";
 
-import { RpcId, Resources, type AnyImplementation } from "./procedure.ts";
+import type { Execution } from "../Execution.ts";
 import type { Requirement } from "./resource.ts";
 import * as WorkerProtocol from "./workerProtocol.ts";
 
 export const Rpcs = Symbol.for("@tractorbeam/sdk/Worker/Rpcs");
 export const Handlers = Symbol.for("@tractorbeam/sdk/Worker/Handlers");
+
+export const RpcId = Symbol.for("@tractorbeam/sdk/Worker/Rpc");
+export const Resources = Symbol.for("@tractorbeam/sdk/Worker/Resources");
+
+export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
+  never,
+  never,
+  object | string | symbol
+> & {
+  readonly definition: D;
+  readonly [RpcId]: P;
+  readonly [Resources]: readonly Requirement<never>[];
+};
+
+export type Member<D> = (D & { readonly [RpcId]: Rpc.Any }) | AnyImplementation<D>;
+
+export type HandlerLayer<D, P extends Rpc.Any, R, Id extends string = never> = Layer.Layer<
+  Rpc.Handler<P["_tag"]>,
+  never,
+  Exclude<Exclude<R, Execution>, Scope.Scope>
+> & {
+  readonly definition: D;
+  readonly [RpcId]: P;
+  readonly [Resources]: readonly Requirement<never, Id>[];
+};
+
+export function handlerLayer<D, P extends Rpc.Any, R, Id extends string = never>(
+  definition: D,
+  rpc: P,
+  resources: readonly Requirement<never, Id>[],
+  execute: (
+    assignment: Rpc.Payload<P>,
+  ) => Effect.Effect<Rpc.Success<P>, WorkerProtocol.Rejected, R>,
+) {
+  // Specialize RpcGroup's union lookup to this single, non-streaming procedure.
+  const group = RpcGroup.make(rpc) as RpcGroup.RpcGroup<typeof rpc> & {
+    toLayerHandler: (
+      tag: P["_tag"],
+      run: typeof execute,
+    ) => Layer.Layer<Rpc.Handler<P["_tag"]>, never, R>;
+  };
+
+  return Object.assign(group.toLayerHandler(rpc._tag, execute), {
+    definition,
+    [RpcId]: rpc,
+    [Resources]: resources,
+  });
+}
 
 export type Worker<R extends Rpc.Any, E, Services, Id = string> = {
   readonly [Rpcs]: RpcGroup.RpcGroup<R>;

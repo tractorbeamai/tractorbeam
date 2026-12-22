@@ -23,9 +23,8 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import * as Database from "../src/internal/database.ts";
-import { RpcId } from "../src/internal/procedure.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
-import { Handlers, Rpcs } from "../src/internal/worker.ts";
+import { Handlers, RpcId, Rpcs } from "../src/internal/worker.ts";
 
 const transaction = <A, E>(body: Effect.Effect<A, E, Database.Transaction>) =>
   Effect.flatMap(Database.Database, (db) => db.transaction(body));

@@ -15,8 +15,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { Database } from "../src/internal/database.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
-import { RpcId } from "../src/internal/procedure.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import { RpcId } from "../src/internal/worker.ts";
 import { Control, exitCodec, Rejected, StaleAssignment } from "../src/internal/workerProtocol.ts";
 
 const quota = Resource.make("Quota");
