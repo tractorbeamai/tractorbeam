@@ -121,29 +121,40 @@ export const make = Effect.fnUntraced(function* (
 
   const received = new Map(
     pipeline.inboxes.map(({ id, schema }) => {
+      const fields = (schema as Schema.Struct<Fields>).fields;
+      // Keep the inbox's own names even when an event contains our bookkeeping fields.
+      const names = new Set(Object.keys(fields).map((key) => key.toLowerCase()));
+      let prefix = "tb_";
+
+      while (names.has(`${prefix}since`) || names.has(`${prefix}index`)) {
+        prefix += "_";
+      }
+
+      const position = `${prefix}since`;
+      const offset = `${prefix}index`;
+
       const row = Schema.Struct({
-        since: Schema.Int,
-        index: Schema.Int,
-        event: Schema.toType(schema),
+        ...Rec.map(fields, Schema.toType),
+        [position]: Schema.Int,
+        [offset]: Schema.Int,
       });
 
       const events = table(name("inbox", id), row, {
-        key: ({ since, index }) => encode([since, index]),
+        key: (value) => encode([value[position], value[offset]]),
       });
 
-      // Queries see only the event's own fields.
-      const event = Rec.map((schema as Schema.Struct<Fields>).fields, (field, key) =>
-        expression(field, { path: ["event", key] }),
-      );
+      const event = Rec.map(fields, (field, key) => expression(field, { path: [key] }));
 
       return [
         id,
         {
           table: events,
+          put: (tx: Transaction["Service"], since: number, index: number, value: unknown) =>
+            tx.put(events, { ...(value as object), [position]: since, [offset]: index }),
           all: from(events).select(() => event),
-          through: (position: number) =>
+          through: (through: number) =>
             from(events)
-              .where((row) => lte(row.since, position))
+              .where(() => lte(expression(Schema.Int, { path: [position] }), through))
               .select(() => event),
         },
       ];
@@ -356,7 +367,7 @@ export const make = Effect.fnUntraced(function* (
       edges,
       physicalCalls,
     ]),
-    ...plans.map(({ view }) => view),
+    ...queries.map(({ view }) => view),
   );
 
   // The calls and deliveries without an outcome, and what they have requested.
@@ -477,7 +488,7 @@ export const make = Effect.fnUntraced(function* (
       const { since } = input.receipt;
 
       for (const [index, event] of input.events.entries()) {
-        yield* tx.put(inbox.table, { since, index, event });
+        yield* inbox.put(tx, since, index, event);
       }
     }
 

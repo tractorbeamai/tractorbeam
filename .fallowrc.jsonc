@@ -34,7 +34,7 @@
       {
         "files": ["packages/sdk/src/internal/sqlite/query.ts"],
         "functions": ["query"],
-        "maxCognitive": 32,
+        "maxCognitive": 26,
       },
       {
         "files": ["packages/sdk/src/internal/query.ts"],
