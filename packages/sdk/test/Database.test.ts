@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import * as Internal from "../src/internal/database.ts";
 import { layerMemory, Database, table, Transaction, type View } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 
@@ -52,6 +53,8 @@ const answers = new Map([
     "Weigh",
     {
       key: { prefix: ["Weigh"] },
+      input: Schema.Int,
+      settled: Query.from(weights).select((w) => ({ key: w.key })),
       recorded: Query.from(weights).select((w) => ({ key: w.key, value: w.weight })),
     },
   ],
@@ -61,7 +64,7 @@ const view = <F extends Query.Fields>(
   id: string,
   query: Query.Query<F>,
   sources: View<unknown>["sources"],
-): View<Schema.Struct.Type<F>> => ({ id, schema: query.schema, query, sources, answers });
+) => Internal.view(id, query, { sources, answers });
 
 // A job shows up once its weight is recorded.
 const weighed = view(
@@ -72,9 +75,10 @@ const weighed = view(
 
 const total = view(
   "total",
-  Query.from({ kind: "view", id: "Weighed", schema: weighed.schema as typeof Weighed }).aggregate(
-    (r) => ({ jobs: Query.count(), scaled: Query.sum(r.scaled) }),
-  ),
+  Query.from({ kind: "view", id: "Weighed", schema: Weighed }).aggregate((r) => ({
+    jobs: Query.count(),
+    scaled: Query.sum(r.scaled),
+  })),
   new Map([["Weighed", weighed]]),
 );
 
@@ -219,12 +223,18 @@ describe.each([
                     yield* tx.put(jobs, change.job);
                   } else {
                     staged.weights.set(change.n, change.weight);
-                    const key = yield* tx.memoKey(answers.get("Weigh")!, change.n, Schema.Int);
+                    const key = yield* tx.memoKey(answers.get("Weigh")!, change.n);
                     yield* tx.put(weights, { key, weight: change.weight });
                   }
                 }
 
                 const rows = expected(staged);
+                const uses = yield* tx.uses(weighed);
+                const demanded = [...staged.jobs.values()].map(({ n }) => n);
+
+                if (changes.length) {
+                  expect(uses.map(({ input }) => input).toSorted()).toEqual(demanded.toSorted());
+                }
 
                 if (changes.length && rows.every((row) => Number.isFinite(row.scaled))) {
                   const seen = yield* tx.rows(total);

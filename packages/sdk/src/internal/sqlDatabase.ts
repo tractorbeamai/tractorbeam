@@ -14,10 +14,13 @@ import {
   DatabaseError,
   Database,
   feeds,
+  finite,
+  installs,
   type Reads,
   type Source,
   type Table,
   Transaction,
+  usesOf,
   type View,
   ViewError,
 } from "./database.ts";
@@ -222,7 +225,23 @@ export const layer = Layer.effect(
       );
     });
 
+    const rowsOf = (stale: ReadonlySet<View<unknown>>) =>
+      Effect.fnUntraced(function* <A>(view: View<A>) {
+        if (current.has(view) && !stale.has(view)) {
+          const { rows } = yield* load(view);
+          return rows;
+        }
+
+        const payload = yield* payloadOf(view);
+
+        return yield* decode(Schema.Array(view.schema), payload).pipe(
+          Effect.mapError((cause) => ViewError.make({ view: view.id, cause })),
+        );
+      });
+
     const reads = (stale: ReadonlySet<View<unknown>> = new Set()): Reads => ({
+      rows: rowsOf(stale),
+      uses: usesOf(rowsOf(stale)),
       get: Effect.fnUntraced(function* <A>(table: Table<A>, key: string) {
         const [found] = yield* sql<{ row: string }>`
           SELECT row FROM ${named(table.id)} WHERE key = ${key}`;
@@ -234,24 +253,9 @@ export const layer = Layer.effect(
         const payload = yield* select(statement);
         return yield* decode(query.schema.pipe(Schema.toType, Schema.Array), payload);
       }, DatabaseError.refail),
-      rows: Effect.fnUntraced(function* <A>(view: View<A>) {
-        if (current.has(view) && !stale.has(view)) {
-          const { rows } = yield* load(view);
-          return rows;
-        }
-
-        const payload = yield* payloadOf(view);
-
-        return yield* decode(Schema.Array(view.schema), payload).pipe(
-          Effect.mapError((cause) => ViewError.make({ view: view.id, cause })),
-        );
-      }),
-      memoKey: Effect.fnUntraced(function* (
-        { key }: Answers,
-        input: unknown,
-        schema: Schema.Schema<any>,
-      ) {
-        const payload = yield* Schema.encodeEffect(codec(schema))(input);
+      memoKey: Effect.fnUntraced(function* (answers: Answers, input: unknown) {
+        const { key } = answers;
+        const payload = yield* Schema.encodeEffect(codec(answers.input))(input);
         const text = yield* canonical(payload).pipe(DatabaseError.refail);
 
         const [found] = yield* sql<{ key: string }>`SELECT
@@ -313,9 +317,10 @@ export const layer = Layer.effect(
 
     return Database.of({
       ...reads(),
+      read: finite(reads()),
       ...feeds(reactivity, load),
       define: Effect.fnUntraced(function* (...definitions) {
-        const views = definitions.filter((definition) => "query" in definition);
+        const views = installs(definitions);
 
         for (const definition of definitions) {
           if ("query" in definition) {

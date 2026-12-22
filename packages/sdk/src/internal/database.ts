@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
+import { demand } from "./demand.ts";
 import { calledFunctions, difference, evaluate, inputs, pending } from "./evaluate.ts";
 import type { KeyParts } from "./fn.ts";
 import { type Frame, InvalidCursor, type Snapshot } from "./pipelineEngine.ts";
@@ -51,12 +52,18 @@ export type Source =
   | View<any>
   | { readonly schema: Schema.Schema<any>; readonly copied: readonly unknown[] };
 
-// Where a query finds the recorded answers to one function's calls.
+// Where a query finds what is recorded about one function's calls.
 export type Answers = {
   readonly key: KeyParts;
+  readonly input: Schema.Schema<any>;
   // One row for each call that has an answer.
   readonly recorded: Query<{ key: Schema.Schema<string>; value: Schema.Schema<any> }>;
+  // One row for each call that won't run again, with or without an answer.
+  readonly settled: Query<{ key: Schema.Schema<string> }>;
 };
+
+// One use of a function by a query. Equal calls have equal keys.
+export type Use = { readonly functionId: string; readonly key: string; readonly input: unknown };
 
 // A query that the database keeps current. Every transaction that writes to a table
 // defined together with the view adds a version, so that a cursor can name one.
@@ -67,6 +74,28 @@ export interface View<A> {
   readonly query: Query<Fields>;
   readonly sources: ReadonlyMap<string, Source>;
   readonly answers: ReadonlyMap<string, Answers>;
+  // For each call in the query, a view with a row for each use of it.
+  readonly uses: readonly {
+    readonly functionId: string;
+    readonly level: number;
+    readonly view: View<Omit<Use, "functionId">>;
+  }[];
+}
+
+export function view<F extends Fields>(
+  id: string,
+  query: Query<F>,
+  { sources, answers }: Pick<View<unknown>, "sources" | "answers">,
+): View<Schema.Struct.Type<F>> {
+  const uses = demand(query[Plan]).map(({ functionId, level, uses }, index) => {
+    const { input } = answers.get(functionId)!;
+    const schema = Schema.Struct({ key: Schema.String, input });
+    const query = { schema, [Plan]: uses };
+    const view = { id: `${id}/uses/${index}`, schema, query, sources, answers, uses: [] };
+    return { functionId, level, view };
+  });
+
+  return { id, schema: Schema.toType(query.schema), query, sources, answers, uses };
 }
 
 export type Reads = {
@@ -74,7 +103,6 @@ export type Reads = {
   readonly memoKey: (
     answers: Answers,
     input: unknown,
-    schema: Schema.Schema<any>,
   ) => Effect.Effect<string, DatabaseError | Schema.SchemaError>;
   readonly get: <A>(table: Table<A>, key: string) => Effect.Effect<A | undefined, DatabaseError>;
   // Reads defined tables and never dispatches a function.
@@ -84,7 +112,12 @@ export type Reads = {
   // A view's current rows, including this transaction's writes. An installed
   // view's rows read as stored, and any other's as its query computes them.
   readonly rows: <A>(view: View<A>) => Effect.Effect<readonly A[], DatabaseError | ViewError>;
+  // Every use of a function by a view's query, as far as recorded answers show.
+  readonly uses: (view: View<any>) => Effect.Effect<readonly Use[], DatabaseError | ViewError>;
 };
+
+// How far a finite query got: the uses it waits for, or its rows once there are none.
+export type Progress<A> = { readonly rows: readonly A[]; readonly needs: readonly Use[] };
 
 // Transaction reads include its own writes, as the database will return them. A row
 // its table can't encode is a SchemaError, so callers can tell bad data from an
@@ -104,6 +137,14 @@ export class Transaction extends Context.Service<
 export class Database extends Context.Service<
   Database,
   Reads & {
+    // Starts a finite query over a view that isn't installed. Each run of the inner
+    // effect goes as far as recorded answers allow, finishing the views it reads
+    // first. It reads the `fixed` queries in place of the sources they name, and
+    // copies any other source when it first needs it, so the result can't keep changing.
+    readonly read: <A>(
+      view: View<A>,
+      fixed: ReadonlyMap<string, Query<any>>,
+    ) => Effect.Effect<Effect.Effect<Progress<A>, DatabaseError | ViewError>>;
     // Creates the tables and installs the views over them. Fails if the database
     // already holds a table with other columns.
     readonly define: (
@@ -137,6 +178,87 @@ export const codec = <A>(schema: Schema.Schema<A>) =>
 
 const memoKey = ({ prefix, fields }: KeyParts, input: unknown) =>
   encode([...prefix, ...(fields ? project(input, fields) : [input])]);
+
+// Every database finds uses the same way: by reading the views derived from the query.
+export const usesOf =
+  (rows: Reads["rows"]): Reads["uses"] =>
+  ({ uses }) =>
+    Effect.map(
+      Effect.forEach(
+        uses,
+        ({ functionId, view }) =>
+          Effect.map(rows(view), (found) => found.map((use): Use => ({ functionId, ...use }))),
+        { concurrency: 1 },
+      ),
+      (found) => found.flat(),
+    );
+
+// The views that `define` installs for the given ones.
+export const installs = (definitions: readonly (Table<any> | View<any>)[]) =>
+  definitions
+    .filter((definition) => "query" in definition)
+    .flatMap((view): readonly View<unknown>[] => [view, ...view.uses.map((use) => use.view)]);
+
+export const finite =
+  ({ query, rows }: Pick<Reads, "query" | "rows">): Database["Service"]["read"] =>
+  <A>(target: View<A>, fixed: ReadonlyMap<string, Query<any>>) =>
+    Effect.sync(() => {
+      const { answers } = target;
+      const sources = new Map<string, Source>(fixed);
+      const steps: View<any>[] = [];
+
+      // A view comes after the ones it reads.
+      const add = <B>(item: View<B>): View<B> => {
+        for (const name of inputs(item.query)) {
+          const source = target.sources.get(name);
+
+          if (source && "query" in source && !sources.has(name)) {
+            sources.set(name, add(source));
+          }
+        }
+
+        const step = view(item.id, item.query, { sources, answers }) as View<B>;
+        steps.push(step);
+        return step;
+      };
+
+      const last = add(target);
+
+      return Effect.gen(function* () {
+        for (const step of steps) {
+          for (const name of inputs(step.query)) {
+            if (!sources.has(name)) {
+              const stored = target.sources.get(name) as Query<Fields>;
+              const copied = yield* query(stored);
+              sources.set(name, { schema: Schema.toType(stored.schema), copied });
+            }
+          }
+
+          const levels = Map.groupBy(step.uses, ({ level }) => level);
+
+          for (const [, level] of [...levels].sort(([a], [b]) => a - b)) {
+            const needs: Use[] = [];
+
+            for (const { functionId, view } of level) {
+              const settled = yield* query(answers.get(functionId)!.settled);
+              const keys = new Set(settled.map(({ key }) => key));
+
+              for (const use of yield* rows(view)) {
+                if (!keys.has(use.key)) {
+                  needs.push({ functionId, ...use });
+                }
+              }
+            }
+
+            if (needs.length) {
+              return { rows: [], needs };
+            }
+          }
+        }
+
+        return { rows: yield* rows(last), needs: [] };
+      });
+    });
 
 type Load = <A>(
   view: View<A>,
@@ -310,23 +432,28 @@ const makeMemory = Effect.gen(function* () {
     );
   });
 
-  const reads = (from: State, stale: ReadonlySet<View<unknown>> = new Set()): Reads => ({
-    rows: <A>(view: View<A>) =>
+  const reads = (from: State, stale: ReadonlySet<View<unknown>> = new Set()): Reads => {
+    const rows = <A>(view: View<A>) =>
       current.has(view) && !stale.has(view)
         ? Effect.map(load(from, view), ({ rows }) => rows)
-        : (compute(from, view) as Effect.Effect<readonly A[], DatabaseError | ViewError>),
-    get: Effect.fnUntraced(function* (table, key) {
-      const payload = from.get(table.id)?.rows.get(key);
+        : (compute(from, view) as Effect.Effect<readonly A[], DatabaseError | ViewError>);
 
-      return payload === undefined ? undefined : yield* decode(table.schema, payload);
-    }),
-    query: (statement) => query(from, statement),
-    memoKey: ({ key }, input) =>
-      Effect.try({
-        try: () => memoKey(key, input),
-        catch: (cause) => DatabaseError.make({ cause }),
+    return {
+      rows,
+      uses: usesOf(rows),
+      get: Effect.fnUntraced(function* (table, key) {
+        const payload = from.get(table.id)?.rows.get(key);
+
+        return payload === undefined ? undefined : yield* decode(table.schema, payload);
       }),
-  });
+      query: (statement) => query(from, statement),
+      memoKey: ({ key }, input) =>
+        Effect.try({
+          try: () => memoKey(key, input),
+          catch: (cause) => DatabaseError.make({ cause }),
+        }),
+    };
+  };
 
   const write = (to: State, stale: Set<View<unknown>>) => {
     const touch = (table: string) => {
@@ -370,25 +497,35 @@ const makeMemory = Effect.gen(function* () {
   const latest = <A, E>(use: (state: State) => Effect.Effect<A, E>) =>
     Effect.flatMap(SynchronizedRef.get(committed), use);
 
-  return Database.of({
+  const now: Reads = {
     get: (table, key) => latest((state) => reads(state).get(table, key)),
     query: (statement) => latest((state) => reads(state).query(statement)),
     rows: (view) => latest((state) => reads(state).rows(view)),
+    uses: (view) => latest((state) => reads(state).uses(view)),
     memoKey: (...args) => latest((state) => reads(state).memoKey(...args)),
+  };
+
+  return Database.of({
+    ...now,
+    read: finite(now),
     ...feeds(reactivity, (view, revision) => latest((state) => load(state, view, revision))),
     define: (...definitions) =>
       SynchronizedRef.update(committed, (state) => {
         const next: State = new Map(state);
-        const views = definitions.filter((definition) => "query" in definition);
+        const views = installs(definitions);
+
+        for (const { id } of [...definitions, ...views]) {
+          if (!next.has(id)) {
+            next.set(id, { rows: new Map(), versions: [] });
+          }
+        }
+
+        for (const view of views) {
+          current.add(view);
+        }
 
         for (const definition of definitions) {
-          if (!next.has(definition.id)) {
-            next.set(definition.id, { rows: new Map(), versions: [] });
-          }
-
-          if ("query" in definition) {
-            current.add(definition);
-          } else {
+          if (!("query" in definition)) {
             tables.set(definition.id, definition);
             installed.set(definition.id, views);
           }
