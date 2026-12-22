@@ -4,16 +4,16 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { EngineError } from "./engineError.ts";
 import type * as Fn from "./fn.ts";
 import {
-  type Attempt,
   type Dependency,
   type LogicalCall,
   type Reply,
   Status,
   type Unsettled,
 } from "./logicalCall.ts";
-import { EngineError } from "./pipelineEngine.ts";
+import type { Attempt } from "./physicalCall.ts";
 import type { Call, Results } from "./workerProtocol.ts";
 
 // Preserve request order even when different inputs share a logical child.

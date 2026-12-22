@@ -9,7 +9,6 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Status as DeliveryStatus } from "../Outbox.ts";
 import {
   type Answers,
   type DatabaseError,
@@ -23,13 +22,13 @@ import {
   view,
   type ViewError,
 } from "./database.ts";
+import { EngineError } from "./engineError.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
 import { Status } from "./logicalCall.ts";
 import * as Outbox from "./outbox.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
-import { EngineError } from "./pipelineEngine.ts";
 import {
   calledFunctions,
   eq,
@@ -43,6 +42,7 @@ import {
   type Query,
 } from "./query.ts";
 import * as Replay from "./replay.ts";
+import type { Retry } from "./retry.ts";
 import { encode } from "./value.ts";
 
 type Reads = Pick<Database["Service"], "get" | "query">;
@@ -97,7 +97,7 @@ const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2
 export const make = Effect.fnUntraced(function* (
   pipeline: Pipeline.LogicalPlan,
   db: Database["Service"],
-  retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>,
+  retry: (id: string) => Retry,
 ) {
   // TODO: Check plan compatibility and migrate retained state on upgrades.
   // Deployment revisions must not reset receipts or pending deliveries.
@@ -170,7 +170,7 @@ export const make = Effect.fnUntraced(function* (
         input: Outbox.Input(query),
         output: Schema.Void,
         error: Schema.String,
-        status: DeliveryStatus,
+        status: Outbox.Status,
       })),
     ].map(({ id, input, output, error, status }) => {
       const calls = table(name("calls", id), LogicalCall.LogicalCall(input, status), {
@@ -634,7 +634,7 @@ export const make = Effect.fnUntraced(function* (
   // The attempts that can start once their time comes, by function or outbox.
   const ready = Effect.fnUntraced(function* (awaited: ReadonlySet<string>) {
     const work = yield* needed(awaited);
-    const attempts = new Map<string, LogicalCall.Attempt[]>();
+    const attempts = new Map<string, PhysicalCall.Attempt[]>();
 
     const child = ({ request, childLogicalCallId }: LogicalCall.Dependency) =>
       Effect.map(

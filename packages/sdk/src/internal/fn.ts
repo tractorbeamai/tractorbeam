@@ -6,9 +6,11 @@ import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { type Evaluation, invoke } from "./evaluation.ts";
+import { logicalCallId, physicalCallId, physicalCalls } from "./physicalCall.ts";
 import * as Procedure from "./procedure.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
+import { type Retry, validateRetry } from "./retry.ts";
 
 export { all } from "./evaluation.ts";
 
@@ -16,7 +18,7 @@ type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never
 
 export const Requirements = Context.Reference<
   ExecutionOptions & {
-    readonly retry: NonNullable<ExecutionOptions["retry"]>;
+    readonly retry: Retry;
     readonly deterministic: boolean;
     readonly resources?: readonly Pick<Requirement<never>, "key" | "fields">[];
     readonly batch?:
@@ -37,27 +39,8 @@ export type ExecutionOptions = {
   /** Set only when rerunning is safe and every input sharing a key gives the same value or typed failure. Defaults to false. */
   readonly deterministic?: boolean;
   readonly timeout?: Duration.Input;
-  // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
-  readonly retry?: {
-    readonly maxAttempts: number;
-    readonly initialDelay?: Duration.Input;
-    readonly maxDelay?: Duration.Input;
-    readonly multiplier?: number;
-  };
+  readonly retry?: Retry;
 };
-
-export function validateRetry(name: string, retry: NonNullable<ExecutionOptions["retry"]>) {
-  if (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1) {
-    throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
-  }
-
-  if (
-    retry.multiplier !== undefined &&
-    (!Number.isFinite(retry.multiplier) || retry.multiplier <= 0)
-  ) {
-    throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
-  }
-}
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
 type Resources<I, Id extends string> = {
@@ -107,33 +90,6 @@ export function status<O extends Schema.Top, E extends Schema.Top>(output: O, er
 export type Status<Output, Error> = ReturnType<
   typeof status<Schema.Schema<Output>, Schema.Schema<Error>>
 >["Type"];
-
-const logicalCallId = Schema.String.check(Schema.isUUID(4));
-const physicalCallId = Schema.String.check(Schema.isUUID(4));
-
-export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
-  id: Id,
-  output: O,
-  error: E,
-) {
-  return {
-    kind: "table",
-    id,
-    schema: Schema.Struct({
-      physicalCallId,
-      status: Schema.Literals(["running", "completed", "indeterminate"]),
-      authorizedAt: Schema.DateTimeUtc,
-      completedAt: Schema.Option(Schema.DateTimeUtc),
-      calls: Schema.NonEmptyArray(
-        Schema.Struct({
-          logicalCallId,
-          attempt: Schema.Int,
-          result: Schema.Option(Schema.Result(output, error)),
-        }),
-      ),
-    }),
-  } as const;
-}
 
 function relations<
   N extends string,
