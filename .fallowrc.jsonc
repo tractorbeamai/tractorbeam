@@ -4,17 +4,16 @@
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
   ],
-  // Exports a module uses itself, such as the tagged errors in a failure union,
-  // stay exported.
-  "ignoreExportsUsedInFile": true,
   // Fallow takes each package's `./*` export to cover `src/internal/` too,
   // despite the `null` export that blocks it, and by default counts every
   // export of an entry point as used. Check them all, except the modules in
-  // `src/` that consumers import and the type fixtures.
+  // `src/` that consumers import, the type fixtures, and the examples, which
+  // export their definitions for readers.
   "includeEntryExports": true,
   "ignoreExports": [
     { "file": "packages/*/src/*.ts", "exports": ["*"] },
     { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
+    { "file": "examples/**", "exports": ["*"] },
   ],
   // The packages have no duplicated code, so any clone fails. Each example
   // stands alone, so examples repeat their setup.
