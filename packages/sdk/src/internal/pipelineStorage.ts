@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
+import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -9,7 +10,6 @@ import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import {
   type Answers,
   type DatabaseError,
-  type Relation,
   type Source,
   table,
   Transaction,
@@ -28,7 +28,7 @@ import type { Delivery } from "./outbox.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
-import { eq, from, Plan, type Fields, type Query } from "./query.ts";
+import { eq, expression, from, lte, Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
 import { encode } from "./value.ts";
 
@@ -136,7 +136,22 @@ export const make = Effect.fnUntraced(function* (
         key: ({ since, index }) => encode([since, index]),
       });
 
-      return [id, { table: events, all: from(events).select((row) => row) }];
+      // Queries see only the event's own fields.
+      const event = Rec.map((schema as Schema.Struct<Fields>).fields, (field, key) =>
+        expression(events.id, field, { path: ["event", key] }),
+      );
+
+      return [
+        id,
+        {
+          table: events,
+          all: from(events).select(() => event),
+          through: (position: number) =>
+            from(events)
+              .where((row) => lte(row.since, position))
+              .select(() => event),
+        },
+      ];
     }),
   );
 
@@ -204,38 +219,34 @@ export const make = Effect.fnUntraced(function* (
   // What each name in a query refers to in storage.
   const sources = new Map<string, Source>();
 
-  for (const [id, { table }] of received) {
-    sources.set(id, { table, row: ({ event }) => event });
+  for (const [id, { all }] of received) {
+    sources.set(id, all);
   }
 
   for (const fn of pipeline.functions) {
     const { table, edges } = recorded.get(fn.id)!;
-    sources.set(fn.logicalCalls.id, { table, row: LogicalCall.row });
-    sources.set(fn.dependencies.id, { table: edges, row: LogicalCall.dependencyRow });
-
-    sources.set(fn.physicalCalls.id, {
-      table: physicalTables.get(fn.id)!.table,
-      row: PhysicalCall.row,
-    });
+    sources.set(fn.logicalCalls.id, LogicalCall.visible(table));
+    sources.set(fn.dependencies.id, LogicalCall.visibleDependencies(edges));
+    sources.set(fn.physicalCalls.id, PhysicalCall.visible(physicalTables.get(fn.id)!.table));
   }
 
   for (const outbox of destinations.values()) {
-    sources.set(outbox.deliveries.id, { table: outbox.table, row: Outbox.row });
+    sources.set(outbox.deliveries.id, Outbox.visible(outbox.table));
 
-    sources.set(outbox.physicalCalls.id, {
-      table: physicalTables.get(outbox.id)!.table,
-      row: PhysicalCall.row,
-    });
+    sources.set(
+      outbox.physicalCalls.id,
+      PhysicalCall.visible(physicalTables.get(outbox.id)!.table),
+    );
   }
 
   const answers = new Map(
     pipeline.functions.map((fn): [string, Answers] => [
       fn.id,
       {
-        table: recorded.get(fn.id)!.table,
         key: (input) => Fn.memoKey(fn, input),
-        answer: ({ memoKey, status }: LogicalCall.LogicalCall) =>
-          Status.guards.Succeeded(status) ? { key: memoKey, value: status.value } : undefined,
+        recorded: from(recorded.get(fn.id)!.table)
+          .where((call) => eq(call.status._tag, "Succeeded"))
+          .select((call) => ({ key: call.memoKey, value: call.status.value })),
       },
     ]),
   );
@@ -409,14 +420,15 @@ export const make = Effect.fnUntraced(function* (
   const advance = Effect.fnUntraced(function* ({
     before,
     updates = [],
-    physicalCall,
+    suspended,
     writes = [],
     input,
     requests = [],
   }: {
     before: Effect.Success<typeof previous>;
     updates?: readonly LogicalCall.LogicalCall[];
-    physicalCall?: PhysicalCall.PhysicalCall;
+    // The replies that a physical call's members may be waiting on.
+    suspended?: { physicalCallId: string; replies: ReadonlyMap<string, LogicalCall.Reply> };
     writes?: readonly Write[];
     input?: { receipt: typeof Receipt.Type; events: readonly unknown[] };
     // What a finite query uses. It has no input position.
@@ -508,13 +520,11 @@ export const make = Effect.fnUntraced(function* (
       const group = yield* Effect.forEach(groups.get(at) ?? [], save, { concurrency: 1 });
 
       for (const parent of group) {
-        const member = physicalCall?.calls.find((c) => c.logicalCallId === parent.logicalCallId);
-
-        if (member && Status.guards.Suspended(parent.status)) {
+        if (suspended && Status.guards.Suspended(parent.status)) {
           const edges = yield* Replay.bind(
             parent,
-            physicalCall!.physicalCallId,
-            member.reply,
+            suspended.physicalCallId,
+            suspended.replies.get(parent.logicalCallId),
             functions,
             history,
             (functionId, input) =>
@@ -770,9 +780,10 @@ export const make = Effect.fnUntraced(function* (
         return yield* error(`Unknown input: ${id}`);
       }
 
-      if (received.has(id)) {
-        const accepted = ({ since }: { since: number }) => since <= position;
-        frozen.set(id, { ...(source as Relation), where: accepted });
+      const inbox = received.get(id);
+
+      if (inbox) {
+        frozen.set(id, inbox.through(position));
       }
     }
 
@@ -783,10 +794,8 @@ export const make = Effect.fnUntraced(function* (
         // Calls have no input position, so copy the history this step reads.
         for (const id of inputs(step)) {
           if (!frozen.has(id)) {
-            const relation = sources.get(id) as Relation;
-            const history = relation.table as ReturnType<typeof table>;
-            const stored = yield* db.query(from(history).select((row) => row));
-            frozen.set(id, stored.map(relation.row));
+            const rows = yield* db.query(sources.get(id) as Query<Fields>);
+            frozen.set(id, rows);
           }
         }
 
@@ -927,37 +936,45 @@ export const make = Effect.fnUntraced(function* (
         const rejected = PhysicalCall.Outcome.$is("Rejected")(outcome);
         const outbox = destinations.get(id);
 
-        const finished = PhysicalCall.finish(
-          running,
-          outbox ? Outbox.diagnostic(outcome) : outcome,
-          at,
+        const acknowledged = outbox ? Outbox.diagnostic(outcome) : outcome;
+
+        yield* tx.put(
+          physicalTables.get(id)!.table,
+          PhysicalCall.finish(running, acknowledged, at),
         );
 
-        const physicalCall = yield* tx.put(physicalTables.get(id)!.table, finished);
-
         if (outbox) {
-          const [{ logicalCallId, reply }] = physicalCall.calls;
+          const [{ logicalCallId }] = running.calls;
+          const reply = PhysicalCall.replyAt(acknowledged, 0);
           const row = (yield* tx.get(outbox.table, logicalCallId))!;
 
           const delivery = rejected
             ? LogicalCall.reject(row)
             : LogicalCall.settle(row, reply, budget);
 
-          return yield* advance({ before, physicalCall, writes: [{ outbox: id, delivery }] });
+          return yield* advance({ before, writes: [{ outbox: id, delivery }] });
         }
 
         const { table } = recorded.get(id)!;
 
+        const replies = new Map(
+          running.calls.map(({ logicalCallId }, index) => [
+            logicalCallId,
+            PhysicalCall.replyAt(outcome, index),
+          ]),
+        );
+
         const updates = yield* Effect.forEach(
-          physicalCall.calls,
-          ({ logicalCallId, reply }) =>
+          replies,
+          ([logicalCallId, reply]) =>
             Effect.map(tx.get(table, logicalCallId), (call) =>
               rejected ? LogicalCall.reject(call!) : LogicalCall.settle(call!, reply, budget),
             ),
           { concurrency: 1 },
         );
 
-        return yield* advance({ before, physicalCall, updates });
+        const { physicalCallId } = running;
+        return yield* advance({ before, suspended: { physicalCallId, replies }, updates });
       }),
     );
 
@@ -994,7 +1011,7 @@ export const make = Effect.fnUntraced(function* (
           if (outbox) {
             const row = yield* tx.get(outbox.table, physicalCall.calls[0].logicalCallId);
             const delivery = LogicalCall.start(row!);
-            return yield* advance({ before, physicalCall, writes: [{ outbox: id, delivery }] });
+            return yield* advance({ before, writes: [{ outbox: id, delivery }] });
           }
 
           const { table } = recorded.get(id)!;
@@ -1006,7 +1023,7 @@ export const make = Effect.fnUntraced(function* (
             { concurrency: 1 },
           );
 
-          return yield* advance({ before, physicalCall, updates });
+          return yield* advance({ before, updates });
         }),
       ).pipe(EngineError.refail),
     // Returns the calls it rejected, if any. An answer can make a view fail,

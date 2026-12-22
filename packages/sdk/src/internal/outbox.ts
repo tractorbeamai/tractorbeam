@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 
 import { OutboxError, Status } from "../Outbox.ts";
 import { Outcome } from "./physicalCall.ts";
-import { Change, type Fields, type Query } from "./query.ts";
+import { Change, type Fields, from, type Query } from "./query.ts";
 
 export function Delivery(query: Query<Fields>) {
   return Schema.Struct({
@@ -27,10 +27,18 @@ export type Delivery = {
   readonly status: Status;
 };
 
-// A stored delivery as queries see it.
-export function row({ deliveryId, changes, attempt, status }: Delivery) {
-  return { deliveryId, changes, attempt, status };
-}
+// Stored deliveries as queries see them.
+export const visible = (deliveries: {
+  kind: "table";
+  id: string;
+  schema: ReturnType<typeof Delivery>;
+}) =>
+  from(deliveries).select(({ deliveryId, changes, attempt, status }) => ({
+    deliveryId,
+    changes,
+    attempt,
+    status,
+  }));
 
 export function unacknowledged(row: Delivery) {
   return !Status.guards.Succeeded(row.status);

@@ -251,7 +251,7 @@ A handler that requests a child is not query demand. The engine records that req
 #### Build it in LocalPipelineEngine first
 
 1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
-2. Let the database own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. The database evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
+2. Let the database own views. **Done.** `define` installs a view with its query, a query over stored tables for each relation it reads, and one for each function's recorded answers. The database evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
 3. Create calls from `uses` with the four steps above. **Done.** Engine storage finds the missing calls and compares counts over the rows of `uses` itself, so `missing` and `demand` aren't separate views yet. A finite query reads inputs up to its position and holds no copy of them.
 
 Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.

@@ -9,7 +9,8 @@ import * as Schema from "effect/Schema";
 import * as Fn from "./fn.ts";
 import type { Attempt } from "./logicalCall.ts";
 import type { EngineError } from "./pipelineEngine.ts";
-import { Suspended } from "./workerProtocol.ts";
+import { from } from "./query.ts";
+import type { Suspended } from "./workerProtocol.ts";
 
 export type Outcome = Data.TaggedEnum<{
   Replied: {
@@ -20,24 +21,25 @@ export type Outcome = Data.TaggedEnum<{
 }>;
 export const Outcome = Data.taggedEnum<Outcome>();
 
-export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
-  const reply = Schema.Union([
-    Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error)),
-    Suspended,
-  ]);
+type Reply = Extract<Outcome, { _tag: "Replied" }>["replies"][number];
 
+// The reply to the call at this position in its batch, if the worker sent one.
+export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
+  Outcome.$is("Replied")(outcome) ? outcome.replies[index] : undefined;
+
+export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
   return Schema.Struct({
     functionId: Schema.String,
     physicalCallId: Schema.String,
-    authorizedAt: Schema.Finite,
-    completedAt: Schema.UndefinedOr(Schema.Finite),
-    status: Schema.Literals(["running", "indeterminate", "completed"]),
+    status: Schema.Literals(["running", "completed", "indeterminate"]),
+    authorizedAt: Schema.DateTimeUtc,
+    completedAt: Schema.Option(Schema.DateTimeUtc),
     calls: Schema.NonEmptyArray(
       Schema.Struct({
         logicalCallId: Schema.String,
         attempt: Schema.Int,
-        // Present once the call completes.
-        reply: Schema.UndefinedOr(reply),
+        // A suspended call has no result yet.
+        result: Schema.Option(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
       }),
     ),
   });
@@ -55,13 +57,13 @@ export function running(
   return {
     functionId,
     physicalCallId,
-    authorizedAt,
-    completedAt: undefined,
+    authorizedAt: DateTime.makeUnsafe(authorizedAt),
+    completedAt: Option.none(),
     status: "running",
     calls: Arr.map(calls, ({ logicalCallId, attempt }) => ({
       logicalCallId,
       attempt,
-      reply: undefined,
+      result: Option.none(),
     })),
   };
 }
@@ -75,29 +77,25 @@ export function finish(physicalCall: Running, outcome: Outcome, at: number): Phy
     Replied: ({ replies }): PhysicalCall => ({
       ...physicalCall,
       status: "completed",
-      completedAt: at,
+      completedAt: Option.some(DateTime.makeUnsafe(at)),
       calls: Arr.map(physicalCall.calls, (call, index) => ({
         ...call,
-        reply: replies[index]!,
+        result: Option.liftPredicate(replies[index], Result.isResult),
       })),
     }),
   });
 }
 
-// A stored call as queries see it.
-export function row(call: PhysicalCall) {
-  return {
+// Stored calls as queries see them.
+export const visible = (calls: {
+  kind: "table";
+  id: string;
+  schema: ReturnType<typeof PhysicalCall>;
+}) =>
+  from(calls).select((call) => ({
     physicalCallId: call.physicalCallId,
     status: call.status,
-    authorizedAt: DateTime.makeUnsafe(call.authorizedAt),
-    completedAt:
-      call.completedAt === undefined
-        ? Option.none()
-        : Option.some(DateTime.makeUnsafe(call.completedAt)),
-    calls: call.calls.map(({ logicalCallId, attempt, reply }) => ({
-      logicalCallId,
-      attempt,
-      result: Result.isResult(reply) ? Option.some(reply) : Option.none(),
-    })),
-  };
-}
+    authorizedAt: call.authorizedAt,
+    completedAt: call.completedAt,
+    calls: call.calls,
+  }));

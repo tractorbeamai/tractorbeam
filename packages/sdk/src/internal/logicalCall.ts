@@ -6,7 +6,8 @@ import * as Schema from "effect/Schema";
 import { Status as DeliveryStatus } from "../Outbox.ts";
 import * as Fn from "./fn.ts";
 import type { Delivery } from "./outbox.ts";
-import type { PhysicalCall } from "./physicalCall.ts";
+import type { replyAt } from "./physicalCall.ts";
+import { from } from "./query.ts";
 import { Call, type Results } from "./workerProtocol.ts";
 
 export type Attempt = {
@@ -137,7 +138,7 @@ export function start(call: LogicalCall | Delivery): LogicalCall | Delivery {
   return { ...call, attempt, status: Status.cases.Running.make({}) };
 }
 
-type Reply = PhysicalCall["calls"][number]["reply"];
+export type Reply = ReturnType<typeof replyAt>;
 export function settle(call: Delivery, reply: Reply, budget: number): Delivery;
 export function settle(call: LogicalCall, reply: Reply, budget: number): LogicalCall;
 
@@ -227,17 +228,22 @@ export function recover(call: LogicalCall | Delivery, budget: number): LogicalCa
   return { ...call, status: retry ? queued : indeterminate };
 }
 
-// Stored rows as queries see them.
-export function row({ logicalCallId, input, memoKey, status }: LogicalCall) {
-  return { logicalCallId, input, memoKey, status };
-}
+type CallTable = { kind: "table"; id: string; schema: ReturnType<typeof LogicalCall> };
+type DependencyTable = { kind: "table"; id: string; schema: typeof Dependency };
 
-export function dependencyRow(edge: Dependency) {
-  const { parentLogicalCallId, physicalCallId, childLogicalCallId, request } = edge;
-  return {
-    parentLogicalCallId,
-    physicalCallId,
-    childLogicalCallId,
-    functionId: request.functionId,
-  };
-}
+// Stored rows as queries see them.
+export const visible = (calls: CallTable) =>
+  from(calls).select(({ logicalCallId, input, memoKey, status }) => ({
+    logicalCallId,
+    input,
+    memoKey,
+    status,
+  }));
+
+export const visibleDependencies = (edges: DependencyTable) =>
+  from(edges).select((edge) => ({
+    parentLogicalCallId: edge.parentLogicalCallId,
+    physicalCallId: edge.physicalCallId,
+    childLogicalCallId: edge.childLogicalCallId,
+    functionId: edge.request.functionId,
+  }));

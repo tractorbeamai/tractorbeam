@@ -7,7 +7,7 @@ import * as Stream from "effect/Stream";
 
 import { calledFunctions, difference, evaluate, inputs, pending } from "./evaluate.ts";
 import { type Frame, InvalidCursor, type Snapshot } from "./pipelineEngine.ts";
-import type { Change, Fields, Query } from "./query.ts";
+import { type Change, type Fields, Plan, type Query } from "./query.ts";
 
 export class DatabaseError extends Schema.TaggedError<DatabaseError>(
   "@tractorbeam/sdk/internal/database/DatabaseError",
@@ -41,23 +41,15 @@ export function table<const N extends string, F extends Fields>(
   return { kind: "table" as const, id, schema, ...options };
 }
 
-// A relation as queries see it: a table with each stored row reshaped.
-export type Relation = {
-  readonly table: Table<any>;
-  readonly row: (stored: any) => unknown;
-  // The stored rows it covers, if not all of them.
-  readonly where?: (stored: any) => boolean;
-};
-
-// What a name in a query refers to. Literal rows stay as they are.
-export type Source = Relation | View<any> | readonly unknown[];
+// What a name in a query refers to: a query over defined tables, another view,
+// or literal rows.
+export type Source = Query<any> | View<any> | readonly unknown[];
 
 // Where a query finds the recorded answers to one function's calls.
 export type Answers = {
-  readonly table: Table<any>;
   readonly key: (input: unknown) => string;
-  // The answer a stored row holds, if it has one yet.
-  readonly answer: (stored: any) => { readonly key: string; readonly value: unknown } | undefined;
+  // One row for each call that has an answer.
+  readonly recorded: Query<{ key: Schema.Schema<string>; value: Schema.Schema<any> }>;
 };
 
 // A query that the database keeps current. Every transaction that writes to a table
@@ -183,6 +175,29 @@ export function make(
     }).pipe(DatabaseError.refail);
   });
 
+  const query = Effect.fnUntraced(function* <F extends Fields>(from: Backend, query: Query<F>) {
+    const sources = new Map<string, readonly unknown[]>();
+
+    for (const id of inputs(query)) {
+      const table = tables.get(id);
+
+      if (!table) {
+        return yield* DatabaseError.make({ cause: `Unknown table: ${id}` });
+      }
+
+      const rows = yield* scan(from, table);
+      sources.set(id, rows);
+    }
+
+    return yield* Effect.try({
+      try: () =>
+        evaluate(query, sources, () => {
+          throw new Error("Database queries require recorded function results");
+        }) as Schema.Struct.Type<F>[],
+      catch: (cause) => DatabaseError.make({ cause }),
+    });
+  });
+
   const compute = Effect.fnUntraced(function* (
     from: Backend,
     view: View<unknown>,
@@ -196,31 +211,19 @@ export function make(
         return yield* DatabaseError.make({ cause: `Unknown relation: ${id}` });
       }
 
-      if (!("table" in source)) {
+      if (Plan in source) {
+        const rows = yield* query(from, source);
+        sources.set(id, rows);
+      } else {
         sources.set(id, "query" in source ? yield* compute(from, source) : source);
-        continue;
       }
-
-      const { table, row, where = () => true } = source;
-      const stored = yield* scan(from, table);
-      sources.set(id, stored.filter(where).map(row));
     }
 
     const answers = new Map<string, ReadonlyMap<string, unknown>>();
 
     for (const name of calledFunctions(view.query)) {
-      const { table, answer } = view.answers.get(name)!;
-      const rows = yield* scan(from, table);
-
-      answers.set(
-        name,
-        new Map(
-          rows.flatMap((row) => {
-            const found = answer(row);
-            return found ? [[found.key, found.value] as const] : [];
-          }),
-        ),
-      );
+      const rows = yield* query(from, view.answers.get(name)!.recorded);
+      answers.set(name, new Map(rows.map(({ key, value }) => [key, value])));
     }
 
     const key = (name: string, input: unknown) => view.answers.get(name)!.key(input);
@@ -259,28 +262,7 @@ export function make(
 
       return payload === undefined ? undefined : yield* decode(table.schema, payload);
     }),
-    query: Effect.fnUntraced(function* <F extends Fields>(query: Query<F>) {
-      const sources = new Map<string, readonly unknown[]>();
-
-      for (const id of inputs(query)) {
-        const table = tables.get(id);
-
-        if (!table) {
-          return yield* DatabaseError.make({ cause: `Unknown table: ${id}` });
-        }
-
-        const rows = yield* scan(from, table);
-        sources.set(id, rows);
-      }
-
-      return yield* Effect.try({
-        try: () =>
-          evaluate(query, sources, () => {
-            throw new Error("Database queries require recorded function results");
-          }) as Schema.Struct.Type<F>[],
-        catch: (cause) => DatabaseError.make({ cause }),
-      });
-    }),
+    query: (statement) => query(from, statement),
   });
 
   const write = (to: Backend, stale: Set<View<unknown>>) => {
