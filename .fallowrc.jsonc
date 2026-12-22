@@ -1,5 +1,6 @@
 {
   "$schema": "./node_modules/fallow/schema.json",
+  "minimumVersion": "3.59.1",
   "supportEntry": [
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
@@ -85,8 +86,12 @@
       },
       { "name": "worker-protocol", "patterns": ["packages/sdk/src/internal/workerProtocol.ts"] },
       { "name": "database", "patterns": ["packages/sdk/src/internal/database.ts"] },
-      { "name": "sqlite-compiler", "patterns": ["packages/sdk/src/internal/sqlite/query.ts"] },
-      { "name": "sqlite", "patterns": ["packages/sdk/src/internal/sqlite/**"] },
+      {
+        "name": "sqlite",
+        "root": "packages/sdk/src/internal/sqlite",
+        "patterns": ["**"],
+        "publicFiles": ["database.ts"],
+      },
       { "name": "local-engine", "patterns": ["packages/sdk/src/internal/localPipelineEngine.ts"] },
       { "name": "sdk-internal", "patterns": ["packages/sdk/src/internal/**"] },
       { "name": "sdk", "patterns": ["packages/sdk/**"] },
@@ -101,8 +106,7 @@
       { "from": "worker-protocol", "allow": ["execution"] },
       // Only the local engine selects SQLite. Only SQLite imports the compiler.
       { "from": "database", "allow": ["execution", "sdk-internal"] },
-      { "from": "sqlite-compiler", "allow": ["execution"], "allowTypeOnly": ["sdk-internal"] },
-      { "from": "sqlite", "allow": ["sqlite-compiler", "database", "execution"] },
+      { "from": "sqlite", "allow": ["database", "execution"], "allowTypeOnly": ["sdk-internal"] },
       {
         "from": "local-engine",
         "allow": ["sqlite", "sdk-internal", "execution", "worker-protocol"],
@@ -142,7 +146,6 @@
           "local-engine",
           "database",
           "sqlite",
-          "sqlite-compiler",
         ],
       },
     ],

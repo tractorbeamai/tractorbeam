@@ -14,7 +14,7 @@ export const Handlers = Symbol.for("@tractorbeam/sdk/Worker/Handlers");
 export const RpcId = Symbol.for("@tractorbeam/sdk/Worker/Rpc");
 export const Resources = Symbol.for("@tractorbeam/sdk/Worker/Resources");
 
-export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
+type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
   never,
   never,
   object | string | symbol
@@ -63,7 +63,7 @@ export type Worker<R extends Rpc.Any, E, Services, Id = string> = {
   readonly [Resources]: ReadonlyMap<string, readonly Requirement<never, Id>[]>;
 };
 
-export type Implementation<R extends Rpc.Any = Rpc.Any> =
+type Implementation<R extends Rpc.Any = Rpc.Any> =
   | AnyImplementation<unknown, R>
   | { readonly Live: AnyImplementation<unknown, R> };
 type Live<T> = T extends { readonly Live: infer L } ? L : T;

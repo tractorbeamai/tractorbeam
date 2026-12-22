@@ -26,7 +26,7 @@ export class PipelineEngine extends Context.Service<
   }
 >()("@tractorbeam/sdk/internal/pipelineEngine") {}
 
-export interface Encoded {
+interface Encoded {
   readonly register: (plan: Pipeline.LogicalPlan) => Effect.Effect<Pipeline.Encoded, EngineError>;
 }
 

@@ -52,10 +52,7 @@ export const Control = RpcGroup.make(
 
 export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
 
-export type Client = RpcClient.RpcClient<
-  RpcGroup.Rpcs<typeof Control>,
-  RpcClientError.RpcClientError
->;
+type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof Control>, RpcClientError.RpcClientError>;
 
 // One slot long-polls only when free. Renewal loss interrupts execution; finishing
 // execution stops renewal before reporting so a late renewal cannot race the ack.

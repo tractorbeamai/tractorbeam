@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction, view } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
+// fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import { compile } from "../src/internal/sqlite/query.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";

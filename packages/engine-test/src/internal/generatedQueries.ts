@@ -29,8 +29,8 @@ export const R = Inbox.make("R", {
   schema: Schema.Struct({ k: Schema.Int, w: Schema.Int, tag: Schema.String }),
 });
 
-export type LRow = (typeof L.schema)["Type"];
-export type RRow = (typeof R.schema)["Type"];
+type LRow = (typeof L.schema)["Type"];
+type RRow = (typeof R.schema)["Type"];
 
 // Queries call the declaration. Each run implements it with its own call log.
 export const Double = Fn.make("Double", { input: Schema.Finite, output: Schema.Finite });
@@ -389,7 +389,7 @@ const lColumns: Column[] = [
   { name: "flag", path: ["flag"], ref: "", kind: "bool", nullable: false, unique: false },
 ];
 
-export type Generated = {
+type Generated = {
   readonly query: Query.Query<any>;
   readonly sql: string;
   readonly text: string;
