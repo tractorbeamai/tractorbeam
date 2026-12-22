@@ -5,8 +5,14 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type * as Fn from "./fn.ts";
-import { type Attempt, type History, type LogicalCall, settled, Status } from "./logicalCall.ts";
-import type { PhysicalCall } from "./physicalCall.ts";
+import {
+  type Attempt,
+  type History,
+  type LogicalCall,
+  type Reply,
+  settled,
+  Status,
+} from "./logicalCall.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import type { Call, Results } from "./workerProtocol.ts";
 
@@ -15,7 +21,7 @@ import type { Call, Results } from "./workerProtocol.ts";
 export const bind = Effect.fnUntraced(function* <E, R>(
   parent: LogicalCall,
   physicalCallId: string,
-  reply: PhysicalCall["calls"][number]["reply"],
+  reply: Reply,
   functions: ReadonlyMap<string, Fn.Logical>,
   history: History,
   demand: (functionId: string, input: unknown) => Effect.Effect<LogicalCall, E, R>,

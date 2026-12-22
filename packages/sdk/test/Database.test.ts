@@ -39,8 +39,8 @@ const jobs = table("jobs", Job, { key: (job) => job.id });
 const all = Query.from(jobs).select((job) => job);
 
 // Recorded answers for `Weigh`, keyed by the call's input.
-const weights = table("weights", Schema.Struct({ n: Schema.Int, weight: Schema.Finite }), {
-  key: ({ n }) => String(n),
+const weights = table("weights", Schema.Struct({ key: Schema.String, weight: Schema.Finite }), {
+  key: ({ key }) => key,
 });
 
 const Weigh = Fn.make("Weigh", { input: Schema.Int, output: Schema.Finite });
@@ -49,9 +49,8 @@ const answers = new Map([
   [
     "Weigh",
     {
-      table: weights,
       key: String,
-      answer: ({ n, weight }: typeof weights.schema.Type) => ({ key: String(n), value: weight }),
+      recorded: Query.from(weights).select((w) => ({ key: w.key, value: w.weight })),
     },
   ],
 ]);
@@ -66,7 +65,7 @@ const view = <F extends Query.Fields>(
 const weighed = view(
   "weighed",
   Query.from(jobs).select((job) => ({ id: job.id, scaled: Query.mul(Weigh.call(job.n), 10) })),
-  new Map([["jobs", { table: jobs, row: (job: Job) => job }]]),
+  new Map([["jobs", all]]),
 );
 
 const total = view(
@@ -218,7 +217,7 @@ describe.each([
                     yield* tx.put(jobs, change.job);
                   } else {
                     staged.weights.set(change.n, change.weight);
-                    yield* tx.put(weights, change);
+                    yield* tx.put(weights, { key: String(change.n), weight: change.weight });
                   }
                 }
 

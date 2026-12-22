@@ -4,6 +4,7 @@ import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Match from "effect/Match";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -128,7 +129,7 @@ it.effect.prop(
 
           const finished = PhysicalCall.finish(running, outcome, step + 1);
           finishedCalls.set(physicalCallId, finished);
-          call = LogicalCall.settle(call, finished.calls[0].reply, budget);
+          call = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, 0), budget);
           replay = move === "suspend";
 
           if (replay) {
@@ -145,9 +146,7 @@ it.effect.prop(
 
             expect(LogicalCall.next(call, { maxAttempts: budget }, history)).toBeDefined();
 
-            expect(finishedCalls.get(physicalCallId)!.calls[0].reply).toEqual(
-              Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
-            );
+            expect(finished.calls[0].result).toEqual(Option.none());
           }
 
           if (retry) {
@@ -223,18 +222,15 @@ it.effect("a shared physical call retries only the input with budget left", () =
       const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
       const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
 
-      const finished = PhysicalCall.finish(
-        running,
-        PhysicalCall.Outcome.Replied({ replies }),
-        batch + 1,
-      );
+      const outcome = PhysicalCall.Outcome.Replied({ replies });
+      const finished = PhysicalCall.finish(running, outcome, batch + 1);
 
       finishedCalls.push(finished);
       pending = [];
 
-      for (const { logicalCallId, reply } of finished.calls) {
+      for (const [index, { logicalCallId }] of finished.calls.entries()) {
         const call = LogicalCall.start(history.logicalCalls.get(logicalCallId)!);
-        const next = LogicalCall.settle(call, reply, budget);
+        const next = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, index), budget);
         history.logicalCalls.set(logicalCallId, next);
 
         if (LogicalCall.Status.guards.Retrying(next.status)) {
