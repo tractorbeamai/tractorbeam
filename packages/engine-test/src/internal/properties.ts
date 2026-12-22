@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { delivered } from "./delivered.ts";
 import { multiset } from "./rows.ts";
 
 export type Implemented = Extract<Parameters<typeof Worker.run>[0], { functions: unknown }>;
@@ -344,6 +345,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         const service = yield* pipeline;
         yield* service.evaluate(events.insert(rows), { id: "one" });
         yield* service.evaluate(events.insert([]), { id: "two" });
+        yield* delivered(service, Out);
         const snapshot = yield* service.snapshot(Rows);
 
         expect(multiset(snapshot.rows.map((r) => ({ id: r.id, out: r.out ?? null })))).toEqual(
@@ -472,7 +474,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
       Effect.gen(function* () {
         const source = Inbox.make("Source", { schema: Schema.Struct({ value: Schema.Int }) });
         const later = yield* Deferred.make<void>();
-        const delivering = yield* Deferred.make<void>();
+        const doubling = yield* Deferred.make<void>();
         const release = yield* Deferred.make<void>();
 
         const classify = Fn.make("Classify", {
@@ -485,32 +487,28 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         const double = Fn.make("Double", {
           input: Schema.Int,
           output: Schema.Int,
-          run: (n) => Effect.succeed(n * 2),
+          run: (n) =>
+            Effect.gen(function* () {
+              if (n === 1) {
+                yield* Deferred.succeed(doubling, undefined);
+                yield* Deferred.await(release);
+              }
+
+              return n * 2;
+            }),
         });
 
-        const query = Query.from(source).select((row) => ({
-          value: double.call(classify.call(row.value)),
-        }));
-
-        const delivered: number[] = [];
-
-        const mirror = Outbox.make("Mirror", {
-          query,
-          to: ({ changes }) =>
-            Effect.gen(function* () {
-              yield* Deferred.succeed(delivering, undefined);
-              yield* Deferred.await(release);
-
-              for (const change of changes) {
-                delivered.push(change.row.value);
-              }
-            }),
+        const Doubled = View.make("Doubled", {
+          query: Query.from(source).select((row) => ({
+            value: double.call(classify.call(row.value)),
+          })),
         });
 
         const pipeline = Pipeline.make("Progress", {
           inboxes: [source],
           functions: [classify, double],
-          outboxes: [mirror],
+          views: [Doubled],
+          outboxes: [],
         });
 
         yield* Effect.gen(function* () {
@@ -521,8 +519,8 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
             { id: "one", wait: false },
           );
 
-          // A single slot can finish the first delivery before it starts the later call.
-          yield* Deferred.await(delivering);
+          // A single slot can finish the first input before it starts the later call.
+          yield* Deferred.await(doubling);
 
           const next = yield* service.evaluate(source.insert([{ value: 2 }]), {
             id: "two",
@@ -532,10 +530,15 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           yield* Deferred.succeed(release, undefined);
           yield* first;
           yield* service.evaluate(source.insert([]), { id: "one" });
-          expect(delivered).toEqual(Array(copies).fill(2));
+          const earlier = yield* service.snapshot(Doubled);
+          expect(earlier.rows).toEqual(Array(copies).fill({ value: 2 }));
           yield* Deferred.succeed(later, undefined);
           yield* next;
-          expect(delivered).toEqual([...Array(copies).fill(2), 4]);
+          const all = yield* service.snapshot(Doubled);
+
+          expect(multiset(all.rows)).toEqual(
+            multiset([...Array(copies).fill({ value: 2 }), { value: 4 }]),
+          );
         }).pipe(Effect.provide(engine(pipeline)));
       }),
   );
@@ -550,11 +553,6 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const moved = yield* Deferred.make<void>();
           const blocked = yield* Deferred.make<void>();
           const release = yield* Deferred.make<void>();
-
-          const hold = Effect.andThen(
-            Deferred.succeed(blocked, undefined),
-            Deferred.await(release),
-          );
 
           const batches: string[] = [];
 
@@ -574,8 +572,9 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
                   yield* Deferred.await(requested);
                 } else if (batch === "2,3") {
                   yield* Deferred.await(moved);
-                } else if (again && values.includes(3)) {
-                  yield* hold;
+                } else if (again) {
+                  yield* Deferred.succeed(blocked, undefined);
+                  yield* Deferred.await(release);
                 }
 
                 return values.map((value) =>
@@ -586,23 +585,17 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
               }),
           });
 
-          const delivered: number[] = [];
-
-          const mirror = Outbox.make("Mirror", {
+          const Values = View.make("Values", {
             query: Query.from(source).select((r) => ({
               value: next.call(next.call(next.call(r.value))),
             })),
-            to: ({ changes }) =>
-              Effect.andThen(
-                hold,
-                Effect.sync(() => delivered.push(...changes.map(({ row }) => row.value))),
-              ),
           });
 
           const pipeline = Pipeline.make("SharedBatch", {
             inboxes: [source],
             functions: [next],
-            outboxes: [mirror],
+            views: [Values],
+            outboxes: [],
           });
 
           yield* Effect.gen(function* () {
@@ -613,7 +606,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
               wait: false,
             });
 
-            const seen = yield* Effect.forkChild(Effect.map(first, () => [...delivered]));
+            const seen = yield* Effect.forkChild(Effect.andThen(first, service.snapshot(Values)));
 
             // The later insert requests the calls for 2 and 3 as one batch.
             const second = yield* service.evaluate(source.insert([{ value: 2 }, { value: 3 }]), {
@@ -636,11 +629,15 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
             yield* Deferred.await(blocked);
             yield* TestClock.adjust(1);
             yield* Deferred.succeed(release, undefined);
-            const rows = yield* Fiber.join(seen);
+            const { rows } = yield* Fiber.join(seen);
             expect(batches).toContain("2,3");
-            expect(rows).toContain(4);
+            expect(rows).toContainEqual({ value: 4 });
             yield* second;
-            expect(multiset(delivered)).toEqual(multiset([4, 5, 6]));
+            const all = yield* service.snapshot(Values);
+
+            expect(multiset(all.rows)).toEqual(
+              multiset([{ value: 4 }, { value: 5 }, { value: 6 }]),
+            );
           }).pipe(Effect.provide(engine(pipeline)));
         }),
     );

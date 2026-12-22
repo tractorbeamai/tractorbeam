@@ -1,11 +1,12 @@
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
-import { AwaitingEvidence, TourAudit, Tours, Turns } from "./TourAudit";
+import { AwaitingEvidence, DoubleBookings, TourAudit, Tours, Turns } from "./TourAudit";
 
 // A fixed response for this synthetic conversation. Replace this layer
 // with a provider's LanguageModel layer to evaluate your own turns.
@@ -58,6 +59,16 @@ const demo = Effect.gen(function* () {
   yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 1, status: "booked" }]), {
     id: "late",
   });
+
+  // An insert finishes once its changes are in the outbox. Let the writes finish before exiting.
+  yield* audit
+    .evaluate(Query.from(DoubleBookings.deliveries).select((d) => ({ tag: d.status._tag })))
+    .pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced("10 millis"),
+        until: (rows) => rows.every(({ tag }) => tag === "Succeeded"),
+      }),
+    );
 });
 
 const Live = LocalPipelineEngine.layerMemory(TourAudit).pipe(Layer.provide(Offline));

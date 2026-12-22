@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { delivered } from "./internal/delivered.ts";
 import {
   choices,
   data,
@@ -99,8 +100,8 @@ export function properties<E, R, SE>(
           );
 
           const waiting = yield* Effect.forkChild(evaluation);
-          const delivered = yield* Deferred.await(healthy);
-          expect(delivered).toBe(2);
+          const first = yield* Deferred.await(healthy);
+          expect(first).toBe(2);
           expect(calls).toBe(failures + 1);
 
           yield* TestClock.adjust("1 second").pipe(
@@ -111,6 +112,7 @@ export function properties<E, R, SE>(
           expect(deliveries).toEqual([deliveries[0], deliveries[0]]);
           yield* Deferred.succeed(release, undefined);
           yield* Fiber.join(waiting);
+          yield* delivered(service, flaky);
           expect(deliveries).toHaveLength(3);
           expect(deliveries[2]).not.toBe(deliveries[0]);
         }).pipe(Effect.provide(engine(pipeline)), durable);
@@ -147,24 +149,16 @@ export function properties<E, R, SE>(
       });
 
       const deliveries = Query.from(broken.deliveries).select((r) => r);
-      const terminal = () => ({ outbox: "Broken", deliveryId: attempts[0], attempts: 4 });
 
-      // Later evaluations fail at once, the healthy outbox still delivers, and
-      // the broken one never sends again.
+      // Later inserts still finish, the healthy outbox still delivers, and the
+      // broken one never sends again.
       const stopped = (id: number) =>
         Effect.gen(function* () {
           const service = yield* pipeline;
 
-          const evaluation = yield* service.evaluate(source.insert([{ id }]), {
-            id: String(id),
-            wait: false,
-          });
-
-          const failure = yield* Effect.flip(evaluation);
-          const delivered = yield* Queue.take(mirrored);
-          expect(Schema.is(Outbox.Undeliverable)(failure.cause)).toBe(true);
-          expect(failure.cause).toMatchObject(terminal());
-          expect(delivered).toBe(id);
+          yield* service.evaluate(source.insert([{ id }]), { id: String(id) });
+          const copied = yield* Queue.take(mirrored);
+          expect(copied).toBe(id);
           yield* TestClock.adjust("1 hour");
           expect(attempts).toHaveLength(4);
           const rows = yield* service.evaluate(deliveries);
@@ -184,15 +178,10 @@ export function properties<E, R, SE>(
 
       const exhaust = Effect.gen(function* () {
         const service = yield* pipeline;
-
-        const evaluation = yield* service.evaluate(source.insert([{ id: 1 }]), {
-          id: "1",
-          wait: false,
-        });
-
-        const waiting = yield* evaluation.pipe(Effect.flip, Effect.forkChild);
-        const delivered = yield* Queue.take(mirrored);
-        expect(delivered).toBe(1);
+        // The insert finishes even though its delivery still has retries ahead.
+        yield* service.evaluate(source.insert([{ id: 1 }]), { id: "1" });
+        const copied = yield* Queue.take(mirrored);
+        expect(copied).toBe(1);
 
         for (const [i, delay] of [10, 30, 35].entries()) {
           const rows = yield* service.evaluate(deliveries).pipe(
@@ -209,19 +198,22 @@ export function properties<E, R, SE>(
 
           yield* TestClock.adjust(delay - 1);
           expect(attempts).toHaveLength(i + 1);
-          expect(waiting.pollUnsafe()).toBeUndefined();
           yield* TestClock.adjust(1);
         }
 
-        const failure = yield* Fiber.join(waiting);
-        expect(Schema.is(Outbox.Undeliverable)(failure.cause)).toBe(true);
-        expect(failure.cause).toMatchObject(terminal());
+        yield* service.evaluate(deliveries).pipe(
+          Effect.repeat({
+            times: 100,
+            until: ([row]) => row !== undefined && Outbox.Status.guards.Failed(row.status),
+          }),
+        );
+
         expect(attempts).toHaveLength(4);
         expect(new Set(attempts).size).toBe(1);
         yield* stopped(2);
       });
 
-      // A restart on the same storage resumes the undeliverable state.
+      // A restart on the same storage leaves the outbox stopped.
       yield* Effect.gen(function* () {
         yield* exhaust.pipe(Effect.provide(engine(pipeline)));
 
@@ -296,6 +288,7 @@ export function properties<E, R, SE>(
             );
 
             yield* Fiber.join(waiting);
+            yield* delivered(service, Out, TestClock.adjust("5 minutes"));
             return evaluation.id;
           });
 
@@ -361,15 +354,15 @@ export function properties<E, R, SE>(
         // A retried delivery keeps its ID and payload. Distinct deliveries, in
         // order, rebuild the materialized result from nothing, so a destination
         // that deduplicates by ID converges.
-        const delivered = new Map<string, readonly Change<unknown>[]>();
+        const received = new Map<string, readonly Change<unknown>[]>();
 
         for (const { deliveryId, changes } of attempts) {
-          const previous = delivered.get(deliveryId);
+          const previous = received.get(deliveryId);
           expect(previous ?? changes, context).toEqual(changes);
-          delivered.set(deliveryId, changes);
+          received.set(deliveryId, changes);
         }
 
-        expect(multiset(apply([], [...delivered.values()].flat())), context).toEqual(
+        expect(multiset(apply([], [...received.values()].flat())), context).toEqual(
           multiset(last.rows),
         );
 
