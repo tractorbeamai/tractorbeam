@@ -17,7 +17,6 @@ import {
   Transaction,
   type Database,
   over,
-  type Table,
   type Use,
   view,
   type ViewError,
@@ -47,23 +46,7 @@ import { encode } from "./value.ts";
 
 type Reads = Pick<Database["Service"], "get" | "query">;
 
-// Rows that land together with a call's own, such as its lease and charges.
-export type Alongside = {
-  readonly put?: readonly { readonly table: Table<any>; readonly row: unknown }[];
-  readonly delete?: readonly { readonly table: Table<any>; readonly key: string }[];
-};
-
-export const land = Effect.fnUntraced(function* (rows: Alongside) {
-  const tx = yield* Transaction;
-
-  for (const { table, key } of rows.delete ?? []) {
-    yield* tx.delete(table, key);
-  }
-
-  for (const { table, row } of rows.put ?? []) {
-    yield* tx.put(table, row);
-  }
-});
+type Write = Effect.Effect<void, DatabaseError | Schema.SchemaError, Transaction>;
 
 const error = (cause: unknown) => EngineError.make({ cause });
 
@@ -186,11 +169,6 @@ export const make = Effect.fnUntraced(function* (
         key: (call) => call.memoKey,
       });
 
-      // The requests these calls made.
-      const edges = table(name("dependencies", id), LogicalCall.Dependency, {
-        key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
-      });
-
       const physicalCalls = table(
         name("physicalCalls", id),
         PhysicalCall.PhysicalCall({ output, error }),
@@ -213,16 +191,12 @@ export const make = Effect.fnUntraced(function* (
         id,
         {
           table: calls,
-          edges,
           physicalCalls,
           attempts: from(physicalCalls).select((call) => call),
           running: from(physicalCalls)
             .where((call) => eq(call.status, "running"))
             .select((call) => call),
           unsettled,
-          requests: from(edges)
-            .semiJoin(unsettled, (edge, call) => eq(edge.parentLogicalCallId, call.logicalCallId))
-            .select((edge) => edge),
           settled: from(calls)
             .where(({ status }) =>
               or(
@@ -247,6 +221,23 @@ export const make = Effect.fnUntraced(function* (
     }),
   );
 
+  // Only functions can suspend to request child calls.
+  const dependencies = new Map(
+    pipeline.functions.map(({ id }) => {
+      const edges = table(name("dependencies", id), LogicalCall.Dependency, {
+        key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
+      });
+
+      const requests = from(edges)
+        .semiJoin(history.get(id)!.unsettled, (edge, call) =>
+          eq(edge.parentLogicalCallId, call.logicalCallId),
+        )
+        .select((edge) => edge);
+
+      return [id, { edges, requests }];
+    }),
+  );
+
   // What each name in a query refers to in storage.
   const sources = new Map<string, Source>();
 
@@ -255,7 +246,8 @@ export const make = Effect.fnUntraced(function* (
   }
 
   for (const fn of pipeline.functions) {
-    const { table, edges, physicalCalls } = history.get(fn.id)!;
+    const { table, physicalCalls } = history.get(fn.id)!;
+    const { edges } = dependencies.get(fn.id)!;
     sources.set(fn.logicalCalls.id, LogicalCall.visible(table));
     sources.set(fn.dependencies.id, LogicalCall.visibleDependencies(edges));
     sources.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));
@@ -362,11 +354,8 @@ export const make = Effect.fnUntraced(function* (
     clock,
     receipts,
     ...Array.from(received.values(), ({ table }) => table),
-    ...[...history.values()].flatMap(({ table, edges, physicalCalls }) => [
-      table,
-      edges,
-      physicalCalls,
-    ]),
+    ...[...history.values()].flatMap(({ table, physicalCalls }) => [table, physicalCalls]),
+    ...Array.from(dependencies.values(), ({ edges }) => edges),
     ...queries.map(({ view }) => view),
   );
 
@@ -378,6 +367,9 @@ export const make = Effect.fnUntraced(function* (
 
     for (const queries of history.values()) {
       calls.push(...(yield* read.query(queries.unsettled)));
+    }
+
+    for (const queries of dependencies.values()) {
       requests.push(...(yield* read.query(queries.requests)));
     }
 
@@ -501,7 +493,7 @@ export const make = Effect.fnUntraced(function* (
         );
 
         for (const edge of edges) {
-          yield* tx.put(history.get(parent.functionId)!.edges, edge);
+          yield* tx.put(dependencies.get(parent.functionId)!.edges, edge);
         }
       }
     }
@@ -859,11 +851,11 @@ export const make = Effect.fnUntraced(function* (
     running: PhysicalCall.Running,
     outcome: PhysicalCall.Outcome,
     at: number,
-    alongside: Alongside,
+    close: Write,
   ) =>
     commit(
       Effect.gen(function* () {
-        yield* land(alongside);
+        yield* close;
         const tx = yield* Transaction;
         const { functionId: id, physicalCallId } = running;
         const ids = running.calls.map(({ logicalCallId }) => logicalCallId);
@@ -913,10 +905,10 @@ export const make = Effect.fnUntraced(function* (
 
       return undefined;
     }, EngineError.refail),
-    start: (physicalCall: PhysicalCall.Running, alongside: Alongside) =>
+    start: (physicalCall: PhysicalCall.Running, reserve: Write) =>
       commit(
         Effect.gen(function* () {
-          yield* land(alongside);
+          yield* reserve;
           const tx = yield* Transaction;
           const { functionId, calls } = physicalCall;
           yield* tx.put(history.get(functionId)!.physicalCalls, physicalCall);
@@ -936,11 +928,11 @@ export const make = Effect.fnUntraced(function* (
       running: PhysicalCall.Running,
       outcome: PhysicalCall.Outcome,
       at: number,
-      alongside: Alongside,
+      close: Write,
     ) =>
-      finish(running, outcome, at, alongside).pipe(
+      finish(running, outcome, at, close).pipe(
         Effect.catchTag("EngineError", (error) =>
-          finish(running, PhysicalCall.Outcome.Rejected({ error }), at, alongside),
+          finish(running, PhysicalCall.Outcome.Rejected({ error }), at, close),
         ),
         EngineError.refail,
       ),

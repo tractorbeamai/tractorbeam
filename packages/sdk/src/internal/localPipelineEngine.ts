@@ -339,33 +339,16 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     Effect.forkScoped,
   );
 
-  const authorize = Effect.fnUntraced(function* (
-    items: Arr.NonEmptyReadonlyArray<Item>,
-    physicalCallId: string,
-    at: number,
-    grant: number,
-    lease: Leases.Lease | undefined,
-  ) {
-    const { pipeline, rpc } = items[0];
-
-    const physicalCall = PhysicalCall.running(
-      rpc._tag,
-      physicalCallId,
-      at,
-      Arr.map(items, (item) => item.call),
-    );
-
-    const charges = budgets.charge(items, physicalCallId, grant, at);
-    yield* pipelines.get(pipeline)!.start(physicalCall, { lease, charges });
-  });
-
   const acquire = Effect.fnUntraced(function* <A>(
     prepare: (
       item: Item,
-      id: string,
       request: Effect.Success<ReturnType<typeof payload>>,
     ) => Effect.Effect<
-      (grant: number, at: number) => { lease?: Leases.Lease; value: A },
+      (
+        running: PhysicalCall.Running,
+        grant: number,
+        at: number,
+      ) => { lease?: Leases.Lease; value: A },
       Schema.SchemaError
     >,
   ) {
@@ -423,9 +406,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         const physicalCallId = SecureRandom.uuidV4Unsafe();
 
         const encoded = yield* Effect.result(
-          Effect.flatMap(payload(physicalCallId, calls), (request) =>
-            prepare(batch[0], physicalCallId, request),
-          ),
+          Effect.flatMap(payload(physicalCallId, calls), (request) => prepare(batch[0], request)),
         );
 
         const granted = yield* exclusive(
@@ -452,10 +433,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             }
 
             const grant = nextGrant++;
-            const { lease, value } = encoded.success(grant, at);
+            const { pipeline, rpc } = batch[0];
+            const running = PhysicalCall.running(rpc._tag, physicalCallId, at, calls);
+            const { lease, value } = encoded.success(running, grant, at);
+            const charges = budgets.charge(batch, physicalCallId, grant, at);
 
             const started = yield* Effect.result(
-              authorize(batch, physicalCallId, at, grant, lease),
+              pipelines.get(pipeline)!.start(running, { lease, charges }),
             );
 
             if (Result.isFailure(started)) {
@@ -498,31 +482,32 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       Effect.orDie,
     );
 
-  const acquireLease = acquire(({ rpc, pipeline, call }, id, request) =>
+  const acquireLease = acquire(({ rpc, pipeline, call }, request) =>
     Effect.map(
       Schema.encodeEffect(Schema.toCodecJson(rpc.payloadSchema))(request),
-      (payload) => (grant, at) => {
-        const { timeout } = Context.get(rpc.annotations, Requirements);
+      (payload) =>
+        ({ physicalCallId }, grant, at) => {
+          const { timeout } = Context.get(rpc.annotations, Requirements);
 
-        const lease = Leases.issue(
-          pipeline,
-          id,
-          grant,
-          at,
-          Duration.toMillis(timeout ?? Duration.infinity),
-        );
+          const lease = Leases.issue(
+            pipeline,
+            physicalCallId,
+            grant,
+            at,
+            Duration.toMillis(timeout ?? Duration.infinity),
+          );
 
-        return {
-          lease,
-          value: {
-            token: lease.token,
-            renewAfterMs: Leases.renewAfterMs,
-            tag: rpc._tag,
-            payload,
-            ...(call.trace && { parent: call.trace }),
-          },
-        };
-      },
+          return {
+            lease,
+            value: {
+              token: lease.token,
+              renewAfterMs: Leases.renewAfterMs,
+              tag: rpc._tag,
+              payload,
+              ...(call.trace && { parent: call.trace }),
+            },
+          };
+        },
     ),
   );
 
@@ -590,26 +575,27 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const selector = yield* Semaphore.make(1);
 
-  const startDirect = acquire(({ pipeline, rpc }, physicalCallId, request) =>
-    Effect.map(Schema.decodeEffect(Schema.toType(rpc.payloadSchema))(request), (input) => () => ({
-      value: { registered: pipelines.get(pipeline)!, physicalCallId, rpc, input },
-    })),
+  const startDirect = acquire(({ pipeline, rpc }, request) =>
+    Effect.map(
+      Schema.decodeEffect(Schema.toType(rpc.payloadSchema))(request),
+      (input) => (running) => ({
+        value: { registered: pipelines.get(pipeline)!, running, rpc, input },
+      }),
+    ),
   ).pipe(selector.withPermits(1));
 
   const direct = (invoke: ReturnType<typeof makeInvoker>) =>
     Effect.gen(function* () {
       while (true) {
-        const { registered, physicalCallId, rpc, input } = yield* orStop(startDirect);
+        const { registered, running, rpc, input } = yield* orStop(startDirect);
 
         const outcome = yield* invoke(rpc, input);
 
-        yield* exclusive(
-          Effect.gen(function* () {
-            const running = yield* registered.find(physicalCallId);
-            const now = yield* Clock.currentTimeMillis;
-            yield* registered.settle(running!, outcome, now);
-          }),
-        ).pipe(orStop);
+        yield* Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) => registered.settle(running, outcome, now)),
+          exclusive,
+          orStop,
+        );
       }
     });
 
