@@ -2,7 +2,7 @@
 
 Keep answers over documents, conversations and agent traces up to date without paying for the same model call twice.
 
-You write the model call as a TypeScript function and the result you want as a query. Tractorbeam runs the function for each distinct input, records every answer in SQLite and reuses it when you add data, ask a new question or restart the program.
+You write the model call as a TypeScript function and the result you want as a query. Tractorbeam runs the function for inputs it hasn't answered, records each answer in SQLite and reuses it when you add data, ask a new question or restart the program.
 
 ```sh
 npm install @tractorbeam/pipelines effect
@@ -96,4 +96,4 @@ Import from the package root or from a named module such as `@tractorbeam/pipeli
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](https://github.com/tractorbeamai/tractorbeam/blob/main/LICENSE)

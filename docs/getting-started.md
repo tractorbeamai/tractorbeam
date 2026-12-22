@@ -2,13 +2,20 @@
 
 Build a pipeline that counts failures by reason as agent sessions arrive. You'll see how Tractorbeam counts every failure while classifying each distinct message once.
 
-The SDK is private to this repository. Use Node.js 26.15.1 and pnpm 12.28.0. Run `pnpm install` from the repository root. Everything runs locally without an API key.
+You need Node.js 24 or later. Everything runs locally without an API key. Create a project and install Tractorbeam:
+
+```sh
+mkdir first-pipeline && cd first-pipeline
+npm init --yes
+npm pkg set type=module
+npm install @tractorbeam/pipelines effect
+```
 
 ## Classify one message
 
 There are two parts to a Tractorbeam program. First, you describe the data you expect to receive and the results you want to compute. Then you run the pipeline, send it data and read the results.
 
-Save the following program as `examples/First.ts`. Look for the two lines that print to the console. The first tells you when the classifier runs. The second shows you what the query returns. For now there's one of each, but that will change as you send more data.
+Save the following program as `first.ts`. Look for the two lines that print to the console. The first tells you when the classifier runs. The second shows you what the query returns. For now there's one of each, but that will change as you send more data.
 
 ```ts
 import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/pipelines";
@@ -52,7 +59,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
 ```
 
-Run `node examples/First.ts` from the repository root after each step. Here's the first result:
+Run `node first.ts` after each step. Here's the first result:
 
 ```text
 classify Request timed out
@@ -158,7 +165,11 @@ A `snapshot` gives you the rows available at the moment you read it. Why are bot
 
 Each time you've run this program, you've watched it classify the same messages all over again. If the classifier were a paid model, each restart would cost you money.
 
-To keep the inbox, classifications and counts between runs, tell the local engine to use SQLite. Choose a fresh filename and use one writer per file. You can leave the query and the rest of the program alone.
+To keep the inbox, classifications and counts between runs, tell the local engine to use SQLite. Install the SQLite client, choose a fresh filename and use one writer per file. You can leave the query and the rest of the program alone.
+
+```sh
+npm install @effect/sql-sqlite-node
+```
 
 ```diff
 +import { SqliteClient } from "@effect/sql-sqlite-node";
@@ -176,8 +187,8 @@ To keep the inbox, classifications and counts between runs, tell the local engin
 +await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
-Run `node examples/First.ts` twice. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch IDs and the answers. Sending the same batch IDs again doesn't add more failures.
+Run `node first.ts` twice. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch IDs and the answers. Sending the same batch IDs again doesn't add more failures.
 
 ## Next steps
 
-Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/src/Failures.ts) also delivers changes to an outbox. Run it with `pnpm --filter @tractorbeam/example-failures dev`.
+Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/src/Failures.ts) also delivers changes to an outbox. To run it, clone the repository, then run `pnpm install` and `pnpm --filter @tractorbeam/example-failures dev`. To index real PDFs, copy the [context library starter](../starters/context/README.md).

@@ -1,5 +1,7 @@
 # Run a classifier in a private Cloudflare Worker
 
+> **This example doesn't run yet.** The Workers runtime limits a SQL expression to a depth of 100, and the engine's queries exceed it. The first request fails with `Expression tree is too large (maximum depth 100)`. The rest of this page describes the deployment the code declares.
+
 Use a private Worker when you want to give the classifier access to Workers AI while keeping the pipeline's data in a Durable Object. This example classifies tool errors from agent traces and keeps a running count of causes per tool. The object sends each new error message directly to the classifier over a service binding. The classifier doesn't poll for work or need a public URL.
 
 ```text

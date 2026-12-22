@@ -67,7 +67,7 @@ const Engine = LocalPipelineEngine.layerMemory(Analytics, protocol).pipe(
 );
 ```
 
-For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) uses a service binding to reach a private Worker from a Durable Object.
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how to reach a private Worker over a service binding. Its engine doesn't run on Cloudflare yet, but its worker and HTTP client apply to an engine on Node.js.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 

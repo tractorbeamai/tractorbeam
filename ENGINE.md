@@ -8,7 +8,6 @@ This document defines what a pipeline can observe on any engine that accepts its
 | --- | --- |
 | What must stay the same across engines? | [Portable guarantees](#what-every-engine-owes-a-pipeline) below. |
 | What survives a restart in this checkout? | With persistent storage, [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md) recovers pipeline history, resource charges, live outbound leases and completion receipts. |
-| How should distributed execution and recovery work? | [Tractorbeam Database design](DATABASE.md): requirements for the production target. |
 
 ## A pipeline declares the work
 
@@ -78,11 +77,11 @@ const current = Query.from(Events)
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/pipelines/src/internal/pipeline.ts), [Query](packages/pipelines/src/internal/query.ts), [Fn](packages/pipelines/src/internal/fn.ts), views, inboxes and outboxes |
 | Engine contract | Register a plan. Provide `Pipeline.Service` for `evaluate`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/pipelines/src/internal/pipelineEngine.ts) and its [schema checks](packages/pipelines/test/AnalyticsPipeline.test.ts) |
 | Engine implementation | Pick a physical plan, discover demand, admit and dispatch work, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/pipelines/src/internal/localPipelineEngine.ts) checks the [scheduler’s](packages/pipelines/src/internal/scheduler.ts) choice against shared [resource budgets](packages/pipelines/src/internal/resourceBudgets.ts), commits the physical call and dispatches it through Effect RPC. |
-| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine can store snapshots in [SQL](packages/pipelines/src/internal/sqlite/database.ts). The [database design](DATABASE.md) uses incremental circuits and persistent traces. |
+| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine stores and evaluates snapshots in [SQLite](packages/pipelines/src/internal/sqlite/database.ts). |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `evaluate`. Both can implement `PipelineEngine` without implementing a shared database API.
 
-For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
+For example, a local engine can discover missing keys by scanning a snapshot. Another engine can maintain the same demand and outcome relations incrementally. Only the engine assigns meaning to those relations. The substrate that evaluates them never calls a worker or makes a scheduling decision.
 
 Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine` provides a layer over in-memory SQLite and one over a SQL client you supply. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
 

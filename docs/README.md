@@ -90,7 +90,11 @@ An empty queue alone can't tell you whether the customer has just one booking. C
 
 ## Where to start
 
-You can try this programming model in a single Node.js process, without setting up a database server or connecting a model provider. In [Getting started](getting-started.md), you'll build a pipeline that counts failures across agent sessions. You'll see which messages the classifier reads, then save its work in SQLite and run the program again.
+To work with real documents, copy the [context library starter](../starters/context/README.md). It reads public PDFs with your own Reducto and OpenAI keys, builds a directory of the names they mention and answers a second question without another model call.
+
+You can also try this programming model in a single Node.js process, without setting up a database server or connecting a model provider. In [Getting started](getting-started.md), you'll build a pipeline that counts failures across agent sessions. You'll see which messages the classifier reads, then save its work in SQLite and run the program again.
+
+The guides below run examples from this repository. Clone it, then run `pnpm install` from its root with Node.js 26.15.1 and pnpm 12.28.0.
 
 ## Concepts
 
@@ -134,7 +138,7 @@ Start with [continuous computation](concepts/continuous-computation.md) to see h
 
 ## What works today
 
-The SDK is private to this repository. Run examples from a checkout. The local engine shares function results by key. Reusing a model answer saves inference, but processing time can still grow with the size of your input history.
+Tractorbeam is in beta. The engine runs in one Node.js process. Releases can change the API and the format of stored data, so start each version with a fresh database. The local engine shares function results by key. Reusing a model answer saves inference, but processing time can still grow with the size of your input history.
 
 | Capability | Status |
 | --- | --- |

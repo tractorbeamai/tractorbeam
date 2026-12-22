@@ -91,7 +91,7 @@ const concurrency = Resource.policy(({ active }) => {
 });
 ```
 
-The [built-in policies](packages/pipelines/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine runs each policy in its database, over every charge on record; a [hosted engine](DATABASE.md#resource-policies-as-query-plans) could maintain grouped results incrementally.
+The [built-in policies](packages/pipelines/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The engine runs each policy in its database, over every charge on record.
 
 ### The scheduler selects one batch per free slot
 

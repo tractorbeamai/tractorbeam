@@ -1,5 +1,7 @@
 # Run a pipeline in a Cloudflare Durable Object
 
+> **This example doesn't run yet.** The Workers runtime limits a SQL expression to a depth of 100, and the engine's queries exceed it. The first request fails with `Expression tree is too large (maximum depth 100)`. The rest of this page describes the deployment the code declares.
+
 This example uses Workers AI to classify tool errors from agent traces and keeps a running count of causes per tool. One Durable Object runs the pipeline, calls the model and stores the answers in SQLite. When the same timeout appears in thousands of traces, each failure contributes to the count, but the object can reuse the first recorded classification across batches and restarts.
 
 The [pipeline](src/Triage.ts) is ordinary Tractorbeam code with no Cloudflare imports. Only the [Durable Object](src/TriageObject.ts) that runs it knows where it is deployed.

@@ -2,10 +2,6 @@
 	path = .agents/references/alchemy
 	url = https://github.com/alchemy-run/alchemy
 	shallow = true
-[submodule ".agents/references/constellation"]
-	path = .agents/references/constellation
-	url = https://github.com/tractorbeamai/constellation
-	shallow = true
 [submodule ".agents/references/daft"]
 	path = .agents/references/daft
 	url = https://github.com/Eventual-Inc/Daft

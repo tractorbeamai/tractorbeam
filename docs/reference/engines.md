@@ -26,7 +26,7 @@ const Sqlite = LocalPipelineEngine.layerSql(Analytics).pipe(
 );
 ```
 
-Both choices return a layer for `Analytics`. Both need `ModelLive` because the classifier uses a model. `LocalPipelineEngine.layerSql` also needs a `SqlClient`, which tells it where to store the pipeline. `LocalPipelineEngine.layerMemory` opens its own temporary database with Node's built-in SQLite. Cloudflare Workers can't open one, so use `layerSql` with a Durable Object's storage there.
+Both choices return a layer for `Analytics`. Both need `ModelLive` because the classifier uses a model. `LocalPipelineEngine.layerSql` also needs a `SqlClient`, which tells it where to store the pipeline. `LocalPipelineEngine.layerMemory` opens its own temporary database with Node's built-in SQLite. Cloudflare Workers can't open one, and [Durable Objects can't run the engine yet](../../examples/cloudflare-do/README.md).
 
 If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`. You'll get a `PipelineEngine` layer to provide to `Analytics.layer`.
 
