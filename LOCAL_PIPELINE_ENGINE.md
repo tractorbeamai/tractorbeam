@@ -109,7 +109,7 @@ On open, the engine loads [charges, outbound leases and completion receipts](pac
 
 ### A lease gives an outbound worker the right to report one physical call
 
-`Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/procedure.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
+`Worker.run(worker)` runs one outbound slot. Every deployment uses the same [control RPC group](packages/sdk/src/internal/workerProtocol.ts). `Acquire()` long-polls for a grant: an opaque token, a renewal interval, a tag, a JSON payload and optional trace context. The worker resolves the tag in its own [procedures](packages/sdk/src/internal/worker.ts) and decodes the payload with the procedure's schema before invoking it. Unknown tags and malformed inputs fail the slot without reporting a function result.
 
 The [lease](packages/sdk/src/internal/leases.ts) gives the token holder authority to report the result. The [physical call ID](packages/sdk/src/Execution.ts) identifies the authorized run, not the right to report it. Effect RPC owns request IDs and headers for each hop. Resending a report keeps the same token and physical call ID. Retrying an outbox write starts a new physical call for the same delivery.
 

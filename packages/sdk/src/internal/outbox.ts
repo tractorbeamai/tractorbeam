@@ -3,11 +3,13 @@ import * as Inspectable from "effect/Inspectable";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { Execution } from "../Execution.ts";
 import type { LogicalCall } from "./logicalCall.ts";
 import { Outcome, physicalCalls } from "./physicalCall.ts";
-import * as Procedure from "./procedure.ts";
 import { Change, type Expression, type Fields, from, type Output, type Query } from "./query.ts";
 import { type Retry, validateRetry } from "./retry.ts";
+import * as Worker from "./worker.ts";
+import { batchRpc, Rejected } from "./workerProtocol.ts";
 
 // A destination must deduplicate deliveryId or transact it with its write.
 export type Delivery<F extends Fields> = {
@@ -67,7 +69,9 @@ export type Logical = {
 export interface Outbox<N extends string, P extends Fields, F extends Fields> extends ReturnType<
   typeof relations<N, P>
 > {
-  readonly [Procedure.RpcId]: ReturnType<typeof Procedure.delivery<N, Delivery<P>, OutboxError>>;
+  readonly [Worker.RpcId]: ReturnType<
+    typeof batchRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>
+  >;
   readonly retry: Retry;
   readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
@@ -83,10 +87,10 @@ export type Implementation<
   P extends Fields,
   F extends Fields,
   R,
-> = Procedure.Implementation<Outbox<N, P, F>, Outbox<N, P, F>[typeof Procedure.RpcId], R>;
+> = Worker.HandlerLayer<Outbox<N, P, F>, Outbox<N, P, F>[typeof Worker.RpcId], R>;
 
 // Any declaration or implementation a pipeline can list.
-export type Any = Procedure.Member<Logical>;
+export type Any = Worker.Member<Logical>;
 
 type Options<P extends Fields, F extends Fields> = Output<P, F> & { readonly retry?: Retry };
 
@@ -111,19 +115,31 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     changes: tables.deliveries.schema.fields.changes,
   });
 
+  const rpc = batchRpc(name, { input, output: Schema.Void, error: OutboxError });
+
   const definition: Outbox<N, P, F> = {
     id: name,
     retry,
     ...tables,
-    [Procedure.RpcId]: Procedure.delivery(name, input, OutboxError),
+    [Worker.RpcId]: rpc,
     toLayer: (to) =>
-      Procedure.writerLayer(definition, definition[Procedure.RpcId], (delivery) =>
-        to(delivery).pipe(
+      Worker.handlerLayer(definition, rpc, [], ({ inputs, results, ...execution }) => {
+        if (results !== undefined || inputs.length !== 1 || execution.attempts.length !== 1) {
+          return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+        }
+
+        const [delivery] = inputs;
+
+        return to(delivery).pipe(
           Effect.mapError((cause) =>
             OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
           ),
-        ),
-      ),
+          Effect.provideService(Execution, execution),
+          Effect.scoped,
+          Effect.result,
+          Effect.map((result) => [result]),
+        );
+      }),
     schema,
     query: options.query,
     input,

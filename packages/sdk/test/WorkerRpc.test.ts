@@ -30,8 +30,7 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Requirements } from "../src/internal/fn.ts";
-import { RpcId } from "../src/internal/procedure.ts";
-import { Handlers, Rpcs } from "../src/internal/worker.ts";
+import { Handlers, RpcId, Rpcs } from "../src/internal/worker.ts";
 import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({

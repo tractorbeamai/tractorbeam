@@ -78,6 +78,25 @@ export type PhysicalRpc<
   typeof Rejected
 >;
 
+export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
+  name: N,
+  fn: {
+    input: I;
+    output: Schema.Schema<O>;
+    error: Schema.Schema<E>;
+  },
+) {
+  return Rpc.make(name, {
+    payload: {
+      ...executionFields,
+      results: Schema.optionalKey(Schema.Never),
+      inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
+    },
+    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+    error: Rejected,
+  });
+}
+
 // RPC tags are invariant. A deployment may contain any mix of literal tags.
 export type Procedure = PhysicalRpc<any>;
 
