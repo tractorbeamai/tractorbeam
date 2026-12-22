@@ -25,7 +25,7 @@ OPENAI_API_KEY=...
 Then look up a name:
 
 ```sh
-npm start -- "Solar Turbines"
+npx tractorbeam run "Solar Turbines"
 ```
 
 **The first run costs money.** It sends the PDF URLs to Reducto, which parses pages 9 and 61 of the [annual report](https://s7d2.scene7.com/is/content/Caterpillar/CM20250506-c118a-5d3cb) and page 1 of the [fact sheet](https://s7d2.scene7.com/is/content/Caterpillar/CM20220311-3557f-0e839). It then sends the text of each distinct page to OpenAI for a summary, topics and names. Everything else stays on your machine, in `context.db`.
@@ -33,7 +33,7 @@ npm start -- "Solar Turbines"
 ## Ask a second question
 
 ```sh
-npm start -- Chevron
+npx tractorbeam run Chevron
 ```
 
 This run prints `New extraction attempts: 0`. The parsed text and the model's answers are already in `context.db`, so a new question costs nothing.
@@ -51,7 +51,7 @@ export const topics = Query.from(Catalog)
   .aggregate(() => ({ pages: count() }));
 ```
 
-In [`src/main.ts`](src/main.ts), import `topics` from `./Library.ts` and print it after the directory:
+In [`tractorbeam.run.ts`](tractorbeam.run.ts), import `topics` from `./src/Library.ts` and print it after the directory:
 
 ```ts
 yield * Console.table(yield * library.evaluate(topics));
@@ -61,7 +61,7 @@ Run any lookup again. You get a new index and still no new extraction attempts, 
 
 ## Add a page
 
-Add a page number or another public PDF to `documents` in [`src/main.ts`](src/main.ts). The next run pays only for the pages it hasn't read.
+Add a page number or another public PDF to `documents` in [`tractorbeam.run.ts`](tractorbeam.run.ts). The next run pays only for the pages it hasn't read.
 
 - Pages accumulate. Removing one from the list leaves its results in the catalog.
 - Each URL and page number is read once. If the PDF behind a URL changes, the catalog keeps the text it first read. Inserting different rows under a batch ID you've already used has no effect either: the first contents win.
@@ -71,12 +71,15 @@ Add a page number or another public PDF to `documents` in [`src/main.ts`](src/ma
 
 `Pages mentioning Chevron: 0` means every page was read and none of them named it. If Reducto or OpenAI failed on any page, the program stops before the lookup, prints the calls that didn't finish and exits with an error. A failed call stays recorded, so fix the cause, move `context.db` aside and run again.
 
+If a key is missing, the program names the variable and stops before it creates `context.db` or contacts a provider.
+
 ## Where things are
 
 | File | What it holds |
 | --- | --- |
 | [`src/Library.ts`](src/Library.ts) | Your application: the extraction prompt, the catalog and the queries over it |
-| [`src/Pages.ts`](src/Pages.ts) | The Reducto call that turns a URL and page number into text |
-| [`src/main.ts`](src/main.ts) | The documents to read, the model, the database and the printed output |
+| [`src/Pages.ts`](src/Pages.ts) | The inbox of pages and the function that reads one |
+| [`src/Providers.ts`](src/Providers.ts) | The Reducto client that turns a URL and page number into text |
+| [`tractorbeam.run.ts`](tractorbeam.run.ts) | The documents to read, the model, the database and the printed output |
 
-To use a different parser or model, change `src/Pages.ts` or the `Model` layer in `src/main.ts`. The queries stay the same. Learn how they work in the [Tractorbeam docs](https://github.com/tractorbeamai/tractorbeam/tree/main/docs).
+To use a different parser or model, change `src/Providers.ts` or the `Model` layer in `tractorbeam.run.ts`. The queries stay the same. TypeScript reports an error on `providers` if you leave out a service that your functions need. Learn how they work in the [Tractorbeam docs](https://github.com/tractorbeamai/tractorbeam/tree/main/docs).

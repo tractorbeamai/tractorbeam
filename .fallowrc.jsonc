@@ -5,7 +5,7 @@
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
     // The package test copies the starter out of the workspace and runs it.
-    "starters/*/src/main.ts",
+    "starters/*/tractorbeam.run.ts",
     "scripts/test/providers.mjs",
     "scripts/test/fixtures/*.ts",
   ],

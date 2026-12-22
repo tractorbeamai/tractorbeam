@@ -22,9 +22,9 @@ const tarball = process.env.PIPELINES_TARBALL
 const packed = (file: string) =>
   execFileSync("tar", ["-xzOf", tarball, `package/${file}`], { encoding: "utf8" });
 
-function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}) {
+function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = {}, cwd = app) {
   const { status, stdout, stderr } = spawnSync(command, args, {
-    cwd: app,
+    cwd,
     encoding: "utf8",
     env: { ...process.env, ...env },
   });
@@ -36,7 +36,7 @@ function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = 
 function lookup(name: string, env: NodeJS.ProcessEnv = {}) {
   fs.writeFileSync(providerLog, "");
 
-  const result = run("npm", ["start", "--", name], {
+  const result = run("npx", ["tractorbeam", "run", name], {
     REDUCTO_API_KEY: "test",
     OPENAI_API_KEY: "test",
     NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
@@ -108,10 +108,12 @@ it("packs compiled code, sources and notices, and nothing from the workspace", (
   const { dependencies, peerDependencies, license } = JSON.parse(packed("package.json"));
   expect(license).toBe("Apache-2.0");
   expect(peerDependencies).toStrictEqual({ effect: "^4.2.1" });
+
   expect(Object.keys(dependencies)).toStrictEqual([
     "@effect/platform-node-shared",
     "@effect/sql-sqlite-node",
   ]);
+
   expect(JSON.stringify(dependencies)).not.toMatch(/workspace:|catalog:/);
 });
 
@@ -138,6 +140,44 @@ it("resolves public modules from the install and blocks the rest", () => {
     "/internal/query": "ERR_PACKAGE_PATH_NOT_EXPORTED",
     "/internal/sqlite/query": "ERR_PACKAGE_PATH_NOT_EXPORTED",
   });
+});
+
+it("keeps the command's dependencies out of worker imports", () => {
+  const program = `
+    import { registerHooks } from "node:module";
+    const loaded = [];
+    registerHooks({
+      load(url, context, next) {
+        loaded.push(url);
+        return next(url, context);
+      },
+    });
+    await import("@tractorbeam/pipelines");
+    console.log(JSON.stringify(loaded));
+  `;
+
+  const { stdout } = run("node", ["--input-type=module", "--eval", program]);
+  const loaded: string[] = JSON.parse(stdout);
+  expect(loaded.some((url) => url.endsWith("/pipelines/lib/Worker.js"))).toBe(true);
+
+  expect(
+    loaded.filter((url) => /platform-node|effect\/dist\/cli\/|internal\/cli\.js/.test(url)),
+  ).toEqual([]);
+});
+
+it("starts nothing when another module imports the entry point", () => {
+  forget();
+
+  const program = `
+    import program from "./tractorbeam.run.ts";
+    import * as Effect from "effect/Effect";
+    console.log(Effect.isEffect(program));
+  `;
+
+  // Without keys, building either provider would fail.
+  const result = run("node", ["--input-type=module", "--eval", program]);
+  expect(result).toStrictEqual({ status: 0, stdout: "true\n", stderr: "" });
+  expect(fs.existsSync(path.join(app, "context.db"))).toBe(false);
 });
 
 it("infers a query's row type from the published declarations", () => {
@@ -189,23 +229,23 @@ it("builds the README's second index from recorded answers", () => {
   forget();
   lookup("Chevron");
 
-  // Make the reader's edits: the first block goes in Library.ts, the second in main.ts.
+  // Make the reader's edits: the first block goes in Library.ts, the second in tractorbeam.run.ts.
   const readme = fs.readFileSync(path.join(app, "README.md"), "utf8");
   const [index, print] = [...readme.matchAll(/```ts\n([\s\S]*?)```/g)].map(([, code]) => code!);
   const library = path.join(app, "src/Library.ts");
-  const main = path.join(app, "src/main.ts");
+  const entry = path.join(app, "tractorbeam.run.ts");
 
   const original = {
     library: fs.readFileSync(library, "utf8"),
-    main: fs.readFileSync(main, "utf8"),
+    entry: fs.readFileSync(entry, "utf8"),
   };
 
   try {
     fs.appendFileSync(library, `\n${index}`);
 
     fs.writeFileSync(
-      main,
-      original.main
+      entry,
+      original.entry
         .replace("lookup } from", "lookup, topics } from")
         .replace("yield* Console.table(entities);\n", (line) => `${line}${print}`),
     );
@@ -217,7 +257,7 @@ it("builds the README's second index from recorded answers", () => {
     expect(edited.stdout).toMatch(/'agreements'\s+│ 1 /);
   } finally {
     fs.writeFileSync(library, original.library);
-    fs.writeFileSync(main, original.main);
+    fs.writeFileSync(entry, original.entry);
   }
 });
 
@@ -236,8 +276,49 @@ it("names the missing key before it creates a database", () => {
   forget();
   const { status, stderr, parses } = lookup("Chevron", { OPENAI_API_KEY: undefined });
   expect({ status, parses }).toStrictEqual({ status: 1, parses: 0 });
-  expect(stderr).toMatch(/Set REDUCTO_API_KEY and OPENAI_API_KEY in \.env\..*OPENAI_API_KEY/s);
+  expect(stderr).toContain("OPENAI_API_KEY");
   expect(fs.existsSync(path.join(app, "context.db"))).toBe(false);
+});
+
+it("runs the entry point's default export", () => {
+  const cwd = fs.mkdtempSync(path.join(app, "entry-"));
+  const file = path.join(cwd, "tractorbeam.run.ts");
+  const start = (...args: string[]) => run("npx", ["tractorbeam", "run", ...args], {}, cwd);
+
+  expect(start()).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining(`No ${path.basename(file)} in`),
+  });
+
+  fs.writeFileSync(file, "export default 1;");
+
+  expect(start()).toMatchObject({
+    status: 1,
+    stderr: expect.stringContaining("must export an Effect"),
+  });
+
+  fs.writeFileSync(
+    file,
+    `import * as Effect from "effect/Effect";
+     const [name, code] = process.argv.slice(2);
+     export default code
+       ? Effect.fail(new Error("refused " + name))
+       : Effect.sync(() => ({ name, key: process.env.FROM_FILE, shell: process.env.HOME }));`,
+  );
+
+  fs.writeFileSync(path.join(cwd, ".env"), "FROM_FILE=file\nHOME=file\n");
+
+  expect(start("Ada")).toStrictEqual({
+    status: 0,
+    stdout: `{ name: 'Ada', key: 'file', shell: '${process.env.HOME}' }\n`,
+    stderr: "",
+  });
+
+  expect(start("Ada", "1")).toMatchObject({
+    status: 1,
+    stdout: "",
+    stderr: expect.stringContaining("refused Ada"),
+  });
 });
 
 it("runs on Node 24", () => {
@@ -245,12 +326,16 @@ it("runs on Node 24", () => {
   const npx = ["--yes", "--package=node@24", "node"];
   expect(run("npx", [...npx, "--version"]).stdout).toMatch(/^v24\./);
 
-  const { status, stdout } = run("npx", [...npx, "src/main.ts", "Chevron"], {
-    REDUCTO_API_KEY: "test",
-    OPENAI_API_KEY: "test",
-    NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
-    PROVIDER_LOG: providerLog,
-  });
+  const { status, stdout } = run(
+    "npx",
+    [...npx, "node_modules/.bin/tractorbeam", "run", "Chevron"],
+    {
+      REDUCTO_API_KEY: "test",
+      OPENAI_API_KEY: "test",
+      NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
+      PROVIDER_LOG: providerLog,
+    },
+  );
 
   expect(status).toBe(0);
   expect(stdout).toContain("Pages mentioning Chevron: 1");
