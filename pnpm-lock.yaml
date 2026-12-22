@@ -514,6 +514,8 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
+  packages/alchemy: {}
+
   packages/connect-github:
     dependencies:
       '@tractorbeam/pipelines':
