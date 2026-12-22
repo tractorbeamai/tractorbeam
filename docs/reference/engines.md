@@ -106,7 +106,7 @@ When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, th
 - Recorded answers remain available. Interrupted in-process and direct HTTP calls count as attempts with unknown outcomes. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`, or `Failed` if its last attempt reported a typed failure.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
-- If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.
+- With a [keyed inbox](inbox.md#identify-a-record), you can send the same records again to wait for their processing without appending another copy. An unkeyed inbox appends every occurrence.
 
 **Persistent storage keeps quota history across pipelines.** If a backfill spends the last token before a restart, a live pipeline must wait for the bucket to refill even if you reopen it first. Each retry needs fresh capacity. The engine records the demand it authorized. Your provider may bill a different amount.
 

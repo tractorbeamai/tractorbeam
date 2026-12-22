@@ -27,23 +27,23 @@ Set `URL` to the API URL printed by [Alchemy](https://alchemy.run). To run the s
 
 ## Try it
 
-Send three failures, two with the same message. The API waits for classification to finish or exhaust its retry budget before it responds.
+Send three failures. `callIndex` is the tool call's position in its trace. The API returns `204 No Content` once classification finishes or runs out of attempts:
 
 ```sh
-curl -X POST "$URL/failures/page-1" -H 'content-type: application/json' -d '[
-  {"traceId": "a", "tool": "http", "message": "Request timed out after 30s"},
-  {"traceId": "b", "tool": "fs", "message": "Permission denied: /etc/shadow"},
-  {"traceId": "c", "tool": "http", "message": "Request timed out after 30s"}
+curl -X POST "$URL/failures" -H 'content-type: application/json' -d '[
+  {"traceId": "a", "callIndex": 1, "tool": "http", "message": "Request timed out after 30s"},
+  {"traceId": "b", "callIndex": 1, "tool": "fs", "message": "Permission denied: /etc/shadow"},
+  {"traceId": "a", "callIndex": 2, "tool": "http", "message": "Request timed out after 30s"}
 ]'
 
 curl "$URL/causes"
 # [{"tool":"http","cause":"timeout","failures":2},{"tool":"fs","cause":"permission","failures":1}]
 ```
 
-On an empty database, the classifier makes two model calls if both succeed on the first attempt. The two timeouts share a classification but count as separate failures. Send the same request again with `page-1` and the totals stay the same. Change the batch ID to `page-2` and the counts double without any new model calls.
+On an empty database, the classifier makes two model calls if both succeed on the first attempt. The two timeouts in trace `a` share a classification but count as separate failures. The inbox keeps the first failure for each `(traceId, callIndex)` pair. Resend any subset and the counts stay the same. Send another timeout with `traceId: "a"` and `callIndex: 3` and the timeout count rises to three without another model call.
 
 ## What happens when a request fails?
 
-The object stores batch IDs, recorded answers and unfinished work in SQLite. If Cloudflare evicts the object, the next request reopens the pipeline and resumes unfinished calls with attempts left. If the API response never reaches you, resend the same batch with the same ID.
+The object stores failures, recorded answers and unfinished work in SQLite. If Cloudflare evicts the object, the next request reopens the pipeline and resumes unfinished calls with attempts left. If the API response never reaches you, resend the failures with their original trace IDs and call indices.
 
 The pipeline allows three attempts per message. If the classifier finishes but the object loses the reply, the next attempt may incur another model charge. `GET /unclassified` lists reported classification failures. If the last attempt ends without a reply, the outcome is unknown and the message appears in neither list.

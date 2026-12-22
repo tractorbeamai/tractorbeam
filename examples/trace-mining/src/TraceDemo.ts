@@ -126,9 +126,7 @@ const demo = Effect.gen(function* () {
   // Pace the producer. The query never reads a clock.
   yield* Stream.range(1, 20).pipe(
     Stream.schedule(Schedule.fixed("100 millis")),
-    Stream.runForEach((i) =>
-      pipeline.evaluate(Traces.insert([trace(i)]), { id: `delivery-${i}`, wait: false }),
-    ),
+    Stream.runForEach((i) => pipeline.evaluate(Traces.insert([trace(i)]), { wait: false })),
   );
 
   const leaders = yield* pipeline.evaluate(TopFailures);

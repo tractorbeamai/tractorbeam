@@ -140,7 +140,7 @@ The SDK is private to this repository. Run examples from a checkout. The local e
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Supported by both local storage options |
-| Batch deduplication by ID and shared function calls by key | Last as long as you keep the pipeline's history |
+| [Inbox deduplication by record key](reference/inbox.md#identify-a-record) and shared function calls | Last as long as you keep the pipeline's history |
 | `evaluate`, `snapshot` and `subscribe` | Supported by both local storage options |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
 | [Reopening a named pipeline](reference/engines.md#storage-and-recovery) | Requires persistent storage and one local writer per store |

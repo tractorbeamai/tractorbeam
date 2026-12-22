@@ -12,6 +12,7 @@ import { Sql } from "./sqlite.ts";
 
 const Traces = Inbox.make("Traces", {
   schema: Schema.Struct({ id: Schema.String, details: Schema.Struct({ text: Schema.String }) }),
+  key: (row) => row.id,
 });
 
 it("prompts cannot borrow references from a different input with the same function name", () => {
@@ -54,7 +55,6 @@ it.effect("two traces with the same text share one embedding", () =>
 
       yield* search.evaluate(
         Traces.insert(["a", "b"].map((id) => ({ id, details: { text: "timeout" } }))),
-        { id: "one" },
       );
 
       return yield* search.evaluate(
@@ -117,7 +117,7 @@ it.effect.prop(
 
         return Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.evaluate(Traces.insert([trace]), { id: "one" });
+          yield* service.evaluate(Traces.insert([trace]));
           return yield* service.evaluate(
             Query.from(Traces).select((t) => ({ result: detect.call(t) })),
           );

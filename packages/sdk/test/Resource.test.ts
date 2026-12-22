@@ -37,7 +37,7 @@ for (const limit of [1, 2]) {
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
         const rows = [{ id: 1 }, { id: 2 }, { id: 3 }];
-        const done = yield* service.evaluate(jobs.insert(rows), { id: "batch", wait: false });
+        const done = yield* service.evaluate(jobs.insert(rows), { wait: false });
         yield* TestClock.adjust(0);
 
         const calls = yield* service.evaluate(
@@ -90,7 +90,7 @@ for (const [problem, policy, output] of [
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(jobs.insert([{ id: 1 }]), { id: "batch" });
+      yield* service.evaluate(jobs.insert([{ id: 1 }]));
       const query = Query.from(jobs).select((row) => ({ id: render.call(row.id) }));
       const failure = yield* Effect.flip(service.evaluate(query));
       expect(failure._tag).toBe("EngineError");

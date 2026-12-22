@@ -130,10 +130,21 @@ it.effect(
       const service = yield* pipeline;
       const before = yield* service.snapshot(Bytes);
 
-      yield* service.evaluate(Deliveries.insert([delivery]), { id: "traces/e1" });
+      yield* service.evaluate(Deliveries.insert([delivery]));
+
+      yield* service.evaluate(
+        Deliveries.insert([
+          { ...delivery, offset: 4n, body: new Uint8Array([1]) },
+          { ...delivery, offset: 5n, endpoint: "logs" },
+          { ...delivery, offset: 6n, id: "e2" },
+        ]),
+      );
 
       const snapshot = yield* service.snapshot(Bytes);
-      expect(snapshot.rows).toEqual([{ body: delivery.body, offset: 3n }]);
+
+      expect(snapshot.rows).toEqual(
+        [3n, 5n, 6n].map((offset) => ({ body: delivery.body, offset })),
+      );
 
       const incompatible = {
         ...query,

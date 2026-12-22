@@ -15,6 +15,7 @@ const Documents = Inbox.make("Documents", {
     text: Schema.String,
     deleted: Schema.Boolean,
   }),
+  key: (document) => `${document.id}:${document.revision}`,
 });
 
 const current = Query.from(Documents)
@@ -75,10 +76,9 @@ const demo = Effect.gen(function* () {
     { id: "guide", revision: 2, text: "Free returns by mail", deleted: false },
     { id: "faq", revision: 2, text: "", deleted: true },
   ]) {
-    const batch = `${row.id}:${row.revision}`;
-    yield* library.evaluate(Documents.insert([row]), { id: batch });
+    yield* library.evaluate(Documents.insert([row]));
     yield* indexed;
-    yield* Console.log(batch, "free", search("free"), "paid", search("paid"));
+    yield* Console.log(`${row.id}:${row.revision}`, "free", search("free"), "paid", search("paid"));
   }
 });
 

@@ -33,6 +33,7 @@ export const Traces = Inbox.make("Traces", {
     inputTokens: Schema.Int,
     outputTokens: Schema.Int,
   }),
+  key: (trace) => trace.id,
 });
 
 const inference = {

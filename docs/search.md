@@ -34,7 +34,7 @@ Notice that `guide:2` arrives after `guide:3` but changes neither search result.
 
 ## Choose the version customers should see
 
-Give each document a stable ID and each edit a higher revision. Send a deletion as a new revision with `deleted: true`. Use the pair as the batch ID so the sender can retry the same edit.
+Give each document a stable ID and each edit a higher revision. Send a deletion as a new revision with `deleted: true`. Use the ID and revision together as the inbox key so the sender can retry the same edit without dropping later ones.
 
 ```ts
 const current = Query.from(Documents)

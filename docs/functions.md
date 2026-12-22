@@ -104,8 +104,8 @@ Send document A first and wait for its text. Then send document B. This lets you
 ```ts
 const program = Effect.gen(function* () {
   const library = yield* Library;
-  yield* library.evaluate(Documents.insert([{ id: "A", pages: ["map", "map"] }]), { id: "first" });
-  yield* library.evaluate(Documents.insert([{ id: "B", pages: ["map"] }]), { id: "second" });
+  yield* library.evaluate(Documents.insert([{ id: "A", pages: ["map", "map"] }]));
+  yield* library.evaluate(Documents.insert([{ id: "B", pages: ["map"] }]));
 
   yield* Console.log((yield* library.snapshot(Texts)).rows);
   yield* Console.log(yield* library.evaluate(Query.from(Extract.dependencies).select((d) => d)));

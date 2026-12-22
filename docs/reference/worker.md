@@ -94,7 +94,7 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-The polling examples use an in-memory host built with private SDK modules. Restarting that host loses batch IDs, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
+The polling examples use an in-memory host built with private SDK modules. Restarting that host loses inbox records, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
 
 ### When a worker disconnects
 

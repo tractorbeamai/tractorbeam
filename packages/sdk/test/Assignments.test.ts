@@ -73,7 +73,6 @@ it.effect.prop(
         const service = yield* pipeline;
 
         const evaluation = yield* service.evaluate(jobs.insert([{ id: value }]), {
-          id: "one",
           wait: false,
         });
 
@@ -160,7 +159,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(source.insert([{ id: 3 }]), { id: "one" });
+      yield* service.evaluate(source.insert([{ id: 3 }]));
 
       const rows = yield* service.evaluate(
         Query.from(source).select((r) => ({ id: parent.call(r.id) })),
@@ -380,7 +379,6 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
 
     const done = yield* service.evaluate(jobs.insert(["a", "b", "c"].map((key) => ({ key }))), {
-      id: "one",
       wait: false,
     });
 
@@ -455,7 +453,6 @@ it.effect("calls from separate inserts share a batch that continues the first in
         const { traceId } = yield* Effect.currentSpan;
 
         const evaluation = yield* service.evaluate(jobs.insert([{ key }]), {
-          id: key,
           wait: false,
         });
 
