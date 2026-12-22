@@ -28,16 +28,9 @@ import type { Delivery } from "./outbox.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
-import { eq, expression, from, lte, Plan, type Fields, type Query } from "./query.ts";
+import { eq, expression, from, lte, or, Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
 import { encode } from "./value.ts";
-
-type History = LogicalCall.History & {
-  deliveries: Map<string, readonly Delivery[]>;
-  // The latest input's position and the next sequence number.
-  position: number;
-  sequence: number;
-};
 
 // Calls that must not run again until a restart, and why.
 export type Rejection = { ids: readonly string[]; cause: Cause.Cause<EngineError> };
@@ -72,9 +65,6 @@ function added(next: readonly Use[], last: readonly Use[]) {
     return left <= 0;
   });
 }
-
-const byMemoKey = (history: LogicalCall.History) =>
-  new Map(Array.from(history.logicalCalls.values(), (call) => [call.memoKey, call]));
 
 // Bad data fails with EngineError, and an unavailable database with DatabaseError.
 const dataErrors = Effect.mapError(
@@ -112,6 +102,8 @@ export const make = Effect.fnUntraced(function* (
   // Every relation the engine stores, with the schema storage encodes it
   // with. A function's calls and an outbox's deliveries get their own
   // tables so each table has one row type.
+
+  // The latest input's position and the next sequence number.
   const clock = table(
     name("clock"),
     Schema.Struct({ position: Schema.Int, sequence: Schema.Int }),
@@ -172,18 +164,41 @@ export const make = Effect.fnUntraced(function* (
   const recorded = new Map(
     pipeline.functions.map((fn) => {
       const calls = table(name("calls", fn.id), LogicalCall.LogicalCall(fn), {
-        key: (call) => call.logicalCallId,
+        key: (call) => call.memoKey,
       });
+
+      // The requests this function's calls made.
+      const edges = table(name("dependencies", fn.id), LogicalCall.Dependency, {
+        key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
+      });
+
+      const unsettled = from(calls)
+        .where(({ status }) =>
+          or(
+            eq(status._tag, "Queued"),
+            eq(status._tag, "Running"),
+            eq(status._tag, "Retrying"),
+            eq(status._tag, "Suspended"),
+          ),
+        )
+        .select((call) => call);
 
       return [
         fn.id,
         {
           table: calls,
-          all: from(calls).select((call) => call),
-          // The requests this function's calls made.
-          edges: table(name("dependencies", fn.id), LogicalCall.Dependency, {
-            key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
-          }),
+          edges,
+          unsettled,
+          requests: from(edges)
+            .semiJoin(unsettled, (edge, call) => eq(edge.parentLogicalCallId, call.logicalCallId))
+            .select((edge) => edge),
+          indeterminate: from(calls)
+            .where((call) => eq(call.status._tag, "Indeterminate"))
+            .select((call) => ({ id: call.logicalCallId })),
+          withId: (id: string) =>
+            from(calls)
+              .where((call) => eq(call.logicalCallId, id))
+              .select((call) => call),
         },
       ];
     }),
@@ -200,7 +215,16 @@ export const make = Effect.fnUntraced(function* (
         {
           ...outbox,
           table: deliveries,
-          all: from(deliveries).select((delivery) => delivery),
+          unacknowledged: from(deliveries)
+            .where(({ status }) =>
+              or(
+                eq(status._tag, "Queued"),
+                eq(status._tag, "Running"),
+                eq(status._tag, "Retrying"),
+                eq(status._tag, "Failed"),
+              ),
+            )
+            .select((delivery) => delivery),
         },
       ];
     }),
@@ -347,36 +371,33 @@ export const make = Effect.fnUntraced(function* (
   // A view and an outbox can share stored rows. Only the view names a readable result.
   const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
-  const load = Effect.fnUntraced(function* (read: Reads) {
-    const { position, sequence } = (yield* read.get(clock, "")) ?? { position: 0, sequence: 0 };
+  // The calls without an outcome, and what they have requested. A request's child
+  // can belong to another function, so callers match the two here.
+  const unsettled = Effect.fnUntraced(function* (read: Reads) {
+    const calls: LogicalCall.LogicalCall[] = [];
     const requests: LogicalCall.Dependency[] = [];
 
-    for (const { edges } of recorded.values()) {
-      requests.push(...(yield* read.query(from(edges).select((edge) => edge))));
+    for (const queries of recorded.values()) {
+      calls.push(...(yield* read.query(queries.unsettled)));
+      requests.push(...(yield* read.query(queries.requests)));
     }
 
-    const history: History = {
-      logicalCalls: new Map(),
-      dependencies: Map.groupBy(requests.toSorted(inOrder), (edge) => edge.parentLogicalCallId),
-      deliveries: new Map(),
-      position,
-      sequence,
-    };
+    return {
+      calls: new Map(calls.toSorted(inOrder).map((call) => [call.logicalCallId, call])),
+      requests: Map.groupBy(requests.toSorted(inOrder), (edge) => edge.parentLogicalCallId),
+    } satisfies LogicalCall.Unsettled;
+  });
 
-    for (const { all } of recorded.values()) {
-      const calls = yield* read.query(all);
+  // Each outbox's deliveries without an acknowledgement, in order.
+  const unacknowledged = Effect.gen(function* () {
+    const found = new Map<string, readonly Delivery[]>();
 
-      for (const call of calls.toSorted(inOrder)) {
-        history.logicalCalls.set(call.logicalCallId, call);
-      }
+    for (const { id, unacknowledged } of destinations.values()) {
+      const rows = yield* db.query(unacknowledged);
+      found.set(id, rows.toSorted(inOrder));
     }
 
-    for (const { id, all } of destinations.values()) {
-      const rows = yield* read.query(all);
-      history.deliveries.set(id, rows.toSorted(inOrder));
-    }
-
-    return history;
+    return found;
   });
 
   type Write = { outbox: string; delivery: Delivery };
@@ -416,7 +437,7 @@ export const make = Effect.fnUntraced(function* (
   });
 
   // Applies one transition with everything that follows from it: new calls
-  // and deliveries. Returns the history after it.
+  // and deliveries.
   const advance = Effect.fnUntraced(function* ({
     before,
     updates = [],
@@ -435,16 +456,11 @@ export const make = Effect.fnUntraced(function* (
     requests?: readonly Use[];
   }) {
     const tx = yield* Transaction;
-    const history = yield* load(tx);
-    const { position, sequence } = history;
-    const calls = byMemoKey(history);
+    const last = (yield* tx.get(clock, "")) ?? { position: 0, sequence: 0 };
+    let { sequence } = last;
 
-    const save = Effect.fnUntraced(function* (call: LogicalCall.LogicalCall) {
-      const saved = yield* tx.put(recorded.get(call.functionId)!.table, call);
-      history.logicalCalls.set(saved.logicalCallId, saved);
-      calls.set(saved.memoKey, saved);
-      return saved;
-    });
+    const save = (call: LogicalCall.LogicalCall) =>
+      tx.put(recorded.get(call.functionId)!.table, call);
 
     // Creates the call for a key on its first use. A later use from an earlier
     // input position moves unfinished work there, so that input waits for it.
@@ -452,12 +468,12 @@ export const make = Effect.fnUntraced(function* (
       { functionId, key, input }: Use,
       since: number | undefined,
     ) {
-      const call = calls.get(key);
+      const call = yield* tx.get(recorded.get(functionId)!.table, key);
 
       if (!call) {
         return yield* save({
           functionId,
-          sequence: history.sequence++,
+          sequence: sequence++,
           input,
           memoKey: key,
           since,
@@ -486,8 +502,6 @@ export const make = Effect.fnUntraced(function* (
       for (const [index, event] of input.events.entries()) {
         yield* tx.put(inbox.table, { since, index, event });
       }
-
-      history.position = since;
     }
 
     // A worker can return calls from several input positions together.
@@ -507,26 +521,21 @@ export const make = Effect.fnUntraced(function* (
 
     for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
       for (const { outbox, delivery } of deliveries.get(at) ?? []) {
-        const saved = yield* tx.put(destinations.get(outbox)!.table, delivery);
-
-        history.deliveries.set(
-          outbox,
-          history.deliveries
-            .get(outbox)!
-            .map((row) => (row.deliveryId === saved.deliveryId ? saved : row)),
-        );
+        yield* tx.put(destinations.get(outbox)!.table, delivery);
       }
 
       const group = yield* Effect.forEach(groups.get(at) ?? [], save, { concurrency: 1 });
 
       for (const parent of group) {
         if (suspended && Status.guards.Suspended(parent.status)) {
+          const { requests } = yield* unsettled(tx);
+
           const edges = yield* Replay.bind(
             parent,
             suspended.physicalCallId,
             suspended.replies.get(parent.logicalCallId),
             functions,
-            history,
+            requests,
             Effect.fnUntraced(function* (functionId, input) {
               const schema = Schema.toType(functions.get(functionId)!.input);
               const key = yield* tx.memoKey(answers.get(functionId)!, input, schema);
@@ -542,27 +551,30 @@ export const make = Effect.fnUntraced(function* (
 
       // An indeterminate child settles its parents. A dispatch error only
       // blocks them until restart, preserving their suspended attempts.
-      let changed: boolean;
+      for (;;) {
+        const { calls, requests } = yield* unsettled(tx);
+        const lost = new Set<string>();
 
-      do {
-        changed = false;
-
-        for (const call of history.logicalCalls.values()) {
-          const waiting = Status.guards.Suspended(call.status) || Status.guards.Queued(call.status);
-
-          const children = history.dependencies.get(call.logicalCallId) ?? [];
-
-          if (
-            waiting &&
-            children.some(({ childLogicalCallId }) =>
-              Status.guards.Indeterminate(history.logicalCalls.get(childLogicalCallId)!.status),
-            )
-          ) {
-            yield* save(LogicalCall.abandon(call));
-            changed = true;
+        for (const { indeterminate } of recorded.values()) {
+          for (const { id } of yield* tx.query(indeterminate)) {
+            lost.add(id);
           }
         }
-      } while (changed);
+
+        const parents = [...calls.values()].filter(
+          ({ logicalCallId, status }) =>
+            (Status.guards.Suspended(status) || Status.guards.Queued(status)) &&
+            requests.get(logicalCallId)?.some((edge) => lost.has(edge.childLogicalCallId)),
+        );
+
+        if (!parents.length) {
+          break;
+        }
+
+        for (const parent of parents) {
+          yield* save(LogicalCall.abandon(parent));
+        }
+      }
 
       if (at === undefined) {
         for (const use of requests) {
@@ -593,24 +605,19 @@ export const make = Effect.fnUntraced(function* (
         if (changes.length) {
           const delivery: Delivery = {
             deliveryId: SecureRandom.uuidV4Unsafe(),
-            sequence: history.sequence++,
+            sequence: sequence++,
             attempt: 0,
             since: at,
             changes,
             status: DeliveryStatus.cases.Queued.make({}),
           };
 
-          const saved = yield* tx.put(outbox.table, delivery);
-          history.deliveries.set(id, [...history.deliveries.get(id)!, saved]);
+          yield* tx.put(outbox.table, delivery);
         }
       }
     }
 
-    if (position !== history.position || sequence !== history.sequence) {
-      yield* tx.put(clock, { position: history.position, sequence: history.sequence });
-    }
-
-    return history;
+    yield* tx.put(clock, { position: input?.receipt.since ?? last.position, sequence });
   });
 
   const commit = (step: ReturnType<typeof advance>) => db.transaction(step).pipe(dataErrors);
@@ -628,58 +635,57 @@ export const make = Effect.fnUntraced(function* (
     return calls.filter(isRunning);
   }).pipe(EngineError.refail);
 
-  // The queued calls that nothing needs. They don't start, and no insert waits
-  // for them. `awaited` names the calls that running finite queries wait for.
-  const idle = Effect.fnUntraced(function* (history: History, awaited: ReadonlySet<string>) {
-    const queued = new Map<string, string>();
+  // The unsettled calls, without the queued ones that nothing needs. Those don't
+  // start, and no insert waits for them. `awaited` names the calls that running
+  // finite queries wait for.
+  const needed = Effect.fnUntraced(function* (awaited: ReadonlySet<string>) {
+    const { calls, requests } = yield* unsettled(db);
+    const ids = new Set(awaited);
+    const keys = new Set<string>();
 
-    for (const { logicalCallId, memoKey, status } of history.logicalCalls.values()) {
-      if (Status.guards.Queued(status) && !awaited.has(logicalCallId)) {
-        queued.set(memoKey, logicalCallId);
+    for (const { childLogicalCallId } of [...requests.values()].flat()) {
+      ids.add(childLogicalCallId);
+    }
+
+    for (const { view } of [...demands.values()].flat()) {
+      for (const { key } of yield* db.rows(view)) {
+        keys.add(key);
       }
     }
 
-    if (queued.size) {
-      for (const { view } of [...demands.values()].flat()) {
-        for (const { key } of yield* db.rows(view)) {
-          queued.delete(key);
-        }
-      }
-    }
+    const found = [...calls].filter(
+      ([id, { memoKey, status }]) =>
+        !Status.guards.Queued(status) || ids.has(id) || keys.has(memoKey),
+    );
 
-    const ids = new Set(queued.values());
-
-    for (const [parent, requests] of history.dependencies) {
-      if (!LogicalCall.settled(history.logicalCalls.get(parent)!)) {
-        for (const { childLogicalCallId } of requests) {
-          ids.delete(childLogicalCallId);
-        }
-      }
-    }
-
-    return ids;
+    return { calls: new Map(found), requests };
   });
 
   // The attempts that can start now or after their delay, by function or
   // outbox. An outbox has at most one, since it delivers in order.
   const ready = Effect.fnUntraced(function* (awaited: ReadonlySet<string>) {
-    const history = yield* load(db);
-    const skipped = yield* idle(history, awaited);
+    const work = yield* needed(awaited);
     const attempts = new Map<string, LogicalCall.Attempt[]>();
 
-    for (const call of history.logicalCalls.values()) {
-      const { functionId, logicalCallId } = call;
-      const next = LogicalCall.next(call, retry(functionId), history);
+    const child = ({ request, childLogicalCallId }: LogicalCall.Dependency) =>
+      Effect.map(
+        db.query(recorded.get(request.functionId)!.withId(childLogicalCallId)),
+        ([call]) => call!,
+      );
 
-      if (next && !skipped.has(logicalCallId)) {
-        const attempt = yield* Replay.prepare(next, functions, history);
+    for (const call of work.calls.values()) {
+      const { functionId, logicalCallId } = call;
+      const next = LogicalCall.next(call, retry(functionId), work);
+
+      if (next) {
+        const requests = work.requests.get(logicalCallId) ?? [];
+        const attempt = yield* Replay.prepare(next, functions, requests, child);
         attempts.set(functionId, [...(attempts.get(functionId) ?? []), attempt]);
       }
     }
 
-    for (const [outbox, rows] of history.deliveries) {
-      const head = rows.find(Outbox.unacknowledged);
-      const attempt = head && LogicalCall.next(head, retry(outbox), history);
+    for (const [outbox, [head]] of yield* unacknowledged) {
+      const attempt = head && LogicalCall.next(head, retry(outbox), work);
 
       if (attempt) {
         attempts.set(outbox, [attempt]);
@@ -692,25 +698,19 @@ export const make = Effect.fnUntraced(function* (
   // The calls and deliveries that the inputs through `position` still wait for,
   // and the exhausted delivery that will never let them finish, if there is one.
   const unfinished = Effect.fnUntraced(function* (position: number, awaited: ReadonlySet<string>) {
-    const history = yield* load(db);
-    const skipped = yield* idle(history, awaited);
+    const { calls } = yield* needed(awaited);
     const within = ({ since }: { since: number | undefined }) => (since ?? Infinity) <= position;
 
-    const calls = [...history.logicalCalls.values()].filter(
-      (call) => within(call) && !LogicalCall.settled(call) && !skipped.has(call.logicalCallId),
-    );
-
     // An outbox delivers in order, so a later delivery waits for the first.
-    const heads = [...history.deliveries].flatMap(([outbox, rows]) => {
-      const left = rows.filter(Outbox.unacknowledged);
-      return left.some(within) ? [{ outbox, ...left[0]! }] : [];
-    });
+    const heads = [...(yield* unacknowledged)].flatMap(([outbox, rows]) =>
+      rows.some(within) ? [{ outbox, ...rows[0]! }] : [],
+    );
 
     const failed = heads.find(({ status }) => DeliveryStatus.guards.Failed(status));
 
     return {
       ids: [
-        ...calls.map(({ logicalCallId }) => logicalCallId),
+        ...[...calls.values()].filter(within).map(({ logicalCallId }) => logicalCallId),
         ...heads.map(({ deliveryId }) => deliveryId),
       ],
       undeliverable:
@@ -725,15 +725,12 @@ export const make = Effect.fnUntraced(function* (
 
   // The unfinished calls that wait for these, directly or through others.
   const dependents = Effect.fnUntraced(function* (ids: readonly string[]) {
-    const { logicalCalls, dependencies } = yield* load(db);
+    const { requests } = yield* unsettled(db);
     const reached = new Set(ids);
 
     for (const id of reached) {
-      for (const [parent, requests] of dependencies) {
-        if (
-          !LogicalCall.settled(logicalCalls.get(parent)!) &&
-          requests.some((edge) => edge.childLogicalCallId === id)
-        ) {
+      for (const [parent, edges] of requests) {
+        if (edges.some((edge) => edge.childLogicalCallId === id)) {
           reached.add(parent);
         }
       }
@@ -803,15 +800,18 @@ export const make = Effect.fnUntraced(function* (
           }
         }
 
-        const history = yield* load(db);
-        const calls = byMemoKey(history);
         const waiting = new Map<string, Use>();
+        const missing: Use[] = [];
         const levels = Map.groupBy(usesOf(step, frozen), ({ level }) => level);
 
         for (const [, level] of [...levels].sort(([a], [b]) => a - b)) {
           for (const { functionId, view } of level) {
             for (const use of yield* db.rows(view)) {
-              const call = calls.get(use.key);
+              const call = yield* db.get(recorded.get(functionId)!.table, use.key);
+
+              if (!call) {
+                missing.push({ functionId, ...use });
+              }
 
               if (!call || !LogicalCall.settled(call)) {
                 waiting.set(use.key, { functionId, ...use });
@@ -825,18 +825,20 @@ export const make = Effect.fnUntraced(function* (
         }
 
         if (waiting.size) {
-          const requests = [...waiting.values()].filter(({ key }) => !calls.has(key));
-          const created = requests.length > 0;
+          if (missing.length) {
+            yield* commit(
+              Effect.flatMap(previous, (before) => advance({ before, requests: missing })),
+            );
+          }
 
-          const latest = created
-            ? yield* commit(Effect.flatMap(previous, (before) => advance({ before, requests })))
-            : history;
+          const needs: string[] = [];
 
-          const needs = [...latest.logicalCalls.values()]
-            .filter((call) => waiting.has(call.memoKey))
-            .map((call) => call.logicalCallId);
+          for (const { functionId, key } of waiting.values()) {
+            const call = yield* db.get(recorded.get(functionId)!.table, key);
+            needs.push(call!.logicalCallId);
+          }
 
-          return { rows: [], needs, created };
+          return { rows: [], needs, created: missing.length > 0 };
         }
 
         if (steps.length === 1) {
@@ -877,7 +879,7 @@ export const make = Effect.fnUntraced(function* (
 
   const recover = Effect.fnUntraced(function* (leased: ReadonlySet<string>) {
     // A restart loses the reply channel of every running call without a lease.
-    const reopened = yield* load(db);
+    const { calls } = yield* unsettled(db);
     const waiting = new Set<string>();
     const interrupted: PhysicalCall.Running[] = [];
 
@@ -891,11 +893,11 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    const updates = [...reopened.logicalCalls.values()]
-      .filter((call) => !LogicalCall.settled(call) && !waiting.has(call.logicalCallId))
+    const updates = [...calls.values()]
+      .filter((call) => !waiting.has(call.logicalCallId))
       .map((call) => LogicalCall.recover(call, retry(call.functionId).maxAttempts));
 
-    const writes = [...reopened.deliveries].flatMap(([outbox, rows]) =>
+    const writes = [...(yield* unacknowledged)].flatMap(([outbox, rows]) =>
       rows.flatMap((row): Write[] => {
         const delivery = waiting.has(row.deliveryId)
           ? row
@@ -959,7 +961,7 @@ export const make = Effect.fnUntraced(function* (
           return yield* advance({ before, writes: [{ outbox: id, delivery }] });
         }
 
-        const { table } = recorded.get(id)!;
+        const { calls } = yield* unsettled(tx);
 
         const replies = new Map(
           running.calls.map(({ logicalCallId }, index) => [
@@ -968,14 +970,10 @@ export const make = Effect.fnUntraced(function* (
           ]),
         );
 
-        const updates = yield* Effect.forEach(
-          replies,
-          ([logicalCallId, reply]) =>
-            Effect.map(tx.get(table, logicalCallId), (call) =>
-              rejected ? LogicalCall.reject(call!) : LogicalCall.settle(call!, reply, budget),
-            ),
-          { concurrency: 1 },
-        );
+        const updates = Array.from(replies, ([logicalCallId, reply]) => {
+          const call = calls.get(logicalCallId)!;
+          return rejected ? LogicalCall.reject(call) : LogicalCall.settle(call, reply, budget);
+        });
 
         const { physicalCallId } = running;
         return yield* advance({ before, suspended: { physicalCallId, replies }, updates });
@@ -1018,13 +1016,10 @@ export const make = Effect.fnUntraced(function* (
             return yield* advance({ before, writes: [{ outbox: id, delivery }] });
           }
 
-          const { table } = recorded.get(id)!;
+          const { calls } = yield* unsettled(tx);
 
-          const updates = yield* Effect.forEach(
-            physicalCall.calls,
-            ({ logicalCallId }) =>
-              Effect.map(tx.get(table, logicalCallId), (call) => LogicalCall.start(call!)),
-            { concurrency: 1 },
+          const updates = physicalCall.calls.map(({ logicalCallId }) =>
+            LogicalCall.start(calls.get(logicalCallId)!),
           );
 
           return yield* advance({ before, updates });
