@@ -1,4 +1,4 @@
-import { Fn, Inbox } from "@tractorbeam/sdk";
+import { Fn, Inbox } from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";

@@ -1,4 +1,4 @@
-import { Ai, count, distinct, eq, Pipeline, Query, View } from "@tractorbeam/sdk";
+import { Ai, count, distinct, eq, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 import { Pages, ReadPage } from "./Pages";

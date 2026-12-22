@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@tractorbeam/connect-github": "workspace:*",
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

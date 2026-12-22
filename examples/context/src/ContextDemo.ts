@@ -1,6 +1,6 @@
 import { OpenAiClient, OpenAiLanguageModel } from "@effect/ai-openai";
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
+import { LocalPipelineEngine, Query } from "@tractorbeam/pipelines";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";

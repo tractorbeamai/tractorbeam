@@ -6,13 +6,21 @@ You can test both expectations in the same program. Read the rows the dashboard 
 
 ## Give each test a fresh pipeline
 
-After `pnpm install`, put the following snippets in `packages/sdk/test/Failures.test.ts`, in order. The SDK package already has the test dependencies.
+After `pnpm install`, put the following snippets in `packages/pipelines/test/Failures.test.ts`, in order. The SDK package already has the test dependencies.
 
 Start with the data that lets you tell the sessions apart. Even when two messages match, each session has its own `traceId`.
 
-```ts title="packages/sdk/test/Failures.test.ts"
+```ts title="packages/pipelines/test/Failures.test.ts"
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View, count } from "@tractorbeam/sdk";
+import {
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+  View,
+  count,
+} from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -87,7 +95,7 @@ it.effect("two traces share one classification even after a duplicate insert", (
 Run the file from the repository root:
 
 ```sh
-pnpm --filter @tractorbeam/sdk exec vitest run test/Failures.test.ts
+pnpm --filter @tractorbeam/pipelines exec vitest run test/Failures.test.ts
 ```
 
 The test should pass. The total of two rules out two mistakes: counting the retried page would give you three failures, and dropping the new trace because its message looked familiar would give you one.

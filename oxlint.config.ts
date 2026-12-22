@@ -41,7 +41,7 @@ export default defineConfig({
     // End-to-end tests boot real processes, so they take longer than a unit
     // test's default timeout.
     {
-      files: ["packages/sdk/test/Placements.test.ts"],
+      files: ["packages/pipelines/test/Placements.test.ts"],
       rules: { "landmines/no-flake-masking": "off" },
     },
     // Negative type fixtures deliberately construct invalid effects without executing them.

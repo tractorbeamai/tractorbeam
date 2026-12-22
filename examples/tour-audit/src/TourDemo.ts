@@ -1,4 +1,4 @@
-import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
+import { LocalPipelineEngine, Query } from "@tractorbeam/pipelines";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";

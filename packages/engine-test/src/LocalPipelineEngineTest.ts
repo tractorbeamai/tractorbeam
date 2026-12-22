@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
-import type { Change } from "@tractorbeam/sdk/Query";
+import { Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import type { Change } from "@tractorbeam/pipelines/Query";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

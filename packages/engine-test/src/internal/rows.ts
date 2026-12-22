@@ -1,4 +1,4 @@
-import type { Change } from "@tractorbeam/sdk/Query";
+import type { Change } from "@tractorbeam/pipelines/Query";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";

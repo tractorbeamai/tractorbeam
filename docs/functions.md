@@ -11,7 +11,15 @@ You'll send two documents. The first contains the same page twice, and the secon
 After [Getting started](getting-started.md), put the following snippets in order in `examples/Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
 
 ```ts
-import { Execution, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
+import {
+  Execution,
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+  View,
+} from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

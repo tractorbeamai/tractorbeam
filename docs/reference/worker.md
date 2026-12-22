@@ -12,7 +12,7 @@ To choose [where to run a worker](../concepts/engines-and-workers.md), first che
 
 Neither the assignment host nor the HTTP handler authenticates callers. Protect both endpoints. Anyone who can request an assignment can receive its inputs.
 
-The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/src/Failures.ts).
+The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/pipelines` and the [failure dashboard](../../examples/failures/src/Failures.ts).
 
 ## Make a worker
 
@@ -39,7 +39,7 @@ const InProcess = Analytics.layer.pipe(
 );
 ```
 
-Run `pnpm --filter @tractorbeam/sdk local` from the workspace root to try an in-process worker.
+Run `pnpm --filter @tractorbeam/pipelines local` from the workspace root to try an in-process worker.
 
 ## Run it in another process
 
@@ -52,7 +52,7 @@ const runWorker = (url: string) =>
 
 Each `Worker.run` handles one assignment at a time. Run several copies if your service can handle several requests at once. A function waiting for a [child call](../concepts/replay-and-retry.md) can finish even if you run just one copy.
 
-To try this locally, run `pnpm --filter @tractorbeam/sdk customer` from the workspace root. The example starts a host and runs the worker in a separate Node.js process. Use `pnpm --filter @tractorbeam/sdk managed` to try the same HTTP connection with both in one process.
+To try this locally, run `pnpm --filter @tractorbeam/pipelines customer` from the workspace root. The example starts a host and runs the worker in a separate Node.js process. Use `pnpm --filter @tractorbeam/pipelines managed` to try the same HTTP connection with both in one process.
 
 ## Serve it over HTTP
 

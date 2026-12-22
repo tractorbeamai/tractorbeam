@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
-import type * as PipelineEngine from "@tractorbeam/sdk/PipelineEngine";
-import type * as Worker from "@tractorbeam/sdk/Worker";
+import { Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import type * as PipelineEngine from "@tractorbeam/pipelines/PipelineEngine";
+import type * as Worker from "@tractorbeam/pipelines/Worker";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

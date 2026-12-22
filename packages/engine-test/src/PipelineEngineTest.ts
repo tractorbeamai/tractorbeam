@@ -16,8 +16,8 @@ import {
   eq,
   gt,
   or,
-} from "@tractorbeam/sdk";
-import type { EngineError, Frame, PipelineEngine } from "@tractorbeam/sdk/PipelineEngine";
+} from "@tractorbeam/pipelines";
+import type { EngineError, Frame, PipelineEngine } from "@tractorbeam/pipelines/PipelineEngine";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

@@ -2,8 +2,8 @@ import { DatabaseSync } from "node:sqlite";
 
 import type { SchedStrategy } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
-import { Fn, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
-import type { Change } from "@tractorbeam/sdk/Query";
+import { Fn, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import type { Change } from "@tractorbeam/pipelines/Query";
 import { sometimes } from "@tractorbeam/testing/Sometimes";
 import * as Arbitrary from "effect/Arbitrary";
 import * as SecureRandom from "effect/crypto/SecureRandom";

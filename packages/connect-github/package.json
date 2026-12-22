@@ -19,7 +19,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

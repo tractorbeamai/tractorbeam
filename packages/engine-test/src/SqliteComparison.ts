@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Pipeline } from "@tractorbeam/sdk";
+import { Pipeline } from "@tractorbeam/pipelines";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";

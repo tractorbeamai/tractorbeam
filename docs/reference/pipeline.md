@@ -39,7 +39,7 @@ The name identifies the pipeline's state within an engine. Two pipelines with di
 
 ## Provide an engine
 
-When every function and outbox is implemented, pass the pipeline to `LocalPipelineEngine` from `@tractorbeam/sdk`. It provides the layer for you:
+When every function and outbox is implemented, pass the pipeline to `LocalPipelineEngine` from `@tractorbeam/pipelines`. It provides the layer for you:
 
 ```ts
 const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));

@@ -15,7 +15,7 @@ Both layers take an implemented pipeline or a worker. With `Analytics` and `Mode
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
 import * as Layer from "effect/Layer";
 
 const Memory = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
@@ -35,7 +35,7 @@ If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`
 If two functions use the same model account, giving each one the account's full quota can double your request rate. Declare one resource and include `resources: [Inference]` beside `run` in both implementations. Supply the limits when you build the engine so you can use different quotas in development and production.
 
 ```ts
-import { Resource } from "@tractorbeam/sdk";
+import { Resource } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 const Inference = Resource.make("Inference", {

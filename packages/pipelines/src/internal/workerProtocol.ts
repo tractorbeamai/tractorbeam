@@ -1,0 +1,127 @@
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as Predicate from "effect/Predicate";
+import * as Rpc from "effect/rpc/Rpc";
+import type * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcClientError from "effect/rpc/RpcClientError";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
+
+import { ParentSpan } from "./execution.ts";
+import type { PhysicalRpc, Procedure } from "./physicalRpc.ts";
+
+export class StaleAssignment extends Schema.TaggedError<StaleAssignment>(
+  "@tractorbeam/pipelines/WorkerProtocol/StaleAssignment",
+)("StaleAssignment", {}) {}
+
+export class InvalidCompletion extends Schema.TaggedError<InvalidCompletion>(
+  "@tractorbeam/pipelines/WorkerProtocol/InvalidCompletion",
+)("InvalidCompletion", { cause: Schema.optional(Schema.Defect()) }) {}
+
+export class UnknownProcedure extends Schema.TaggedError<UnknownProcedure>(
+  "@tractorbeam/pipelines/WorkerProtocol/UnknownProcedure",
+)("UnknownProcedure", { tag: Schema.String }) {}
+
+const Token = Schema.NonEmptyString;
+
+// Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
+// creates its own request ID and headers. An assignment always needs a reply.
+// TODO: Authenticate the worker before granting access to inputs.
+export const Control = RpcGroup.make(
+  Rpc.make("Acquire", {
+    success: Schema.Struct({
+      token: Token,
+      renewAfterMs: Schema.Int.check(Schema.isGreaterThan(0)),
+      tag: Schema.String,
+      payload: Schema.Json,
+      // The span that requested this execution, when the engine traced it.
+      parent: Schema.optional(ParentSpan),
+    }),
+  }),
+  Rpc.make("Renew", { payload: { token: Token }, error: StaleAssignment }),
+  // Resolve the token first. Only the original procedure can decode this exit.
+  Rpc.make("Complete", {
+    payload: { token: Token, exit: Schema.Json },
+    error: Schema.Union([StaleAssignment, InvalidCompletion]),
+  }),
+);
+
+export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
+
+type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof Control>, RpcClientError.RpcClientError>;
+
+// One slot long-polls only when free. Renewal loss interrupts execution; finishing
+// execution stops renewal before reporting so a late renewal cannot race the ack.
+export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false })(function* <
+  R extends Procedure,
+>(
+  engine: Client,
+  group: RpcGroup.RpcGroup<R>,
+  client: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
+) {
+  const { token, renewAfterMs, tag, payload, parent } = yield* engine.Acquire();
+  const rpc: Procedure | undefined = group.requests.get(tag);
+
+  if (!rpc) {
+    return yield* UnknownProcedure.make({ tag });
+  }
+
+  // The lookup and payload decoder establish the tag/input correlation that
+  // TypeScript loses when indexing a heterogeneous group by a runtime string.
+  const input = yield* Schema.decodeEffect(Schema.toCodecJson(rpc.payloadSchema))(payload);
+
+  const invoke = client as unknown as RpcClient.RpcClient.Flat<
+    PhysicalRpc,
+    RpcClientError.RpcClientError
+  >;
+
+  // Three attempts plus backoff fit within the two renewal intervals left
+  // after the first heartbeat. Only the token-bound RPCs are safe to replay.
+  const send = (
+    request: Effect.Effect<
+      void,
+      StaleAssignment | InvalidCompletion | RpcClientError.RpcClientError
+    >,
+  ) =>
+    request.pipe(
+      Effect.timeoutOrElse({
+        duration: renewAfterMs / 2,
+        orElse: () =>
+          RpcClientError.RpcClientError.make({
+            reason: HttpClientError.HttpClientErrorSchema.make({
+              kind: "TransportError",
+              cause: new Cause.TimeoutError(),
+            }),
+          }),
+      }),
+      Effect.retry({
+        times: 2,
+        schedule: Schedule.exponential(renewAfterMs / 10),
+        while: (error) =>
+          Predicate.isTagged(error, "RpcClientError") &&
+          Predicate.isTagged(error.reason, "HttpError") &&
+          (error.reason.kind === "TransportError" || error.reason.kind === "DecodeError"),
+      }),
+    );
+
+  const renew = send(engine.Renew({ token })).pipe(Effect.delay(renewAfterMs), Effect.forever);
+
+  // Only report a procedure reply. Effect.exit would also capture transport
+  // errors, local interruption and defects that may contain sensitive details.
+  const call = invoke(tag, input);
+
+  const exit = yield* (
+    parent ? Effect.withParentSpan(call, Tracer.externalSpan(parent)) : call
+  ).pipe(
+    Effect.map(Exit.succeed),
+    Effect.catchTag("Rejected", (rejection) => rejection.pipe(Exit.fail, Effect.succeed)),
+    Effect.raceFirst(renew),
+  );
+
+  const encoded = yield* Schema.encodeEffect(exitCodec(rpc))(exit);
+  yield* send(engine.Complete({ token, exit: encoded }));
+});

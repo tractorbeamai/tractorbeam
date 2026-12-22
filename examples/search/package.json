@@ -10,7 +10,7 @@
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

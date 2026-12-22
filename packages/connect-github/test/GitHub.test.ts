@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { eq, LocalPipelineEngine, Query } from "@tractorbeam/sdk";
+import { eq, LocalPipelineEngine, Query } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";

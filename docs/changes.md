@@ -32,7 +32,7 @@ To see how to apply those changes in your own application, let's build a smaller
 Put the TypeScript snippets below in `examples/tour-audit/src/Changes.ts` in order. They reuse the demo's `Tours` inbox.
 
 ```ts
-import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/sdk";
+import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 

@@ -1,4 +1,4 @@
-import { and, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/sdk";
+import { and, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";

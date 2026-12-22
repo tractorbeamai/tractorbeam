@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 
-import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/sdk";
+import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";

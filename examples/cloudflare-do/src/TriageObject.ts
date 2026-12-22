@@ -1,6 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

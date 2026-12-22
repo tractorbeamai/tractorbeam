@@ -12,7 +12,7 @@ import {
   Pipeline,
   Query,
   View,
-} from "@tractorbeam/sdk";
+} from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";

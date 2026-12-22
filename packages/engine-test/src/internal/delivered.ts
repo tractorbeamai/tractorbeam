@@ -1,4 +1,4 @@
-import { type Outbox, type Pipeline, Query } from "@tractorbeam/sdk";
+import { type Outbox, type Pipeline, Query } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 

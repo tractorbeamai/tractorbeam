@@ -2,7 +2,7 @@ import { SqliteClient } from "@effect/sql-sqlite-node";
 import { PipelineEngineTest } from "@tractorbeam/engine-test";
 import * as LocalPipelineEngineTest from "@tractorbeam/engine-test/LocalPipelineEngineTest";
 import * as SqliteComparison from "@tractorbeam/engine-test/SqliteComparison";
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
 
 PipelineEngineTest.suite("local", LocalPipelineEngine.layerMemory);
 PipelineEngineTest.properties("local", LocalPipelineEngine.layerMemory);

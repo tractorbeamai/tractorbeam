@@ -1,6 +1,6 @@
 import type { SchedStrategy } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, Pipeline, Query, View } from "@tractorbeam/sdk";
+import { Fn, Inbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import { sometimes } from "@tractorbeam/testing/Sometimes";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";

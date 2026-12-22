@@ -1,4 +1,4 @@
-import { Ai, count, eq, Inbox, Pipeline, Query, View } from "@tractorbeam/sdk";
+import { Ai, count, eq, Inbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 // An agent harness reports each tool call that failed.

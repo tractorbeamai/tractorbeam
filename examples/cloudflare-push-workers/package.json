@@ -11,7 +11,7 @@
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
     "@effect/sql-sqlite-do": "catalog:",
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "alchemy": "2.0.0-beta.88",
     "effect": "catalog:"
   },

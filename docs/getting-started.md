@@ -11,7 +11,7 @@ There are two parts to a Tractorbeam program. First, you describe the data you e
 Save the following program as `examples/First.ts`. Look for the two lines that print to the console. The first tells you when the classifier runs. The second shows you what the query returns. For now there's one of each, but that will change as you send more data.
 
 ```ts
-import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/sdk";
+import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -120,8 +120,8 @@ So far, classification starts when you run the query. If you used that query to 
 A **view** lets you do that work as the messages arrive. Let's keep a count for each failure reason so the dashboard can read the totals immediately.
 
 ```diff
--import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/sdk";
-+import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
+-import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/pipelines";
++import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/pipelines";
 ```
 
 ```diff
@@ -162,7 +162,7 @@ To keep the inbox, classifications and counts between runs, tell the local engin
 
 ```diff
 +import { SqliteClient } from "@effect/sql-sqlite-node";
- import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
+ import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/pipelines";
  import * as Console from "effect/Console";
  import * as Effect from "effect/Effect";
 +import * as Layer from "effect/Layer";

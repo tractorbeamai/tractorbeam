@@ -14,7 +14,7 @@ Choose the input by asking **when would it be wrong to reuse this answer?** The 
 Here `Classify` accepts the message alone. An empty message produces a typed failure so you can distinguish a missing message from a valid message classified as `"other"`.
 
 ```ts
-import { Fn, Inbox, Query, eq } from "@tractorbeam/sdk";
+import { Fn, Inbox, Query, eq } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -204,4 +204,4 @@ The `attempt` number starts at 1 for each logical call. A retry advances it. Whe
 
 Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the worker will retry the failure. A running, suspended or unanswered call has `None`. Use `logicalCallId` to look up the input and final outcome in `logicalCalls`.
 
-Inside `run`, `yield* Execution` from `@tractorbeam/sdk` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.
+Inside `run`, `yield* Execution` from `@tractorbeam/pipelines` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.

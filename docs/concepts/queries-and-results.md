@@ -29,7 +29,7 @@ const timeouts = Query.from(classified)
 
 Read `classified` as a description of a row: keep the session ID and ask the classifier for a reason. `totals` uses that description as its starting point. It groups the rows by reason and counts how many belong to each group.
 
-The `timeouts` query starts from those same classified failures. It keeps just the ones whose reason is `timeout` and returns their session IDs. Both `eq` and `count` come from `@tractorbeam/sdk`.
+The `timeouts` query starts from those same classified failures. It keeps just the ones whose reason is `timeout` and returns their session IDs. Both `eq` and `count` come from `@tractorbeam/pipelines`.
 
 At this point you have three query definitions and no results yet. When you ask for `totals`, Tractorbeam works out which messages it needs to classify. If you later ask for `timeouts`, it can [reuse the answers](functions-and-shared-work.md) it already has.
 

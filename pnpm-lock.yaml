@@ -309,9 +309,9 @@ importers:
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -334,9 +334,9 @@ importers:
       '@effect/sql-sqlite-do':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       alchemy:
         specifier: 2.0.0-beta.88
         version: 2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
@@ -365,9 +365,9 @@ importers:
       '@effect/sql-sqlite-do':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       alchemy:
         specifier: 2.0.0-beta.88
         version: 2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
@@ -396,9 +396,9 @@ importers:
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -418,9 +418,9 @@ importers:
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -440,9 +440,9 @@ importers:
       '@tractorbeam/connect-github':
         specifier: workspace:*
         version: link:../../packages/connect-github
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -462,9 +462,9 @@ importers:
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -481,9 +481,9 @@ importers:
 
   examples/search:
     dependencies:
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -500,9 +500,9 @@ importers:
 
   examples/tour-audit:
     dependencies:
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -519,9 +519,9 @@ importers:
 
   examples/trace-mining:
     dependencies:
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../../packages/sdk
+        version: link:../../packages/pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -538,9 +538,9 @@ importers:
 
   packages/connect-github:
     dependencies:
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../sdk
+        version: link:../pipelines
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -566,9 +566,9 @@ importers:
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1)))
-      '@tractorbeam/sdk':
+      '@tractorbeam/pipelines':
         specifier: workspace:*
-        version: link:../sdk
+        version: link:../pipelines
       '@tractorbeam/testing':
         specifier: workspace:*
         version: link:../testing
@@ -589,7 +589,7 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
-  packages/sdk:
+  packages/pipelines:
     dependencies:
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
