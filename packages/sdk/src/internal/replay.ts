@@ -11,19 +11,21 @@ import { EngineError } from "./pipelineEngine.ts";
 import type { Call, Results } from "./workerProtocol.ts";
 
 // Preserve request order even when different inputs share a logical child.
-export const bind = Effect.fnUntraced(function* (
+// Returns the new dependencies.
+export const bind = Effect.fnUntraced(function* <E, R>(
   parent: LogicalCall,
   physicalCallId: string,
   reply: PhysicalCall["calls"][number]["reply"],
   functions: ReadonlyMap<string, Fn.Logical>,
   history: History,
-  demand: (functionId: string, input: unknown) => LogicalCall,
+  demand: (functionId: string, input: unknown) => Effect.Effect<LogicalCall, E, R>,
 ) {
   if (!Predicate.isTagged(reply, "Suspended")) {
-    return;
+    return [];
   }
 
-  const edges = [...(history.dependencies.get(parent.logicalCallId) ?? [])];
+  const previous = history.dependencies.get(parent.logicalCallId) ?? [];
+  const edges = [...previous];
 
   for (const request of reply.calls) {
     const fn = functions.get(request.functionId);
@@ -38,7 +40,7 @@ export const bind = Effect.fnUntraced(function* (
       Schema.decodeEffect,
     )(request.input);
 
-    const child = demand(request.functionId, input);
+    const child = yield* demand(request.functionId, input);
     const reachable = new Set([child.logicalCallId]);
 
     for (const id of reachable) {
@@ -65,6 +67,7 @@ export const bind = Effect.fnUntraced(function* (
   }
 
   history.dependencies.set(parent.logicalCallId, edges);
+  return edges.slice(previous.length);
 });
 
 export const prepare = Effect.fnUntraced(function* (

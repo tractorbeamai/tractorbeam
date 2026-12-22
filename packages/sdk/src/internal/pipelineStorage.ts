@@ -7,7 +7,7 @@ import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus } from "../Outbox.ts";
 import { demand as demandOf } from "./demand.ts";
-import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
+import { difference, inputs, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
 import { Status } from "./logicalCall.ts";
@@ -22,11 +22,13 @@ import {
   type Answers,
   type DatabaseError,
   type Relation,
+  type Source,
   table,
   Transaction,
   type Storage,
   type Table,
   type View,
+  type ViewError,
 } from "./storage.ts";
 import { encode } from "./value.ts";
 
@@ -52,6 +54,38 @@ const Receipt = Schema.Struct({
   id: Schema.String,
   since: Schema.Int,
 });
+
+// One use of a function by a query.
+type Use = { readonly functionId: string; readonly key: string; readonly input: unknown };
+
+// The uses that `next` has beyond the copies of the same key in `last`.
+function added(next: readonly Use[], last: readonly Use[]) {
+  const copies = new Map<string, number>();
+
+  for (const { key } of last) {
+    copies.set(key, (copies.get(key) ?? 0) + 1);
+  }
+
+  return next.filter(({ key }) => {
+    const left = copies.get(key) ?? 0;
+    copies.set(key, left - 1);
+    return left <= 0;
+  });
+}
+
+const byMemoKey = (history: LogicalCall.History) =>
+  new Map(Array.from(history.logicalCalls.values(), (call) => [call.memoKey, call]));
+
+// Bad data fails with EngineError, and an unavailable database with DatabaseError.
+const dataErrors = Effect.mapError(
+  (e: EngineError | DatabaseError | ViewError | Schema.SchemaError) => {
+    if (Predicate.isTagged(e, "ViewError")) {
+      return error(e.cause);
+    }
+
+    return Predicate.isTagged(e, "SchemaError") ? error(e) : e;
+  },
+);
 
 const inOrder = (a: { sequence: number }, b: { sequence: number }) => a.sequence - b.sequence;
 
@@ -165,17 +199,11 @@ export const make = Effect.fnUntraced(function* (
     ),
   ]);
 
-  const deliveryTables = new Map(
-    pipeline.outboxes.flatMap((outbox) =>
-      [outbox.deliveries, outbox.physicalCalls].map((table) => [table.id, outbox] as const),
-    ),
-  );
-
   // Plan once per registration, including views with no downstream consumer.
   const plans = [...pipeline.views, ...pipeline.outboxes];
 
   // What each name in a query refers to in storage.
-  const sources = new Map<string, Relation | View<unknown>>();
+  const sources = new Map<string, Source>();
 
   for (const [id, { table }] of received) {
     sources.set(id, { table, row: ({ event }) => event });
@@ -230,13 +258,28 @@ export const make = Effect.fnUntraced(function* (
     sources.set(id, results.get(query)!);
   }
 
-  // The key of each call the installed queries need.
-  const needs = plans.flatMap(({ query }) =>
-    demandOf(query[Plan]).map(({ uses }): View<{ readonly key: string }> => {
-      const schema = Schema.Struct({ key: Schema.String });
-      const plan = { ...uses, select: { key: uses.select["key"]! } };
-      return { id: name("demand"), schema, query: { schema, [Plan]: plan }, sources, answers };
-    }),
+  const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
+
+  // One view for each call in a query, with a row for each use of it.
+  const usesOf = (query: Query<Fields>, sources: ReadonlyMap<string, Source>) =>
+    demandOf(query[Plan]).map(({ functionId, level, uses }) => {
+      const { input } = functions.get(functionId)!;
+      const schema = Schema.Struct({ key: Schema.String, input: Schema.toType(input) });
+      const plan = { schema, [Plan]: uses };
+      const id = name("demand", planId(plan));
+      const view: View<Omit<Use, "functionId">> = { id, schema, query: plan, sources, answers };
+      return { functionId, level, view };
+    });
+
+  const demands = new Map(
+    plans.map(({ query }) => [
+      query,
+      usesOf(query, sources).map(({ functionId, view }) => {
+        const shared = (installed.get(view.id) as typeof view | undefined) ?? view;
+        installed.set(view.id, shared);
+        return { functionId, view: shared };
+      }),
+    ]),
   );
 
   const dependencies = new Map(plans.map((item) => [item.query, calledFunctions(item.query)]));
@@ -294,18 +337,6 @@ export const make = Effect.fnUntraced(function* (
   // A view and an outbox can share stored rows. Only the view names a readable result.
   const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
-  const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
-
-  function memoKey(functionId: string, arg: unknown) {
-    const fn = functions.get(functionId);
-
-    if (!fn) {
-      throw new Error(`Unknown function: ${functionId}`);
-    }
-
-    return Fn.memoKey(fn, arg);
-  }
-
   const load = Effect.fnUntraced(function* (read: Reads) {
     const { position, sequence } = (yield* read.get(clock, "")) ?? { position: 0, sequence: 0 };
     const requests: LogicalCall.Dependency[] = [];
@@ -316,7 +347,6 @@ export const make = Effect.fnUntraced(function* (
 
     const history: History = {
       logicalCalls: new Map(),
-      physicalCalls: new Map(),
       dependencies: Map.groupBy(requests.toSorted(inOrder), (edge) => edge.parentLogicalCallId),
       deliveries: new Map(),
       position,
@@ -331,14 +361,6 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    for (const { all } of physicalTables.values()) {
-      const calls = yield* read.query(all);
-
-      for (const call of calls.toSorted((a, b) => a.authorizedAt - b.authorizedAt)) {
-        history.physicalCalls.set(call.physicalCallId, call);
-      }
-    }
-
     for (const { id, all } of destinations.values()) {
       const rows = yield* read.query(all);
       history.deliveries.set(id, rows.toSorted(inOrder));
@@ -347,201 +369,43 @@ export const make = Effect.fnUntraced(function* (
     return history;
   });
 
-  const events = Effect.fnUntraced(function* (read: Reads, inbox: string) {
-    const rows = yield* read.query(received.get(inbox)!.all);
-
-    return rows
-      .toSorted((a, b) => a.since - b.since || a.index - b.index)
-      .map(({ event }) => event);
-  });
-
-  const copyHistory = (source: History): History => ({
-    ...source,
-    logicalCalls: new Map(source.logicalCalls),
-    physicalCalls: new Map(source.physicalCalls),
-    dependencies: new Map(source.dependencies),
-    deliveries: new Map(source.deliveries),
-  });
-
-  const evaluation = Effect.fnUntraced(function* (
-    continuous: boolean,
-    since: number | undefined,
-    history: History,
-    updates: readonly LogicalCall.LogicalCall[] = [],
-    physicalCall?: PhysicalCall.PhysicalCall,
-  ) {
-    for (const call of updates) {
-      history.logicalCalls.set(call.logicalCallId, call);
-      history.sequence = Math.max(history.sequence, call.sequence + 1);
-    }
-
-    const byKey = new Map(
-      Array.from(history.logicalCalls.values(), (call) => [call.memoKey, call]),
-    );
-
-    const queued = new Map<string, LogicalCall.LogicalCall>();
-
-    const demand = (functionId: string, input: unknown, existing?: Map<string, number>) => {
-      const key = memoKey(functionId, input);
-      const previous = byKey.get(key);
-
-      if (previous && LogicalCall.settled(previous)) {
-        return previous;
-      }
-
-      // Only a new occurrence can move shared work to an earlier position.
-      // Re-reading an unrelated pending row must not extend the earlier wait.
-      const copies = existing?.get(key) ?? 0;
-
-      if (copies) {
-        existing!.set(key, copies - 1);
-      }
-
-      let call: LogicalCall.LogicalCall = previous ?? {
-        functionId,
-        sequence: history.sequence++,
-        input,
-        memoKey: key,
-        since,
-        logicalCallId: SecureRandom.uuidV4Unsafe(),
-        attempt: 0,
-        status: LogicalCall.queued,
-      };
-
-      // Otherwise keep the same object, so the step writes only what it changed.
-      if (!copies && since !== undefined && (call.since === undefined || since < call.since)) {
-        call = { ...call, since };
-      }
-
-      byKey.set(key, call);
-      history.logicalCalls.set(call.logicalCallId, call);
-      queued.set(call.logicalCallId, call);
-      return call;
-    };
-
-    if (continuous) {
-      if (physicalCall?.status === "completed") {
-        for (const parent of updates) {
-          if (Status.guards.Suspended(parent.status)) {
-            const member = physicalCall.calls.find(
-              (c) => c.logicalCallId === parent.logicalCallId,
-            )!;
-
-            yield* Replay.bind(
-              parent,
-              physicalCall.physicalCallId,
-              member.reply,
-              functions,
-              history,
-              demand,
-            );
-          }
-        }
-      }
-
-      for (const call of history.logicalCalls.values()) {
-        if (Status.guards.Suspended(call.status) || Status.guards.Queued(call.status)) {
-          queued.set(call.logicalCallId, call);
-        }
-      }
-
-      // An indeterminate child settles its parents. A dispatch error only
-      // blocks them until restart, preserving their suspended attempts.
-      let changed: boolean;
-
-      do {
-        changed = false;
-
-        for (const call of queued.values()) {
-          // A running or retrying child that a parent just requested still owns its outcome.
-          if (!Status.guards.Suspended(call.status) && !Status.guards.Queued(call.status)) {
-            continue;
-          }
-
-          const indeterminate = history.dependencies
-            .get(call.logicalCallId)
-            ?.some(({ childLogicalCallId }) =>
-              Status.guards.Indeterminate(history.logicalCalls.get(childLogicalCallId)!.status),
-            );
-
-          if (indeterminate) {
-            const abandoned = LogicalCall.abandon(call);
-            history.logicalCalls.set(call.logicalCallId, abandoned);
-            byKey.set(call.memoKey, abandoned);
-            queued.delete(call.logicalCallId);
-            changed = true;
-          }
-        }
-      } while (changed);
-    }
-
-    const resolve = Effect.fnUntraced(function* (
-      query: Query<Fields>,
-      sources: Map<string, readonly unknown[]>,
-      existing?: Map<string, number>,
-    ) {
-      for (const id of inputs(query)) {
-        const fn = callTables.get(id);
-
-        if (fn !== undefined && !sources.has(id)) {
-          LogicalCall.inspect(fn, history, sources);
-        }
-
-        const outbox = deliveryTables.get(id);
-
-        if (outbox && !sources.has(id)) {
-          sources.set(
-            id,
-            id === outbox.physicalCalls.id
-              ? PhysicalCall.rows(outbox.id, history)
-              : history.deliveries.get(outbox.id)!.map(Outbox.row),
-          );
-        }
-      }
-
-      const lookup = (functionId: string, input: unknown) => {
-        const call = demand(functionId, input, continuous ? existing : undefined);
-
-        if (!continuous && existing && !LogicalCall.settled(call)) {
-          existing.set(call.memoKey, (existing.get(call.memoKey) ?? 0) + 1);
-        }
-
-        return Status.guards.Succeeded(call.status) ? call.status.value : pending;
-      };
-
-      return yield* Effect.try({
-        try: () =>
-          evaluate(
-            query,
-            sources,
-            lookup,
-            memoKey,
-            () => !continuous && !existing && queued.size > 0,
-          ),
-        catch: error,
-      });
-    });
-
-    return { resolve, queued };
-  });
-
   type Write = { outbox: string; delivery: Delivery };
 
-  // What each outbox last compared its changes with. Read it before the
-  // transaction writes, since a view shows the writes made so far.
+  // A query's uses, including the writes of the current transaction.
+  const uses = Effect.fnUntraced(function* (query: Query<Fields>) {
+    const tx = yield* Transaction;
+    const found: Use[] = [];
+
+    for (const { functionId, view } of demands.get(query)!) {
+      for (const use of yield* tx.rows(view)) {
+        found.push({ functionId, ...use });
+      }
+    }
+
+    return found;
+  });
+
+  // What each query used and each outbox held before a transition. Read it
+  // before the transaction writes, since a view shows the writes made so far.
   const previous = Effect.gen(function* () {
     const tx = yield* Transaction;
+    const used = new Map<Query<Fields>, readonly Use[]>();
     const rows = new Map<string, readonly unknown[]>();
+
+    for (const { query } of queries) {
+      const found = yield* uses(query);
+      used.set(query, found);
+    }
 
     for (const { id, query } of destinations.values()) {
       const current = yield* tx.rows(results.get(query)!);
       rows.set(id, current);
     }
 
-    return rows;
+    return { used, rows };
   });
 
-  // Applies one transition with everything that follows from it: new demand
+  // Applies one transition with everything that follows from it: new calls
   // and deliveries. Returns the history for `follow`.
   const advance = Effect.fnUntraced(function* ({
     before,
@@ -549,18 +413,53 @@ export const make = Effect.fnUntraced(function* (
     physicalCall,
     writes = [],
     input,
+    requests = [],
   }: {
-    before: Map<string, readonly unknown[]>;
+    before: Effect.Success<typeof previous>;
     updates?: readonly LogicalCall.LogicalCall[];
     physicalCall?: PhysicalCall.PhysicalCall;
     writes?: readonly Write[];
     input?: { receipt: typeof Receipt.Type; events: readonly unknown[] };
+    // What a finite query uses. It has no input position.
+    requests?: readonly Use[];
   }) {
     const tx = yield* Transaction;
-
     const history = yield* load(tx);
+    const { position, sequence } = history;
+    const calls = byMemoKey(history);
 
-    const stored = copyHistory(history);
+    const save = Effect.fnUntraced(function* (call: LogicalCall.LogicalCall) {
+      const saved = yield* tx.put(recorded.get(call.functionId)!.table, call);
+      history.logicalCalls.set(saved.logicalCallId, saved);
+      calls.set(saved.memoKey, saved);
+      return saved;
+    });
+
+    // Creates the call for a key on its first use. A later use from an earlier
+    // input position moves unfinished work there, so that input waits for it.
+    const need = Effect.fnUntraced(function* (
+      { functionId, key, input }: Use,
+      since: number | undefined,
+    ) {
+      const call = calls.get(key);
+
+      if (!call) {
+        return yield* save({
+          functionId,
+          sequence: history.sequence++,
+          input,
+          memoKey: key,
+          since,
+          logicalCallId: SecureRandom.uuidV4Unsafe(),
+          attempt: 0,
+          status: LogicalCall.queued,
+        });
+      }
+
+      return LogicalCall.settled(call) || (call.since ?? Infinity) <= (since ?? Infinity)
+        ? call
+        : yield* save({ ...call, since });
+    });
 
     if (input) {
       const inbox = received.get(input.receipt.inbox);
@@ -580,18 +479,10 @@ export const make = Effect.fnUntraced(function* (
       history.position = since;
     }
 
-    const sources = new Map<string, readonly unknown[]>();
-
-    for (const source of received.keys()) {
-      const rows = yield* events(tx, source);
-      sources.set(source, rows);
-    }
-
     // A worker can return calls from several input positions together.
-    // Attribute each new demand to the step that unlocked it, while
+    // Attribute each new use to the step that unlocked it, while
     // recording the entire physical call reply and its consequences once.
     const groups = Map.groupBy(updates, (call) => call.since);
-
     const deliveries = Map.groupBy(writes, ({ delivery }) => delivery.since);
     const positions = new Set([...groups.keys(), ...deliveries.keys()]);
 
@@ -599,128 +490,118 @@ export const make = Effect.fnUntraced(function* (
       positions.add(input.receipt.since);
     }
 
-    // Writes what this step has changed so far, so views can show it.
-    const flush = Effect.gen(function* () {
-      for (const [id, call] of history.logicalCalls) {
-        if (stored.logicalCalls.get(id) !== call) {
-          yield* tx.put(recorded.get(call.functionId)!.table, call);
-          stored.logicalCalls.set(id, call);
-        }
-      }
-
-      for (const { id, table } of destinations.values()) {
-        const rows = history.deliveries.get(id)!;
-        const unchanged = new Set(stored.deliveries.get(id));
-
-        for (const delivery of rows) {
-          if (!unchanged.has(delivery)) {
-            yield* tx.put(table, delivery);
-          }
-        }
-
-        stored.deliveries.set(id, rows);
-      }
-
-      for (const [parent, requests] of history.dependencies) {
-        const { edges } = recorded.get(history.logicalCalls.get(parent)!.functionId)!;
-
-        for (const edge of requests.slice(stored.dependencies.get(parent)?.length ?? 0)) {
-          yield* tx.put(edges, edge);
-        }
-
-        stored.dependencies.set(parent, requests);
-      }
-    });
+    if (requests.length) {
+      positions.add(undefined);
+    }
 
     for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
-      // When a later input got here first, compare demand on both sides
-      // of this transition. The comparison is local to this snapshot.
-      const prior =
-        at !== undefined && at < history.position && !input
-          ? yield* evaluation(false, undefined, copyHistory(history))
-          : undefined;
-
-      const oldSources = new Map(sources);
-
       for (const { outbox, delivery } of deliveries.get(at) ?? []) {
-        const rows = history.deliveries.get(outbox)!;
+        const saved = yield* tx.put(destinations.get(outbox)!.table, delivery);
 
         history.deliveries.set(
           outbox,
-          rows.map((row) => (row.deliveryId === delivery.deliveryId ? delivery : row)),
+          history.deliveries
+            .get(outbox)!
+            .map((row) => (row.deliveryId === saved.deliveryId ? saved : row)),
         );
       }
 
-      const pass = yield* evaluation(true, at, history, groups.get(at), physicalCall);
+      const group = yield* Effect.forEach(groups.get(at) ?? [], save, { concurrency: 1 });
 
-      const current = new Map(sources);
+      for (const parent of group) {
+        const member = physicalCall?.calls.find((c) => c.logicalCallId === parent.logicalCallId);
 
-      for (const item of queries) {
-        const existing = prior ? new Map<string, number>() : undefined;
+        if (member && Status.guards.Suspended(parent.status)) {
+          const edges = yield* Replay.bind(
+            parent,
+            physicalCall!.physicalCallId,
+            member.reply,
+            functions,
+            history,
+            (functionId, input) =>
+              need({ functionId, key: Fn.memoKey(functions.get(functionId)!, input), input }, at),
+          );
 
-        if (prior) {
-          const oldRows = yield* prior.resolve(item.query, oldSources, existing);
-
-          if (pipeline.views.includes(item)) {
-            oldSources.set(item.id, oldRows);
+          for (const edge of edges) {
+            yield* tx.put(recorded.get(parent.functionId)!.edges, edge);
           }
         }
+      }
 
-        // Finds the calls the query needs. Storage computes its rows.
-        yield* pass.resolve(item.query, current, existing);
-        yield* flush;
-        const rows = yield* tx.rows(results.get(item.query)!);
+      // An indeterminate child settles its parents. A dispatch error only
+      // blocks them until restart, preserving their suspended attempts.
+      let changed: boolean;
 
-        if (pipeline.views.includes(item)) {
-          current.set(item.id, rows);
+      do {
+        changed = false;
+
+        for (const call of history.logicalCalls.values()) {
+          const waiting = Status.guards.Suspended(call.status) || Status.guards.Queued(call.status);
+
+          const children = history.dependencies.get(call.logicalCallId) ?? [];
+
+          if (
+            waiting &&
+            children.some(({ childLogicalCallId }) =>
+              Status.guards.Indeterminate(history.logicalCalls.get(childLogicalCallId)!.status),
+            )
+          ) {
+            yield* save(LogicalCall.abandon(call));
+            changed = true;
+          }
+        }
+      } while (changed);
+
+      if (at === undefined) {
+        for (const use of requests) {
+          yield* need(use, at);
+        }
+      }
+
+      // Registration orders each query after the calls whose history it reads.
+      for (const { id, query } of queries) {
+        const used = yield* uses(query);
+
+        for (const use of added(used, before.used.get(query)!)) {
+          yield* need(use, at);
+        }
+
+        before.used.set(query, used);
+        const outbox = destinations.get(id);
+
+        if (!outbox) {
           continue;
         }
 
-        const last = before.get(item.id)!;
-        before.set(item.id, rows);
-
-        const changes = yield* Effect.try({
-          try: () => difference(rows, last),
-          catch: error,
-        });
+        const rows = yield* tx.rows(results.get(query)!);
+        const last = before.rows.get(id)!;
+        before.rows.set(id, rows);
+        const changes = yield* Effect.try({ try: () => difference(rows, last), catch: error });
 
         if (changes.length) {
-          history.deliveries.set(item.id, [
-            ...history.deliveries.get(item.id)!,
-            {
-              deliveryId: SecureRandom.uuidV4Unsafe(),
-              sequence: history.sequence++,
-              attempt: 0,
-              since: at,
-              changes,
-              status: DeliveryStatus.cases.Queued.make({}),
-            },
-          ]);
+          const delivery: Delivery = {
+            deliveryId: SecureRandom.uuidV4Unsafe(),
+            sequence: history.sequence++,
+            attempt: 0,
+            since: at,
+            changes,
+            status: DeliveryStatus.cases.Queued.make({}),
+          };
+
+          const saved = yield* tx.put(outbox.table, delivery);
+          history.deliveries.set(id, [...history.deliveries.get(id)!, saved]);
         }
       }
     }
 
-    yield* flush;
-
-    const { position, sequence } = history;
-
-    if (position !== stored.position || sequence !== stored.sequence) {
-      yield* tx.put(clock, { position, sequence });
+    if (position !== history.position || sequence !== history.sequence) {
+      yield* tx.put(clock, { position: history.position, sequence: history.sequence });
     }
 
     return history;
   });
 
-  const commit = (step: ReturnType<typeof advance>) =>
-    db.transaction(step).pipe(
-      Effect.mapError((e) => {
-        if (Predicate.isTagged(e, "ViewError")) {
-          return error(e.cause);
-        }
-
-        return Predicate.isTagged(e, "SchemaError") ? error(e) : e;
-      }),
-    );
+  const commit = (step: ReturnType<typeof advance>) => db.transaction(step).pipe(dataErrors);
 
   const isRunning = (call: PhysicalCall.PhysicalCall): call is PhysicalCall.Running =>
     call.status === "running";
@@ -739,7 +620,7 @@ export const make = Effect.fnUntraced(function* (
   const needed = Effect.gen(function* () {
     const keys = new Set<string>();
 
-    for (const view of needs) {
+    for (const { view } of [...demands.values()].flat()) {
       for (const { key } of yield* db.rows(view)) {
         keys.add(key);
       }
@@ -752,15 +633,29 @@ export const make = Effect.fnUntraced(function* (
   // `resume` goes as far as recorded answers allow. It returns the rows,
   // or the calls it needs first.
   const read = Effect.fnUntraced(function* (query: Query<Fields>) {
-    // Freeze base rows, not partial view outputs. Rebuild only the
-    // submitted query's ancestors for that fixed set of inputs.
-    const sources = new Map<string, readonly unknown[]>();
+    const unknown = calledFunctions(query).find((id) => !functions.has(id));
+
+    if (unknown !== undefined) {
+      return yield* error(`Unknown function: ${unknown}`);
+    }
+
+    const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
+    const frozen = new Map<string, Source>();
     const needed = inputs(query);
-    const ancestors: typeof queries = [];
+    const steps = [query];
+
+    const viewOf = (query: Query<Fields>): View<unknown> => ({
+      id: name("query", planId(query)),
+      schema: Schema.toType(query.schema),
+      query,
+      sources: frozen,
+      answers,
+    });
 
     for (const item of queries.toReversed()) {
       if (pipeline.views.includes(item) && needed.has(item.id)) {
-        ancestors.unshift(item);
+        steps.unshift(item.query);
+        frozen.set(item.id, viewOf(item.query));
 
         for (const source of inputs(item.query)) {
           needed.add(source);
@@ -768,53 +663,77 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    for (const source of needed) {
-      if (callTables.has(source)) {
-        continue;
+    for (const id of needed) {
+      const source = sources.get(id);
+
+      if (!source) {
+        return yield* error(`Unknown input: ${id}`);
       }
 
-      if (!known.has(source)) {
-        return yield* error(`Unknown input: ${source}`);
-      }
-
-      if (received.has(source)) {
-        const rows = yield* events(db, source);
-        sources.set(source, rows);
+      if (received.has(id)) {
+        const accepted = ({ since }: { since: number }) => since <= position;
+        frozen.set(id, { ...(source as Relation), where: accepted });
       }
     }
 
-    const steps = [...ancestors.map((item) => item.query), query];
-    let level = 0;
-
     const resume = Effect.gen(function* () {
       for (;;) {
+        const [step] = steps as [Query<Fields>, ...Query<Fields>[]];
+
+        // Calls have no input position, so copy the history this step reads.
+        for (const id of inputs(step)) {
+          if (!frozen.has(id)) {
+            const relation = sources.get(id) as Relation;
+            const history = relation.table as ReturnType<typeof table>;
+            const stored = yield* db.query(from(history).select((row) => row));
+            frozen.set(id, stored.map(relation.row));
+          }
+        }
+
         const history = yield* load(db);
-        const before = new Set(history.logicalCalls.keys());
-        const pass = yield* evaluation(false, undefined, history);
-        const rows = yield* pass.resolve(steps[level]!, sources);
-        const needs = [...pass.queued.keys()];
+        const calls = byMemoKey(history);
+        const waiting = new Map<string, Use>();
+        const levels = Map.groupBy(usesOf(step, frozen), ({ level }) => level);
 
-        if (needs.length) {
-          const updates = [...pass.queued.values()].filter(
-            (call) => !before.has(call.logicalCallId),
-          );
+        for (const [, level] of [...levels].sort(([a], [b]) => a - b)) {
+          for (const { functionId, view } of level) {
+            for (const use of yield* db.rows(view)) {
+              const call = calls.get(use.key);
 
-          const created = updates.length > 0;
+              if (!call || !LogicalCall.settled(call)) {
+                waiting.set(use.key, { functionId, ...use });
+              }
+            }
+          }
+
+          if (waiting.size) {
+            break;
+          }
+        }
+
+        if (waiting.size) {
+          const requests = [...waiting.values()].filter(({ key }) => !calls.has(key));
+          const created = requests.length > 0;
 
           const latest = created
-            ? yield* commit(Effect.flatMap(previous, (before) => advance({ before, updates })))
+            ? yield* commit(Effect.flatMap(previous, (before) => advance({ before, requests })))
             : history;
 
-          return { history: latest, rows, needs, created };
+          const needs = [...latest.logicalCalls.values()]
+            .filter((call) => waiting.has(call.memoKey))
+            .map((call) => call.logicalCallId);
+
+          return { history: latest, rows: [], needs, created };
         }
 
-        if (level === ancestors.length) {
-          return { history, rows, needs, created: false };
+        if (steps.length === 1) {
+          const rows = yield* db.rows(viewOf(step));
+          return { history, rows, needs: [], created: false };
         }
 
-        sources.set(ancestors[level++]!.id, rows);
+        steps.shift();
       }
-    }).pipe(EngineError.refail);
+    }).pipe(dataErrors, EngineError.refail);
 
     return { resume };
   }, EngineError.refail);

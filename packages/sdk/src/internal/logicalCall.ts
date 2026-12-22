@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import { Status as DeliveryStatus } from "../Outbox.ts";
 import * as Fn from "./fn.ts";
 import type { Delivery } from "./outbox.ts";
-import { type PhysicalCall, rows } from "./physicalCall.ts";
+import type { PhysicalCall } from "./physicalCall.ts";
 import { Call, type Results } from "./workerProtocol.ts";
 
 export type Attempt = {
@@ -45,7 +45,6 @@ export type Dependency = typeof Dependency.Type;
 
 export type History = {
   logicalCalls: Map<string, LogicalCall>;
-  physicalCalls: Map<string, PhysicalCall>;
   dependencies: Map<string, readonly Dependency[]>;
 };
 
@@ -241,26 +240,4 @@ export function dependencyRow(edge: Dependency) {
     childLogicalCallId,
     functionId: request.functionId,
   };
-}
-
-export function inspect(
-  fn: Fn.Logical,
-  history: History,
-  sources: Map<string, readonly unknown[]>,
-) {
-  const logicalCalls = [];
-  const edges = [];
-
-  for (const call of history.logicalCalls.values()) {
-    if (call.functionId !== fn.id) {
-      continue;
-    }
-
-    logicalCalls.push(row(call));
-    edges.push(...(history.dependencies.get(call.logicalCallId) ?? []).map(dependencyRow));
-  }
-
-  sources.set(fn.logicalCalls.id, logicalCalls);
-  sources.set(fn.physicalCalls.id, rows(fn.id, history));
-  sources.set(fn.dependencies.id, edges);
 }

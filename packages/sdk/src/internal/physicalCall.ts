@@ -7,7 +7,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as Fn from "./fn.ts";
-import type { Attempt, History } from "./logicalCall.ts";
+import type { Attempt } from "./logicalCall.ts";
 import type { EngineError } from "./pipelineEngine.ts";
 import { Suspended } from "./workerProtocol.ts";
 
@@ -100,8 +100,4 @@ export function row(call: PhysicalCall) {
       result: Result.isResult(reply) ? Option.some(reply) : Option.none(),
     })),
   };
-}
-
-export function rows(id: string, history: History) {
-  return [...history.physicalCalls.values()].filter((call) => call.functionId === id).map(row);
 }

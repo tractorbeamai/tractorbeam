@@ -174,7 +174,7 @@ Choosing a batch, talking to workers and interpreting a reply are decisions, so 
 
 ### Demand is a relation
 
-Evaluating a view also discovers which functions to call. Today the TypeScript evaluator does that through a callback into the engine, so no database can maintain the view. The SDK will rewrite each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query. LocalPipelineEngine uses it to skip queued calls that nothing needs. **It still creates calls through the callback.**
+Evaluating a view also discovers which functions to call. A callback from the evaluator could report them, but then no database could maintain the view. Instead the SDK rewrites each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query. LocalPipelineEngine installs each as a view and creates calls only from their rows.
 
 Take `Query.from(Traces).select((t) => ({ id: t.id, category: Analyze.call(t.messages) }))`. It becomes:
 
@@ -233,7 +233,7 @@ The engine does this for each accepted input or worker reply:
 
 A batch reply can answer calls from several input positions. Repeat the steps for each position, in order, inside the same transaction.
 
-A finite query uses the same rewrite over input rows up to the position where it started. It finishes one level of calls before reading the next, so it never sees a partial aggregate. Calls have no input position, so it still copies any execution history it reads when it starts.
+A finite query uses the same rewrite over input rows up to the position where it started. `demand` gives each call a level, and a finite query settles one level before it reads the next, so it never sees a partial aggregate, join or window. Within a level, a row moves on to its next nested call without waiting for other rows. Calls have no input position, so it still copies any execution history it reads when it starts.
 
 A handler that requests a child is not query demand. The engine records that request and creates the child itself.
 
@@ -252,7 +252,7 @@ A handler that requests a child is not query demand. The engine records that req
 
 1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
 2. Let storage own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. Storage evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
-3. Switch the engine to the four steps above. Delete the callback, the second evaluation that compares demand, and the copies of inputs that finite queries hold.
+3. Create calls from `uses` with the four steps above. **Done.** Engine storage finds the missing calls and compares counts over the rows of `uses` itself, so `missing` and `demand` aren't separate views yet. A finite query reads inputs up to its position and holds no copy of them.
 
 Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.
 
@@ -260,7 +260,7 @@ Recompute everything in the local engine. Its job is to define the right answer 
 
 If someone deletes a trace before `Analyze` starts, the engine shouldn't pay for the analysis. A queued call can start only while an installed query, a running finite query or a waiting parent needs it. Otherwise it stays `Queued` in the history, and a wait for an insert doesn't wait for it. If something needs the same key again, the call runs then.
 
-LocalPipelineEngine checks this when it schedules a call and again just before starting it. It reads `demand` for every installed query and adds the calls that running queries and unfinished parents wait for. A call that has started keeps running, and a call between attempts still retries.
+LocalPipelineEngine checks this when it schedules a call and again just before starting it. It reads `uses` for every installed query and adds the calls that running queries and unfinished parents wait for. A call that has started keeps running, and a call between attempts still retries.
 
 ### What LocalPipelineEngine implements
 
@@ -273,7 +273,7 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 | Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
-| Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. Engine storage still evaluates them too, to find demand. |
+| Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. The views include the `uses` of every call. |
 | Change notifications | `subscribe` polls. The engine wakes its own waiters. |
 
 ### Tractorbeam's database already has these operations

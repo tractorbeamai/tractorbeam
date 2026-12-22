@@ -237,11 +237,6 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
             "a parent replayed more than once",
           );
 
-          sometimes(
-            calls.some(({ status }) => Predicate.isTagged(status, "Queued")),
-            "a queued call was skipped once nothing needed it",
-          );
-
           sometimes(calls.length > new Set(requests).size, "only another parent requested a call");
           return undefined;
         }).pipe(Effect.provide(engine(pipeline)));

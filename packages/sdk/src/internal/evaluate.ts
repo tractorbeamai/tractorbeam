@@ -140,7 +140,6 @@ export function evaluate(
   sources: ReadonlyMap<string, readonly unknown[]>,
   lookup: (name: string, value: unknown) => unknown,
   memoKey?: (name: string, value: unknown) => string,
-  suspended?: () => boolean,
 ): unknown[] {
   const query = Plan in source ? source[Plan] : source;
   const input = sources.get(query.from);
@@ -202,10 +201,6 @@ export function evaluate(
         }));
 
         const groups = new Map<string, ReturnType<typeof accumulator>>();
-
-        if (suspended?.()) {
-          return pending;
-        }
 
         const positions = new Set<string>();
 
@@ -340,11 +335,6 @@ export function evaluate(
   let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
-    // Never request finite work on a partial aggregate or unmatched outer row.
-    if (suspended?.()) {
-      return [];
-    }
-
     windows.clear();
 
     if ("where" in step) {
@@ -408,11 +398,7 @@ export function evaluate(
     } else if ("distinct" in step) {
       rows = [...new Map(rows.map((item) => [encode(item.row), item])).values()];
     } else if ("join" in step) {
-      const right = evaluate(step.right, sources, lookup, memoKey, suspended);
-
-      if (suspended?.()) {
-        return [];
-      }
+      const right = evaluate(step.right, sources, lookup, memoKey);
 
       const empty = Rec.map(step.right.select, () => null);
 
