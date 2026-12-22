@@ -74,6 +74,7 @@ jobs:
 
       - name: Fuzz
         id: fuzz
+        shell: bash
         continue-on-error: true
         env:
           FUZZ_RUNS: ${{ inputs.runs || '50000' }}
