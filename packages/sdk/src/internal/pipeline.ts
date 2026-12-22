@@ -61,7 +61,7 @@ export interface Encoded {
   ) => Effect.Effect<InsertEvaluation, EngineError>;
   readonly submit: (
     query: Query<Fields>,
-  ) => Effect.Effect<Evaluation<readonly unknown[], EngineError>, EngineError>;
+  ) => Effect.Effect<Evaluation<readonly unknown[]>, EngineError>;
   readonly snapshot: (view: string) => Effect.Effect<Snapshot<unknown>, EngineError>;
   readonly subscribe: (
     view: string,

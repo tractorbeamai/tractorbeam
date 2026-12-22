@@ -20,7 +20,6 @@ import {
   view,
   type ViewError,
 } from "./database.ts";
-import { inputs, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
 import { Status } from "./logicalCall.ts";
@@ -29,7 +28,18 @@ import type { Delivery } from "./outbox.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
-import { eq, expression, from, lte, or, Plan, type Fields, type Query } from "./query.ts";
+import {
+  calledFunctions,
+  eq,
+  expression,
+  from,
+  inputs,
+  lte,
+  or,
+  Plan,
+  type Fields,
+  type Query,
+} from "./query.ts";
 import * as Replay from "./replay.ts";
 import { encode } from "./value.ts";
 
@@ -720,7 +730,14 @@ export const make = Effect.fnUntraced(function* (
         needs: waiting.map((call) => call!.logicalCallId),
         created: missing.length > 0,
       };
-    }).pipe(dataErrors, EngineError.refail);
+    }).pipe(
+      // A result that doesn't fit the query's schema is the caller's mistake, which
+      // evaluations report apart from an engine failure.
+      Effect.mapError((e) => {
+        const cause = Predicate.isTagged(e, "ViewError") ? e.cause : e;
+        return Schema.isSchemaError(cause) || Schema.is(EngineError)(cause) ? cause : error(cause);
+      }),
+    );
 
     return { resume };
   }, EngineError.refail);

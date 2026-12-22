@@ -2,7 +2,7 @@
 
 Two sessions end with the same error message. Your dashboard should count two failures, but if the classifier only needs the message, you should pay to classify it once. How would you know if a change to the [function's key](concepts/functions-and-shared-work.md) doubled the work without changing the count?
 
-You can test both expectations in the same program. Read the rows the dashboard would display, then query the classifier's execution history to see how many attempts it took to produce them. We'll use the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest) so you can run the test without a database or a model account.
+You can test both expectations in the same program. Read the rows the dashboard would display, then query the classifier's execution history to see how many attempts it took to produce them. We'll use the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest) so you can run the test without setting up a database or a model account.
 
 ## Give each test a fresh pipeline
 

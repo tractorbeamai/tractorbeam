@@ -4,8 +4,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { calledFunctions, inputs } from "./evaluate.ts";
-import type { Fields, Query } from "./query.ts";
+import { calledFunctions, type Fields, inputs, type Query } from "./query.ts";
 import { Build, type Policy, relations, type Tables } from "./resourcePolicy.ts";
 import { named } from "./service.ts";
 

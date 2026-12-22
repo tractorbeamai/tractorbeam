@@ -1,6 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
 
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { describe, expect, it } from "@effect/vitest";
 import { Query } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
@@ -10,11 +9,11 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Database, layerMemory, table, Transaction, view } from "../src/internal/database.ts";
-import { evaluate, pending } from "../src/internal/evaluate.ts";
+import { Database, table, Transaction, view } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { compile } from "../src/internal/sqlQuery.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
+import { evaluate, pending } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
 
 it.prop(
@@ -208,18 +207,13 @@ const queries: Record<string, Query.Query<any>> = {
     .select((r) => ({ id: r.id, item: r.item })),
 };
 
-const Sql = SqlDatabase.layer.pipe(
-  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
-  Layer.orDie,
-);
-
 // Sums can differ in their last digits.
 const rounded = (row: object) =>
   Rec.map(row as Record<string, unknown>, (value) =>
     typeof value === "number" && Math.abs(value) < 1e300 ? Number(value.toPrecision(12)) : value,
   );
 
-describe("both databases give the same rows, or fail for the same reason", () => {
+describe("the database and the evaluator give the same rows, or fail for the same reason", () => {
   for (const [name, query] of Object.entries(queries)) {
     it.effect.prop(
       name,
@@ -236,37 +230,51 @@ describe("both databases give the same rows, or fail for the same reason", () =>
           answers: new Map(),
         });
 
-        const run = Effect.gen(function* () {
+        const sorted = (found: readonly unknown[]) =>
+          found.map((row) => encode(rounded(row as object))).toSorted();
+
+        return Effect.gen(function* () {
           const db = yield* Database;
           yield* db.define(items, points);
 
-          yield* db.transaction(
+          // The evaluator reads the rows as the database returns them.
+          const sources = yield* db.transaction(
             Effect.gen(function* () {
               const tx = yield* Transaction;
 
-              for (const [id, row] of rows.entries()) {
-                yield* tx.put(items, { ...row, id });
-              }
+              const stored = yield* Effect.forEach(
+                rows,
+                (row, id) => tx.put(items, { ...row, id }),
+                { concurrency: 1 },
+              );
 
-              for (const [id, row] of vectors.entries()) {
-                yield* tx.put(points, { ...row, id });
-              }
+              const placed = yield* Effect.forEach(
+                vectors,
+                (row, id) => tx.put(points, { ...row, id }),
+                { concurrency: 1 },
+              );
+
+              return new Map<string, readonly unknown[]>([
+                ["items", stored],
+                ["points", placed],
+              ]);
             }),
           );
 
-          const found = yield* db.rows(target);
-          return found.map((row) => encode(rounded(row as object))).toSorted();
-        }).pipe(
-          Effect.catchTag("ViewError", ({ cause }) =>
-            Effect.succeed(Predicate.isError(cause) ? cause.message : "unknown"),
-          ),
-        );
+          const reason = (cause: unknown) => (Predicate.isError(cause) ? cause.message : "unknown");
 
-        return Effect.gen(function* () {
-          const expected = yield* run.pipe(Effect.provide(Layer.fresh(layerMemory)));
-          const actual = yield* run.pipe(Effect.provide(Layer.fresh(Sql)));
+          const expected = yield* Effect.try({
+            try: () => sorted(evaluate(query, sources, () => expect.fail("No calls here"))),
+            catch: reason,
+          }).pipe(Effect.catch(Effect.succeed));
+
+          const actual = yield* db.rows(target).pipe(
+            Effect.map(sorted),
+            Effect.catchTag("ViewError", ({ cause }) => Effect.succeed(reason(cause))),
+          );
+
           expect(actual).toEqual(expected);
-        });
+        }).pipe(Effect.provide(Layer.fresh(SqlDatabase.layerMemory)));
       },
     );
   }

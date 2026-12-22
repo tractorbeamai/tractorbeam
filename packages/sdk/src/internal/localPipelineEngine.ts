@@ -21,7 +21,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { type Database, layerMemory as memory } from "./database.ts";
+import type { Database } from "./database.ts";
 import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
@@ -65,7 +65,7 @@ type State = Data.TaggedEnum<{
   Blocked: { cause: Cause.Cause<EngineError> };
 }>;
 
-export const layerMemory = withDatabase(memory);
+export const layerMemory = withDatabase(SqlDatabase.layerMemory);
 export const layerSql = withDatabase(SqlDatabase.layer);
 
 function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
@@ -130,7 +130,7 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
 /** @internal */
 export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, R = never>(
   source: S,
-  database: Layer.Layer<Database, E, R> = memory,
+  database: Layer.Layer<Database, E, R> = SqlDatabase.layerMemory,
 ) =>
   make(source).pipe(
     Effect.map(({ engine, layer }) =>

@@ -4,10 +4,8 @@ import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
-import * as Schema from "effect/Schema";
 
 import {
-  Change,
   expressions,
   Plan,
   windowParts,
@@ -17,47 +15,10 @@ import {
   type AggregateNode,
   type Node,
   type RelationPlan,
-} from "./query.ts";
-import { encode, hasPath, readPath } from "./value.ts";
+} from "../src/internal/query.ts";
+import { encode, hasPath, readPath } from "../src/internal/value.ts";
 
 export const pending = Symbol("pending");
-
-// Registration needs possible dependencies even for branches with no rows.
-// Only the evaluator knows which calls a particular input actually demands.
-export function calledFunctions({ [Plan]: { steps, select } }: Query<Fields>) {
-  const names = new Set<string>();
-
-  function visit(value: unknown) {
-    if (value !== null && typeof value === "object") {
-      if ("call" in value && typeof value.call === "string" && "argument" in value) {
-        names.add(value.call);
-      }
-
-      for (const child of Object.values(value)) {
-        visit(child);
-      }
-    }
-  }
-
-  visit(steps);
-  visit(select);
-  return [...names];
-}
-
-export function inputs(source: Query<Fields> | RelationPlan): Set<string> {
-  const plan = Plan in source ? source[Plan] : source;
-  const names = new Set([plan.from]);
-
-  for (const step of plan.steps) {
-    if ("join" in step) {
-      for (const name of inputs(step.right)) {
-        names.add(name);
-      }
-    }
-  }
-
-  return names;
-}
 
 // Whether this is the first value equal to it that the set has seen.
 function add(seen: MutableHashSet.MutableHashSet<unknown>, value: unknown) {
@@ -526,33 +487,4 @@ export function evaluate(
   }
 
   return rows.map(({ row }) => row);
-}
-
-const RowChange = Change(Schema.Unknown);
-
-// Match occurrences by value, not object identity. Replacing one copy of a
-// duplicated row removes just that copy, even after a storage round trip.
-export function difference(next: readonly unknown[], previous: readonly unknown[]) {
-  const remaining = MutableHashMap.empty<unknown, unknown[]>();
-  const inserts: Change<unknown>[] = [];
-
-  for (const row of previous) {
-    getOrMake(remaining, row, (): unknown[] => []).push(row);
-  }
-
-  for (const row of next) {
-    const copies = MutableHashMap.get(remaining, row);
-
-    if (Option.isSome(copies) && copies.value.length) {
-      copies.value.pop();
-    } else {
-      inserts.push(RowChange.cases.Insert.make({ row }));
-    }
-  }
-
-  const removes = [...MutableHashMap.values(remaining)].flatMap((copies) =>
-    copies.map((row) => RowChange.cases.Remove.make({ row })),
-  );
-
-  return [...removes, ...inserts];
 }

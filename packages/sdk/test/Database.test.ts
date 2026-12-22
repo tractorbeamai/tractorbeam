@@ -10,7 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import * as Internal from "../src/internal/database.ts";
-import { layerMemory, Database, table, Transaction, type View } from "../src/internal/database.ts";
+import { Database, table, Transaction, type View } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { encode } from "../src/internal/value.ts";
 
@@ -91,16 +91,9 @@ const Write = Schema.Union([
 const Step = Schema.Struct({ writes: Schema.Array(Write), abort: Schema.Boolean });
 const byId = (a: Job, b: Job) => a.id.localeCompare(b.id);
 
-describe.each([
-  ["memory", layerMemory],
-  [
-    "sql",
-    SqlDatabase.layer.pipe(
-      Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
-      Layer.orDie,
-    ),
-  ],
-] as const)("%s storage", (_, layer) => {
+const Storage = SqlDatabase.layerMemory;
+
+describe("storage", () => {
   it.effect.prop(
     "reads by key and by query match a map through committed and aborted transactions",
     { steps: Arbitrary.array(Arbitrary.schema(Step), { maxLength: 8 }) },
@@ -169,7 +162,7 @@ describe.each([
           committed = abort ? committed : staged;
           yield* matches(db, committed);
         }
-      }).pipe(Effect.provide(Layer.fresh(layer))),
+      }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
   const Change = Schema.Union([
@@ -305,7 +298,7 @@ describe.each([
           const stored = yield* db.query(all);
           expect(stored.toSorted(byId)).toEqual([...committed.jobs.values()].sort(byId));
         }
-      }).pipe(Effect.provide(Layer.fresh(layer))),
+      }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
   it.effect("concurrent transactions don't lose each other's writes", () =>
@@ -325,7 +318,7 @@ describe.each([
       yield* Effect.all(Effect.replicate(increment, 5), { concurrency: 5 });
       const job = yield* db.get(jobs, "a");
       expect(job?.n).toBe(5);
-    }).pipe(Effect.provide(Layer.fresh(layer))),
+    }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
   it.effect("a subscriber sees each commit without waiting for the clock", () =>
@@ -357,7 +350,7 @@ describe.each([
           { _tag: "Insert", row: { n } },
         ]);
       }
-    }).pipe(Effect.provide(Layer.fresh(layer))),
+    }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
   it.effect.prop(
@@ -375,11 +368,11 @@ describe.each([
         expect(saved).toEqual(row);
         expect(found).toStrictEqual(saved);
         expect(rows).toStrictEqual([saved]);
-      }).pipe(Effect.provide(Layer.fresh(layer))),
+      }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 });
 
-it.effect("SQL storage keeps readable rows and refuses names that differ only by case", () =>
+it.effect("storage keeps readable rows and refuses names that differ only by case", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const db = yield* Database;
