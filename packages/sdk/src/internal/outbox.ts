@@ -40,10 +40,6 @@ export const visible = (deliveries: {
     status,
   }));
 
-export function unacknowledged(row: Delivery) {
-  return !Status.guards.Succeeded(row.status);
-}
-
 // Store the same diagnostic on the delivery and physical call, never a live exception.
 export function diagnostic(outcome: Outcome): Outcome {
   if (!Outcome.$is("Replied")(outcome)) {

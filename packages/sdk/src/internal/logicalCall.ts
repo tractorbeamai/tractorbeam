@@ -44,9 +44,10 @@ export const Dependency = Schema.Struct({
 });
 export type Dependency = typeof Dependency.Type;
 
-export type History = {
-  logicalCalls: Map<string, LogicalCall>;
-  dependencies: Map<string, readonly Dependency[]>;
+// The calls without an outcome by ID, and what each has requested, in order.
+export type Unsettled = {
+  readonly calls: ReadonlyMap<string, LogicalCall>;
+  readonly requests: ReadonlyMap<string, readonly Dependency[]>;
 };
 
 export const Status = Fn.status(Schema.Unknown, Schema.Unknown);
@@ -85,7 +86,7 @@ function ordinal(call: LogicalCall | Delivery) {
 export function next(
   call: LogicalCall | Delivery,
   retry: Retry,
-  history: History,
+  unsettled: Unsettled,
 ): Attempt | undefined {
   const attempt = ordinal(call);
 
@@ -103,13 +104,13 @@ export function next(
 
   if (Status.guards.Suspended(call.status)) {
     // Earlier results are replayed but must not wake the parent again.
-    const edges = history.dependencies.get(logicalCallId)!;
+    const edges = unsettled.requests.get(logicalCallId)!;
     const latest = edges.at(-1)!.physicalCallId;
 
     if (
       !edges.some(
         ({ physicalCallId, childLogicalCallId }) =>
-          physicalCallId === latest && settled(history.logicalCalls.get(childLogicalCallId)!),
+          physicalCallId === latest && !unsettled.calls.has(childLogicalCallId),
       )
     ) {
       return;

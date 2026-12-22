@@ -249,7 +249,7 @@ A handler that requests a child is not query demand. The engine records that req
 | --- | --- |
 | A transaction reads views that include its own writes. `missing` and `demand` must never lag. | #3355's `Transaction.query` documents this. TODO: confirm it for installed views, and never make these two eventual. |
 | `memoKey` gives one input the same key every time. | The database computes every key, including those for calls a handler requests, so the SDK never has to match its bytes. Changing how a database writes a key would run paid calls again. |
-| Two writers can't create the same call. | Key calls by memo key. The second writer gets `Conflict`. LocalPipelineEngine keys them by logical call ID today. |
+| Two writers can't create the same call. | Key calls by memo key, as LocalPipelineEngine does. The second writer gets `Conflict`. |
 | A write that makes a view fail, such as by an overflow, fails differently from an unavailable database. | `transaction` fails with `ViewError` and commits nothing. The engine rejects the answer on this and stops on a `DatabaseError`. TODO: confirm #3355 can tell them apart. |
 
 #3355 can also find calls through `CallAction` and `due_calls`. Don't build on them: they put functions, versions and service users inside the database. `missing` gives the engine the same list through an ordinary view.

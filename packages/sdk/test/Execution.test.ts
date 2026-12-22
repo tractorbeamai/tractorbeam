@@ -63,10 +63,10 @@ it.effect.prop(
       const logicalCallId = "a";
       let call = queued(logicalCallId);
 
-      const history: LogicalCall.History = {
-        logicalCalls: new Map([[logicalCallId, call]]),
-        dependencies: new Map(),
-      };
+      // Every child settles at once, so only the parent is ever unsettled.
+      const unsettled = { calls: new Map([[logicalCallId, call]]), requests: new Map() };
+      const edges: LogicalCall.Dependency[] = [];
+      const children = new Map<string, LogicalCall.LogicalCall>();
 
       const finishedCalls = new Map<string, PhysicalCall.PhysicalCall>();
 
@@ -98,11 +98,15 @@ it.effect.prop(
           const pending = LogicalCall.next(
             call,
             { maxAttempts: budget, initialDelay: 100 },
-            history,
+            unsettled,
           )!;
 
           expect(pending.delay).toBe(replay ? 0 : [0, 100, 200][attempt - 1]);
-          const next = yield* Replay.prepare(pending, functions, history);
+
+          const next = yield* Replay.prepare(pending, functions, edges, (edge) =>
+            Effect.succeed(children.get(edge.childLogicalCallId)!),
+          );
+
           expect(next.attempt).toBe(attempt);
           expect(attempt).toBeLessThanOrEqual(budget);
           const physicalCallId = `p${step}`;
@@ -139,13 +143,20 @@ it.effect.prop(
               status: { _tag: "Succeeded" as const, value: step },
             };
 
-            history.logicalCalls.set(child.logicalCallId, child);
+            children.set(child.logicalCallId, child);
 
-            yield* Replay.bind(call, physicalCallId, reply, functions, history, () =>
-              Effect.succeed(child),
+            const added = yield* Replay.bind(
+              call,
+              physicalCallId,
+              reply,
+              functions,
+              unsettled.requests,
+              () => Effect.succeed(child),
             );
 
-            expect(LogicalCall.next(call, { maxAttempts: budget }, history)).toBeDefined();
+            edges.push(...added);
+            unsettled.requests.set(logicalCallId, edges);
+            expect(LogicalCall.next(call, { maxAttempts: budget }, unsettled)).toBeDefined();
 
             expect(finished.calls[0].result).toEqual(Option.none());
           }
@@ -167,7 +178,7 @@ it.effect.prop(
           }
         }
 
-        history.logicalCalls.set(logicalCallId, call);
+        unsettled.calls.set(logicalCallId, call);
         const latest = finishedCalls.get(`p${step}`);
 
         yield* db.transaction(
@@ -189,68 +200,55 @@ it.effect.prop(
     }).pipe(Effect.provide(layerMemory)),
 );
 
-it.effect("a shared physical call retries only the input with budget left", () =>
-  Effect.gen(function* () {
-    const rpc = Worker.make(Job)[Worker.Rpcs].requests.get(Job.id)!;
+it("a shared physical call retries only the input with budget left", () => {
+  const rpc = Worker.make(Job)[Worker.Rpcs].requests.get(Job.id)!;
 
-    const history: LogicalCall.History = {
-      logicalCalls: new Map([
-        ["a", { ...queued("a"), attempt: 1 }],
-        ["b", queued("b")],
-      ]),
-      dependencies: new Map(),
-    };
+  const calls = new Map([
+    ["a", { ...queued("a"), attempt: 1 }],
+    ["b", queued("b")],
+  ]);
 
-    const finishedCalls: PhysicalCall.PhysicalCall[] = [];
+  const finishedCalls: PhysicalCall.PhysicalCall[] = [];
 
-    const budget = Context.get(rpc.annotations, Fn.Requirements).retry.maxAttempts;
-    const functions = new Map([[Job.id, Job]]);
-    let pending = [...history.logicalCalls.values()];
-    let batch = 0;
+  const budget = Context.get(rpc.annotations, Fn.Requirements).retry.maxAttempts;
+  let pending = [...calls.values()];
+  let batch = 0;
 
-    while (Arr.isArrayNonEmpty(pending)) {
-      const items = yield* Effect.forEach(
-        pending,
-        (call) =>
-          Replay.prepare(
-            LogicalCall.next(call, { maxAttempts: budget }, history)!,
-            functions,
-            history,
-          ),
-        { concurrency: 1 },
-      );
+  while (Arr.isArrayNonEmpty(pending)) {
+    const items = Arr.map(pending, (call) =>
+      LogicalCall.next(call, { maxAttempts: budget }, { calls, requests: new Map() })!,
+    );
 
-      const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
-      const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
+    const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
+    const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
 
-      const outcome = PhysicalCall.Outcome.Replied({ replies });
-      const finished = PhysicalCall.finish(running, outcome, batch + 1);
+    const outcome = PhysicalCall.Outcome.Replied({ replies });
+    const finished = PhysicalCall.finish(running, outcome, batch + 1);
 
-      finishedCalls.push(finished);
-      pending = [];
+    finishedCalls.push(finished);
+    pending = [];
 
-      for (const [index, { logicalCallId }] of finished.calls.entries()) {
-        const call = LogicalCall.start(history.logicalCalls.get(logicalCallId)!);
-        const next = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, index), budget);
-        history.logicalCalls.set(logicalCallId, next);
+    for (const [index, { logicalCallId }] of finished.calls.entries()) {
+      const call = LogicalCall.start(calls.get(logicalCallId)!);
+      const next = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, index), budget);
+      calls.set(logicalCallId, next);
 
-        if (LogicalCall.Status.guards.Retrying(next.status)) {
-          pending.push(next);
-        }
+      if (LogicalCall.Status.guards.Retrying(next.status)) {
+        pending.push(next);
       }
     }
+  }
 
-    expect(finishedCalls).toMatchObject([
-      {
-        calls: [
-          { logicalCallId: "a", attempt: 2 },
-          { logicalCallId: "b", attempt: 1 },
-        ],
-      },
-      { calls: [{ logicalCallId: "b", attempt: 2 }] },
-    ]);
+  expect(finishedCalls).toMatchObject([
+    {
+      calls: [
+        { logicalCallId: "a", attempt: 2 },
+        { logicalCallId: "b", attempt: 1 },
+      ],
+    },
+    { calls: [{ logicalCallId: "b", attempt: 2 }] },
+  ]);
 
-    expect(history.logicalCalls.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
-    expect(history.logicalCalls.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
-  }),
-);
+  expect(calls.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
+  expect(calls.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
+});

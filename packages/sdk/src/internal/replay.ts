@@ -7,11 +7,11 @@ import * as Schema from "effect/Schema";
 import type * as Fn from "./fn.ts";
 import {
   type Attempt,
-  type History,
+  type Dependency,
   type LogicalCall,
   type Reply,
-  settled,
   Status,
+  type Unsettled,
 } from "./logicalCall.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import type { Call, Results } from "./workerProtocol.ts";
@@ -23,14 +23,14 @@ export const bind = Effect.fnUntraced(function* <E, R>(
   physicalCallId: string,
   reply: Reply,
   functions: ReadonlyMap<string, Fn.Logical>,
-  history: History,
+  requests: Unsettled["requests"],
   demand: (functionId: string, input: unknown) => Effect.Effect<LogicalCall, E, R>,
 ) {
   if (!Predicate.isTagged(reply, "Suspended")) {
     return [];
   }
 
-  const previous = history.dependencies.get(parent.logicalCallId) ?? [];
+  const previous = requests.get(parent.logicalCallId) ?? [];
   const edges = [...previous];
 
   for (const request of reply.calls) {
@@ -54,12 +54,8 @@ export const bind = Effect.fnUntraced(function* <E, R>(
         return yield* EngineError.make({ cause: `Cyclic call to ${parent.functionId}` });
       }
 
-      const call = history.logicalCalls.get(id)!;
-
-      if (!settled(call)) {
-        for (const edge of history.dependencies.get(id) ?? []) {
-          reachable.add(edge.childLogicalCallId);
-        }
+      for (const edge of requests.get(id) ?? []) {
+        reachable.add(edge.childLogicalCallId);
       }
     }
 
@@ -72,20 +68,21 @@ export const bind = Effect.fnUntraced(function* <E, R>(
     });
   }
 
-  history.dependencies.set(parent.logicalCallId, edges);
   return edges.slice(previous.length);
 });
 
-export const prepare = Effect.fnUntraced(function* (
+// Gives a replayed call the results of its earlier requests.
+export const prepare = Effect.fnUntraced(function* <E, R>(
   call: Attempt,
   functions: ReadonlyMap<string, Fn.Logical>,
-  history: History,
+  requests: readonly Dependency[],
+  child: (request: Dependency) => Effect.Effect<LogicalCall, E, R>,
 ) {
   const results = MutableHashMap.empty<typeof Call.Type, (typeof Results.Type)[number]>();
 
-  for (const { request, childLogicalCallId } of history.dependencies.get(call.logicalCallId) ??
-    []) {
-    const { status } = history.logicalCalls.get(childLogicalCallId)!;
+  for (const edge of requests) {
+    const { request } = edge;
+    const { status } = yield* child(edge);
 
     if (!Status.guards.Succeeded(status) && !Status.guards.Failed(status)) {
       continue;
@@ -97,13 +94,13 @@ export const prepare = Effect.fnUntraced(function* (
 
     const fn = functions.get(request.functionId)!;
 
-    const child = Status.guards.Succeeded(status)
+    const outcome = Status.guards.Succeeded(status)
       ? Result.succeed(status.value)
       : Result.fail(status.error);
 
     const output = fn.output.pipe(Schema.toType, Schema.toCodecJson);
     const error = fn.error.pipe(Schema.toType, Schema.toCodecJson);
-    const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, error))(child);
+    const value = yield* Schema.encodeUnknownEffect(Schema.Result(output, error))(outcome);
 
     MutableHashMap.set(results, request, { ...request, result: value });
   }
