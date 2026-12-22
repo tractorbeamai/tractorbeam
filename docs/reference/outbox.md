@@ -120,7 +120,7 @@ The rows follow the [function history format](fn.md#see-what-happened-to-each-in
 
 ## Failed deliveries
 
-When a delivery exhausts its attempts, the wait for the batch that produced it fails, as do waits for later batches. This applies both to `evaluate` with the default `wait: true` and to `yield* evaluation` with `wait: false`. Inspect `EngineError.cause` to identify the delivery:
+When a delivery exhausts its attempts, the wait for the batch that produced it fails, as do waits for later batches. A wait for an earlier batch can fail too, if one batched function call answered inputs from both. This applies both to `evaluate` with the default `wait: true` and to `yield* evaluation` with `wait: false`. Inspect `EngineError.cause` to identify the delivery:
 
 ```ts
 const stoppedOutbox = (error: { cause: unknown }) =>

@@ -37,8 +37,24 @@ import { encode } from "./value.ts";
 export type Rejection = { ids: readonly string[]; cause: Cause.Cause<EngineError> };
 
 type Reads = Pick<Database["Service"], "get" | "query">;
-// Writes that land together with a call's own.
-type Alongside = Effect.Effect<void, DatabaseError | Schema.SchemaError, Transaction>;
+
+// Rows that land together with a call's own, such as its lease and charges.
+export type Alongside = {
+  readonly put?: readonly { readonly table: Table<any>; readonly row: unknown }[];
+  readonly delete?: readonly { readonly table: Table<any>; readonly key: string }[];
+};
+
+export const land = Effect.fnUntraced(function* (rows: Alongside) {
+  const tx = yield* Transaction;
+
+  for (const { table, key } of rows.delete ?? []) {
+    yield* tx.delete(table, key);
+  }
+
+  for (const { table, row } of rows.put ?? []) {
+    yield* tx.put(table, row);
+  }
+});
 
 const error = (cause: unknown) => EngineError.make({ cause });
 
@@ -362,11 +378,11 @@ export const make = Effect.fnUntraced(function* (
   });
 
   // Each outbox's deliveries without an acknowledgement, in order.
-  const unacknowledged = Effect.gen(function* () {
+  const unacknowledged = Effect.fnUntraced(function* (read: Reads) {
     const found = new Map<string, readonly Delivery[]>();
 
     for (const { id, unacknowledged } of destinations.values()) {
-      const rows = yield* db.query(unacknowledged);
+      const rows = yield* read.query(unacknowledged);
       found.set(id, rows.toSorted(inOrder));
     }
 
@@ -542,20 +558,26 @@ export const make = Effect.fnUntraced(function* (
     yield* tx.put(clock, { position: input?.receipt.since ?? last.position, sequence });
   });
 
-  const commit = (step: ReturnType<typeof advance>) => db.transaction(step).pipe(dataErrors);
+  const commit = <A>(
+    step: Effect.Effect<
+      A,
+      EngineError | DatabaseError | ViewError | Schema.SchemaError,
+      Transaction
+    >,
+  ) => db.transaction(step).pipe(dataErrors);
 
   const isRunning = (call: PhysicalCall.PhysicalCall): call is PhysicalCall.Running =>
     call.status === "running";
 
-  const running = Effect.gen(function* () {
+  const running = Effect.fnUntraced(function* (read: Reads) {
     const calls: PhysicalCall.PhysicalCall[] = [];
 
     for (const table of physicalTables.values()) {
-      calls.push(...(yield* db.query(table.running)));
+      calls.push(...(yield* read.query(table.running)));
     }
 
     return calls.filter(isRunning);
-  }).pipe(EngineError.refail);
+  });
 
   // The unsettled calls, without the queued ones that nothing needs. Those don't
   // start, and no insert waits for them. `awaited` names the calls that running
@@ -606,7 +628,7 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    for (const [outbox, [head]] of yield* unacknowledged) {
+    for (const [outbox, [head]] of yield* unacknowledged(db)) {
       const attempt = head && LogicalCall.next(head, retry(outbox), work);
 
       if (attempt) {
@@ -624,7 +646,7 @@ export const make = Effect.fnUntraced(function* (
     const within = ({ since }: { since: number | undefined }) => (since ?? Infinity) <= position;
 
     // An outbox delivers in order, so a later delivery waits for the first.
-    const heads = [...(yield* unacknowledged)].flatMap(([outbox, rows]) =>
+    const heads = [...(yield* unacknowledged(db))].flatMap(([outbox, rows]) =>
       rows.some(within) ? [{ outbox, ...rows[0]! }] : [],
     );
 
@@ -704,74 +726,65 @@ export const make = Effect.fnUntraced(function* (
   }, EngineError.refail);
 
   // Appends a batch, or returns the receipt of the one that used this ID first.
-  const accept = Effect.fnUntraced(function* (
-    inbox: string,
-    id: string,
-    events: readonly unknown[],
-  ) {
-    const accepted = yield* db.get(receipts, encode([inbox, id]));
-
-    if (accepted) {
-      return { receipt: accepted, created: false };
-    }
-
-    // A receipt fences an input prefix. Descendants inherit the position of
-    // the work that unlocked them, even when newer inputs have arrived.
-    const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
-    const receipt = { inbox, batch: id, id: SecureRandom.uuidV4Unsafe(), since: position + 1 };
-
-    yield* commit(advance({ input: { receipt, events } }));
-
-    return { receipt, created: true };
-  }, EngineError.refail);
-
-  const recover = Effect.fnUntraced(function* (leased: ReadonlySet<string>) {
-    // A restart loses the reply channel of every running call without a lease.
-    const { calls } = yield* unsettled(db);
-    const waiting = new Set<string>();
-    const interrupted: PhysicalCall.Running[] = [];
-
-    for (const call of yield* running) {
-      if (leased.has(call.physicalCallId)) {
-        for (const member of call.calls) {
-          waiting.add(member.logicalCallId);
-        }
-      } else {
-        interrupted.push(call);
-      }
-    }
-
-    const updates = [...calls.values()]
-      .filter((call) => !waiting.has(call.logicalCallId))
-      .map((call) => LogicalCall.recover(call, retry(call.functionId).maxAttempts));
-
-    const writes = [...(yield* unacknowledged)].flatMap(([outbox, rows]) =>
-      rows.flatMap((row): Write[] => {
-        const delivery = waiting.has(row.deliveryId)
-          ? row
-          : LogicalCall.recover(row, retry(outbox).maxAttempts);
-
-        return delivery === row ? [] : [{ outbox, delivery }];
-      }),
-    );
-
-    if (!updates.length && !writes.length) {
-      return;
-    }
-
-    yield* commit(
+  const accept = (inbox: string, id: string, events: readonly unknown[]) =>
+    commit(
       Effect.gen(function* () {
         const tx = yield* Transaction;
+        const accepted = yield* tx.get(receipts, encode([inbox, id]));
 
-        for (const call of interrupted) {
-          const { table } = physicalTables.get(call.functionId)!;
-          yield* tx.put(table, { ...call, status: "indeterminate" });
+        if (accepted) {
+          return { receipt: accepted, created: false };
         }
 
-        return yield* advance({ updates, writes });
+        // A receipt fences an input prefix. Descendants inherit the position of
+        // the work that unlocked them, even when newer inputs have arrived.
+        const { position } = (yield* tx.get(clock, "")) ?? { position: 0 };
+        const since = position + 1;
+        const receipt = { inbox, batch: id, id: SecureRandom.uuidV4Unsafe(), since };
+        yield* advance({ input: { receipt, events } });
+        return { receipt, created: true };
       }),
-    );
-  }, EngineError.refail);
+    ).pipe(EngineError.refail);
+
+  // A restart loses the reply channel of every running call without a lease.
+  const recover = (leased: ReadonlySet<string>) =>
+    commit(
+      Effect.gen(function* () {
+        const tx = yield* Transaction;
+        const { calls } = yield* unsettled(tx);
+        const deliveries = yield* unacknowledged(tx);
+        const waiting = new Set<string>();
+
+        for (const call of yield* running(tx)) {
+          if (leased.has(call.physicalCallId)) {
+            for (const member of call.calls) {
+              waiting.add(member.logicalCallId);
+            }
+          } else {
+            const { table } = physicalTables.get(call.functionId)!;
+            yield* tx.put(table, { ...call, status: "indeterminate" });
+          }
+        }
+
+        const updates = [...calls.values()]
+          .filter((call) => !waiting.has(call.logicalCallId))
+          .map((call) => LogicalCall.recover(call, retry(call.functionId).maxAttempts));
+
+        const writes = [...deliveries].flatMap(([outbox, rows]) =>
+          rows.flatMap((row): Write[] => {
+            const delivery = waiting.has(row.deliveryId)
+              ? row
+              : LogicalCall.recover(row, retry(outbox).maxAttempts);
+
+            return delivery === row ? [] : [{ outbox, delivery }];
+          }),
+        );
+
+        if (updates.length || writes.length) {
+          yield* advance({ updates, writes });
+        }
+      }),
+    ).pipe(EngineError.refail);
 
   const finish = (
     running: PhysicalCall.Running,
@@ -781,7 +794,7 @@ export const make = Effect.fnUntraced(function* (
   ) =>
     commit(
       Effect.gen(function* () {
-        yield* alongside;
+        yield* land(alongside);
         const tx = yield* Transaction;
         const id = running.functionId;
         const budget = retry(id).maxAttempts;
@@ -830,7 +843,7 @@ export const make = Effect.fnUntraced(function* (
     ready,
     unfinished,
     dependents,
-    running,
+    running: running(db).pipe(EngineError.refail),
     read,
     accept,
     recover,
@@ -849,7 +862,7 @@ export const make = Effect.fnUntraced(function* (
     start: (physicalCall: PhysicalCall.Running, alongside: Alongside) =>
       commit(
         Effect.gen(function* () {
-          yield* alongside;
+          yield* land(alongside);
           const tx = yield* Transaction;
           const id = physicalCall.functionId;
           yield* tx.put(physicalTables.get(id)!.table, physicalCall);

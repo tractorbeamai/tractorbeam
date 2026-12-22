@@ -260,6 +260,7 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     const { token } = yield* acquire;
     const release = yield* Deferred.make<void>();
     const writing = yield* Deferred.make<void>();
+    let opened = false;
 
     const Paused = Layer.effect(
       Database,
@@ -267,15 +268,20 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
         Database.of({
           ...db,
           transaction: (body) =>
-            Deferred.succeed(writing, undefined).pipe(
-              Effect.andThen(Deferred.await(release)),
-              Effect.andThen(db.transaction(body)),
+            Effect.suspend(() =>
+              opened
+                ? Deferred.succeed(writing, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.andThen(db.transaction(body)),
+                  )
+                : db.transaction(body),
             ),
         }),
       ),
     ).pipe(Layer.provide(SqlDatabase.layer));
 
     const { service, client } = yield* connect(Paused);
+    opened = true;
     yield* TestClock.adjust(19_999);
     const report = { token, exit: yield* reply(7) };
 
