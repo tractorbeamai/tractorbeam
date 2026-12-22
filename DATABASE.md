@@ -274,7 +274,7 @@ Recompute everything in the local engine. Its job is to define the right answer 
 
 If someone deletes a trace before `Analyze` starts, the engine shouldn't pay for the analysis. A queued call can start only while an installed query, a running finite query or a waiting parent needs it. Otherwise it stays `Queued` in the history, and a wait for an insert doesn't wait for it. If something needs the same key again, the call runs then.
 
-LocalPipelineEngine checks this when it schedules a call and again just before starting it. It reads `uses` for every installed query and adds the calls that running queries and unfinished parents wait for. A call that has started keeps running, and a call between attempts still retries.
+LocalPipelineEngine checks this when a free slot looks for work, and again before starting a call if anything changed in between. It reads `uses` for every installed query and adds the calls that running queries and unfinished parents wait for. A call that has started keeps running, and a call between attempts still retries.
 
 ### What LocalPipelineEngine implements
 
@@ -286,7 +286,7 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 | Tables | Implemented. Each inbox, function and outbox has its own tables. Each holds rows as JSON under their keys. |
 | Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
-| Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
+| Retry times as stored rows | Implemented. Each call and delivery stores when it can next start. Reopening sets the time again, so the full delay restarts. |
 | Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. The views include the `uses` of every call. |
 | Change notifications | A transaction notifies subscribers in the same process through Effect's `Reactivity`. Writes from another process go unnoticed. The engine wakes its own waiters. |
 

@@ -2,43 +2,27 @@ import * as Inspectable from "effect/Inspectable";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { OutboxError, Status } from "../Outbox.ts";
+import { OutboxError } from "../Outbox.ts";
+import type { LogicalCall } from "./logicalCall.ts";
 import { Outcome } from "./physicalCall.ts";
-import { Change, type Fields, from, type Query } from "./query.ts";
-import { ParentSpan } from "./workerProtocol.ts";
+import { Change, type Expression, type Fields, from, type Query } from "./query.ts";
 
-export function Delivery(query: Query<Fields>) {
-  return Schema.Struct({
-    // An outbox delivers in this order.
-    sequence: Schema.Int,
+// What an outbox's writer receives.
+export const Input = (query: Query<Fields>) =>
+  Schema.Struct({
     deliveryId: Schema.String,
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
-    attempt: Schema.Int,
-    readyAt: Schema.Finite,
-    trace: Schema.UndefinedOr(ParentSpan),
-    status: Status,
   });
-}
-
-export type Delivery = {
-  readonly sequence: number;
-  readonly deliveryId: string;
-  readonly changes: readonly Change<unknown>[];
-  readonly attempt: number;
-  readonly readyAt: number;
-  readonly trace: typeof ParentSpan.Type | undefined;
-  readonly status: Status;
-};
 
 // Stored deliveries as queries see them.
 export const visible = (deliveries: {
   kind: "table";
   id: string;
-  schema: ReturnType<typeof Delivery>;
+  schema: ReturnType<typeof LogicalCall>;
 }) =>
-  from(deliveries).select(({ deliveryId, changes, attempt, status }) => ({
-    deliveryId,
-    changes,
+  from(deliveries).select(({ logicalCallId, input, attempt, status }) => ({
+    deliveryId: logicalCallId,
+    changes: (input as unknown as Record<"changes", Expression<unknown, string>>).changes,
     attempt,
     status,
   }));

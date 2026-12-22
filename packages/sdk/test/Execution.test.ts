@@ -26,9 +26,13 @@ const Job = Fn.make("Job", {
   run: (n) => Effect.succeed(n),
 });
 
-const logicalCalls = table("logicalCalls", LogicalCall.LogicalCall(Job), {
-  key: (call) => call.logicalCallId,
-});
+const logicalCalls = table(
+  "logicalCalls",
+  LogicalCall.LogicalCall(Job.input, Fn.status(Job.output, Job.error)),
+  {
+    key: (call) => call.logicalCallId,
+  },
+);
 
 const physicalCalls = table("physicalCalls", PhysicalCall.PhysicalCall(Job), {
   key: (call) => call.physicalCallId,
@@ -248,8 +252,13 @@ it.effect.prop(
 
         const stored = yield* db.get(logicalCalls, logicalCallId);
         const batch = yield* db.get(physicalCalls, uuid(step));
-        expect(stored).toEqual(call);
         expect(batch).toEqual(latest);
+
+        // A function's history doesn't show why a call is retrying.
+        const status = call.status._tag === "Retrying" ? { _tag: "Retrying" } : call.status;
+        expect(stored).toEqual({ ...call, status });
+        // The engine continues from what it stored.
+        call = stored!;
       }
     }).pipe(Effect.provide(SqlDatabase.layerMemory)),
 );
@@ -258,7 +267,7 @@ it("a shared physical call retries only the input with budget left", () => {
   const rpc = Worker.make(Job)[Worker.Rpcs].requests.get(Job.id)!;
 
   const calls = new Map([
-    ["a", { ...queued("a"), attempt: 1, status: { _tag: "Retrying" as const } }],
+    ["a", { ...queued("a"), attempt: 1, status: { _tag: "Retrying" as const, error: "busy" } }],
     ["b", queued("b")],
   ]);
 

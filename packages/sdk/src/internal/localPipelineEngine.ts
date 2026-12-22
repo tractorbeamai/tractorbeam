@@ -294,9 +294,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     error: EngineError,
   ) {
     if (yield* waits(batch)) {
-      const { pipeline, rpc } = batch[0]!;
       const ids = batch.map(({ call }) => call.logicalCallId);
-      yield* pipelines.get(pipeline)!.stop(rpc._tag, ids, error);
+      yield* pipelines.get(batch[0]!.pipeline)!.stop(ids, error);
     }
   });
 
