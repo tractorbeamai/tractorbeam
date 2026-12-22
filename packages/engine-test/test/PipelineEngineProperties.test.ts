@@ -12,8 +12,9 @@ SqliteComparison.suite("memory", LocalPipelineEngine.layerMemory);
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
+// A store takes one engine, so a test that builds two needs two databases.
 PipelineEngineTest.suite("sqlite", (worker) =>
-  LocalPipelineEngine.layerSql(worker).pipe(Layer.provide(Sql)),
+  LocalPipelineEngine.layerSql(worker).pipe(Layer.provide(Layer.fresh(Sql))),
 );
 
 PipelineEngineTest.properties("sqlite", (pipeline) =>

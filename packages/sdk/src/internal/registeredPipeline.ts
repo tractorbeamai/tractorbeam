@@ -11,7 +11,6 @@ import * as Stream from "effect/Stream";
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
-import type { Change } from "./localPipelineEngine.ts";
 import * as LogicalCall from "./logicalCall.ts";
 import { Status } from "./logicalCall.ts";
 import * as Outbox from "./outbox.ts";
@@ -21,17 +20,18 @@ import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import { Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
-import { stored, type Table, Transaction, type Storage } from "./storage.ts";
+import { type DatabaseError, type Table, Transaction, type Storage } from "./storage.ts";
 import { encode } from "./value.ts";
 
 type Engine = {
   db: Storage["Service"];
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
-  commit: (change: Change) => Effect.Effect<void, PipelineEngine.EngineError>;
+  wake: () => void;
   stopped: Effect.Effect<never, PipelineEngine.EngineError>;
   retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
-  outstanding: (physicalCallId: string) => boolean;
+  // The physical calls that an outbound worker can still report.
+  leased: Effect.Effect<ReadonlySet<string>, DatabaseError>;
   schedule: (
     id: string,
     calls: readonly LogicalCall.Attempt[],
@@ -42,6 +42,7 @@ type Engine = {
 };
 
 type History = LogicalCall.History & { deliveries: Map<string, readonly Delivery[]> };
+type Rejection = { ids: readonly string[]; cause: Cause.Cause<PipelineEngine.EngineError> };
 
 const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 const Receipt = Schema.Struct({ id: Schema.String, since: Schema.Int });
@@ -100,7 +101,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     ]),
   );
 
-  const replies = new Map<string, Table<PhysicalCall.PhysicalCall>>(
+  const physicalTables = new Map<string, Table<PhysicalCall.PhysicalCall>>(
     [...recorded, ...destinations.values()].map((table) => [table.id, table.physicalCallRows]),
   );
 
@@ -162,11 +163,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
     work.pipe(engine.exclusive, PipelineEngine.EngineError.refail);
 
-  // A receipt fences an input prefix. Descendants inherit the position of
-  // the work that unlocked them, even when newer inputs have arrived.
-  const latest = yield* db.snapshot(cursor).pipe(PipelineEngine.EngineError.refail);
-  let position = latest.rows[0] ?? 0;
-
   let changed = Deferred.makeUnsafe<void>();
 
   function wake() {
@@ -187,26 +183,47 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     return Fn.memoKey(fn, arg);
   }
 
-  let committed: History = {
-    logicalCalls: new Map(),
-    physicalCalls: new Map(),
-    dependencies: new Map(),
-    deliveries: new Map(),
-  };
+  const load = Effect.fnUntraced(function* (read: Storage["Service"]["rows"]) {
+    const dependencies = yield* read(edges);
 
-  function copyHistory(source = committed): History {
-    return {
-      logicalCalls: new Map(source.logicalCalls),
-      physicalCalls: new Map(source.physicalCalls),
-      dependencies: new Map(source.dependencies),
-      deliveries: new Map(source.deliveries),
+    const history: History = {
+      logicalCalls: new Map(),
+      physicalCalls: new Map(),
+      dependencies: Map.groupBy(dependencies, (edge) => edge.parentLogicalCallId),
+      deliveries: new Map(),
     };
-  }
+
+    for (const table of recorded) {
+      for (const call of yield* read(table.logicalCalls)) {
+        history.logicalCalls.set(call.logicalCallId, call);
+      }
+    }
+
+    for (const table of physicalTables.values()) {
+      for (const call of yield* read(table)) {
+        history.physicalCalls.set(call.physicalCallId, call);
+      }
+    }
+
+    for (const outbox of destinations.values()) {
+      const rows = yield* read(outbox.rows);
+      history.deliveries.set(outbox.id, rows);
+    }
+
+    return history;
+  });
+
+  const copyHistory = (source: History): History => ({
+    logicalCalls: new Map(source.logicalCalls),
+    physicalCalls: new Map(source.physicalCalls),
+    dependencies: new Map(source.dependencies),
+    deliveries: new Map(source.deliveries),
+  });
 
   const evaluation = Effect.fnUntraced(function* (
     continuous: boolean,
     since: number | undefined,
-    history: History = copyHistory(),
+    history: History,
     updates: readonly LogicalCall.LogicalCall[] = [],
     physicalCall?: PhysicalCall.PhysicalCall,
   ) {
@@ -356,7 +373,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         return Status.guards.Succeeded(call.status) ? call.status.value : pending;
       };
 
-      const rows = yield* Effect.try({
+      return yield* Effect.try({
         try: () =>
           evaluate(
             query,
@@ -367,10 +384,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
           ),
         catch: error,
       });
-
-      // Another query or a later comparison reads these rows back from storage.
-      const relation = results.get(query);
-      return relation ? yield* stored(relation, rows) : rows;
     });
 
     return { resolve, queued };
@@ -407,23 +420,23 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       const inbox = received.get(source);
 
       if (inbox) {
-        const input = yield* db.snapshot(inbox);
-        sources.set(source, input.rows);
+        const rows = yield* db.rows(inbox);
+        sources.set(source, rows);
       }
     }
 
     const steps = [...ancestors.map((item) => item.query), query];
 
     const evaluateStep = Effect.fnUntraced(function* (target: Query<Fields>) {
-      const pass = yield* evaluation(false, undefined);
+      const history = yield* load(db.rows);
+      const known = new Set(history.logicalCalls.keys());
+      const pass = yield* evaluation(false, undefined, history);
       const rows = yield* pass.resolve(target, sources);
 
-      const fresh = [...pass.queued.values()].filter(
-        (call) => !committed.logicalCalls.has(call.logicalCallId),
-      );
+      const fresh = [...pass.queued.values()].filter((call) => !known.has(call.logicalCallId));
 
       if (fresh.length) {
-        yield* publish({ updates: fresh });
+        yield* publish(advance({ updates: fresh }));
       }
 
       for (const id of pass.queued.keys()) {
@@ -456,211 +469,182 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   type Write = { outbox: string; delivery: Delivery };
 
-  function prepare({
+  // Applies one transition with everything that follows from it: new demand,
+  // view rows and deliveries. Returns the history for `follow`.
+  const advance = Effect.fnUntraced(function* ({
     updates = [],
     physicalCall,
-    rejection,
     writes = [],
     input,
   }: {
     updates?: readonly LogicalCall.LogicalCall[];
     physicalCall?: PhysicalCall.PhysicalCall;
-    rejection?: Cause.Cause<PipelineEngine.EngineError> | undefined;
     writes?: readonly Write[];
-    input?: {
-      id: string;
-      since: number;
-      inbox: string;
-      receipt: Table<typeof Receipt.Type>;
-      events: readonly unknown[];
-    };
-  }): Effect.Effect<Change, PipelineEngine.EngineError> {
-    return Effect.gen(function* () {
-      const history = copyHistory();
-      const sources = new Map<string, readonly unknown[]>();
+    input?: { inbox: string; receipt: typeof Receipt.Type; events: readonly unknown[] };
+  }) {
+    const tx = yield* Transaction;
+    const history = yield* load(tx.rows);
+    const [position = 0] = yield* tx.rows(cursor);
 
-      for (const [source, table] of received) {
-        const { rows } = yield* db.snapshot(table);
-        sources.set(source, rows);
+    if (input) {
+      const table = received.get(input.inbox);
+
+      if (!table) {
+        return yield* error(`Unknown inbox: ${input.inbox}`);
       }
 
-      if (input) {
-        const previous = sources.get(input.inbox);
+      yield* Effect.try({ try: () => encode(input.events), catch: error });
+      const previous = yield* tx.rows(table);
+      yield* tx.replace(table, [...previous, ...input.events]);
+      yield* tx.replace(cursor, [input.receipt.since]);
+    }
 
-        if (!previous) {
-          return yield* error(`Unknown inbox: ${input.inbox}`);
-        }
+    const sources = new Map<string, readonly unknown[]>();
 
-        yield* Effect.try({ try: () => encode(input.events), catch: error });
-        const events = yield* stored(received.get(input.inbox)!, input.events);
-        sources.set(input.inbox, [...previous, ...events]);
+    for (const [source, table] of received) {
+      const rows = yield* tx.rows(table);
+      sources.set(source, rows);
+    }
+
+    // A worker can return calls from several input positions together.
+    // Attribute each new demand to the step that unlocked it, while
+    // recording the entire physical call reply and its consequences once.
+    const groups = Map.groupBy(updates, (call) => call.since);
+
+    const deliveries = Map.groupBy(writes, ({ delivery }) => delivery.since);
+    const positions = new Set([...groups.keys(), ...deliveries.keys()]);
+
+    if (input) {
+      positions.add(input.receipt.since);
+    }
+
+    // A view can share an outbox's relation, so read these before any write.
+    const published = new Map<string, readonly unknown[]>();
+
+    for (const outbox of destinations.values()) {
+      const rows = yield* tx.rows(results.get(outbox.query)!);
+      published.set(outbox.id, rows);
+    }
+
+    for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
+      // When a later input got here first, compare demand on both sides
+      // of this transition. The comparison is local to this snapshot.
+      const prior =
+        at !== undefined && at < position && !input
+          ? yield* evaluation(false, undefined, copyHistory(history))
+          : undefined;
+
+      const oldSources = new Map(sources);
+
+      for (const { outbox, delivery } of deliveries.get(at) ?? []) {
+        const rows = history.deliveries.get(outbox)!;
+
+        history.deliveries.set(
+          outbox,
+          rows.map((row) => (row.deliveryId === delivery.deliveryId ? delivery : row)),
+        );
       }
 
-      if (physicalCall) {
-        history.physicalCalls.set(physicalCall.physicalCallId, physicalCall);
-      }
+      const pass = yield* evaluation(true, at, history, groups.get(at), physicalCall);
 
-      // A worker can return calls from several input positions together.
-      // Attribute each new demand to the step that unlocked it, while
-      // committing the entire physical call reply and its consequences once.
-      const groups = Map.groupBy(updates, (call) => call.since);
+      const current = new Map(sources);
 
-      const deliveries = Map.groupBy(writes, ({ delivery }) => delivery.since);
-      const positions = new Set([...groups.keys(), ...deliveries.keys()]);
+      for (const item of queries) {
+        const existing = prior ? new Map<string, number>() : undefined;
 
-      if (input) {
-        positions.add(input.since);
-      }
-
-      const outputs = new Map<Table<unknown>, readonly unknown[]>();
-      const previous = new Map<string, readonly unknown[]>();
-
-      for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
-        // When a later input got here first, compare demand on both sides
-        // of this transition. The comparison is local to this snapshot.
-        const prior =
-          at !== undefined && at < position && !input
-            ? yield* evaluation(false, undefined, copyHistory(history))
-            : undefined;
-
-        const oldSources = new Map(sources);
-
-        for (const { outbox, delivery } of deliveries.get(at) ?? []) {
-          const rows = history.deliveries.get(outbox)!;
-
-          history.deliveries.set(
-            outbox,
-            rows.map((row) => (row.deliveryId === delivery.deliveryId ? delivery : row)),
-          );
-        }
-
-        const pass = yield* evaluation(true, at, history, groups.get(at), physicalCall);
-
-        const current = new Map(sources);
-
-        for (const item of queries) {
-          const existing = prior ? new Map<string, number>() : undefined;
-
-          if (prior) {
-            const oldRows = yield* prior.resolve(item.query, oldSources, existing);
-
-            if (pipeline.views.includes(item)) {
-              oldSources.set(item.id, oldRows);
-            }
-          }
-
-          const rows = yield* pass.resolve(item.query, current, existing);
-          const relation = results.get(item.query)!;
-          outputs.set(relation, rows);
+        if (prior) {
+          const oldRows = yield* prior.resolve(item.query, oldSources, existing);
 
           if (pipeline.views.includes(item)) {
-            current.set(item.id, rows);
-            continue;
+            oldSources.set(item.id, oldRows);
           }
+        }
 
-          const before =
-            previous.get(item.id) ??
-            (yield* Effect.map(db.snapshot(relation), (snapshot) => snapshot.rows));
+        const relation = results.get(item.query)!;
+        const resolved = yield* pass.resolve(item.query, current, existing);
+        yield* tx.replace(relation, resolved);
+        const rows = yield* tx.rows(relation);
 
-          previous.set(item.id, rows);
+        if (pipeline.views.includes(item)) {
+          current.set(item.id, rows);
+          continue;
+        }
 
-          const changes = yield* Effect.try({
-            try: () => difference(rows, before),
-            catch: error,
-          });
+        const before = published.get(item.id)!;
+        published.set(item.id, rows);
 
-          if (changes.length) {
-            history.deliveries.set(item.id, [
-              ...history.deliveries.get(item.id)!,
-              {
-                deliveryId: SecureRandom.uuidV4Unsafe(),
-                attempt: 0,
-                since: at,
-                changes,
-                status: DeliveryStatus.cases.Queued.make({}),
-              },
-            ]);
-          }
+        const changes = yield* Effect.try({
+          try: () => difference(rows, before),
+          catch: error,
+        });
+
+        if (changes.length) {
+          history.deliveries.set(item.id, [
+            ...history.deliveries.get(item.id)!,
+            {
+              deliveryId: SecureRandom.uuidV4Unsafe(),
+              attempt: 0,
+              since: at,
+              changes,
+              status: DeliveryStatus.cases.Queued.make({}),
+            },
+          ]);
         }
       }
+    }
 
-      const write = Effect.gen(function* () {
-        const tx = yield* Transaction;
+    const logicalCalls = Map.groupBy(history.logicalCalls.values(), (call) => call.functionId);
 
-        // An input always advances the position.
-        if (input) {
-          const { id, since } = input;
-          yield* tx.replace(cursor, [since]);
-          yield* tx.insert(input.receipt, { id, since });
-          yield* tx.replace(received.get(input.inbox)!, sources.get(input.inbox)!);
-        }
+    for (const table of recorded) {
+      yield* tx.replace(table.logicalCalls, logicalCalls.get(table.id) ?? []);
+    }
 
-        const logicalCalls = Map.groupBy(history.logicalCalls.values(), (call) => call.functionId);
+    for (const outbox of destinations.values()) {
+      yield* tx.replace(outbox.rows, history.deliveries.get(outbox.id)!);
+    }
 
-        const physicalCalls = Map.groupBy(
-          history.physicalCalls.values(),
-          (call) => call.functionId,
-        );
-
-        for (const table of recorded) {
-          yield* tx.replace(table.logicalCalls, logicalCalls.get(table.id) ?? []);
-          yield* tx.replace(table.physicalCallRows, physicalCalls.get(table.id) ?? []);
-        }
-
-        yield* tx.replace(edges, [...history.dependencies.values()].flat());
-
-        for (const table of destinations.values()) {
-          yield* tx.replace(table.rows, history.deliveries.get(table.id)!);
-          yield* tx.replace(table.physicalCallRows, physicalCalls.get(table.id) ?? []);
-        }
-
-        for (const [relation, rows] of outputs) {
-          yield* tx.replace(relation, rows);
-        }
-      });
-
-      const install = Effect.gen(function* () {
-        committed = history;
-
-        if (physicalCall && rejection) {
-          block(
-            physicalCall.calls.map((c) => c.logicalCallId),
-            rejection,
-          );
-        }
-
-        // A later parent can request a shared child that already failed dispatch.
-        for (const parent of updates) {
-          if (Status.guards.Suspended(parent.status)) {
-            const edges = history.dependencies.get(parent.logicalCallId)!;
-            const failed = edges.find((edge) => engine.failure(edge.childLogicalCallId));
-
-            if (failed) {
-              block([parent.logicalCallId], engine.failure(failed.childLogicalCallId)!);
-            }
-          }
-        }
-
-        wake();
-        yield* schedule();
-      });
-
-      return { write, install };
-    }).pipe(PipelineEngine.EngineError.refail);
-  }
-
-  const publish = Effect.fnUntraced(function* (changes: Parameters<typeof prepare>[0]) {
-    const change = yield* prepare(changes);
-    yield* engine.commit(change);
+    yield* tx.replace(edges, [...history.dependencies.values()].flat());
+    return history;
   });
 
-  function block(ids: readonly string[], cause: Cause.Cause<PipelineEngine.EngineError>) {
+  // Starts whatever a finished transaction made ready.
+  const follow = Effect.fnUntraced(function* (history: History, rejection?: Rejection) {
+    if (rejection) {
+      block(rejection.ids, rejection.cause, history);
+    }
+
+    // A later parent can request a shared child that already failed dispatch.
+    for (const { logicalCallId, status } of history.logicalCalls.values()) {
+      if (Status.guards.Suspended(status) && !engine.failure(logicalCallId)) {
+        const failed = history.dependencies
+          .get(logicalCallId)!
+          .find((edge) => engine.failure(edge.childLogicalCallId));
+
+        if (failed) {
+          block([logicalCallId], engine.failure(failed.childLogicalCallId)!, history);
+        }
+      }
+    }
+
+    wake();
+    engine.wake();
+    yield* schedule(history);
+  });
+
+  const publish = <E>(step: Effect.Effect<History, E, Transaction>) =>
+    db.commit(step).pipe(Effect.flatMap((history) => follow(history)));
+
+  function block(
+    ids: readonly string[],
+    cause: Cause.Cause<PipelineEngine.EngineError>,
+    history: History,
+  ) {
     const affected = new Set(ids);
 
     for (const id of affected) {
       engine.block(id, cause);
 
-      for (const [parent, dependencies] of committed.dependencies) {
+      for (const [parent, dependencies] of history.dependencies) {
         if (dependencies.some((edge) => edge.childLogicalCallId === id)) {
           affected.add(parent);
         }
@@ -672,103 +656,139 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const retry = (id: string) => destinations.get(id)?.retry ?? engine.retry(id);
 
-  const head = (id: string) => committed.deliveries.get(id)!.find(Outbox.unacknowledged);
+  const head = (id: string, history: History) =>
+    history.deliveries.get(id)!.find(Outbox.unacknowledged);
 
-  function next(id: string, logicalCallId: string) {
+  function next(id: string, logicalCallId: string, history: History) {
     if (engine.failure(logicalCallId)) {
       return;
     }
 
     if (destinations.has(id)) {
-      const row = head(id);
+      const row = head(id, history);
       return row?.deliveryId === logicalCallId
-        ? LogicalCall.next(row, retry(id), committed)
+        ? LogicalCall.next(row, retry(id), history)
         : undefined;
     }
 
-    const call = committed.logicalCalls.get(logicalCallId);
-    return call?.functionId === id ? LogicalCall.next(call, retry(id), committed) : undefined;
+    const call = history.logicalCalls.get(logicalCallId);
+    return call?.functionId === id ? LogicalCall.next(call, retry(id), history) : undefined;
   }
 
   const registration = {
-    running(id: string) {
-      const physicalCall = committed.physicalCalls.get(id);
-      return physicalCall?.status === "running" ? physicalCall : undefined;
-    },
-    eligible(id: string, { logicalCallId, attempt }: LogicalCall.Attempt) {
-      return next(id, logicalCallId)?.attempt === attempt;
-    },
-    start(physicalCall: PhysicalCall.Running) {
+    running: Effect.gen(function* () {
+      const running = new Map<string, PhysicalCall.Running>();
+
+      for (const table of physicalTables.values()) {
+        for (const call of yield* db.rows(table)) {
+          if (call.status === "running") {
+            running.set(call.physicalCallId, call);
+          }
+        }
+      }
+
+      return running;
+    }),
+    // The IDs of the given attempts that can still start.
+    eligible: Effect.fnUntraced(function* (id: string, calls: readonly LogicalCall.Attempt[]) {
+      const history = yield* load(db.rows);
+
+      return new Set(
+        calls
+          .filter((call) => next(id, call.logicalCallId, history)?.attempt === call.attempt)
+          .map((call) => call.logicalCallId),
+      );
+    }),
+    start: Effect.fnUntraced(function* (physicalCall: PhysicalCall.Running) {
+      const tx = yield* Transaction;
       const id = physicalCall.functionId;
+      const history = yield* load(tx.rows);
+      yield* tx.insert(physicalTables.get(id)!, physicalCall);
 
       if (destinations.has(id)) {
-        return prepare({
-          physicalCall,
-          writes: [{ outbox: id, delivery: LogicalCall.start(head(id)!) }],
-        });
+        const delivery = LogicalCall.start(head(id, history)!);
+        return yield* advance({ physicalCall, writes: [{ outbox: id, delivery }] });
       }
 
       const updates = physicalCall.calls.map(({ logicalCallId }) =>
-        LogicalCall.start(committed.logicalCalls.get(logicalCallId)!),
+        LogicalCall.start(history.logicalCalls.get(logicalCallId)!),
       );
 
-      return prepare({ physicalCall, updates });
-    },
+      return yield* advance({ physicalCall, updates });
+    }),
     settle: Effect.fnUntraced(function* (
       running: PhysicalCall.Running,
       outcome: PhysicalCall.Outcome,
       at: number,
     ) {
+      const tx = yield* Transaction;
       const id = running.functionId;
       const budget = retry(id).maxAttempts;
-      const rejection = PhysicalCall.Outcome.$is("Rejected")(outcome) ? outcome.cause : undefined;
-
+      const rejected = PhysicalCall.Outcome.$is("Rejected")(outcome);
       const outbox = destinations.has(id);
+      const history = yield* load(tx.rows);
 
-      const [physicalCall] = yield* stored(replies.get(id)!, [
-        PhysicalCall.finish(running, outbox ? Outbox.diagnostic(outcome) : outcome, at),
-      ]);
+      const table = physicalTables.get(id)!;
+
+      const finished = PhysicalCall.finish(
+        running,
+        outbox ? Outbox.diagnostic(outcome) : outcome,
+        at,
+      );
+
+      const same = (call: PhysicalCall.PhysicalCall) =>
+        call.physicalCallId === running.physicalCallId;
+
+      const calls = yield* tx.rows(table);
+
+      yield* tx.replace(
+        table,
+        calls.map((call) => (same(call) ? finished : call)),
+      );
+
+      const settled = yield* tx.rows(table);
+      const physicalCall = settled.find(same)!;
 
       if (outbox) {
-        const row = head(id)!;
+        const row = head(id, history)!;
         const member = physicalCall.calls[0];
 
         if (member.logicalCallId !== row.deliveryId) {
           return yield* Effect.die(new Error(`Cannot settle delivery ${row.deliveryId}`));
         }
 
-        const delivery = rejection
+        const delivery = rejected
           ? LogicalCall.reject(row)
           : LogicalCall.settle(row, member.reply, budget);
 
-        return yield* prepare({ physicalCall, rejection, writes: [{ outbox: id, delivery }] });
+        return yield* advance({ physicalCall, writes: [{ outbox: id, delivery }] });
       }
 
       const updates = physicalCall.calls.map(({ logicalCallId, reply }) => {
-        const call = committed.logicalCalls.get(logicalCallId)!;
-        return rejection ? LogicalCall.reject(call) : LogicalCall.settle(call, reply, budget);
+        const call = history.logicalCalls.get(logicalCallId)!;
+        return rejected ? LogicalCall.reject(call) : LogicalCall.settle(call, reply, budget);
       });
 
-      return yield* prepare({ physicalCall, updates, rejection });
-    }, PipelineEngine.EngineError.refail),
-    block,
+      return yield* advance({ physicalCall, updates });
+    }),
+    follow,
+    block: (ids: readonly string[], cause: Cause.Cause<PipelineEngine.EngineError>) =>
+      Effect.map(load(db.rows), (history) => block(ids, cause, history)),
   };
 
-  const schedule = Effect.fnUntraced(function* () {
-    const history = committed;
-
+  const schedule = Effect.fnUntraced(function* (history: History) {
     const fresh = history.logicalCalls.values().filter((call) => !LogicalCall.settled(call));
 
     for (const [id, rows] of Map.groupBy(fresh, (call) => call.functionId)) {
-      const group = rows.flatMap((call) => next(id, call.logicalCallId) ?? []);
+      const group = rows.flatMap((call) => next(id, call.logicalCallId, history) ?? []);
 
       yield* engine.schedule(id, group, (call) => Replay.prepare(call, functions, history));
     }
 
     for (const id of destinations.keys()) {
-      const row = head(id);
+      const row = head(id, history);
 
-      const attempt = row && next(id, row.deliveryId);
+      const attempt = row && next(id, row.deliveryId, history);
 
       if (attempt) {
         yield* engine.schedule(id, [attempt]);
@@ -776,144 +796,145 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     }
   });
 
-  const resume: LogicalCall.LogicalCall[] = [];
-  const leased = new Set<string>();
+  // A restart loses the reply channel of every running call without a lease.
+  const reopened = yield* load(db.rows);
+  const leased = yield* engine.leased;
+  const waiting = new Set<string>();
+  const interrupted = new Set<string>();
 
-  function restore(call: PhysicalCall.PhysicalCall) {
-    if (call.status === "running") {
-      if (engine.outstanding(call.physicalCallId)) {
-        for (const member of call.calls) {
-          leased.add(member.logicalCallId);
+  for (const call of reopened.physicalCalls.values()) {
+    if (call.status !== "running") {
+      continue;
+    }
+
+    if (leased.has(call.physicalCallId)) {
+      for (const member of call.calls) {
+        waiting.add(member.logicalCallId);
+      }
+    } else {
+      interrupted.add(call.physicalCallId);
+    }
+  }
+
+  const updates = [...reopened.logicalCalls.values()]
+    .filter((call) => !LogicalCall.settled(call) && !waiting.has(call.logicalCallId))
+    .map((call) => LogicalCall.recover(call, retry(call.functionId).maxAttempts));
+
+  const writes = [...reopened.deliveries].flatMap(([outbox, rows]) =>
+    rows.flatMap((row): Write[] => {
+      const delivery = waiting.has(row.deliveryId)
+        ? row
+        : LogicalCall.recover(row, retry(outbox).maxAttempts);
+
+      return delivery === row ? [] : [{ outbox, delivery }];
+    }),
+  );
+
+  if (updates.length || writes.length) {
+    yield* publish(
+      Effect.gen(function* () {
+        const tx = yield* Transaction;
+
+        for (const table of physicalTables.values()) {
+          const calls = yield* tx.rows(table);
+
+          yield* tx.replace(
+            table,
+            calls.map((call) =>
+              call.status === "running" && interrupted.has(call.physicalCallId)
+                ? { ...call, status: "indeterminate" as const }
+                : call,
+            ),
+          );
         }
-      } else {
-        call = { ...call, status: "indeterminate" };
-      }
-    }
 
-    committed.physicalCalls.set(call.physicalCallId, call);
+        return yield* advance({ updates, writes });
+      }),
+    );
+  } else {
+    yield* follow(reopened);
   }
 
-  const restoredEdges = yield* db.snapshot(edges);
-  committed.dependencies = Map.groupBy(restoredEdges.rows, (edge) => edge.parentLogicalCallId);
+  // Whether calls or deliveries from the inputs through `position` remain.
+  // The writer lock keeps a step from landing between these reads.
+  const unfinished = Effect.fnUntraced(function* (position: number) {
+    const history = yield* load(db.rows);
+    let pending = false;
 
-  for (const table of recorded) {
-    const physicalCalls = yield* db.snapshot(table.physicalCallRows);
-
-    for (const call of physicalCalls.rows) {
-      restore(call);
-    }
-
-    const { rows } = yield* db.snapshot(table.logicalCalls);
-
-    for (const call of rows) {
-      committed.logicalCalls.set(call.logicalCallId, call);
-
-      if (!LogicalCall.settled(call) && !leased.has(call.logicalCallId)) {
-        resume.push(LogicalCall.recover(call, retry(call.functionId).maxAttempts));
-      }
-    }
-  }
-
-  const recovered: Write[] = [];
-
-  for (const outbox of destinations.values()) {
-    const { rows } = yield* db.snapshot(outbox.rows);
-
-    committed.deliveries.set(outbox.id, rows);
-    const physicalCalls = yield* db.snapshot(outbox.physicalCallRows);
-
-    for (const call of physicalCalls.rows) {
-      restore(call);
-    }
-
-    for (const row of rows) {
-      if (leased.has(row.deliveryId)) {
+    for (const call of history.logicalCalls.values()) {
+      if (call.since === undefined || call.since > position || LogicalCall.settled(call)) {
         continue;
       }
 
-      const delivery = LogicalCall.recover(row, outbox.retry.maxAttempts);
+      const failure = engine.failure(call.logicalCallId);
 
-      if (delivery !== row) {
-        recovered.push({ outbox: outbox.id, delivery });
+      if (failure) {
+        return yield* Effect.failCause(failure);
       }
+
+      pending = true;
     }
-  }
 
-  if (resume.length || recovered.length) {
-    yield* publish({ updates: resume, writes: recovered });
-  } else {
-    yield* schedule();
-  }
+    for (const [outbox, rows] of history.deliveries) {
+      const head = rows.find(Outbox.unacknowledged);
 
-  const awaitThrough = (position: number) =>
-    Effect.gen(function* () {
-      while (true) {
-        let pending = false;
-
-        for (const call of committed.logicalCalls.values()) {
-          if (call.since === undefined || call.since > position || LogicalCall.settled(call)) {
-            continue;
-          }
-
-          const failure = engine.failure(call.logicalCallId);
-
-          if (failure) {
-            return yield* Effect.failCause(failure);
-          }
-
-          pending = true;
-        }
-
-        for (const [outbox, rows] of committed.deliveries) {
-          const head = rows.find(Outbox.unacknowledged);
-
-          if (
-            !head ||
-            !rows.some(
-              (row) =>
-                row.since !== undefined && row.since <= position && Outbox.unacknowledged(row),
-            )
-          ) {
-            continue;
-          }
-
-          if (DeliveryStatus.guards.Failed(head.status)) {
-            return yield* error(
-              Undeliverable.make({ outbox, deliveryId: head.deliveryId, attempts: head.attempt }),
-            );
-          }
-
-          const failure = engine.failure(head.deliveryId);
-
-          if (failure) {
-            return yield* Effect.failCause(failure);
-          }
-
-          pending = true;
-        }
-
-        if (!pending) {
-          return;
-        }
-
-        yield* Deferred.await(changed);
+      if (
+        !head ||
+        !rows.some(
+          (row) => row.since !== undefined && row.since <= position && Outbox.unacknowledged(row),
+        )
+      ) {
+        continue;
       }
-    });
+
+      if (DeliveryStatus.guards.Failed(head.status)) {
+        return yield* error(
+          Undeliverable.make({ outbox, deliveryId: head.deliveryId, attempts: head.attempt }),
+        );
+      }
+
+      const failure = engine.failure(head.deliveryId);
+
+      if (failure) {
+        return yield* Effect.failCause(failure);
+      }
+
+      pending = true;
+    }
+
+    return pending ? changed : undefined;
+  }, withWriterLock);
+
+  const awaitThrough = Effect.fnUntraced(function* (position: number) {
+    for (;;) {
+      const waiting = yield* unfinished(position);
+
+      if (!waiting) {
+        return;
+      }
+
+      yield* Deferred.await(waiting);
+    }
+  });
 
   const send = Effect.fnUntraced(function* (inbox: string, id: string, events: readonly unknown[]) {
     const table = receipt(inbox, id);
-
-    const {
-      rows: [seen],
-    } = yield* db.snapshot(table);
-
-    let accepted = seen;
+    let [accepted] = yield* db.rows(table);
 
     if (!accepted) {
-      const since = position + 1;
-      accepted = { id: SecureRandom.uuidV4Unsafe(), since };
-      yield* publish({ input: { ...accepted, inbox, receipt: table, events } });
-      position = since;
+      // A receipt fences an input prefix. Descendants inherit the position of
+      // the work that unlocked them, even when newer inputs have arrived.
+      const [position = 0] = yield* db.rows(cursor);
+      const fresh = { id: SecureRandom.uuidV4Unsafe(), since: position + 1 };
+      accepted = fresh;
+
+      yield* publish(
+        Effect.gen(function* () {
+          const tx = yield* Transaction;
+          yield* tx.insert(table, fresh);
+          return yield* advance({ input: { inbox, receipt: fresh, events } });
+        }),
+      );
     }
 
     return Object.assign(Effect.raceFirst(awaitThrough(accepted.since), engine.stopped), {

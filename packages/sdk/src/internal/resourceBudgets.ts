@@ -2,10 +2,9 @@ import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { Change } from "./localPipelineEngine.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import * as Resource from "./resource.ts";
-import { table, type Storage } from "./storage.ts";
+import { type DatabaseError, table, Transaction, type Storage } from "./storage.ts";
 
 const chargeTable = (key: string, demand: Schema.Schema<unknown>) =>
   table(
@@ -30,20 +29,17 @@ export type Demand = {
 type Budget = {
   tables: Resource.Requirement<never>["tables"];
   table: ReturnType<typeof chargeTable>;
-  history: Charge[];
 };
 
 // A selection sees a single revision, even when a custom selector suspends.
 function snapshot(
-  budgets: Iterable<Budget>,
+  budgets: ReadonlyMap<Budget, readonly Charge[]>,
   active: (row: Charge) => boolean,
   pending: readonly Demand[],
 ) {
   const readers = new Map<Budget, ReturnType<typeof Resource.snapshot>>();
 
-  for (const budget of budgets) {
-    const admitted = budget.history.slice();
-
+  for (const [budget, admitted] of budgets) {
     const queued = pending
       .filter(({ demands }) => demands.has(budget))
       .map(({ demands, index }) => ({ demand: demands.get(budget)!.rows[index] }));
@@ -68,7 +64,7 @@ function snapshot(
 export const make = Effect.fnUntraced(function* <Id extends string>(
   db: Storage["Service"],
   resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
-  active: (row: Charge) => boolean,
+  active: Effect.Effect<(row: Charge) => boolean, DatabaseError>,
 ) {
   let next = 0;
 
@@ -87,7 +83,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
       let budget = budgets.get(key);
 
       if (!budget) {
-        budget = { tables, history: [], table: chargeTable(key, schema) };
+        budget = { tables, table: chargeTable(key, schema) };
         budgets.set(key, budget);
       }
 
@@ -102,10 +98,9 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
   }
 
   for (const budget of budgets.values()) {
-    const { rows } = yield* db.snapshot(budget.table).pipe(EngineError.refail);
-    budget.history = [...rows];
+    const charges = yield* db.rows(budget.table).pipe(EngineError.refail);
 
-    for (const row of rows) {
+    for (const row of charges) {
       next = Math.max(next, row.grant + 1);
     }
   }
@@ -121,45 +116,38 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
     return demands;
   });
 
-  function charge(
+  const charge = Effect.fnUntraced(function* (
     items: Arr.NonEmptyReadonlyArray<Demand>,
     physicalCallId: string,
     grant: number,
     at: number,
-  ): Change {
+  ) {
+    const tx = yield* Transaction;
     const { pipeline, demands } = items[0];
 
-    const charges = Array.from(demands, ([budget, { rows }]) => ({
-      budget,
-      rows: items.map(({ index }) => ({
-        grant,
-        at,
-        pipeline,
-        physicalCallId,
-        demand: rows[index],
-      })),
-    }));
+    for (const [{ table }, { rows }] of demands) {
+      const charges = yield* tx.rows(table);
 
-    return {
-      write: Effect.gen(function* () {
-        for (const charge of charges) {
-          for (const row of charge.rows) {
-            yield* charge.budget.table.insert(row);
-          }
-        }
-      }),
-      install: Effect.sync(() => {
-        for (const charge of charges) {
-          charge.budget.history.push(...charge.rows);
-        }
-      }),
-    };
-  }
+      yield* tx.replace(table, [
+        ...charges,
+        ...items.map(({ index }) => ({ grant, at, pipeline, physicalCallId, demand: rows[index] })),
+      ]);
+    }
+  });
 
   return {
     prepare,
     charge,
     nextGrant: next,
-    snapshot: (pending: readonly Demand[]) => snapshot(budgets.values(), active, pending),
+    snapshot: Effect.fnUntraced(function* (pending: readonly Demand[]) {
+      const charges = new Map<Budget, readonly Charge[]>();
+
+      for (const budget of budgets.values()) {
+        const rows = yield* db.rows(budget.table);
+        charges.set(budget, rows);
+      }
+
+      return snapshot(charges, budgets.size ? yield* active : () => false, pending);
+    }),
   };
 });
