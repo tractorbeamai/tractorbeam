@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import { calledFunctions, difference, evaluate, inputs, pending } from "./evaluate.ts";
 import type { KeyParts } from "./fn.ts";
@@ -206,7 +207,7 @@ type State = Map<string, Stored>;
 
 const makeMemory = Effect.gen(function* () {
   const reactivity = yield* Reactivity.make;
-  let committed: State = new Map();
+  const committed = yield* SynchronizedRef.make<State>(new Map());
   const tables = new Map<string, Table<unknown>>();
   // The views defined together with each table.
   const installed = new Map<string, readonly View<unknown>[]>();
@@ -365,20 +366,24 @@ const makeMemory = Effect.gen(function* () {
     }
   });
 
+  // Each call reads the state of its own time.
+  const latest = <A, E>(use: (state: State) => Effect.Effect<A, E>) =>
+    Effect.flatMap(SynchronizedRef.get(committed), use);
+
   return Database.of({
-    // Later calls read the state of their own time.
-    get: (table, key) => Effect.suspend(() => reads(committed).get(table, key)),
-    query: (statement) => Effect.suspend(() => reads(committed).query(statement)),
-    rows: (view) => Effect.suspend(() => reads(committed).rows(view)),
-    memoKey: reads(committed).memoKey,
-    ...feeds(reactivity, (view, revision) => Effect.suspend(() => load(committed, view, revision))),
+    get: (table, key) => latest((state) => reads(state).get(table, key)),
+    query: (statement) => latest((state) => reads(state).query(statement)),
+    rows: (view) => latest((state) => reads(state).rows(view)),
+    memoKey: (...args) => latest((state) => reads(state).memoKey(...args)),
+    ...feeds(reactivity, (view, revision) => latest((state) => load(state, view, revision))),
     define: (...definitions) =>
-      Effect.sync(() => {
+      SynchronizedRef.update(committed, (state) => {
+        const next: State = new Map(state);
         const views = definitions.filter((definition) => "query" in definition);
 
         for (const definition of definitions) {
-          if (!committed.has(definition.id)) {
-            committed.set(definition.id, { rows: new Map(), versions: [] });
+          if (!next.has(definition.id)) {
+            next.set(definition.id, { rows: new Map(), versions: [] });
           }
 
           if ("query" in definition) {
@@ -388,27 +393,29 @@ const makeMemory = Effect.gen(function* () {
             installed.set(definition.id, views);
           }
         }
+
+        return next;
       }),
-    // A transaction writes to its own copy, which replaces the original at the end.
+    // One transaction runs at a time. It writes to its own copy, which replaces the
+    // original at the end.
     transaction: <A, E>(body: Effect.Effect<A, E, Transaction>) =>
       Effect.suspend(() => {
-        const draft: State = new Map(
-          Array.from(committed, ([id, { rows, versions }]) => [
-            id,
-            { rows: new Map(rows), versions: [...versions] },
-          ]),
-        );
-
         const stale = new Set<View<unknown>>();
 
-        return body.pipe(
-          Effect.provideService(Transaction, write(draft, stale)),
-          Effect.tap(() => refresh(draft, stale)),
-          Effect.tap(() =>
-            Effect.sync(() => {
-              committed = draft;
-            }),
-          ),
+        return SynchronizedRef.modifyEffect(committed, (state) => {
+          const draft: State = new Map(
+            Array.from(state, ([id, { rows, versions }]) => [
+              id,
+              { rows: new Map(rows), versions: [...versions] },
+            ]),
+          );
+
+          return body.pipe(
+            Effect.provideService(Transaction, write(draft, stale)),
+            Effect.tap(() => refresh(draft, stale)),
+            Effect.map((value) => [value, draft] as const),
+          );
+        }).pipe(
           Effect.ensuring(
             Effect.suspend(() => reactivity.invalidate(Array.from(stale, ({ id }) => id))),
           ),
