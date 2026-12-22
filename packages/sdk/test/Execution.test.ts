@@ -11,7 +11,7 @@ import * as Fn from "../src/internal/fn.ts";
 import * as LogicalCall from "../src/internal/logicalCall.ts";
 import * as PhysicalCall from "../src/internal/physicalCall.ts";
 import * as Replay from "../src/internal/replay.ts";
-import { layerMemory, Storage, Transaction } from "../src/internal/storage.ts";
+import { layerMemory, Storage, table, Transaction } from "../src/internal/storage.ts";
 import * as Worker from "../src/internal/worker.ts";
 import { Suspended } from "../src/internal/workerProtocol.ts";
 
@@ -23,12 +23,18 @@ const Job = Fn.make("Job", {
   run: (n) => Effect.succeed(n),
 });
 
-const logicalCalls = { id: "logicalCalls", schema: LogicalCall.LogicalCall(Job) };
-const physicalCall = { id: "physicalCall", schema: PhysicalCall.PhysicalCall(Job) };
+const logicalCalls = table("logicalCalls", LogicalCall.LogicalCall(Job), {
+  key: (call) => call.logicalCallId,
+});
+
+const physicalCalls = table("physicalCalls", PhysicalCall.PhysicalCall(Job), {
+  key: (call) => call.physicalCallId,
+});
 
 function queued(logicalCallId: string): LogicalCall.LogicalCall {
   return {
     functionId: Job.id,
+    sequence: 0,
     logicalCallId,
     input: 0,
     memoKey: logicalCallId,
@@ -157,20 +163,23 @@ it.effect.prop(
         }
 
         history.logicalCalls.set(logicalCallId, call);
-        const physicalCalls = [...history.physicalCalls.values()];
+        const latest = history.physicalCalls.get(`p${step}`);
 
-        yield* db.commit(
+        yield* db.transaction(
           Effect.gen(function* () {
             const tx = yield* Transaction;
-            yield* tx.replace(logicalCalls, [call]);
-            yield* tx.replace(physicalCall, physicalCalls);
+            yield* tx.put(logicalCalls, call);
+
+            if (latest) {
+              yield* tx.put(physicalCalls, latest);
+            }
           }),
         );
 
-        const stored = yield* db.snapshot(logicalCalls);
-        const batches = yield* db.snapshot(physicalCall);
-        expect(stored.rows).toEqual([call]);
-        expect(batches.rows).toEqual(physicalCalls);
+        const stored = yield* db.get(logicalCalls, logicalCallId);
+        const batch = yield* db.get(physicalCalls, `p${step}`);
+        expect(stored).toEqual(call);
+        expect(batch).toEqual(latest);
       }
     }).pipe(Effect.provide(layerMemory)),
 );

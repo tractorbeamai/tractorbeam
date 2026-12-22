@@ -229,7 +229,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
     for (const [name, pipeline] of pipelines) {
       const calls = yield* pipeline.running;
-      running.set(name, new Set(calls.keys()));
+      running.set(name, new Set(calls.map((call) => call.physicalCallId)));
     }
 
     const open = yield* leases.open;
@@ -427,7 +427,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     const ids = physicalCall.calls.map((call) => call.logicalCallId);
 
     const record = (outcome: PhysicalCall.Outcome) =>
-      db.commit(Effect.andThen(close, pipeline.settle(physicalCall, outcome, at))).pipe(
+      db.transaction(Effect.andThen(close, pipeline.settle(physicalCall, outcome, at))).pipe(
         Effect.map((history) => ({
           history,
           rejection: PhysicalCall.Outcome.$is("Rejected")(outcome)
@@ -453,8 +453,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     exit?: Schema.Json,
   ) {
     const pipeline = pipelines.get(lease.pipeline);
-    const running = pipeline && (yield* pipeline.running);
-    const physicalCall = running?.get(lease.physicalCallId);
+    const physicalCall = pipeline && (yield* pipeline.find(lease.physicalCallId));
     const close = Leases.close(lease, exit);
 
     if (!pipeline || !physicalCall) {
@@ -462,7 +461,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         return yield* Effect.die("Missing running call for a live report");
       }
 
-      yield* db.commit(close);
+      yield* db.transaction(close);
       return wake();
     }
 
@@ -513,7 +512,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
     const registered = pipelines.get(pipeline)!;
 
-    const history = yield* db.commit(
+    const history = yield* db.transaction(
       Effect.gen(function* () {
         if (lease) {
           yield* Leases.grant(lease);
@@ -707,7 +706,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       const now = yield* Clock.currentTimeMillis;
 
       yield* db
-        .commit(Leases.renew(token, now))
+        .transaction(Leases.renew(token, now))
         .pipe(Effect.catchTags({ DatabaseError: Effect.die, SchemaError: Effect.die }));
 
       wake();
@@ -723,8 +722,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         }
 
         const pipeline = pipelines.get(lease.pipeline);
-        const running = pipeline && (yield* pipeline.running.pipe(Effect.orDie));
-        const physicalCall = running?.get(lease.physicalCallId);
+
+        const physicalCall =
+          pipeline && (yield* pipeline.find(lease.physicalCallId).pipe(Effect.orDie));
 
         if (!physicalCall) {
           yield* wait(revision, lease.expires);
@@ -782,9 +782,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
         yield* exclusive(
           Effect.gen(function* () {
-            const running = yield* registered.running;
+            const running = yield* registered.find(physicalCallId);
             const now = yield* Clock.currentTimeMillis;
-            yield* settle(registered, running.get(physicalCallId)!, outcome, now);
+            yield* settle(registered, running!, outcome, now);
           }),
         ).pipe(orStop);
       }

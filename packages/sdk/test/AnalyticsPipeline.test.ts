@@ -11,7 +11,6 @@ import {
 } from "@tractorbeam/sdk";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
@@ -34,53 +33,70 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
     const Eligible = Storage.table(
       "Eligible",
       Schema.Struct({ callId: Schema.String, slotId: Schema.String }),
+      { key: ({ callId, slotId }) => `${callId}/${slotId}` },
     );
 
     const Claims = Storage.table(
       "Claims",
       Schema.Struct({ callId: Schema.String, attemptId: Schema.String }),
+      { key: (claim) => claim.callId },
     );
 
     const Reservations = Storage.table(
       "Reservations",
       Schema.Struct({ slotId: Schema.String, attemptId: Schema.String }),
+      { key: (reservation) => reservation.slotId },
     );
 
     const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
       const tx = yield* Storage.Transaction;
 
-      const eligible = yield* tx.first(
+      const [eligible] = yield* tx.query(
         Query.from(Eligible)
           .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
           .select((e) => ({ callId: e.callId })),
-        [Eligible],
       );
 
-      if (Option.isNone(eligible)) {
+      if (!eligible) {
         return yield* Effect.fail({ _tag: "Ineligible" as const });
       }
 
-      yield* Claims.insert({ callId, attemptId });
-      yield* Reservations.insert({ slotId, attemptId });
+      yield* tx.put(Claims, { callId, attemptId });
+      yield* tx.put(Reservations, { slotId, attemptId });
       return attemptId;
     }, Storage.transaction);
 
     const db = yield* Storage.Storage;
-    yield* db.commit(Eligible.insert({ callId: "a", slotId: "cpu" }));
-    yield* db.commit(Eligible.insert({ callId: "b", slotId: "gpu" }));
+    db.define(Eligible, Claims, Reservations);
+
+    const allow = (callId: string, slotId: string) =>
+      Effect.flatMap(Storage.Transaction, (tx) => tx.put(Eligible, { callId, slotId })).pipe(
+        Storage.transaction,
+      );
+
+    const recorded = Effect.all(
+      {
+        claims: db.query(Query.from(Claims).select((claim) => claim)),
+        reservations: db.query(Query.from(Reservations).select((reservation) => reservation)),
+      },
+      { concurrency: 1 },
+    );
+
+    yield* allow("a", "cpu");
+    yield* allow("b", "gpu");
     const rejected = yield* Effect.flip(claim("a", "gpu", "try1"));
     expect(rejected).toEqual({ _tag: "Ineligible" });
-    const beforeClaims = yield* db.snapshot(Claims);
-    const beforeReservations = yield* db.snapshot(Reservations);
-    expect(beforeClaims.rows).toEqual([]);
-    expect(beforeReservations.rows).toEqual([]);
-    yield* db.commit(Eligible.insert({ callId: "a", slotId: "gpu" }));
+    const before = yield* recorded;
+    expect(before).toEqual({ claims: [], reservations: [] });
+    yield* allow("a", "gpu");
     const accepted = yield* claim("a", "gpu", "try1");
     expect(accepted).toBe("try1");
-    const claims = yield* db.snapshot(Claims);
-    const reservations = yield* db.snapshot(Reservations);
-    expect(claims.rows).toEqual([{ callId: "a", attemptId: "try1" }]);
-    expect(reservations.rows).toEqual([{ slotId: "gpu", attemptId: "try1" }]);
+    const after = yield* recorded;
+
+    expect(after).toEqual({
+      claims: [{ callId: "a", attemptId: "try1" }],
+      reservations: [{ slotId: "gpu", attemptId: "try1" }],
+    });
   }).pipe(Effect.provide(Storage.layerMemory)),
 );
 

@@ -120,7 +120,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON tb_versions
+      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON tb_rows
         WHEN NEW.relation LIKE 'assignments/charges/%'
         BEGIN SELECT RAISE(ABORT, 'start failed'); END`;
 
@@ -150,7 +150,7 @@ it.effect("a failed receipt commit leaves the grant live and the reply unpublish
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON tb_versions
+      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON tb_rows
         WHEN NEW.relation = 'assignments/receipts'
         BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`;
 
@@ -268,10 +268,10 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
       Effect.map(Storage, (db) =>
         Storage.of({
           ...db,
-          commit: (body) =>
+          transaction: (body) =>
             Deferred.succeed(writing, undefined).pipe(
               Effect.andThen(Deferred.await(release)),
-              Effect.andThen(db.commit(body)),
+              Effect.andThen(db.transaction(body)),
             ),
         }),
       ),

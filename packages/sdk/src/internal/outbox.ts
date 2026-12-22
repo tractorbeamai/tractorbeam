@@ -6,8 +6,10 @@ import { OutboxError, Status } from "../Outbox.ts";
 import { Outcome } from "./physicalCall.ts";
 import { Change, type Fields, type Query } from "./query.ts";
 
-export function Delivery(query: Query<Fields>): Schema.Schema<Delivery> {
+export function Delivery(query: Query<Fields>) {
   return Schema.Struct({
+    // An outbox delivers in this order.
+    sequence: Schema.Int,
     since: Schema.UndefinedOr(Schema.Int),
     deliveryId: Schema.String,
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
@@ -17,6 +19,7 @@ export function Delivery(query: Query<Fields>): Schema.Schema<Delivery> {
 }
 
 export type Delivery = {
+  readonly sequence: number;
   readonly since: number | undefined;
   readonly deliveryId: string;
   readonly changes: readonly Change<unknown>[];

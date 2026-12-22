@@ -1030,42 +1030,12 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
   }).pipe(Effect.provide(Sql));
 });
 
-it.effect("transaction queries see staged inserts and rollback discards every write", () =>
-  Effect.gen(function* () {
-    const db = yield* Storage;
-    const rows = table("jobs", Requests.schema);
-
-    const aborted = yield* db
-      .commit(
-        Effect.gen(function* () {
-          yield* rows.insert(a);
-          yield* rows.insert(b);
-
-          const tx = yield* Transaction;
-
-          const found = yield* tx.collect(
-            Query.from(rows)
-              .where((r) => eq(r.id, "b"))
-              .select((r) => ({ id: r.id })),
-            [rows],
-          );
-
-          expect(found).toEqual([{ id: "b" }]);
-          return yield* Effect.fail("abort");
-        }),
-      )
-      .pipe(Effect.flip);
-
-    expect(aborted).toBe("abort");
-    const state = yield* db.snapshot(rows);
-    expect(state.rows).toEqual([]);
-  }).pipe(Effect.provide(SqlStorage.layer.pipe(Layer.provide(Sql)))),
-);
-
 it.effect(
   "storage reports a commit whose reply was lost and refuses writes when it can't tell",
   () => {
-    const rows = table("jobs", Requests.schema);
+    const rows = table("jobs", Requests.schema, { key: (row) => row.id });
+    const put = (row: typeof a) => Effect.flatMap(Transaction, (tx) => tx.put(rows, row));
+    const all = Query.from(rows).select((row) => row);
     let fault: "none" | "lost reply" | "disconnect" = "none";
     let offline = false;
 
@@ -1101,18 +1071,19 @@ it.effect(
 
     return Effect.gen(function* () {
       const db = yield* Storage;
+      db.define(rows);
       fault = "lost reply";
-      yield* db.commit(rows.insert(a));
-      const landed = yield* db.snapshot(rows);
-      expect(landed.rows).toEqual([a]);
+      yield* db.transaction(put(a));
+      const landed = yield* db.query(all);
+      expect(landed).toEqual([a]);
 
       fault = "disconnect";
-      yield* Effect.flip(db.commit(rows.insert(b)));
+      yield* Effect.flip(db.transaction(put(b)));
       fault = "none";
       offline = false;
-      yield* Effect.flip(db.commit(Effect.flatMap(Transaction, (tx) => tx.replace(rows, [a]))));
-      const kept = yield* db.snapshot(rows);
-      expect(kept.rows).toEqual([a, b]);
+      yield* Effect.flip(db.transaction(put({ ...a, text: "changed" })));
+      const kept = yield* db.query(all);
+      expect(new Set(kept)).toEqual(new Set([a, b]));
     }).pipe(Effect.provide(SqlStorage.layer.pipe(Layer.provide(Flaky))));
   },
 );

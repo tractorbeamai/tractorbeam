@@ -988,6 +988,45 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }).pipe(Effect.provide(Live));
   });
 
+  it.effect(`${name}: a nested call reuses an answer that no installed query reads`, () => {
+    let runs = 0;
+
+    const size = Fn.make("Size", {
+      input: Schema.String,
+      output: Schema.Int,
+      run: (text) =>
+        Effect.sync(() => {
+          runs++;
+          return text.length;
+        }),
+    });
+
+    const double = Fn.make("Double", {
+      input: Schema.String,
+      output: Schema.Int,
+      run: (text) => Effect.map(size(text), (n) => n * 2),
+    });
+
+    const pipeline = Pipeline.make("Private", {
+      inboxes: [Requests],
+      functions: [size, double],
+      views: [],
+      outboxes: [],
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(Requests.insert([a]), { id: "one" });
+      const child = Query.from(Requests).select((r) => ({ size: size.call(r.text) }));
+      const parent = Query.from(Requests).select((r) => ({ double: double.call(r.text) }));
+      const sizes = yield* service.evaluate(child);
+      const doubles = yield* service.evaluate(parent);
+      expect(sizes).toEqual([{ size: 5 }]);
+      expect(doubles).toEqual([{ double: 10 }]);
+      expect(runs).toBe(1);
+    }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))))));
+  });
+
   it.effect(
     `${name}: a parent can request a child that is replaying past a lost grandchild`,
     () => {
