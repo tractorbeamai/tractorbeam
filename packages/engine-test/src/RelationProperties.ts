@@ -124,6 +124,8 @@ export function suite<E>(name: string, engine: Engine<never, E>) {
               expect(byId(delivered), "outbox").toEqual(rows);
             }).pipe(Effect.provide(engine(pipeline)));
           }),
+        // The timeout covers all 20 pipeline startups, calls and deliveries.
+        15_000,
       );
     }
   }
