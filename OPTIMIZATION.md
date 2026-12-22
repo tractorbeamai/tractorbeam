@@ -12,7 +12,7 @@ LocalPipelineEngine evaluates snapshots, shares function work by key and publish
 | Identical model inputs | Reuse attention keys and values (KV) | Prefill the transcript once for compatible requests, then branch on the question. Each detector still has its own answer. |
 | Expensive predicates | Cost-based predicate ordering | Compare parallel work with short-circuiting. Only skip work if that preserves failure and missing-row semantics. |
 | Cheap relational filters | Predicate pushdown | Reject short traces before inference and low-severity findings before diagnosis. |
-| Repeated function inputs | Memoization and shared in-flight invocations | Embed a label once per function key, even across models and tools. |
+| Repeated function inputs | Memoization and shared in-flight calls | Embed a label once per function key, even across models and tools. |
 | Variable-length LLM output | Relational fan-out | Estimate the distribution of findings per trace before sizing downstream batches. |
 | Different inference workloads | Heterogeneous workers | Compare API calls on serverless workers with compatible batches on serverless GPUs. |
 | Multiple consumers | Shared computation | Dashboard and search share diagnosis. Only search needs embeddings. |
@@ -21,11 +21,11 @@ LocalPipelineEngine evaluates snapshots, shares function work by key and publish
 | Selective joins and limits | Delay inference | Consider joining or taking the top 20 before inference. Prove that missing results cannot change the winners, ordering or retractions before moving the call. |
 | Continuous ingestion | Incremental maintenance | Lower a DataFusion logical plan to a DBSP circuit that updates affected groups. Keep clocks, scheduling and external calls outside the circuit. |
 | Changing rankings | Incremental top-k and retractions | Keep candidates below the cutoff so a displaced winner has a replacement. Use the full group key to break ties. |
-| Failed inference | Durable retries | Estimate extra attempts separately from new demand. The local retry budget follows each invocation across executions. |
+| Failed inference | Durable retries | Estimate extra attempts separately from new demand. The local retry budget only survives one dispatch. |
 
 ## Estimate demand before pricing it
 
-Start with registered views and outboxes, plus the requested query for a finite run. Reading a snapshot, subscribing or inspecting execution history adds no inference demand. Estimate each root's marginal cost against the others. A registered embedding view still costs money when its last reader disconnects. Optimizers may discard private indexes or recompute intermediates, but must honor that maintenance promise.
+Start with registered views and outboxes, plus the requested query for a finite run. Reading a snapshot, subscribing or inspecting call history adds no inference demand. Estimate each root's marginal cost against the others. A registered embedding view still costs money when its last reader disconnects. Optimizers may discard private indexes or recompute intermediates, but must honor that maintenance promise.
 
 This example covers **both outboxes**. These are hypothetical rates, independent of the offline fixtures. Assume unique inputs except for embeddings, no failures and all three detectors evaluated. The 15% is the measured or assumed fraction passing their combined predicate. Detector outcomes can overlap.
 
@@ -73,8 +73,8 @@ The planner can predict prefix sharing from the registered plan: the three detec
 
 | Reuse | What is shared | Condition |
 | --- | --- | --- |
-| Logical memoization | A pending invocation or retained answer | Same function and memo key. The default includes the whole input and the curated function's tag and configuration. `key: "input"` or a field list explicitly omits the tag and configuration, so a prompt edit can reuse an older answer. |
-| Physical batching | An execution | The implementation can process the inputs together under its batch and resource limits. Each input keeps its own outcome and retry budget. |
+| Logical memoization | A pending call or retained answer | Same function and memo key. The default includes the whole input and the curated function's tag and configuration. `key: "input"` or a field list explicitly omits the tag and configuration, so a prompt edit can reuse an older answer. |
+| Physical batching | A physical call | The implementation can process the inputs together under its batch and resource limits. Each input keeps its own outcome and retry budget. |
 | Prefix reuse | Attention state for leading tokens | The rendered token prefix and execution context are compatible. Each detector still produces a separate answer. |
 
 - TODO: Represent model and decoding choices that affect the answer. A change to a provider Layer alone does not change a memo key.

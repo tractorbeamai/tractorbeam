@@ -1,12 +1,12 @@
 # Engines
 
-The engine decides which invocations can start, records their outcomes and makes those answers available to later queries. [Workers](../concepts/engines-and-workers.md) run the handlers. Choose storage based on which records you need after a restart.
+The engine decides which calls can start, records their outcomes and makes those answers available to later queries. [Workers](../concepts/engines-and-workers.md) run the handlers. Choose storage based on which records you need after a restart.
 
 | If you need to… | Use | What survives a restart? |
 | --- | --- | --- |
 | Start each test with an empty pipeline | `LocalPipelineEngine.layerMemory` | Nothing. Closing the layer discards the data and recorded answers. |
 | Keep yesterday's results and resume unfinished work | `LocalPipelineEngine.layerSql` with a SQLite file | Reopen the same named pipeline in the same file to recover its history. |
-| Send work directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history with persistent storage. |
+| Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history with persistent storage. |
 | Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the in-memory example host loses them. |
 
 ## Choose local storage
@@ -82,27 +82,27 @@ The name in `Resource.make("Inference", ...)` identifies the resource within the
 
 ## Function attempts
 
-The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one execution. It doesn't set a deadline for the entire evaluation.
+The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one physical call. It doesn't set a deadline for the entire evaluation.
 
 | Deployment | What to allow for |
 | --- | --- |
 | In-process worker | The timeout includes checking the reply. Blocking JavaScript can prevent the worker from stopping promptly. |
 | HTTP handler | The timeout includes the round trip to the handler. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
-| Polling worker | An invocation can wait indefinitely for an available worker without using an attempt. Once it starts, the timeout includes network time to return the answer. |
+| Polling worker | A call can wait indefinitely for an available worker without using an attempt. Once it starts, the timeout includes network time to return the answer. |
 
-For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each execution gets its own five-second timeout.
+For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each physical call gets its own five-second timeout.
 
 Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input.
 
-If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the pipeline with its saved history. Tractorbeam retries unfinished invocations with attempts left. You don't need to resend the inputs.
+If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the pipeline with its saved history. Tractorbeam retries unfinished calls with attempts left. You don't need to resend the inputs.
 
-After the last attempt, a typed failure gives the invocation the `Failed` status. A missing reply leaves the invocation `Indeterminate`: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
+After the last attempt, a typed failure gives the call the `Failed` status. A missing reply leaves the call `Indeterminate`: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
 
 ## Storage and recovery
 
 When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, the engine has committed your input by the time you get the evaluation. A worker might still be classifying it, or a destination might still be waiting for an update. With persistent storage, reopen the same named pipeline to [resume after a crash](../recovery.md) without sending the data again.
 
-- Recorded answers remain available. If an in-process or direct HTTP execution was interrupted, each invocation in it has spent an attempt without a known outcome. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the invocation is `Indeterminate`.
+- Recorded answers remain available. Interrupted in-process and direct HTTP calls count as attempts with unknown outcomes. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
 - If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.

@@ -122,8 +122,8 @@ it.effect.prop(
     const choose = (n: number) => choices[turn++ % choices.length]! % n;
     const planned: string[][] = [];
     const started: string[][] = [];
-    const executionIds = new Set<string>();
-    const invocationIds = new Set<string>();
+    const physical = new Set<string>();
+    const logical = new Set<string>();
 
     const Scattered = Layer.succeed(Scheduler.Scheduler, {
       select: ({ pending }) =>
@@ -149,13 +149,13 @@ it.effect.prop(
       output: Schema.String,
       batch: { maxSize, maxWait: 0, key: ["text"] },
       run: (inputs) =>
-        Effect.map(Execution, ({ executionId, attempts }) => {
+        Effect.map(Execution, ({ physicalCallId, attempts }) => {
           started.push(inputs.map((i) => i.id));
-          executionIds.add(executionId);
+          physical.add(physicalCallId);
 
           for (const item of attempts) {
             expect(item.attempt).toBe(1);
-            invocationIds.add(item.invocationId);
+            logical.add(item.logicalCallId);
           }
 
           return inputs.map((i) => Result.succeed(`${i.id}:${i.text}`));
@@ -178,8 +178,8 @@ it.effect.prop(
       const rows = yield* service.evaluate(query);
       expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
       expect(started).toEqual(planned);
-      expect(executionIds.size).toBe(planned.length);
-      expect(invocationIds.size).toBe(inputs.length);
+      expect(physical.size).toBe(planned.length);
+      expect(logical.size).toBe(inputs.length);
     }).pipe(
       Effect.provide(LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(Scattered))),
     );
@@ -381,7 +381,7 @@ it.effect("a malformed batch reply fails processing without retrying the handler
     expect(failure).toMatchObject({ _tag: "EngineError", cause: { reason: "WrongResultCount" } });
 
     const history = yield* service.evaluate(
-      Query.from(score.invocations).select((c) => ({ status: c.status })),
+      Query.from(score.logicalCalls).select((c) => ({ status: c.status })),
     );
 
     expect(history).toEqual([{ status: { _tag: "Queued" } }, { status: { _tag: "Queued" } }]);

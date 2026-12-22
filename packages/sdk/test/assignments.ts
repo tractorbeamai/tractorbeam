@@ -49,7 +49,7 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
 
       const done = receipt.pipe(
         Effect.andThen(
-          service.evaluate(Query.from(fn.invocations).select((row) => ({ status: row.status }))),
+          service.evaluate(Query.from(fn.logicalCalls).select((row) => ({ status: row.status }))),
         ),
         Effect.map((rows) => rows.map(({ status }) => status)),
       );

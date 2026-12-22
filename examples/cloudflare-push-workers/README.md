@@ -44,6 +44,6 @@ On an empty database, the classifier makes two model calls if both succeed on th
 
 ## What happens when a request fails?
 
-The object stores batch IDs, recorded answers and unfinished work in SQLite. If Cloudflare evicts the object, the next request reopens the pipeline and resumes unfinished invocations with attempts left. If the API response never reaches you, resend the same batch with the same ID.
+The object stores batch IDs, recorded answers and unfinished work in SQLite. If Cloudflare evicts the object, the next request reopens the pipeline and resumes unfinished calls with attempts left. If the API response never reaches you, resend the same batch with the same ID.
 
 The pipeline allows three attempts per message. If the classifier finishes but the object loses the reply, the next attempt may incur another model charge. `GET /unclassified` lists reported classification failures. If the last attempt ends without a reply, the outcome is unknown and the message appears in neither list.

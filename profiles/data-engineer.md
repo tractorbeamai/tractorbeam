@@ -17,4 +17,4 @@ Suppose a dashboard counts failures by reason. Two traces contain the same messa
 
 Put the input rows, inferred TypeScript result and actual output beside the query. Walk through a correction and show exactly which rows leave and enter the result. Identify the point from which a reader can resume and whether it sees every event or only the net change.
 
-Use [changing results](../docs/changes.md) for revisions and duplicate rows, and [extraction coverage](../docs/trace-mining.md#account-for-the-missing-trace) to explain how to find a failed invocation even when it contributes no result.
+Use [changing results](../docs/changes.md) for revisions and duplicate rows, and [extraction coverage](../docs/trace-mining.md#account-for-the-missing-trace) to explain how to find a failed call even when it contributes no result.

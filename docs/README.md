@@ -86,7 +86,7 @@ An [outbox](reference/outbox.md) sends changes in this result to the review queu
 An empty queue alone can't tell you whether the customer has just one booking. Check two other places:
 
 - If the model found a promise but either booking record is missing, the audit's `AwaitingEvidence` query returns the trace and turn. [Follow the booking updates](changes.md) to see how late records affect the result.
-- If the model hasn't answered, inspect `ReadPromise.invocations`. An invocation can still be running or have failed after retries. [Trace mining](trace-mining.md#account-for-the-missing-trace) shows how to count missing answers alongside successes.
+- If the model hasn't answered, inspect `ReadPromise.logicalCalls`. A call can still be running or have failed after retries. [Trace mining](trace-mining.md#account-for-the-missing-trace) shows how to count missing answers alongside successes.
 
 ## Where to start
 
@@ -140,7 +140,7 @@ The SDK is private to this repository. Run examples from a checkout. The local e
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Supported by both local storage options |
-| Batch deduplication by ID and shared function invocations by key | Last as long as you keep the pipeline's history |
+| Batch deduplication by ID and shared function calls by key | Last as long as you keep the pipeline's history |
 | `evaluate`, `snapshot` and `subscribe` | Supported by both local storage options |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
 | [Reopening a named pipeline](reference/engines.md#storage-and-recovery) | Requires persistent storage and one local writer per store |

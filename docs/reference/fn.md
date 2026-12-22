@@ -7,7 +7,7 @@ Use a **function** for work you want to share, retry or inspect independently. F
 - In a query, use `F.call(expression)` to compute a value from a row.
 - Inside a single-input handler, use `yield* F(value)` when your next decision depends on the answer.
 
-Choose the input by asking **when would it be wrong to reuse this answer?** The same page in two documents can share text. The same page translated into two languages needs two answers. Include the target language in the [sharing key](#keys-decide-which-inputs-share-an-invocation).
+Choose the input by asking **when would it be wrong to reuse this answer?** The same page in two documents can share text. The same page translated into two languages needs two answers. Include the target language in the [sharing key](#keys-decide-which-calls-are-shared).
 
 ## Declare and implement
 
@@ -54,11 +54,11 @@ Register each function once in your [pipeline](pipeline.md), including functions
 | `error`  | `Schema.Never` | Schema of declared failures.                                      |
 | `key`    | implicit       | `"input"` or a list of top-level field names for an object input. |
 
-## Keys decide which inputs share an invocation
+## Keys decide which calls are shared
 
-Suppose three traces contain the same message. You want to keep all three trace IDs, but you only need one classification. The three rows share one **invocation**: the request for an answer to that question. Even if the classifier needs a retry, the same invocation can supply all three result rows.
+Suppose three traces contain the same message. You want to keep all three trace IDs, but you only need to classify the message once. Tractorbeam calls that one question a **logical call**. A single successful physical call can produce all three result rows.
 
-Within a pipeline, the function ID and **memo key** identify that invocation across queries, views, outboxes and parent functions. Different functions never share results. Choose what goes into the key:
+Within a pipeline, the function ID and **memo key** identify that logical call across queries, views, outboxes and parent functions. Different functions never share results. Choose what goes into the key:
 
 - Omit `key` to include the full input. For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer), the prompt template also matters.
 - `key: "input"` uses the full input even if you change the prompt.
@@ -83,7 +83,7 @@ export const reasons = Query.from(Failures).select((f) => ({
 
 `F.call(arg)` takes an input expression, which can be a whole row, and returns an output expression. The engine requests work only when evaluation reaches the call. Filters and untaken branches can avoid it. Here a trace appears in `reasons` only if `Classify` succeeds.
 
-To find out how many traces a failure affects without running the classifier, use `F.memoKey(arg)`. It returns a branded string expression for the same key without requesting `F`. Join it to `F.invocations.memoKey` as in [trace coverage](../../examples/trace-mining/src/TraceMining.ts).
+To find out how many traces a failure affects without running the classifier, use `F.memoKey(arg)`. It returns a branded string expression for the same key without requesting `F`. Join it to `F.logicalCalls.memoKey` as in [trace coverage](../../examples/trace-mining/src/TraceMining.ts).
 
 ## Call children and use `Fn.all`
 
@@ -116,25 +116,25 @@ Given the same input and recorded child outcomes, request the same work and retu
 
 Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
-| Option          | Default     | Meaning                                                    |
-| --------------- | ----------- | ---------------------------------------------------------- |
-| `run`           | required    | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
-| `deterministic` | `false`     | Permit recomputation in place of retaining an outcome.     |
-| `batch`         | none        | `{ maxSize, maxWait, key? }` for a leaf handler.           |
-| `timeout`       | none        | Duration limit for one execution, excluding retry backoff. |
-| `retry`         | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`.  |
+| Option          | Default     | Meaning                                                      |
+| --------------- | ----------- | ------------------------------------------------------------ |
+| `run`           | required    | `(input) => Effect`, or `(inputs) => Effect` with `batch`.   |
+| `deterministic` | `false`     | Permit recomputation in place of retaining an outcome.       |
+| `batch`         | none        | `{ maxSize, maxWait, key? }` for a leaf handler.             |
+| `timeout`       | none        | Duration limit for a physical call, excluding retry backoff. |
+| `retry`         | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`.    |
 
 **Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
 
 The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
 
-Handler defects and protocol errors stop the affected invocations until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
+Handler defects and protocol errors stop the affected calls until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
 
 ## When to declare a function deterministic
 
-Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing, retries or which invocations the engine records.
+Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing, retries or which calls the engine records.
 
-## Batch invocations
+## Batch calls
 
 If your provider accepts several texts per request, you can send them together while keeping a separate result and retry budget for each input. Use `EmbedBatch` instead of `EmbedLive`:
 
@@ -149,7 +149,7 @@ A batch handler receives a nonempty readonly array and must return one `Result` 
 
 - `maxSize` is an upper bound, not a target. Use a positive safe integer.
 - `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input.
-- `batch.key` lists top-level input fields that must match for invocations to run together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
+- `batch.key` lists top-level input fields that must match for calls to travel together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
 
 Batch handlers can serve as children but cannot request children. Each answer must depend only on its own input: retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.
 
@@ -158,45 +158,45 @@ Batch handlers can serve as children but cannot request children. Each answer mu
 An empty message won't appear in `reasons`. To see why, read the classifier's recorded failures:
 
 ```ts
-export const failed = Query.from(Classify.invocations)
+export const failed = Query.from(Classify.logicalCalls)
   .where((c) => eq(c.status._tag, "Failed"))
   .select((c) => ({ message: c.input, error: c.status.error }));
 ```
 
-You can query history without running the function again. Start with `invocations` to check whether an answer exists. To see what work the engine authorized, read `executions`. Each **execution** is one authorized run of the handler. It can serve several invocations in a batch, and a single invocation can need several executions.
+You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. To see which calls ran together and what happened to each one, read `physicalCalls`.
 
 | Relation | Columns and meaning |
 | --- | --- |
-| `F.invocations` | `invocationId`, representative `input`, `memoKey` and `status`. One row per memo key. |
-| `F.executions` | `executionId`, `invocations`, `status` (`running`, `completed`, `indeterminate`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the execution. |
-| `F.dependencies` | `parentInvocationId`, parent `executionId`, `childInvocationId` and child `functionId` for requests recorded on suspension. Different requested inputs can share a child ID. |
+| `F.logicalCalls` | `logicalCallId`, representative `input`, `memoKey` and `status`. One row per memo key. |
+| `F.physicalCalls` | `physicalCallId`, `calls`, `status` (`running`, `completed`, `indeterminate`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. |
+| `F.dependencies` | `parentLogicalCallId`, parent `physicalCallId`, `childLogicalCallId` and child `functionId` for requests recorded on suspension. Different requested inputs can share a child ID. |
 
-The type of an invocation's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
+The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
 
 - `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished.
 - `Succeeded` carries the function's output in `status.value`, even when that value is `null`.
-- `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `executions`, not as a final failure here.
+- `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
 - `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.
 
 ### See what happened to each input
 
-Suppose the worker classifies three distinct messages in a batch. Two succeed and one fails. You'll see one execution with three entries in its `invocations` array. Each entry contains `invocationId`, `attempt` and `result`. If the engine retries just the failed message, you'll see its `invocationId` again in a second execution. That's three invocations, two executions and four attempts.
+Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `calls`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.
 
-Use `unnest` to get one row for each invocation in each execution:
+Use `unnest` to get one row for each logical call in each physical call:
 
 ```ts
-const history = Query.from(Classify.executions)
-  .unnest((p) => ({ invocation: p.invocations }))
+const history = Query.from(Classify.physicalCalls)
+  .unnest((p) => ({ call: p.calls }))
   .select((p) => ({
-    executionId: p.executionId,
-    invocationId: p.invocation.invocationId,
-    attempt: p.invocation.attempt,
-    result: p.invocation.result,
+    physicalCallId: p.physicalCallId,
+    logicalCallId: p.call.logicalCallId,
+    attempt: p.call.attempt,
+    result: p.call.result,
   }));
 ```
 
-The `attempt` number starts at 1 for each invocation. A retry advances it. When a function waits for a child and [replays](../functions.md#replay-and-retry), the execution ID changes but the attempt number stays the same. Count distinct `(invocationId, attempt)` pairs to see how many tries counted toward the retry budget.
+The `attempt` number starts at 1 for each logical call. A retry advances it. When a function waits for a child and [replays](../functions.md#replay-and-retry), the physical call ID changes but the attempt number stays the same. Count distinct `(logicalCallId, attempt)` pairs to see how many tries counted toward the retry budget.
 
-Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the engine will retry the failure. You'll see `None` while an execution is running, if the handler suspended or if the worker never replied. Use `invocationId` to look up the input and current status in `Classify.invocations`.
+Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the worker will retry the failure. A running, suspended or unanswered call has `None`. Use `logicalCallId` to look up the input and final outcome in `logicalCalls`.
 
-Inside `run`, `yield* Execution` from `@tractorbeam/sdk` provides the current `executionId` and a nonempty `attempts` array of `{ invocationId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.
+Inside `run`, `yield* Execution` from `@tractorbeam/sdk` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.

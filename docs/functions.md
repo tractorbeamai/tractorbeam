@@ -1,4 +1,4 @@
-# Share work across documents and retry failed invocations
+# Share work across documents and retry failed calls
 
 Imagine you're extracting text from scanned documents. Halfway through a long document, your optical character recognition (OCR) service reports that it's busy. You'd like to retry the page it couldn't read without paying to read all the previous pages again.
 
@@ -35,7 +35,7 @@ const ReadPage = Fn.make("ReadPage", {
 
 Notice that `ReadPage` receives both `page` and `index`, but `run` uses only `page`. Moving a page to the end of a document changes where its text belongs, but it doesn't change what the page says.
 
-By default, Tractorbeam uses the entire input as the function's **memo key**. That would make the first and last positions different questions. With `key: ["page"]`, both positions refer to one **invocation**, identified within the pipeline by the function and its key. The engine can send either occurrence to the reader and share the result, even if the second request arrives while the first is running.
+By default, Tractorbeam uses the entire input as the function's **memo key**. That would make the first and last positions different questions. With `key: ["page"]`, both positions refer to one **logical call**, identified within the pipeline by the function and its key. The engine can send either occurrence to the reader and share the result, even if the second request arrives while the first is running.
 
 In a real reader, use immutable page content or a content ID. Include the model version or language if changing it should request a new answer. To sample again for every request, include a stable request ID. Sending more rows with the same key doesn't refresh the result.
 
@@ -107,8 +107,8 @@ const program = Effect.gen(function* () {
 
   yield* Console.log((yield* library.snapshot(Texts)).rows);
   yield* Console.log(yield* library.evaluate(Query.from(Extract.dependencies).select((d) => d)));
-  const parents = yield* library.evaluate(Query.from(Extract.executions).select((p) => p));
-  const children = yield* library.evaluate(Query.from(ReadPage.executions).select((p) => p));
+  const parents = yield* library.evaluate(Query.from(Extract.physicalCalls).select((p) => p));
+  const children = yield* library.evaluate(Query.from(ReadPage.physicalCalls).select((p) => p));
   yield* Console.dir({ parents, children }, { depth: 5 });
 });
 
@@ -119,34 +119,34 @@ Run `node examples/Documents.ts`. Document A contains `MAP\nMAP` and B contains 
 
 ### Replay and retry
 
-How many times did the reader actually try to recognize the page? Document A needs two **invocations**: one to assemble the document and one to read the repeated page. Each time the engine authorizes a worker to run a handler, it records an **execution**. We've shortened the execution IDs so you can follow the two runs of the parent (`P`) and the two runs of its child (`C`).
+How many times did the reader actually try to recognize the page? Start with document A. Each **physical call** records one run of a worker handler. We've shortened the IDs so you can follow the two runs of the parent (`P`) and the two runs of its child (`C`).
 
-| Execution | Invocation | Attempt | What happens |
+| Physical call | Logical call | Attempt | What happens |
 | --- | --- | --- | --- |
 | P1 | `Extract(["map", "map"])` | 1 | Both positions need the same page. The parent waits for its text. |
 | C1 | `ReadPage` for key `map` | 1 | The reader reports `busy`. Its retry budget allows another attempt. |
 | C2 | Same reader | 2 | The reader succeeds with `MAP`. |
 | P2 | Same parent | 1 | The worker starts `Extract` from the beginning. Both positions receive `MAP` and the parent returns `MAP\nMAP`. |
 
-Start with `Extract.dependencies`. P1 requested the page at two different indexes. Both rows identify the same `parentInvocationId` and `executionId`. They also share a `childInvocationId` because the page key is the same.
+Start with `Extract.dependencies`. P1 requested the page at two different indexes. Both rows point to the same child logical ID because the page key is the same.
 
-Now look inside each execution's `invocations` array. Neither function batches inputs, so each array has one entry. Compare the `attempt` numbers for the same `invocationId`.
+Now look inside each physical call's `calls` array. Neither function batches inputs, so each array has one entry. Compare the `attempt` numbers for the same `logicalCallId`.
 
 For `ReadPage`, you'll see **1** and **2** because the reader failed and tried again. For `Extract`, P1 and P2 both say **1**. P1 stopped without a result while it waited for the page. P2 finished that same attempt. That's why `Extract` can finish without a retry policy. See [Replay and retry](concepts/replay-and-retry.md) for how to tell the two apart in your own functions.
 
-B has a different array of pages, so it needs a new `Extract` invocation. It reuses the recorded page answer. `ReadPage.executions` still has just two rows.
+B has a different array of pages, so it needs a new `Extract` call. It reuses the recorded page answer. `ReadPage.physicalCalls` still has just two rows.
 
 ## Handle failures and side effects
 
 Why didn't `Effect.catch` substitute `[unreadable]` the first time the reader reported `busy`? The parent sees a typed failure only after the child's retries run out. If C2 also reported `busy`, both positions would show `[unreadable]`.
 
-If a partial document would mislead your readers, declare an `error` schema on the parent and propagate the failure instead. A failed parent contributes no row. Inspect `Extract.invocations` to distinguish failure from unfinished work. If the engine exhausts retries without a known result, the child and its waiting parent become `Indeterminate`; there's no typed error to catch.
+If a partial document would mislead your readers, declare an `error` schema on the parent and propagate the failure instead. A failed parent contributes no row. Inspect `Extract.logicalCalls` to distinguish failure from unfinished work. If the engine exhausts retries without a known result, the child and its waiting parent become `Indeterminate`; there's no typed error to catch.
 
 Code before a child call can run again, even with retries disabled. Pass timestamps and random choices as inputs rather than generating them during replay. A fresh timestamp in a child key can cause the parent to request new work forever. Put model requests and other direct I/O in leaf functions. Even a leaf can repeat a write if the acknowledgment is lost. Use a stable idempotency key at the destination, or deliver query changes through an [outbox](reference/outbox.md) and deduplicate by delivery ID.
 
 ## Batch independent work
 
-What if the service accepts several pages in one request? `Fn.all` tells Tractorbeam which pages you can read independently. **Batching** lets a worker serve several distinct invocations in one execution.
+What if the service accepts several pages in one request? `Fn.all` tells Tractorbeam which pages you can read independently. **Batching** lets a worker serve several distinct logical calls in one physical call.
 
 Two copies of `map` still need only one answer. But `map` and `legend` could travel together to a batch reader. Return one result per input in order. If only `legend` fails, the engine can retry it without `map`, so each answer must be independent of the other pages in the batch.
 

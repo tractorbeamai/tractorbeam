@@ -41,7 +41,7 @@ const pipeline = Pipeline.make("Queued", {
   outboxes: [],
 });
 
-const executions = Query.from(echo.executions).select((row) => row);
+const physicalCalls = Query.from(echo.physicalCalls).select((row) => row);
 const encode = Schema.encodeEffect(exitCodec(echo.Live[RpcId]));
 const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
 const Sql = SqliteClient.layer({ filename: ":memory:" });
@@ -128,7 +128,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
       const failed = yield* Effect.flip(service.evaluate(jobs.insert([{ id: 7 }]), { id: "one" }));
       expect(failed._tag).toBe("EngineError");
       expect(waiting.pollUnsafe()).toBeUndefined();
-      const history = yield* service.evaluate(executions);
+      const history = yield* service.evaluate(physicalCalls);
       expect(history).toEqual([]);
       yield* sql`DROP TRIGGER reject_start`;
     }).pipe(Effect.scoped);
@@ -136,8 +136,8 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     const { service, client } = yield* open;
     const grant = yield* client.Acquire();
     yield* client.Complete({ token: grant.token, exit: yield* reply(7) });
-    const history = yield* service.evaluate(executions);
-    expect(history).toMatchObject([{ status: "completed", invocations: [{ attempt: 1 }] }]);
+    const history = yield* service.evaluate(physicalCalls);
+    expect(history).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -221,8 +221,8 @@ it.effect(
       const failure = yield* Effect.flip(service.evaluate(jobs.insert([]), { id: "one" }));
       expect(failure).toMatchObject({ cause: { reason: "InvalidBatch" } });
       yield* TestClock.adjust(80_000);
-      const history = yield* service.evaluate(executions);
-      expect(history).toMatchObject([{ status: "indeterminate", invocations: [{ attempt: 1 }] }]);
+      const history = yield* service.evaluate(physicalCalls);
+      expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -250,10 +250,10 @@ it.effect(
 
       expect(conflict).toEqual(StaleAssignment.make());
       const snapshot = yield* service.snapshot(results);
-      const calls = yield* service.evaluate(executions);
+      const calls = yield* service.evaluate(physicalCalls);
       expect(snapshot.rows).toEqual([{ id: 7 }]);
 
-      expect(calls).toMatchObject([{ status: "completed", invocations: [{ attempt: 1 }] }]);
+      expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -296,8 +296,8 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     const error = yield* Fiber.join(reporting);
     expect(error).toEqual(StaleAssignment.make());
     yield* TestClock.adjust(0);
-    const history = yield* service.evaluate(executions);
-    expect(history).toMatchObject([{ status: "indeterminate", invocations: [{ attempt: 1 }] }]);
+    const history = yield* service.evaluate(physicalCalls);
+    expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
     const snapshot = yield* service.snapshot(results);
     expect(snapshot.rows).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
@@ -309,11 +309,11 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     const { service, client } = yield* open;
     const waiting = yield* client.Acquire().pipe(Effect.forkChild);
     yield* TestClock.adjust(19_999);
-    const running = yield* service.evaluate(executions);
+    const running = yield* service.evaluate(physicalCalls);
     expect(running).toMatchObject([{ status: "running" }]);
     yield* TestClock.adjust(1);
     const renewal = yield* Effect.flip(client.Renew(first));
-    const expired = yield* service.evaluate(executions);
+    const expired = yield* service.evaluate(physicalCalls);
     expect(renewal).toEqual(StaleAssignment.make());
     expect(expired).toMatchObject([{ status: "indeterminate" }]);
 
@@ -325,7 +325,7 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     const decode = Schema.decodeEffect(Schema.toCodecJson(echo.Live[RpcId].payloadSchema));
     const original = yield* decode(first.payload);
     const retry = yield* decode(second.payload);
-    expect(retry.executionId).not.toBe(original.executionId);
+    expect(retry.physicalCallId).not.toBe(original.physicalCallId);
     expect(retry.attempts).toEqual([{ ...original.attempts[0], attempt: 2 }]);
 
     const late = yield* Effect.flip(client.Complete({ token: first.token, exit: yield* reply(8) }));

@@ -15,12 +15,12 @@ import * as Tracer from "effect/Tracer";
 
 const CallId = Schema.String.check(Schema.isUUID(4));
 export const executionFields = {
-  executionId: CallId,
+  physicalCallId: CallId,
   attempts: Schema.NonEmptyArray(
     Schema.Struct({
-      invocationId: CallId,
+      logicalCallId: CallId,
       attempt: Schema.Int.check(Schema.isGreaterThan(0)),
-    }).pipe(Schema.encodeKeys({ invocationId: "logicalCallId" })),
+    }),
   ),
 };
 
@@ -56,8 +56,8 @@ export const Suspended = Schema.TaggedStruct("Suspended", {
   calls: Schema.NonEmptyArray(Call),
 });
 
-// One RPC represents one execution. The engine retains the ordered
-// mapping to invocations, even if a retry splits the batch across workers.
+// One RPC represents one physical call. The engine retains the ordered
+// mapping to logical calls, even if a retry splits the batch across workers.
 // The engine sends domain values, so the payload and replies use type schemas:
 // input transformations (e.g. parsing an inbox envelope) must not run again
 // when the transport decodes the request.
@@ -72,8 +72,7 @@ export type PhysicalRpc<
     Schema.Struct.Type<typeof executionFields> & {
       readonly results?: typeof Results.Type | undefined;
       readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
-    },
-    unknown
+    }
   >,
   Schema.Codec<readonly (Result.Result<O, E> | typeof Suspended.Type)[]>,
   typeof Rejected

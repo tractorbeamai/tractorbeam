@@ -7,9 +7,9 @@ import * as Match from "effect/Match";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Execution from "../src/internal/execution.ts";
 import * as Fn from "../src/internal/fn.ts";
-import * as Invocation from "../src/internal/invocation.ts";
+import * as LogicalCall from "../src/internal/logicalCall.ts";
+import * as PhysicalCall from "../src/internal/physicalCall.ts";
 import * as Replay from "../src/internal/replay.ts";
 import { layerMemory, Storage, Transaction } from "../src/internal/storage.ts";
 import * as Worker from "../src/internal/worker.ts";
@@ -23,15 +23,15 @@ const Job = Fn.make("Job", {
   run: (n) => Effect.succeed(n),
 });
 
-const invocations = { id: "invocations", schema: Invocation.Invocation(Job) };
-const execution = { id: "execution", schema: Execution.Execution(Job) };
+const logicalCalls = { id: "logicalCalls", schema: LogicalCall.LogicalCall(Job) };
+const physicalCall = { id: "physicalCall", schema: PhysicalCall.PhysicalCall(Job) };
 
-function queued(invocationId: string): Invocation.Invocation {
+function queued(logicalCallId: string): LogicalCall.LogicalCall {
   return {
     functionId: Job.id,
-    invocationId,
+    logicalCallId,
     input: 0,
-    memoKey: invocationId,
+    memoKey: logicalCallId,
     since: undefined,
     attempt: 0,
     status: { _tag: "Queued" },
@@ -52,12 +52,12 @@ it.effect.prop(
   ({ moves, budget }) =>
     Effect.gen(function* () {
       const db = yield* Storage;
-      const invocationId = "a";
-      let call = queued(invocationId);
+      const logicalCallId = "a";
+      let call = queued(logicalCallId);
 
-      const history: Invocation.History = {
-        invocations: new Map([[invocationId, call]]),
-        executions: new Map(),
+      const history: LogicalCall.History = {
+        logicalCalls: new Map([[logicalCallId, call]]),
+        physicalCalls: new Map(),
         dependencies: new Map(),
       };
 
@@ -66,17 +66,17 @@ it.effect.prop(
       const functions = new Map([[Job.id, Job]]);
 
       for (const [step, move] of moves.entries()) {
-        if (Invocation.settled(call)) {
-          expect(Invocation.recover(call, budget)).toBe(call);
-          expect(Invocation.abandon(call)).toBe(call);
-          expect(() => Invocation.start(call)).toThrow(/Cannot start/);
-          expect(() => Invocation.reject(call)).toThrow(/Cannot reject/);
-          expect(() => Invocation.settle(call, undefined, budget)).toThrow(/Cannot settle/);
+        if (LogicalCall.settled(call)) {
+          expect(LogicalCall.recover(call, budget)).toBe(call);
+          expect(LogicalCall.abandon(call)).toBe(call);
+          expect(() => LogicalCall.start(call)).toThrow(/Cannot start/);
+          expect(() => LogicalCall.reject(call)).toThrow(/Cannot reject/);
+          expect(() => LogicalCall.settle(call, undefined, budget)).toThrow(/Cannot settle/);
           continue;
         }
 
         if (move === "restart" || move === "abandon") {
-          call = move === "restart" ? Invocation.recover(call, budget) : Invocation.abandon(call);
+          call = move === "restart" ? LogicalCall.recover(call, budget) : LogicalCall.abandon(call);
 
           if (move === "restart" && replay) {
             expect(call.status._tag).toBe("Suspended");
@@ -86,7 +86,7 @@ it.effect.prop(
             attempt++;
           }
 
-          const pending = Invocation.next(
+          const pending = LogicalCall.next(
             call,
             { maxAttempts: budget, initialDelay: 100 },
             history,
@@ -96,9 +96,9 @@ it.effect.prop(
           const next = yield* Replay.prepare(pending, functions, history);
           expect(next.attempt).toBe(attempt);
           expect(attempt).toBeLessThanOrEqual(budget);
-          const executionId = `p${step}`;
-          const running = Execution.running(Job.id, executionId, step, [next]);
-          call = Invocation.start(call);
+          const physicalCallId = `p${step}`;
+          const running = PhysicalCall.running(Job.id, physicalCallId, step, [next]);
+          call = LogicalCall.start(call);
           expect(call.attempt).toBe(attempt);
           expect(call.status._tag).toBe("Running");
 
@@ -116,12 +116,12 @@ it.effect.prop(
 
           const outcome =
             reply === undefined
-              ? Execution.Outcome.Unknown()
-              : Execution.Outcome.Replied({ replies: [reply] });
+              ? PhysicalCall.Outcome.Unknown()
+              : PhysicalCall.Outcome.Replied({ replies: [reply] });
 
-          const finished = Execution.finish(running, outcome, step + 1);
-          history.executions.set(executionId, finished);
-          call = Invocation.settle(call, finished.invocations[0].reply, budget);
+          const finished = PhysicalCall.finish(running, outcome, step + 1);
+          history.physicalCalls.set(physicalCallId, finished);
+          call = LogicalCall.settle(call, finished.calls[0].reply, budget);
           replay = move === "suspend";
 
           if (replay) {
@@ -130,11 +130,11 @@ it.effect.prop(
               status: { _tag: "Succeeded" as const, value: step },
             };
 
-            history.invocations.set(child.invocationId, child);
-            yield* Replay.bind(call, executionId, reply, functions, history, () => child);
-            expect(Invocation.next(call, { maxAttempts: budget }, history)).toBeDefined();
+            history.logicalCalls.set(child.logicalCallId, child);
+            yield* Replay.bind(call, physicalCallId, reply, functions, history, () => child);
+            expect(LogicalCall.next(call, { maxAttempts: budget }, history)).toBeDefined();
 
-            expect(history.executions.get(executionId)!.invocations[0].reply).toEqual(
+            expect(history.physicalCalls.get(physicalCallId)!.calls[0].reply).toEqual(
               Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
             );
           }
@@ -156,41 +156,41 @@ it.effect.prop(
           }
         }
 
-        history.invocations.set(invocationId, call);
-        const executions = [...history.executions.values()];
+        history.logicalCalls.set(logicalCallId, call);
+        const physicalCalls = [...history.physicalCalls.values()];
 
         yield* db.commit(
           Effect.gen(function* () {
             const tx = yield* Transaction;
-            yield* tx.replace(invocations, [call]);
-            yield* tx.replace(execution, executions);
+            yield* tx.replace(logicalCalls, [call]);
+            yield* tx.replace(physicalCall, physicalCalls);
           }),
         );
 
-        const stored = yield* db.snapshot(invocations);
-        const batches = yield* db.snapshot(execution);
+        const stored = yield* db.snapshot(logicalCalls);
+        const batches = yield* db.snapshot(physicalCall);
         expect(stored.rows).toEqual([call]);
-        expect(batches.rows).toEqual(executions);
+        expect(batches.rows).toEqual(physicalCalls);
       }
     }).pipe(Effect.provide(layerMemory)),
 );
 
-it.effect("a shared execution retries only the input with budget left", () =>
+it.effect("a shared physical call retries only the input with budget left", () =>
   Effect.gen(function* () {
     const rpc = Worker.make(Job)[Worker.Rpcs].requests.get(Job.id)!;
 
-    const history: Invocation.History = {
-      invocations: new Map([
+    const history: LogicalCall.History = {
+      logicalCalls: new Map([
         ["a", { ...queued("a"), attempt: 1 }],
         ["b", queued("b")],
       ]),
-      executions: new Map(),
+      physicalCalls: new Map(),
       dependencies: new Map(),
     };
 
     const budget = Context.get(rpc.annotations, Fn.Requirements).retry.maxAttempts;
     const functions = new Map([[Job.id, Job]]);
-    let pending = [...history.invocations.values()];
+    let pending = [...history.logicalCalls.values()];
     let batch = 0;
 
     while (Arr.isArrayNonEmpty(pending)) {
@@ -198,41 +198,47 @@ it.effect("a shared execution retries only the input with budget left", () =>
         pending,
         (call) =>
           Replay.prepare(
-            Invocation.next(call, { maxAttempts: budget }, history)!,
+            LogicalCall.next(call, { maxAttempts: budget }, history)!,
             functions,
             history,
           ),
         { concurrency: 1 },
       );
 
-      const running = Execution.running(Job.id, `p${++batch}`, batch, items);
+      const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
       const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
-      const finished = Execution.finish(running, Execution.Outcome.Replied({ replies }), batch + 1);
-      history.executions.set(finished.executionId, finished);
+
+      const finished = PhysicalCall.finish(
+        running,
+        PhysicalCall.Outcome.Replied({ replies }),
+        batch + 1,
+      );
+
+      history.physicalCalls.set(finished.physicalCallId, finished);
       pending = [];
 
-      for (const { invocationId, reply } of finished.invocations) {
-        const call = Invocation.start(history.invocations.get(invocationId)!);
-        const next = Invocation.settle(call, reply, budget);
-        history.invocations.set(invocationId, next);
+      for (const { logicalCallId, reply } of finished.calls) {
+        const call = LogicalCall.start(history.logicalCalls.get(logicalCallId)!);
+        const next = LogicalCall.settle(call, reply, budget);
+        history.logicalCalls.set(logicalCallId, next);
 
-        if (Invocation.Status.guards.Retrying(next.status)) {
+        if (LogicalCall.Status.guards.Retrying(next.status)) {
           pending.push(next);
         }
       }
     }
 
-    expect([...history.executions.values()]).toMatchObject([
+    expect([...history.physicalCalls.values()]).toMatchObject([
       {
-        invocations: [
-          { invocationId: "a", attempt: 2 },
-          { invocationId: "b", attempt: 1 },
+        calls: [
+          { logicalCallId: "a", attempt: 2 },
+          { logicalCallId: "b", attempt: 1 },
         ],
       },
-      { invocations: [{ invocationId: "b", attempt: 2 }] },
+      { calls: [{ logicalCallId: "b", attempt: 2 }] },
     ]);
 
-    expect(history.invocations.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
-    expect(history.invocations.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
+    expect(history.logicalCalls.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
+    expect(history.logicalCalls.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
   }),
 );

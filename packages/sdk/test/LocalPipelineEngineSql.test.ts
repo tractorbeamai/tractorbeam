@@ -97,8 +97,8 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
     expect(reopened).toEqual([{ size: 5 }, { size: 5 }]);
     expect(sent).toBe(2);
     expect(attempts.map((execution) => execution.attempts[0].attempt)).toEqual([1, 2]);
-    expect(attempts[0]!.attempts[0].invocationId).toBe(attempts[1]!.attempts[0].invocationId);
-    expect(attempts[0]!.executionId).not.toBe(attempts[1]!.executionId);
+    expect(attempts[0]!.attempts[0].logicalCallId).toBe(attempts[1]!.attempts[0].logicalCallId);
+    expect(attempts[0]!.physicalCallId).not.toBe(attempts[1]!.physicalCallId);
   }).pipe(Effect.provide(Sql)),
 );
 
@@ -212,7 +212,7 @@ it.effect("HTTP timeouts exhaust the attempt budget and leave the outcome indete
       yield* Deferred.await(second);
       yield* TestClock.adjust(1000);
       yield* evaluation;
-      const calls = yield* service.evaluate(Query.from(slow.invocations).select((r) => r));
+      const calls = yield* service.evaluate(Query.from(slow.logicalCalls).select((r) => r));
       expect(calls.map((call) => call.status)).toEqual([{ _tag: "Indeterminate" }]);
       expect(attempts).toEqual([1, 2]);
     }).pipe(
@@ -309,7 +309,7 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
       expect(restored).toEqual(start);
 
       const calls = yield* service.evaluate(
-        Query.from(Normalize.invocations).select((r) => ({ status: r.status })),
+        Query.from(Normalize.logicalCalls).select((r) => ({ status: r.status })),
       );
 
       expect(calls).toEqual([{ status: { _tag: "Succeeded", value: "HELLO" } }]);
@@ -409,13 +409,13 @@ for (const transport of ["local", "HTTP"]) {
           const service = yield* pipeline;
           const done = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
           yield* TestClock.adjust(899);
-          const executionHistory = Query.from(analyze.executions).select((r) => r);
+          const physical = Query.from(analyze.physicalCalls).select((r) => r);
           const first = executions[0]!;
 
-          const history = yield* service.evaluate(executionHistory);
+          const history = yield* service.evaluate(physical);
 
           expect(history).toMatchObject([
-            { executionId: first.executionId, status: "indeterminate" },
+            { physicalCallId: first.physicalCallId, status: "indeterminate" },
           ]);
 
           expect(executions).toHaveLength(2);
@@ -426,11 +426,11 @@ for (const transport of ["local", "HTTP"]) {
           const retry = executions[2]!;
 
           expect(retry.attempts[0]).toMatchObject({
-            invocationId: first.attempts[0].invocationId,
+            logicalCallId: first.attempts[0].logicalCallId,
             attempt: 2,
           });
 
-          expect(retry.executionId).not.toBe(first.executionId);
+          expect(retry.physicalCallId).not.toBe(first.physicalCallId);
           expect(sent).toBe(transport === "HTTP" ? 3 : 0);
         }).pipe(Effect.provide(engine(pipeline)));
       }).pipe(
@@ -540,13 +540,13 @@ for (const [transport, interrupted] of [
             )
           : LocalPipelineEngine.layerSql(pipeline);
 
-        const calls = Query.from(parent.invocations).select((r) => ({
-          id: r.invocationId,
+        const calls = Query.from(parent.logicalCalls).select((r) => ({
+          id: r.logicalCallId,
           status: r.status,
         }));
 
         const dependencies = Query.from(parent.dependencies).select((edge) => edge);
-        const executionHistory = Query.from(parent.executions).select((p) => p);
+        const physical = Query.from(parent.physicalCalls).select((p) => p);
 
         const { id, edges } = yield* Effect.gen(function* () {
           const service = yield* pipeline;
@@ -579,7 +579,7 @@ for (const [transport, interrupted] of [
           expect(edges).toHaveLength(interrupted === "parent" ? 2 : 3);
           const shared = edges.filter((edge) => edge.functionId === first.id);
           expect(shared).toHaveLength(2);
-          expect(shared[0]!.childInvocationId).toEqual(shared[1]!.childInvocationId);
+          expect(shared[0]!.childLogicalCallId).toEqual(shared[1]!.childLogicalCallId);
           return { id: rows[0]!.id, edges };
         }).pipe(Effect.provide(Engine));
 
@@ -603,16 +603,18 @@ for (const [transport, interrupted] of [
           expect(attempts).toEqual([1, 2]);
 
           const restored = yield* service.evaluate(dependencies);
-          const executions = yield* service.evaluate(executionHistory);
+          const physicalCalls = yield* service.evaluate(physical);
           expect(restored).toEqual(edges);
-          expect(executions).toHaveLength(3);
+          expect(physicalCalls).toHaveLength(3);
 
           for (const edge of restored) {
-            expect(edge.parentInvocationId).toBe(id);
+            expect(edge.parentLogicalCallId).toBe(id);
 
-            expect(executions.find((p) => p.executionId === edge.executionId)).toMatchObject({
+            expect(
+              physicalCalls.find((p) => p.physicalCallId === edge.physicalCallId),
+            ).toMatchObject({
               status: "completed",
-              invocations: [{ invocationId: id, attempt: 1 }],
+              calls: [{ logicalCallId: id, attempt: 1 }],
             });
           }
         }).pipe(Effect.provide(Engine));
@@ -754,7 +756,7 @@ for (const maxAttempts of [1, 2]) {
             yield* Deferred.await(resumed);
           }
 
-          const calls = yield* service.evaluate(Query.from(analyze.invocations).select((r) => r));
+          const calls = yield* service.evaluate(Query.from(analyze.logicalCalls).select((r) => r));
           expect(calls).toHaveLength(1);
 
           if (maxAttempts === 1) {
@@ -768,7 +770,7 @@ for (const maxAttempts of [1, 2]) {
             [1, 2].slice(0, maxAttempts),
           );
 
-          expect(new Set(executions.map((e) => e.attempts[0].invocationId)).size).toBe(1);
+          expect(new Set(executions.map((e) => e.attempts[0].logicalCallId)).size).toBe(1);
         }).pipe(Effect.provide(Engine));
       }).pipe(Effect.provide(Sql)),
   );
@@ -890,11 +892,11 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       const service = yield* pipeline;
       const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
       const failure = yield* Effect.flip(first);
-      const calls = yield* service.evaluate(Query.from(sink.executions).select((r) => r));
+      const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
       const snapshot = yield* service.snapshot(failed);
       expect(writes).toBe(1);
       expect(calls).toMatchObject([{ status: "indeterminate" }]);
-      const id = calls[0]!.invocations[0].invocationId;
+      const id = calls[0]!.calls[0].logicalCallId;
       expect(snapshot.rows).toEqual([{ id, error: "No acknowledgement before restart" }]);
       expect(failure.cause).toMatchObject({ deliveryId: id, attempts: 1 });
     }).pipe(Effect.provide(Engine));
@@ -932,7 +934,7 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
 
   const Engine = LocalPipelineEngine.layerSql(pipeline);
   const deliveries = Query.from(Send.deliveries).select((r) => r);
-  const executionHistory = Query.from(Send.executions).select((r) => r);
+  const physical = Query.from(Send.physicalCalls).select((r) => r);
 
   const interrupt = Effect.gen(function* () {
     const engine = yield* pipeline;
@@ -1005,17 +1007,17 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
         });
       }
 
-      const calls = yield* engine.evaluate(executionHistory);
+      const calls = yield* engine.evaluate(physical);
       expect(calls).toHaveLength(3);
-      expect(new Set(executions.map((e) => e.executionId)).size).toBe(3);
+      expect(new Set(executions.map((e) => e.physicalCallId)).size).toBe(3);
 
       for (const [i, execution] of executions.entries()) {
-        const attempt = { invocationId: ids[i], attempt: i === 1 ? 2 : 1 };
+        const attempt = { logicalCallId: ids[i], attempt: i === 1 ? 2 : 1 };
         expect(execution.attempts).toMatchObject([attempt]);
-        const call = calls.find((c) => c.executionId === execution.executionId)!;
-        expect(call).toMatchObject({ status: "completed", invocations: [attempt] });
+        const call = calls.find((c) => c.physicalCallId === execution.physicalCallId)!;
+        expect(call).toMatchObject({ status: "completed", calls: [attempt] });
 
-        expect(call.invocations[0].result).toEqual(
+        expect(call.calls[0].result).toEqual(
           Option.some(i === 0 ? Result.fail("lost acknowledgement") : Result.succeed(undefined)),
         );
       }

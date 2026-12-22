@@ -32,7 +32,7 @@ export type LogicalOutbox = {
   readonly query: Query<Fields>;
   readonly retry: NonNullable<Fn.ExecutionOptions["retry"]>;
   readonly deliveries: { id: string; schema: Schema.Top };
-  readonly executions: { id: string; schema: Schema.Top };
+  readonly physicalCalls: { id: string; schema: Schema.Top };
 };
 
 // Only logical data crosses into the engine. Even inline handlers belong to
@@ -107,7 +107,7 @@ export function plan(name: string, members: Members) {
         "query",
         "retry",
         "deliveries",
-        "executions",
+        "physicalCalls",
       ]),
     ),
   };
@@ -117,8 +117,8 @@ export function plan(name: string, members: Members) {
   unique("relation", [
     ...logicalPlan.inboxes,
     ...logicalPlan.views,
-    ...logicalPlan.functions.flatMap((fn) => [fn.invocations, fn.executions, fn.dependencies]),
-    ...logicalPlan.outboxes.flatMap((outbox) => [outbox.deliveries, outbox.executions]),
+    ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.dependencies]),
+    ...logicalPlan.outboxes.flatMap((outbox) => [outbox.deliveries, outbox.physicalCalls]),
   ]);
 
   return logicalPlan;

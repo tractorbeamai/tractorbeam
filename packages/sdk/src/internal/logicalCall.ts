@@ -4,50 +4,44 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import { Status as DeliveryStatus } from "../Outbox.ts";
-import { type Execution, rows } from "./execution.ts";
 import * as Fn from "./fn.ts";
 import type { Delivery } from "./outbox.ts";
+import { type PhysicalCall, rows } from "./physicalCall.ts";
 import { Call, type Results } from "./workerProtocol.ts";
 
 export type Attempt = {
-  invocationId: string;
+  logicalCallId: string;
   input: unknown;
   attempt: number;
   delay: number;
   results?: typeof Results.Type;
 };
 
-export function Invocation(fn: Fn.Logical) {
+export function LogicalCall(fn: Fn.Logical) {
   return Schema.Struct({
     functionId: Schema.String,
     input: Schema.toType(fn.input),
     memoKey: Schema.String,
     since: Schema.UndefinedOr(Schema.Int),
-    invocationId: Schema.String,
+    logicalCallId: Schema.String,
     attempt: Schema.Int,
     status: Fn.status(Schema.toType(fn.output), Schema.toType(fn.error)),
-  }).pipe(Schema.encodeKeys({ invocationId: "logicalCallId" }));
+  });
 }
 
-export type Invocation = ReturnType<typeof Invocation>["Type"];
+export type LogicalCall = ReturnType<typeof LogicalCall>["Type"];
 
 export const Dependency = Schema.Struct({
-  parentInvocationId: Schema.String,
-  executionId: Schema.String,
-  childInvocationId: Schema.String,
+  parentLogicalCallId: Schema.String,
+  physicalCallId: Schema.String,
+  childLogicalCallId: Schema.String,
   request: Call,
-}).pipe(
-  Schema.encodeKeys({
-    parentInvocationId: "parentLogicalCallId",
-    childInvocationId: "childLogicalCallId",
-    executionId: "physicalCallId",
-  }),
-);
+});
 export type Dependency = typeof Dependency.Type;
 
 export type History = {
-  invocations: Map<string, Invocation>;
-  executions: Map<string, Execution>;
+  logicalCalls: Map<string, LogicalCall>;
+  physicalCalls: Map<string, PhysicalCall>;
   dependencies: Map<string, readonly Dependency[]>;
 };
 
@@ -56,7 +50,7 @@ export const queued = Status.cases.Queued.make({});
 const indeterminate = Status.cases.Indeterminate.make({});
 const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
 
-export function settled({ status }: Invocation) {
+export function settled({ status }: LogicalCall) {
   return terminal(status);
 }
 
@@ -70,7 +64,7 @@ const delay = (policy: Retry, attempt: number) =>
       )
     : 0;
 
-function ordinal(call: Invocation | Delivery) {
+function ordinal(call: LogicalCall | Delivery) {
   const advance = () => call.attempt + 1;
   const idle = () => undefined;
   return Match.valueTags(call.status, {
@@ -85,7 +79,7 @@ function ordinal(call: Invocation | Delivery) {
 }
 
 export function next(
-  call: Invocation | Delivery,
+  call: LogicalCall | Delivery,
   retry: Retry,
   history: History,
 ): Attempt | undefined {
@@ -95,42 +89,42 @@ export function next(
     return;
   }
 
-  const { invocationId, input } =
+  const { logicalCallId, input } =
     "deliveryId" in call
       ? {
-          invocationId: call.deliveryId,
+          logicalCallId: call.deliveryId,
           input: { deliveryId: call.deliveryId, changes: call.changes },
         }
       : call;
 
   if (Status.guards.Suspended(call.status)) {
     // Earlier results are replayed but must not wake the parent again.
-    const edges = history.dependencies.get(invocationId)!;
-    const latest = edges.at(-1)!.executionId;
+    const edges = history.dependencies.get(logicalCallId)!;
+    const latest = edges.at(-1)!.physicalCallId;
 
     if (
       !edges.some(
-        ({ executionId, childInvocationId }) =>
-          executionId === latest && settled(history.invocations.get(childInvocationId)!),
+        ({ physicalCallId, childLogicalCallId }) =>
+          physicalCallId === latest && settled(history.logicalCalls.get(childLogicalCallId)!),
       )
     ) {
       return;
     }
 
-    return { invocationId, input, attempt, delay: 0 };
+    return { logicalCallId, input, attempt, delay: 0 };
   }
 
   if (attempt > retry.maxAttempts) {
     return;
   }
 
-  return { invocationId, input, attempt, delay: delay(retry, attempt) };
+  return { logicalCallId, input, attempt, delay: delay(retry, attempt) };
 }
 
 export function start(call: Delivery): Delivery;
-export function start(call: Invocation): Invocation;
+export function start(call: LogicalCall): LogicalCall;
 
-export function start(call: Invocation | Delivery): Invocation | Delivery {
+export function start(call: LogicalCall | Delivery): LogicalCall | Delivery {
   const attempt = ordinal(call);
 
   if (attempt === undefined) {
@@ -140,15 +134,15 @@ export function start(call: Invocation | Delivery): Invocation | Delivery {
   return { ...call, attempt, status: Status.cases.Running.make({}) };
 }
 
-type Reply = Execution["invocations"][number]["reply"];
+type Reply = PhysicalCall["calls"][number]["reply"];
 export function settle(call: Delivery, reply: Reply, budget: number): Delivery;
-export function settle(call: Invocation, reply: Reply, budget: number): Invocation;
+export function settle(call: LogicalCall, reply: Reply, budget: number): LogicalCall;
 
 export function settle(
-  call: Invocation | Delivery,
+  call: LogicalCall | Delivery,
   reply: Reply,
   budget: number,
-): Invocation | Delivery {
+): LogicalCall | Delivery {
   if (!Status.guards.Running(call.status)) {
     throw new Error(`Cannot settle ${call.status._tag}`);
   }
@@ -189,9 +183,9 @@ function deliveryFailure(call: Delivery, error: string, retry: boolean): Deliver
 }
 
 export function reject(call: Delivery): Delivery;
-export function reject(call: Invocation): Invocation;
+export function reject(call: LogicalCall): LogicalCall;
 
-export function reject(call: Invocation | Delivery): Invocation | Delivery {
+export function reject(call: LogicalCall | Delivery): LogicalCall | Delivery {
   if (!Status.guards.Running(call.status)) {
     throw new Error(`Cannot reject ${call.status._tag}`);
   }
@@ -201,14 +195,14 @@ export function reject(call: Invocation | Delivery): Invocation | Delivery {
     : { ...call, status: queued };
 }
 
-export function abandon(call: Invocation): Invocation {
+export function abandon(call: LogicalCall): LogicalCall {
   return settled(call) ? call : { ...call, status: indeterminate };
 }
 
 export function recover(call: Delivery, budget: number): Delivery;
-export function recover(call: Invocation, budget: number): Invocation;
+export function recover(call: LogicalCall, budget: number): LogicalCall;
 
-export function recover(call: Invocation | Delivery, budget: number): Invocation | Delivery {
+export function recover(call: LogicalCall | Delivery, budget: number): LogicalCall | Delivery {
   const retry = call.attempt < budget;
 
   if ("deliveryId" in call) {
@@ -235,22 +229,28 @@ export function inspect(
   history: History,
   sources: Map<string, readonly unknown[]>,
 ) {
-  const invocations = [];
+  const logicalCalls = [];
   const edges = [];
 
-  for (const { functionId, invocationId, input, memoKey, status } of history.invocations.values()) {
+  for (const {
+    functionId,
+    logicalCallId,
+    input,
+    memoKey,
+    status,
+  } of history.logicalCalls.values()) {
     if (functionId !== fn.id) {
       continue;
     }
 
-    invocations.push({ invocationId, input, memoKey, status });
+    logicalCalls.push({ logicalCallId, input, memoKey, status });
 
-    for (const { request, ...edge } of history.dependencies.get(invocationId) ?? []) {
+    for (const { request, ...edge } of history.dependencies.get(logicalCallId) ?? []) {
       edges.push({ ...edge, functionId: request.functionId });
     }
   }
 
-  sources.set(fn.invocations.id, invocations);
-  sources.set(fn.executions.id, rows(fn.id, history));
+  sources.set(fn.logicalCalls.id, logicalCalls);
+  sources.set(fn.physicalCalls.id, rows(fn.id, history));
   sources.set(fn.dependencies.id, edges);
 }

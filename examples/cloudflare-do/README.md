@@ -8,7 +8,7 @@ The [pipeline](src/Triage.ts) is ordinary Tractorbeam code with no Cloudflare im
 
 ```
 client ──HTTP──▶ Worker (Api) ──RPC──▶ Durable Object "triage" ──binding──▶ Workers AI
-                                        └─ SQLite: inputs, batch IDs, classifications, pending invocations
+                                        └─ SQLite: inputs, batch IDs, classifications, pending calls
 ```
 
 The arrows show who opens each connection.
@@ -60,7 +60,7 @@ Cloudflare evicts an idle object from memory and restarts it when the next reque
 | When the object stops | What happens on the next request |
 | --- | --- |
 | Between batches | Totals and recorded answers are intact. Nothing is recomputed. |
-| While the classifier is running | The engine reopens and retries the invocation if attempts remain. The interrupted attempt counts against the budget of three. |
+| While a call is running | The engine reopens and retries the call if attempts remain. The interrupted attempt counts against the budget of three. |
 | Before the client got its response | Send the same batch ID again. It waits for the original batch, which isn't counted twice. |
 
 A request keeps the object running while it waits. If the client disconnects and the object is evicted, unfinished work resumes on the next request to the object, which can be any route.

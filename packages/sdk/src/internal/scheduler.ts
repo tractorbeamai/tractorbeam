@@ -33,7 +33,7 @@ export type State = {
 // must recheck live demand, batch compatibility, unique claims and all hard constraints.
 // Outside-TI: delay every input including clock observations. Feed committed reservations
 // back at the next logical time. Otherwise a selection can consume the last slot, retract
-// itself, free the slot and repeat. Withdrawal never undoes a committed execution.
+// itself, free the slot and repeat. Withdrawal never undoes a committed physical call.
 // TODO: Explore user-defined relational operators with indexed partition state and
 // change batches for solvers that consume and retract many rows, beyond scalar Fn and batching.
 // One free worker slot per selection. Undefined waits for new facts or a resource deadline.
@@ -52,7 +52,7 @@ export function validate(pending: ReadonlyMap<number, Computation>, { calls }: C
     new Set(calls).size !== calls.length ||
     calls.some((id) => !pending.has(id) || !compatible(first, pending.get(id)!))
   ) {
-    throw new Error("Invalid execution");
+    throw new Error("Invalid physical call");
   }
 }
 

@@ -12,11 +12,11 @@ const leases = table(
   Schema.Struct({
     token: Schema.String,
     pipeline: Schema.String,
-    executionId: Schema.String,
+    physicalCallId: Schema.String,
     grant: Schema.Int,
     expires: Schema.Finite,
     limit: Schema.NullOr(Schema.Finite),
-  }).pipe(Schema.encodeKeys({ executionId: "physicalCallId" })),
+  }),
 );
 
 const receiptTable = table(
@@ -57,7 +57,7 @@ export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
 
   function issue(
     pipeline: string,
-    executionId: string,
+    physicalCallId: string,
     grant: number,
     at: number,
     timeout: number,
@@ -65,7 +65,7 @@ export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
     const lease: Lease = {
       token: SecureRandom.uuidV4Unsafe(),
       pipeline,
-      executionId,
+      physicalCallId,
       grant,
       expires: at + Math.min(lifetime, timeout),
       limit: Number.isFinite(timeout) ? at + timeout : null,
@@ -134,7 +134,7 @@ export const make = Effect.fnUntraced(function* (db: Storage["Service"]) {
   }
 
   const outstanding = (pipeline: string, id: string) =>
-    open.values().some((lease) => lease.pipeline === pipeline && lease.executionId === id);
+    open.values().some((lease) => lease.pipeline === pipeline && lease.physicalCallId === id);
 
   const expired = (now: number) => open.values().filter((lease) => lease.expires <= now);
 

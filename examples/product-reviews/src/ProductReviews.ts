@@ -55,10 +55,10 @@ export const Opinions = View.make("Opinions", {
 export const Embed = Ai.embed("EmbedLabel");
 
 export const ModelCalls = {
-  [ReadReview.id]: Query.from(ReadReview.invocations)
+  [ReadReview.id]: Query.from(ReadReview.logicalCalls)
     .groupBy((c) => ({ status: c.status._tag }))
     .aggregate(() => ({ calls: count() })),
-  [Embed.id]: Query.from(Embed.invocations)
+  [Embed.id]: Query.from(Embed.logicalCalls)
     .groupBy((c) => ({ status: c.status._tag }))
     .aggregate(() => ({ calls: count() })),
 };

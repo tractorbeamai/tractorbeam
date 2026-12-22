@@ -141,7 +141,7 @@ it.effect.prop(
       const admit = (grant: Grant) => {
         const { payload, at } = grant;
         const { inputs, attempts } = payload;
-        const invocationIds = attempts.map((item) => item.invocationId);
+        const logicalCallIds = attempts.map((item) => item.logicalCallId);
         const holders = live(at);
 
         if (holders.length >= limit) {
@@ -152,21 +152,23 @@ it.effect.prop(
           inputs.length < 1 ||
           inputs.length > 3 ||
           new Set(inputs.map((i) => i.group)).size !== 1 ||
-          invocationIds.length !== inputs.length ||
-          new Set(invocationIds).size !== inputs.length ||
+          logicalCallIds.length !== inputs.length ||
+          new Set(logicalCallIds).size !== inputs.length ||
           new Set(inputs.map((i) => owner.get(i.id))).size !== 1
         ) {
           fail(`Grant ${grant.token} is not one compatible batch from one wave`);
         }
 
-        const busy = new Set(holders.flatMap((g) => g.payload.attempts.map((a) => a.invocationId)));
+        const busy = new Set(
+          holders.flatMap((g) => g.payload.attempts.map((a) => a.logicalCallId)),
+        );
 
-        if (invocationIds.some((id) => busy.has(id) || settled.has(id))) {
-          fail(`Grant ${grant.token} reassigns an invocation that is live or settled`);
+        if (logicalCallIds.some((id) => busy.has(id) || settled.has(id))) {
+          fail(`Grant ${grant.token} reassigns a logical call that is live or settled`);
         }
 
-        if (grants.some((g) => g.payload.executionId === payload.executionId)) {
-          fail(`Reused execution ${payload.executionId}`);
+        if (grants.some((g) => g.payload.physicalCallId === payload.physicalCallId)) {
+          fail(`Reused physical call ${payload.physicalCallId}`);
         }
 
         for (const [i, input] of inputs.entries()) {
@@ -176,10 +178,10 @@ it.effect.prop(
           if (
             current.attempt !== (previous?.attempt ?? 0) + 1 ||
             current.attempt > maxAttempts ||
-            (previous && previous.invocationId !== current.invocationId)
+            (previous && previous.logicalCallId !== current.logicalCallId)
           ) {
             fail(
-              `Invalid attempt ${current.attempt} for input ${input.id}, call ${current.invocationId}`,
+              `Invalid attempt ${current.attempt} for input ${input.id}, call ${current.logicalCallId}`,
             );
           }
 
@@ -219,7 +221,7 @@ it.effect.prop(
               const item = latest.get(id);
               return (
                 !held.has(id) &&
-                (!item || (item.attempt < maxAttempts && !settled.has(item.invocationId)))
+                (!item || (item.attempt < maxAttempts && !settled.has(item.logicalCallId)))
               );
             }),
           );
@@ -309,7 +311,7 @@ it.effect.prop(
             grant.settled = exit;
 
             for (const item of grant.payload.attempts) {
-              settled.add(item.invocationId);
+              settled.add(item.logicalCallId);
             }
           }
         });
@@ -438,7 +440,7 @@ it.effect.prop(
           expect(exit.value, log.join("\n")).toEqual(
             wave.inputs.map(({ id }) => {
               const item = latest.get(id);
-              return item?.attempt === maxAttempts && !settled.has(item.invocationId)
+              return item?.attempt === maxAttempts && !settled.has(item.logicalCallId)
                 ? { _tag: "Indeterminate" }
                 : { _tag: "Succeeded", value: id * 10 };
             }),

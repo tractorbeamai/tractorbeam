@@ -3,7 +3,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { OutboxError, Status } from "../Outbox.ts";
-import { Outcome } from "./execution.ts";
+import { Outcome } from "./physicalCall.ts";
 import { Change, type Fields, type Query } from "./query.ts";
 
 export function Delivery(query: Query<Fields>): Schema.Schema<Delivery> {
@@ -28,7 +28,7 @@ export function unacknowledged(row: Delivery) {
   return !Status.guards.Succeeded(row.status);
 }
 
-// Store the same diagnostic on the delivery and execution, never a live exception.
+// Store the same diagnostic on the delivery and physical call, never a live exception.
 export function diagnostic(outcome: Outcome): Outcome {
   if (!Outcome.$is("Replied")(outcome)) {
     return outcome;

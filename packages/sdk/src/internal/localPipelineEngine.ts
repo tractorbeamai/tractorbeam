@@ -20,10 +20,10 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import * as Execution from "./execution.ts";
 import { Requirements } from "./fn.ts";
-import * as Invocation from "./invocation.ts";
 import * as Leases from "./leases.ts";
+import * as LogicalCall from "./logicalCall.ts";
+import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
@@ -54,7 +54,7 @@ export type Change = {
 type Pending = ResourceBudgets.Demand & {
   entry: Scheduler.Computation;
   rpc: Procedure;
-  call: Invocation.Attempt;
+  call: LogicalCall.Attempt;
   parent: { traceId: string; spanId: string; sampled: boolean } | undefined;
 };
 
@@ -144,7 +144,7 @@ export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, 
 const recheckAt = (evaluation: Resource.Evaluation) =>
   evaluation.status === "waiting" ? (evaluation.recheckAt ?? Infinity) : Infinity;
 
-function payload(executionId: string, calls: Arr.NonEmptyReadonlyArray<Invocation.Attempt>) {
+function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<LogicalCall.Attempt>) {
   const results = calls.find((call) => call.results !== undefined)?.results;
 
   if (results && calls.length !== 1) {
@@ -152,8 +152,8 @@ function payload(executionId: string, calls: Arr.NonEmptyReadonlyArray<Invocatio
   }
 
   return Effect.succeed({
-    executionId,
-    attempts: Arr.map(calls, ({ invocationId, attempt }) => ({ invocationId, attempt })),
+    physicalCallId,
+    attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
   });
@@ -187,23 +187,23 @@ function makeInvoker<R extends Rpc.Any>(
       EngineError.refail,
     );
 
-    const invocation = yield* Effect.forkChild(
+    const fiber = yield* Effect.forkChild(
       timeout === undefined
         ? call
         : call.pipe(Effect.timeoutOrElse({ duration: timeout, orElse: () => Effect.undefined })),
     );
 
-    const exit = yield* Fiber.await(invocation);
+    const exit = yield* Fiber.await(fiber);
 
     if (Exit.isFailure(exit)) {
       return Cause.hasInterruptsOnly(exit.cause)
-        ? Execution.Outcome.Unknown()
-        : Execution.Outcome.Rejected({ cause: exit.cause });
+        ? PhysicalCall.Outcome.Unknown()
+        : PhysicalCall.Outcome.Rejected({ cause: exit.cause });
     }
 
     return exit.value === undefined
-      ? Execution.Outcome.Unknown()
-      : Execution.Outcome.Replied({ replies: exit.value });
+      ? PhysicalCall.Outcome.Unknown()
+      : PhysicalCall.Outcome.Replied({ replies: exit.value });
   });
 }
 
@@ -226,11 +226,11 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const budgets = yield* ResourceBudgets.make(db, worker[Resources], active);
   let nextGrant = Math.max(leases.nextGrant, budgets.nextGrant);
 
-  function active({ pipeline, executionId }: ResourceBudgets.Charge) {
+  function active({ pipeline, physicalCallId }: ResourceBudgets.Charge) {
     const registered = pipelines.get(pipeline);
     return registered
-      ? registered.running(executionId) !== undefined
-      : leases.outstanding(pipeline, executionId);
+      ? registered.running(physicalCallId) !== undefined
+      : leases.outstanding(pipeline, physicalCallId);
   }
 
   const permit = yield* Semaphore.make(1);
@@ -243,13 +243,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const stop = (cause: Cause.Cause<EngineError>) =>
     Deferred.fail(stopped, EngineError.make({ cause }));
 
-  // Durable invocation status takes over when an execution starts. Backoff and
-  // replay preparation both reserve an invocation before it enters selection.
+  // Durable logical call status takes over when a physical call starts. Backoff and
+  // replay preparation both reserve a logical call before it enters selection.
   const State = Data.taggedEnum<State>();
   const states = new Map<string, State>();
 
   function current(item: Pending) {
-    const state = states.get(item.call.invocationId);
+    const state = states.get(item.call.logicalCallId);
     return State.$is("Pending")(state) && state.item === item;
   }
 
@@ -292,7 +292,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const enqueueBatch = Effect.fn("Scheduling.enqueue", { captureStackTrace: false })(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly Invocation.Attempt[],
+    calls: readonly LogicalCall.Attempt[],
   ) {
     const { batch } = Context.get(rpc.annotations, Requirements);
     const maxSize = batch?.maxSize ?? 1;
@@ -336,7 +336,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     }
 
     for (const item of ready) {
-      const id = item.call.invocationId;
+      const id = item.call.logicalCallId;
 
       if (!State.$is("Blocked")(states.get(id))) {
         // Preserve enqueue order, independent of how long preparation took.
@@ -351,17 +351,17 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const schedule = Effect.fnUntraced(function* (
     pipeline: string,
     rpc: Procedure,
-    calls: readonly Invocation.Attempt[],
-    prepare?: (call: Invocation.Attempt) => Effect.Effect<Invocation.Attempt, Schema.SchemaError>,
+    calls: readonly LogicalCall.Attempt[],
+    prepare?: (call: LogicalCall.Attempt) => Effect.Effect<LogicalCall.Attempt, Schema.SchemaError>,
   ) {
-    const fresh = calls.filter(({ invocationId }) => !states.has(invocationId));
+    const fresh = calls.filter(({ logicalCallId }) => !states.has(logicalCallId));
 
     if (!fresh.length) {
       return;
     }
 
-    for (const { invocationId } of fresh) {
-      states.set(invocationId, State.Preparing());
+    for (const { logicalCallId } of fresh) {
+      states.set(logicalCallId, State.Preparing());
     }
 
     const inputs = prepare
@@ -385,7 +385,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         (cause) =>
           exclusive(
             Effect.sync(() => {
-              const ids = fresh.map((call) => call.invocationId).filter((key) => states.has(key));
+              const ids = fresh.map((call) => call.logicalCallId).filter((key) => states.has(key));
               pipelines.get(pipeline)!.block(ids, cause);
               wake();
             }),
@@ -418,15 +418,15 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const settleLeased = Effect.fnUntraced(function* (
     lease: Leases.Lease,
-    outcome: Execution.Outcome,
+    outcome: PhysicalCall.Outcome,
     at: number,
     exit?: Schema.Json,
   ) {
     const pipeline = pipelines.get(lease.pipeline);
-    const execution = pipeline?.running(lease.executionId);
+    const physicalCall = pipeline?.running(lease.physicalCallId);
     const close = leases.close(lease, exit);
 
-    if (!pipeline || !execution) {
+    if (!pipeline || !physicalCall) {
       if (exit !== undefined) {
         return yield* Effect.die("Missing running call for a live report");
       }
@@ -434,7 +434,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       return yield* commit(close);
     }
 
-    const change = yield* pipeline.settle(execution, outcome, at);
+    const change = yield* pipeline.settle(physicalCall, outcome, at);
     yield* commit(close, change);
   });
 
@@ -442,7 +442,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     const now = yield* Clock.currentTimeMillis;
 
     for (const lease of leases.expired(now)) {
-      yield* settleLeased(lease, Execution.Outcome.Unknown(), lease.expires);
+      yield* settleLeased(lease, PhysicalCall.Outcome.Unknown(), lease.expires);
     }
 
     return leases.nextExpiry();
@@ -463,30 +463,30 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const authorize = Effect.fnUntraced(function* (
     items: Arr.NonEmptyReadonlyArray<Pending>,
-    executionId: string,
+    physicalCallId: string,
     at: number,
     grant: number,
     placement: Change | undefined,
   ) {
     const { pipeline, rpc } = items[0];
 
-    const execution = Execution.running(
+    const physicalCall = PhysicalCall.running(
       rpc._tag,
-      executionId,
+      physicalCallId,
       at,
       Arr.map(items, (item) => item.call),
     );
 
-    const change = yield* pipelines.get(pipeline)!.start(execution);
+    const change = yield* pipelines.get(pipeline)!.start(physicalCall);
 
     yield* commit(
       ...(placement ? [placement] : []),
-      budgets.charge(items, executionId, grant, at),
+      budgets.charge(items, physicalCallId, grant, at),
       {
         write: change.write,
         install: Effect.gen(function* () {
-          for (const { invocationId } of execution.invocations) {
-            states.delete(invocationId);
+          for (const { logicalCallId } of physicalCall.calls) {
+            states.delete(logicalCallId);
           }
 
           yield* change.install;
@@ -497,7 +497,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   function block(items: Arr.NonEmptyReadonlyArray<Pending>, cause: EngineError) {
     pipelines.get(items[0].pipeline)!.block(
-      items.map((item) => item.call.invocationId),
+      items.map((item) => item.call.logicalCallId),
       Cause.fail(cause),
     );
 
@@ -542,16 +542,16 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           if (selected) {
             const items = batch(selected);
             const { pipeline, rpc } = items[0];
-            const executionId = SecureRandom.uuidV4Unsafe();
+            const physicalCallId = SecureRandom.uuidV4Unsafe();
 
             const encoded = yield* Effect.result(
               Effect.gen(function* () {
                 const request = yield* payload(
-                  executionId,
+                  physicalCallId,
                   Arr.map(items, (item) => item.call),
                 );
 
-                return yield* prepare(items[0], executionId, request);
+                return yield* prepare(items[0], physicalCallId, request);
               }),
             );
 
@@ -568,7 +568,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
                 if (stale.length) {
                   for (const { call } of stale) {
-                    states.delete(call.invocationId);
+                    states.delete(call.logicalCallId);
                   }
 
                   wake();
@@ -595,7 +595,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
                 const { change, value } = encoded.success(grant, at);
 
                 const result = yield* Effect.result(
-                  authorize(items, executionId, at, grant, change),
+                  authorize(items, physicalCallId, at, grant, change),
                 );
 
                 if (Result.isFailure(result)) {
@@ -673,14 +673,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           return;
         }
 
-        const execution = pipelines.get(lease.pipeline)?.running(lease.executionId);
+        const physicalCall = pipelines.get(lease.pipeline)?.running(lease.physicalCallId);
 
-        if (!execution) {
+        if (!physicalCall) {
           yield* wait(revision, lease.expires);
           continue;
         }
 
-        const rpc = yield* lookup(execution.functionId);
+        const rpc = yield* lookup(physicalCall.functionId);
 
         const reply = yield* Schema.decodeEffect(exitCodec(rpc))(exit).pipe(
           Effect.mapError((cause) => InvalidCompletion.make({ cause })),
@@ -690,13 +690,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
             return yield* InvalidCompletion.make();
           }
-        } else if (reply.value.length !== execution.invocations.length) {
+        } else if (reply.value.length !== physicalCall.calls.length) {
           return yield* InvalidCompletion.make();
         }
 
         const outcome = Exit.isSuccess(reply)
-          ? Execution.Outcome.Replied({ replies: reply.value })
-          : Execution.Outcome.Rejected({
+          ? PhysicalCall.Outcome.Replied({ replies: reply.value })
+          : PhysicalCall.Outcome.Rejected({
               cause: Cause.map(reply.cause, (cause) => EngineError.make({ cause })),
             });
 
@@ -716,24 +716,24 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const selector = yield* Semaphore.make(1);
 
-  const startDirect = acquire(({ pipeline, rpc }, executionId, request) =>
+  const startDirect = acquire(({ pipeline, rpc }, physicalCallId, request) =>
     Effect.map(Schema.decodeEffect(Schema.toType(rpc.payloadSchema))(request), (input) => () => ({
-      value: { registered: pipelines.get(pipeline)!, executionId, rpc, input },
+      value: { registered: pipelines.get(pipeline)!, physicalCallId, rpc, input },
     })),
   ).pipe(selector.withPermits(1));
 
   const direct = (invoke: ReturnType<typeof makeInvoker>) =>
     Effect.gen(function* () {
       while (true) {
-        const { registered, executionId, rpc, input } = yield* startDirect;
+        const { registered, physicalCallId, rpc, input } = yield* startDirect;
 
         const outcome = yield* invoke(rpc, input);
 
         yield* exclusive(
           Effect.gen(function* () {
-            const execution = registered.running(executionId)!;
+            const physicalCall = registered.running(physicalCallId)!;
             const now = yield* Clock.currentTimeMillis;
-            const change = yield* registered.settle(execution, outcome, now);
+            const change = yield* registered.settle(physicalCall, outcome, now);
 
             yield* commit(change);
           }),

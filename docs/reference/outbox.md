@@ -49,7 +49,7 @@ One input batch can produce several deliveries. For example, two classifiers mig
 
 Unlike a [subscription](pipeline.md#subscribe), an outbox keeps separate commits separate. If a row appears in one commit and disappears in the next, you'll receive both changes. If the row comes and goes within one commit, you'll see neither. If every event matters, deliver a query over [immutable event rows](../changes.md).
 
-Each outbox delivers in commit order, one delivery at a time. A slow destination holds up later deliveries to that outbox. Other outboxes and function invocations can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
+Each outbox delivers in commit order, one delivery at a time. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
 
 ## Handle a lost acknowledgement
 
@@ -103,20 +103,20 @@ Inside `program`, [insert the batch with `wait: false`](pipeline.md#insert-a-bat
 | `Succeeded` | Tractorbeam recorded the acknowledgement. |
 | `Failed` | The delivery exhausted its attempts. `status.error` describes the last failure as a string. |
 
-One delivery can take several attempts. Each time the engine authorizes a worker to write the changes, it records an **execution**. Query `Metrics.executions` to see individual attempts, including failures before a success:
+To see individual attempts, including failures before a success, query `Metrics.physicalCalls`:
 
 ```ts
-const attempts = Query.from(Metrics.executions)
-  .unnest((p) => ({ invocation: p.invocations }))
+const attempts = Query.from(Metrics.physicalCalls)
+  .unnest((p) => ({ call: p.calls }))
   .select((p) => ({
-    deliveryId: p.invocation.invocationId,
-    executionId: p.executionId,
-    attempt: p.invocation.attempt,
-    result: p.invocation.result,
+    deliveryId: p.call.logicalCallId,
+    physicalCallId: p.physicalCallId,
+    attempt: p.call.attempt,
+    result: p.call.result,
   }));
 ```
 
-The rows follow the [function history format](fn.md#see-what-happened-to-each-input). Each retry has a new `executionId` and the same `invocationId`, equal to `deliveryId`. A reported failure carries a string error. If the second attempt succeeds, you'll see two executions but only one delivery, with `attempt: 2` and status `Succeeded`.
+The rows follow the [function history format](fn.md#see-what-happened-to-each-input). Each retry has a new `physicalCallId` and the same `logicalCallId`, equal to `deliveryId`. A reported failure carries a string error. If the second attempt succeeds, you'll see two physical calls but only one delivery, with `attempt: 2` and status `Succeeded`.
 
 ## Failed deliveries
 

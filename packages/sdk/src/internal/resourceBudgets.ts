@@ -12,11 +12,11 @@ const chargeTable = (key: string, demand: Schema.Schema<unknown>) =>
     `assignments/charges/${key}`,
     Schema.Struct({
       pipeline: Schema.String,
-      executionId: Schema.String,
+      physicalCallId: Schema.String,
       grant: Schema.Int,
       at: Schema.Finite,
       demand,
-    }).pipe(Schema.encodeKeys({ executionId: "physicalCallId" })),
+    }),
   );
 
 export type Charge = ReturnType<typeof chargeTable>["schema"]["Type"];
@@ -123,7 +123,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
 
   function charge(
     items: Arr.NonEmptyReadonlyArray<Demand>,
-    executionId: string,
+    physicalCallId: string,
     grant: number,
     at: number,
   ): Change {
@@ -135,7 +135,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
         grant,
         at,
         pipeline,
-        executionId,
+        physicalCallId,
         demand: rows[index],
       })),
     }));

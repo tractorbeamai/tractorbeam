@@ -82,21 +82,21 @@ it.effect.prop(
           Schema.toCodecJson(echo.Live[RpcId].payloadSchema),
         )(grant.payload);
 
-        const executions = Query.from(echo.executions).select((r) => ({
-          id: r.executionId,
+        const physicalCalls = Query.from(echo.physicalCalls).select((r) => ({
+          id: r.physicalCallId,
           status: r.status,
-          invocations: r.invocations,
+          calls: r.calls,
         }));
 
         const running = yield* service
-          .evaluate(executions)
+          .evaluate(physicalCalls)
           .pipe(Effect.repeat({ until: (rows) => rows.length > 0 }));
 
         expect(running).toEqual([
           {
-            id: payload.executionId,
+            id: payload.physicalCallId,
             status: "running",
-            invocations: [{ ...payload.attempts[0], result: Option.none() }],
+            calls: [{ ...payload.attempts[0], result: Option.none() }],
           },
         ]);
 
@@ -106,13 +106,13 @@ it.effect.prop(
 
         yield* client.Complete({ token: grant.token, exit });
         yield* evaluation;
-        const completed = yield* service.evaluate(executions);
+        const completed = yield* service.evaluate(physicalCalls);
 
         expect(completed).toEqual([
           {
-            id: payload.executionId,
+            id: payload.physicalCallId,
             status: "completed",
-            invocations: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
+            calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
           },
         ]);
       }).pipe(
@@ -162,9 +162,9 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
       );
 
       const attempts = yield* service.evaluate(
-        Query.from(parent.executions)
-          .unnest((p) => ({ invocation: p.invocations }))
-          .select((p) => ({ attempt: p.invocation.attempt })),
+        Query.from(parent.physicalCalls)
+          .unnest((p) => ({ call: p.calls }))
+          .select((p) => ({ attempt: p.call.attempt })),
       );
 
       expect(rows).toEqual([{ id: 5 }]);
@@ -231,7 +231,7 @@ it.effect("a singleton batch rejects suspension without losing the assignment", 
 );
 
 it.effect(
-  "renewal extends authority and expiry retries only the invocation with fresh authority",
+  "renewal extends authority and expiry retries only the logical call with fresh authority",
   () =>
     Effect.gen(function* () {
       const retrying = EmbeddingsLive.definition.toLayer({
@@ -285,11 +285,11 @@ it.effect(
       const original = yield* decode(first.payload);
       const replacement = yield* decode(second.payload);
       expect(original.attempts[0].attempt).toBe(1);
-      expect(replacement.executionId).not.toBe(original.executionId);
+      expect(replacement.physicalCallId).not.toBe(original.physicalCallId);
 
       expect(second.payload).toMatchObject({
         inputs: original.inputs,
-        attempts: [{ logicalCallId: original.attempts[0].invocationId, attempt: 2 }],
+        attempts: [{ logicalCallId: original.attempts[0].logicalCallId, attempt: 2 }],
       });
 
       const malformed = yield* Effect.flip(engine.Complete({ token: second.token, exit: null }));
@@ -390,7 +390,7 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
 
     expect(second.payload).toMatchObject({
       inputs: ["b"],
-      attempts: [{ logicalCallId: original.attempts[1]!.invocationId, attempt: 2 }],
+      attempts: [{ logicalCallId: original.attempts[1]!.logicalCallId, attempt: 2 }],
     });
 
     const exit = yield* encode(Exit.succeed([Result.fail("still busy")]));
@@ -399,7 +399,7 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     yield* done;
 
     const results = yield* service.evaluate(
-      Query.from(fn.invocations).select((row) => ({ input: row.input, status: row.status })),
+      Query.from(fn.logicalCalls).select((row) => ({ input: row.input, status: row.status })),
     );
 
     expect(results).toEqual([

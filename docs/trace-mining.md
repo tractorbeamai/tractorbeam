@@ -67,10 +67,10 @@ An empty `failures` array would still produce a row: the model examined the tran
 
 ## Account for the missing trace
 
-Counting rows in `Suspicious` can't tell you which session is missing. Start one step earlier, with `Candidates`. A left join keeps each candidate even if there's no matching invocation yet. Use the function's memo key to look up the invocation for its messages:
+Counting rows in `Suspicious` can't tell you which session is missing. Start one step earlier, with `Candidates`. A left join keeps each candidate even if there's no matching call yet. Use the function's memo key to look up the call for its messages:
 
 ```ts
-const extractions = Query.from(ExtractFailures.invocations).select((c) => ({
+const extractions = Query.from(ExtractFailures.logicalCalls).select((c) => ({
   memoKey: c.memoKey,
   status: c.status._tag,
 }));
@@ -81,7 +81,7 @@ export const ExtractionCoverage = Query.from(Candidates)
   .aggregate(() => ({ traces: count() }));
 ```
 
-Look for `Extraction coverage` in the output. Seven traces show `Succeeded` and one shows `Failed`. Grouping by the tag counts all successes together even when their findings differ. Because we started with transcripts, the totals count affected sessions even if several share one invocation. To see what failed, `FailedExtractions` reads the invocation's input and `InferenceFailed` error from the same history without asking the model to try again.
+Look for `Extraction coverage` in the output. Seven traces show `Succeeded` and one shows `Failed`. Grouping by the tag counts all successes together even when their findings differ. Because we started with transcripts, the totals count affected sessions even if several share one call. To see what failed, `FailedExtractions` reads the call's input and `InferenceFailed` error from the same history without asking the model to try again.
 
 ## Diagnose only serious findings
 
@@ -145,4 +145,4 @@ Suppose the team asks for a second dashboard and a fourth detector. The dashboar
 
 To turn that estimate into a budget, measure input and output tokens on representative transcripts and apply your provider's rates. Check [which prompt edits require new answers](reference/ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer) before a backfill.
 
-Check throughput separately. If your embedding provider accepts four inputs in one [batch](reference/fn.md#batch-invocations), you may be able to make fewer requests while paying for the same number of tokens. Measure how many transcripts your workers finish per second and compare that with your arrival rate. If you process ten per second and receive ten per second, you have no spare capacity to catch up after an outage.
+Check throughput separately. If your embedding provider accepts four inputs in one [batch](reference/fn.md#batch-calls), you may be able to make fewer requests while paying for the same number of tokens. Measure how many transcripts your workers finish per second and compare that with your arrival rate. If you process ten per second and receive ten per second, you have no spare capacity to catch up after an outage.

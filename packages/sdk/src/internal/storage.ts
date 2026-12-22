@@ -46,12 +46,13 @@ export class Transaction extends Context.Service<
   }
 >()("@tractorbeam/sdk/internal/storage/Transaction") {}
 
-export function table<const N extends string, S extends Schema.Top>(id: N, schema: S) {
+export function table<const N extends string, F extends Fields>(id: N, schema: Schema.Struct<F>) {
   const self = {
     kind: "table" as const,
     id,
     schema,
-    insert: (row: S["Type"]) => Effect.flatMap(Transaction, (tx) => tx.insert(self, row)),
+    insert: (row: Schema.Struct.Type<F>) =>
+      Effect.flatMap(Transaction, (tx) => tx.insert(self, row)),
   };
 
   return self;

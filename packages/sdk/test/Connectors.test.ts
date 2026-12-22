@@ -14,8 +14,8 @@ import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
 const assignment = <A>(input: A) =>
   ({
-    executionId: SecureRandom.uuidV4Unsafe(),
-    attempts: [{ invocationId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
+    physicalCallId: SecureRandom.uuidV4Unsafe(),
+    attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
     inputs: [input],
   }) as const;
 

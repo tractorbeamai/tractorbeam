@@ -9,7 +9,7 @@ import * as RpcServer from "effect/rpc/RpcServer";
 
 import * as Worker from "./internal/worker.ts";
 
-// Push executions to a worker using the host's HTTP client.
+// Push physical calls to a worker using the host's HTTP client.
 export const layerProtocol = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
   RpcClient.layerProtocolHttp(options).pipe(Layer.provide(RpcSerialization.layerJson));
 
