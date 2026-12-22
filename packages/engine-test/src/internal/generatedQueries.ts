@@ -181,7 +181,7 @@ class Terms {
   // Never a bare literal: the SDK only accepts literals as right operands.
   num(depth: number): Term {
     const columns = this.columns("num", false);
-    const option = depth <= 0 ? 0 : this.c.pick(10);
+    const option = depth <= 0 ? 0 : this.c.pick(9);
 
     if (option === 0) {
       return columns.length
@@ -210,19 +210,14 @@ class Terms {
         return call("num", "greatest", [x, y], Query.greatest, `MAX(${x.sql}, ${y.sql})`);
       }
       case 5: {
-        // The engine fails the whole query on division by zero, where SQL returns NULL.
-        const [x, y] = [a(), literal(this.c.item([1, 2, 3, -2]))];
-        return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`);
-      }
-      case 6: {
         const x = a();
         return call("num", "ceil", [x], Query.ceil, `CEIL(${x.sql})`);
       }
-      case 7: {
+      case 6: {
         const [x, y] = [this.nullable(depth - 1), b()];
         return call("num", "coalesce", [x, y], Query.coalesce, `COALESCE(${x.sql}, ${y.sql})`);
       }
-      case 8:
+      case 7:
         return this.when(this.bool(depth - 1), b(), b());
       default: {
         const x = a();
@@ -240,6 +235,11 @@ class Terms {
 
     if (columns.length && !this.c.pick(2)) {
       return column(this.c.item(columns));
+    }
+
+    if (this.c.pick(2)) {
+      const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
+      return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`, true);
     }
 
     return this.when(this.bool(depth - 1), this.operand(depth - 1), null);

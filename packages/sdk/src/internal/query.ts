@@ -194,7 +194,8 @@ export const lte = binary("lte", Schema.Boolean);
 export const add = binary("add", Schema.Finite);
 export const sub = binary("sub", Schema.Finite);
 export const mul = binary("mul", Schema.Finite);
-export const div = binary("div", Schema.Finite);
+// Dividing by zero gives null, as in SQLite.
+export const div = binary("div", Schema.NullOr(Schema.Finite));
 export const greatest = binary("greatest", Schema.Finite);
 
 export function cosineSimilarity<R extends string>(

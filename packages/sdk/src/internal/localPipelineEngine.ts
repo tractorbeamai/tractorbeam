@@ -414,7 +414,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     }
   });
 
-  // An answer can make a view fail, such as by a division by zero. Stop the
+  // An answer can make a view fail, such as by an overflow. Stop the
   // calls that gave it, as for a malformed reply, and keep the other pipelines
   // running. An unavailable database says nothing about the answer.
   const settle = Effect.fnUntraced(function* (
