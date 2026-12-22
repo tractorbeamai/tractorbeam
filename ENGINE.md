@@ -40,7 +40,9 @@ Each query describes its operations through `from`, `steps` and `select`. `query
 
 For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range. A queued call that nothing needs any more is not outstanding.
 
-Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Waits for earlier batches are unaffected.
+Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. A later batch's exhausted delivery leaves waits for earlier batches unaffected, with one exception.
+
+One worker reply can answer calls that different batches requested. An engine may count everything that follows from such a reply toward the earliest of those batches. A wait never ends before its own work does, but it can then also cover, or fail because of, work that a later batch unlocked.
 
 Running `pipeline.evaluate(query)` captures finite inbox inputs and returns rows. With `wait: false` the query captures its inputs when started, not when awaited. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
 

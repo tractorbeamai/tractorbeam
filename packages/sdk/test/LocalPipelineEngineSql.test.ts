@@ -16,6 +16,7 @@ import {
 } from "@tractorbeam/sdk";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -778,80 +779,96 @@ for (const maxAttempts of [1, 2]) {
   );
 }
 
-it.effect("one resumed worker batch preserves each input's downstream delivery boundary", () => {
-  const started = Deferred.makeUnsafe<void>();
-  const writing = Deferred.makeUnsafe<void>();
-  const release = Deferred.makeUnsafe<void>();
-  const batches: (readonly string[])[] = [];
-  const written: string[] = [];
+it.effect(
+  "inserts answered by one resumed worker batch both wait for everything it unlocks",
+  () => {
+    const started = Deferred.makeUnsafe<void>();
+    const writing = Deferred.makeUnsafe<void>();
+    const release = Deferred.makeUnsafe<void>();
+    const batches: (readonly string[])[] = [];
+    const written: string[] = [];
 
-  const classify = Fn.make("Classify", {
-    input: Schema.String,
-    output: Schema.String,
-    retry: { maxAttempts: 2 },
-    batch: { maxSize: 2, maxWait: 0 },
-    run: (ids) =>
-      Effect.gen(function* () {
-        batches.push(ids);
+    const classify = Fn.make("Classify", {
+      input: Schema.String,
+      output: Schema.String,
+      retry: { maxAttempts: 2 },
+      batch: { maxSize: 2, maxWait: 0 },
+      run: (ids) =>
+        Effect.gen(function* () {
+          batches.push(ids);
 
-        if (batches.length <= 2) {
-          if (batches.length === 2) {
-            yield* Deferred.succeed(started, undefined);
+          if (batches.length <= 2) {
+            if (batches.length === 2) {
+              yield* Deferred.succeed(started, undefined);
+            }
+
+            return yield* Effect.never;
           }
 
-          return yield* Effect.never;
-        }
+          return ids.map((id) => Result.succeed(id));
+        }),
+    });
 
-        return ids.map((id) => Result.succeed(id));
-      }),
-  });
+    const sink = Outbox.make("Sink", {
+      query: Query.from(Requests).select((r) => ({ id: classify.call(r.id) })),
+      to: ({ changes }) =>
+        Effect.gen(function* () {
+          for (const { row } of changes) {
+            if (row.id === b.id) {
+              yield* Deferred.succeed(writing, undefined);
+              yield* Deferred.await(release);
+            }
 
-  const sink = Outbox.make("Sink", {
-    query: Query.from(Requests).select((r) => ({ id: classify.call(r.id) })),
-    to: ({ changes }) =>
-      Effect.gen(function* () {
-        for (const { row } of changes) {
-          if (row.id === b.id) {
-            yield* Deferred.succeed(writing, undefined);
-            yield* Deferred.await(release);
+            written.push(row.id);
           }
+        }),
+    });
 
-          written.push(row.id);
-        }
-      }),
-  });
+    const pipeline = Pipeline.make("Mixed", {
+      inboxes: [Requests],
+      functions: [classify],
+      outboxes: [sink],
+    });
 
-  const pipeline = Pipeline.make("Mixed", {
-    inboxes: [Requests],
-    functions: [classify],
-    outboxes: [sink],
-  });
+    const Engine = LocalPipelineEngine.layerSql(pipeline);
+    return Effect.gen(function* () {
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
 
-  const Engine = LocalPipelineEngine.layerSql(pipeline);
-  return Effect.gen(function* () {
-    yield* Effect.gen(function* () {
-      const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false }).pipe(Effect.asVoid);
-      yield* service.evaluate(Requests.insert([b]), { id: "two", wait: false }).pipe(Effect.asVoid);
-      yield* Deferred.await(started);
-    }).pipe(Effect.provide(Engine));
+        yield* service
+          .evaluate(Requests.insert([a]), { id: "one", wait: false })
+          .pipe(Effect.asVoid);
 
-    yield* Effect.gen(function* () {
-      const service = yield* pipeline;
-      const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
-      const second = yield* service.evaluate(Requests.insert([]), { id: "two", wait: false });
-      const waiting = yield* Effect.forkChild(second);
-      yield* Deferred.await(writing);
-      yield* first;
-      expect(batches[2]).toEqual([a.id, b.id]);
-      expect(written).toEqual([a.id]);
-      expect(waiting.pollUnsafe()).toBeUndefined();
-      yield* Deferred.succeed(release, undefined);
-      yield* second;
-      expect(written).toEqual([a.id, b.id]);
-    }).pipe(Effect.provide(Engine));
-  }).pipe(Effect.provide(Sql));
-});
+        yield* service
+          .evaluate(Requests.insert([b]), { id: "two", wait: false })
+          .pipe(Effect.asVoid);
+
+        yield* Deferred.await(started);
+      }).pipe(Effect.provide(Engine));
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
+        const second = yield* service.evaluate(Requests.insert([]), { id: "two", wait: false });
+
+        const waits = yield* Effect.forEach([first, second], (wait) => Effect.forkChild(wait), {
+          concurrency: 1,
+        });
+
+        yield* Deferred.await(writing);
+        yield* Effect.yieldNow;
+        expect(batches[2]).toEqual([a.id, b.id]);
+        expect(waits.map((wait) => wait.pollUnsafe())).toEqual([undefined, undefined]);
+        yield* Deferred.succeed(release, undefined);
+        yield* Effect.forEach(waits, Fiber.join, { concurrency: 1 });
+
+        expect(written.toSorted()).toEqual([a.id, b.id].toSorted());
+        const deliveries = yield* service.evaluate(Query.from(sink.deliveries).select((r) => r));
+        expect(deliveries).toHaveLength(1);
+      }).pipe(Effect.provide(Engine));
+    }).pipe(Effect.provide(Sql));
+  },
+);
 
 it.effect("an interrupted final write is indeterminate and cannot spend another attempt", () => {
   const started = Deferred.makeUnsafe<void>();
