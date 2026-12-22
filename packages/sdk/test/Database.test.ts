@@ -49,7 +49,7 @@ const answers = new Map([
   [
     "Weigh",
     {
-      key: String,
+      key: { prefix: ["Weigh"] },
       recorded: Query.from(weights).select((w) => ({ key: w.key, value: w.weight })),
     },
   ],
@@ -217,7 +217,8 @@ describe.each([
                     yield* tx.put(jobs, change.job);
                   } else {
                     staged.weights.set(change.n, change.weight);
-                    yield* tx.put(weights, { key: String(change.n), weight: change.weight });
+                    const key = yield* tx.memoKey(answers.get("Weigh")!, change.n, Schema.Int);
+                    yield* tx.put(weights, { key, weight: change.weight });
                   }
                 }
 

@@ -101,5 +101,9 @@ function pack(value: unknown): unknown {
   ];
 }
 
-const stringify = Schema.encodeResult(Schema.fromJsonString(Schema.Unknown));
-export const encode = (value: unknown) => Result.getOrThrow(stringify(pack(value)));
+const json = Schema.fromJsonString(Schema.Unknown);
+const encodeJson = Schema.encodeResult(json);
+const decodeJson = Schema.decodeResult(json);
+export const stringify = (value: unknown) => Result.getOrThrow(encodeJson(value));
+export const parse = (text: string) => Result.getOrThrow(decodeJson(text));
+export const encode = (value: unknown) => stringify(pack(value));

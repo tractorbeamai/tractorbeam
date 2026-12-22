@@ -502,7 +502,12 @@ type Step =
   | { readonly extend: Projection }
   | { readonly unnest: Node; readonly as: string }
   | {
-      readonly orderBy: readonly { readonly node: Node; readonly direction: "asc" | "desc" }[];
+      readonly orderBy: readonly {
+        readonly node: Node;
+        readonly direction: "asc" | "desc";
+        // Storage writes a bigint as text, which would otherwise sort as a string.
+        readonly type: "string" | "number" | "bigint";
+      }[];
       readonly limit: number;
     }
   | { readonly latestBy: Node; readonly orderBy: Node };
@@ -550,6 +555,22 @@ type On<R extends string, C extends Selection<R>, F extends Fields> = (
   left: Columns<R, Selected<C>>,
   right: Columns<R, F>,
 ) => Expression<boolean, R>;
+
+function orderType(ast: SchemaAST.AST): "string" | "number" | "bigint" {
+  if (SchemaAST.isUnion(ast)) {
+    return orderType(ast.types[0]!);
+  }
+
+  if (SchemaAST.isLiteral(ast)) {
+    return typeof ast.literal as "string" | "number" | "bigint";
+  }
+
+  if (SchemaAST.isBigInt(ast)) {
+    return "bigint";
+  }
+
+  return SchemaAST.isNumber(ast) ? "number" : "string";
+}
 
 class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   readonly #from: R;
@@ -605,6 +626,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const orderBy = build(this.#row).map(({ value, direction }) => ({
       node: value[ExpressionTypeId].node,
       direction,
+      type: orderType(value[ExpressionTypeId].schema.ast),
     }));
 
     return {

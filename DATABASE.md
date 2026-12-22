@@ -145,6 +145,12 @@ interface Database {
   snapshot<F>(view: View<F>): Effect<Snapshot<F>, DatabaseError>;
   // One view's current rows. The view need not be installed.
   rows<F>(view: View<F>): Effect<readonly Row<F>[], DatabaseError | ViewError>;
+  // The key that a query uses to look up a call with this input.
+  memoKey(
+    answers: Answers,
+    input: unknown,
+    schema: Schema,
+  ): Effect<string, DatabaseError | SchemaError>;
   subscribe<F>(view: View<F>, after: string): Stream<Frame<F>, DatabaseError | InvalidCursor>;
 }
 
@@ -218,9 +224,9 @@ With an explicit function `key`, several inputs can share one key. `missing` the
 
 #### Deriving demand and joining answers are separate steps
 
-`demand` returns one `uses` query per call and leaves the view's own query alone. Inside these queries a call means "the recorded answer for this key", and a row without one waits. The TypeScript evaluator already reads calls that way, so LocalPipelineEngine needs nothing more.
+`demand` returns one `uses` query per call and leaves the view's own query alone. Inside these queries a call means "the recorded answer for this key", and a row without one waits.
 
-A database that compiles queries also has to turn each remaining call into a join with `answers`, as `analyzed` does above. TODO: write that step for Tractorbeam Database. The rules about unanswered rows apply to it.
+A database that compiles queries also has to look up each remaining call in `answers`, as `analyzed` does above. [`compile`](packages/sdk/src/internal/sqlQuery.ts) does this for SQLite with a scalar subquery, where SQL null means the answer is missing and the text `null` is an ordinary null. TODO: write that step for Tractorbeam Database. The rules about unanswered rows apply to it.
 
 #### One transaction handles one cause
 
@@ -242,7 +248,7 @@ A handler that requests a child is not query demand. The engine records that req
 | Requirement | Status |
 | --- | --- |
 | A transaction reads views that include its own writes. `missing` and `demand` must never lag. | #3355's `Transaction.query` documents this. TODO: confirm it for installed views, and never make these two eventual. |
-| `memoKey` gives the same bytes in the database as in the [SDK](packages/sdk/src/internal/value.ts). | TODO: add the function and test both against shared examples. A mismatch would run paid calls again. |
+| `memoKey` gives one input the same key every time. | The database computes every key, including those for calls a handler requests, so the SDK never has to match its bytes. Changing how a database writes a key would run paid calls again. |
 | Two writers can't create the same call. | Key calls by memo key. The second writer gets `Conflict`. LocalPipelineEngine keys them by logical call ID today. |
 | A write that makes a view fail, such as by an overflow, fails differently from an unavailable database. | `transaction` fails with `ViewError` and commits nothing. The engine rejects the answer on this and stops on a `DatabaseError`. TODO: confirm #3355 can tell them apart. |
 
@@ -264,7 +270,7 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 
 ### What LocalPipelineEngine implements
 
-[`Database`](packages/sdk/src/internal/database.ts) has a memory and a SQL implementation. Both evaluate queries in TypeScript.
+[`Database`](packages/sdk/src/internal/database.ts) has two implementations that share only this interface. The memory version runs the [TypeScript evaluator](packages/sdk/src/internal/evaluate.ts), which defines the right answer. The SQLite version [compiles each query to SQL](packages/sdk/src/internal/sqlQuery.ts) and installs views as SQLite views. A [property test](packages/sdk/test/SqlQuery.test.ts) checks that both give the same rows or fail for the same reason. They can differ in the last digits of a sum and in how they order text outside the Basic Multilingual Plane.
 
 | Part of the interface | LocalPipelineEngine |
 | --- | --- |

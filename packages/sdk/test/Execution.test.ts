@@ -59,6 +59,7 @@ it.effect.prop(
   ({ moves, budget }) =>
     Effect.gen(function* () {
       const db = yield* Database;
+      yield* db.define(logicalCalls, physicalCalls);
       const logicalCallId = "a";
       let call = queued(logicalCallId);
 

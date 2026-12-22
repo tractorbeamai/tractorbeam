@@ -9,7 +9,6 @@ import { type Evaluation, invoke } from "./evaluation.ts";
 import * as Procedure from "./procedure.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
-import { encode, project } from "./value.ts";
 
 export { all } from "./evaluation.ts";
 
@@ -187,14 +186,20 @@ export interface Logical extends Contract {
   readonly dependencies: { id: string; schema: Schema.Top };
 }
 
-export function memoKey(fn: Logical, input: unknown) {
+// What a memo key covers: `prefix`, then the named input fields or the whole input.
+export type KeyParts = {
+  readonly prefix: readonly Schema.Json[];
+  readonly fields?: readonly string[];
+};
+
+export function keyParts(fn: Logical): KeyParts {
   const operation = fn[Operation];
 
   if (fn.key === undefined && operation) {
-    return encode([fn.id, operation.name, operation.config, input]);
+    return { prefix: [fn.id, operation.name, operation.config ?? null] };
   }
 
-  return encode([fn.id, Array.isArray(fn.key) ? project(input, fn.key) : input]);
+  return { prefix: [fn.id], ...(Array.isArray(fn.key) && { fields: fn.key }) };
 }
 
 export interface Fn<
