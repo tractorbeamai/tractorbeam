@@ -5,8 +5,7 @@
   "description": "Index public PDFs and find the pages behind a name.",
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
-    "start": "node --env-file-if-exists=.env src/main.ts"
+    "check": "tsc --noEmit"
   },
   "dependencies": {
     "@effect/ai-openai": "^4.2.1",

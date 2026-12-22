@@ -45,7 +45,6 @@ const classified = Query.from(Failures).select((f) => ({
 const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
-  outboxes: [],
 });
 
 const program = Effect.gen(function* () {
@@ -76,7 +75,7 @@ classify Request timed out
 
 Notice that defining the query doesn't run the classifier. Tractorbeam knows which inputs the classifier needs, but it doesn't need to compute anything until you ask for the result.
 
-`Analytics` is the **pipeline** that brings the inbox and function together. We're going to read the results ourselves, so we leave `outboxes` empty. You'd add an [outbox](reference/outbox.md) if you wanted to send changes to another system.
+`Analytics` is the **pipeline** that brings the inbox and function together. We're going to read the results ourselves, so we leave out `outboxes`. You'd add an [outbox](reference/outbox.md) if you wanted to send changes to another system.
 
 ### When the classifier runs
 
@@ -181,13 +180,23 @@ npm install @effect/sql-sqlite-node
 
 ```diff
 -await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
-+const live = LocalPipelineEngine.layerSql(Analytics).pipe(
-+  Layer.provide(SqliteClient.layer({ filename: "analytics.db" })),
++export default LocalPipelineEngine.run(
++  Analytics,
++  { storage: SqliteClient.layer({ filename: "analytics.db" }), providers: Layer.empty },
++  program,
 +);
-+await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
-Run `node first.ts` twice. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch IDs and the answers. Sending the same batch IDs again doesn't add more failures.
+`LocalPipelineEngine.run` puts the pipeline, its storage and the program in one place. `providers` is where you'd supply a model client. This classifier doesn't call one, so pass `Layer.empty`.
+
+The file now exports the program without running it. Rename it to `tractorbeam.run.ts`, the name that the `tractorbeam` command looks for:
+
+```sh
+mv first.ts tractorbeam.run.ts
+npx tractorbeam run
+```
+
+Run `npx tractorbeam run` a second time. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch IDs and the answers. Sending the same batch IDs again doesn't add more failures.
 
 ## Next steps
 

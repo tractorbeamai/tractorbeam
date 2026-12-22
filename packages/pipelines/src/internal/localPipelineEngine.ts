@@ -17,6 +17,8 @@ import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { Database } from "./database.ts";
@@ -28,6 +30,8 @@ import * as PhysicalCall from "./physicalCall.ts";
 import { type PhysicalRpc, Rejected, type Procedure } from "./physicalRpc.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
+import * as Preview from "./preview.ts";
+import type { Fields, Query } from "./query.ts";
 import * as RegisteredPipeline from "./registeredPipeline.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
 import * as Revision from "./revision.ts";
@@ -97,6 +101,74 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
   }
 
   return local;
+}
+
+export const Entry = Symbol.for("@tractorbeam/pipelines/LocalPipelineEngine/Entry");
+
+export type Queries = Readonly<
+  Record<
+    string,
+    | Query<Fields>
+    | {
+        readonly parameters: readonly string[];
+        readonly decode: (values: unknown) => Effect.Effect<Query<Fields>, Schema.SchemaError>;
+      }
+  >
+>;
+
+/**
+ * Runs a program against one pipeline with everything it needs: `storage` holds
+ * the pipeline's state, and `providers` supplies the services that its functions,
+ * outboxes and the program use.
+ *
+ * Returns an ordinary Effect. Nothing starts until you run it: each run opens the
+ * storage, providers and engine, then closes them when the program ends. Export it as the default from `tractorbeam.run.ts` for
+ * `tractorbeam run`, or run it yourself.
+ */
+export function run<P extends Worker.Implemented, Id, StorageError, ProvidersError, A, E, R>(
+  pipeline: P &
+    Context.Key<Id, Pipeline.Service> &
+    Required<Pipeline.Members> & {
+      readonly id: string;
+      layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
+    },
+  options: {
+    readonly storage: Layer.Layer<SqlClient.SqlClient, StorageError>;
+    readonly queries?: Queries;
+    // Inferring from the pipeline and program alone reports a missing service here.
+    readonly providers: Layer.Layer<
+      NoInfer<Worker.LocalRequirements<P> | Exclude<R, Id>>,
+      ProvidersError
+    >;
+  },
+  program: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | EngineError | SqlError.SqlError | StorageError | ProvidersError> {
+  // Only the engine sees `storage`, so a function can use a SqlClient of its own.
+  const engine = withDatabase(SqlDatabase.layer.pipe(Layer.provide(options.storage)))(pipeline);
+  const Live = Layer.provideMerge(engine, options.providers);
+
+  // TypeScript can't subtract generic services. The options above require each one.
+  /* oxlint-disable effecttsgo/strict-effect-provide -- Each command is a separate application entry point. */
+  const application = Effect.provide(program, Live) as Effect.Effect<
+    A,
+    E | Layer.Error<typeof Live>
+  >;
+
+  // Each CLI command runs only its own effect. Planning never provides the live engine.
+  return Object.assign(application, {
+    [Entry]: {
+      queries: options.queries ?? {},
+      plan: (query?: Query<Fields>) =>
+        Effect.provide(Preview.plan(pipeline, query), options.storage),
+      inspect: Effect.provide(Preview.inspect(pipeline), options.storage),
+      query: (query: Query<Fields>) =>
+        Effect.provide(
+          Effect.flatMap(Effect.service(pipeline), (service) => service.evaluate(query)),
+          Live,
+        ),
+    },
+  });
+  /* oxlint-enable effecttsgo/strict-effect-provide */
 }
 
 /** @internal */

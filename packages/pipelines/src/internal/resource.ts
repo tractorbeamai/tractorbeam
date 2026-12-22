@@ -1,9 +1,11 @@
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
+import { Execution } from "./execution.ts";
 import { calledFunctions, type Fields, inputs, type Query } from "./query.ts";
 import { Build, type Policy, relations, type Tables } from "./resourcePolicy.ts";
 import { named } from "./service.ts";
@@ -48,7 +50,19 @@ export function decision(rows: readonly unknown[]): Decision {
   return row;
 }
 
+export type Consumption = {
+  readonly physicalCallId: string;
+  readonly resource: string;
+  readonly amount: unknown;
+};
+export const ConsumptionObservers = Context.Reference<readonly ((entry: Consumption) => void)[]>(
+  "@tractorbeam/pipelines/ConsumptionObservers",
+  { defaultValue: () => [] },
+);
+
 export type Requirement<I, Id = string> = {
+  readonly name: string;
+  readonly project: (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
   readonly key: string;
   readonly schema: Schema.Schema<unknown>;
   readonly fields: Readonly<Record<string, string>>;
@@ -78,7 +92,21 @@ export function make<N extends string, F extends Fields = {}>(
   const decode = Schema.decodeUnknownEffect(demand);
 
   function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
+    const columns = Object.entries(fields);
+
+    const project = (input: unknown) =>
+      decode(
+        Object.fromEntries(
+          columns.map(([name, field]) => [
+            name,
+            Predicate.hasProperty(input, field) ? input[field] : undefined,
+          ]),
+        ),
+      );
+
     return {
+      name,
+      project,
       key,
       schema: stored,
       fields,
@@ -90,17 +118,7 @@ export function make<N extends string, F extends Fields = {}>(
           return yield* Effect.die(`Conflicting resource declarations: ${key}`);
         }
 
-        const columns = Object.entries(fields);
-
-        const project = (input: unknown) =>
-          Object.fromEntries(
-            columns.map(([name, field]) => [
-              name,
-              Predicate.hasProperty(input, field) ? input[field] : undefined,
-            ]),
-          );
-
-        return (input: unknown) => Effect.map(decode(project(input)), (row) => ({ row, plans }));
+        return (input: unknown) => Effect.map(project(input), (row) => ({ row, plans }));
       }),
     };
   }
@@ -126,6 +144,14 @@ export function make<N extends string, F extends Fields = {}>(
 
   return {
     demand: schema,
+    consume: Effect.fnUntraced(function* (amount: D) {
+      const { physicalCallId } = yield* Execution;
+      const validated = yield* decode(amount).pipe(Effect.orDie);
+
+      for (const observe of yield* ConsumptionObservers) {
+        observe({ physicalCallId, resource: name, amount: validated });
+      }
+    }),
     layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
     require: <const M extends { [K in keyof D]: string }>(mapping: M) =>

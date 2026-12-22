@@ -14,6 +14,7 @@ import {
   WorkerHttp,
   eq,
 } from "@tractorbeam/pipelines";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -1109,3 +1110,75 @@ it.effect(
     }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Flaky))));
   },
 );
+
+it.effect("runs a program that owns its storage and providers", () => {
+  const opened: string[] = [];
+
+  class Tenant extends Context.Service<Tenant, string>()(
+    "@tractorbeam/pipelines/test/LocalPipelineEngineSql.test/Tenant",
+  ) {}
+
+  const Rows = Inbox.make("Rows", { schema: Schema.Struct({ id: Schema.Int }) });
+
+  // Reads its own database, which has a table the engine's doesn't.
+  const Lookup = Fn.make("Lookup", {
+    input: Schema.Int,
+    output: Schema.String,
+    run: (id) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [row] = yield* sql<{ name: string }>`SELECT name FROM customers WHERE id = ${id}`;
+        return `${yield* Tenant}/${row!.name}`;
+      }).pipe(Effect.orDie),
+  });
+
+  const Customers = Pipeline.make("Customers", {
+    inboxes: [Rows],
+    functions: [Lookup],
+    outboxes: [],
+  });
+
+  const track = (name: string) =>
+    Layer.effectDiscard(
+      Effect.acquireRelease(
+        Effect.sync(() => opened.push(`open ${name}`)),
+        () => Effect.sync(() => opened.push(`close ${name}`)),
+      ),
+    );
+
+  const Source = Layer.effectDiscard(
+    SqlClient.SqlClient.use((sql) =>
+      sql`CREATE TABLE customers AS SELECT 1 AS id, 'Ada' AS name`.pipe(Effect.orDie),
+    ),
+  ).pipe(Layer.provideMerge(Sql));
+
+  const program = LocalPipelineEngine.run(
+    Customers,
+    {
+      storage: Layer.merge(Sql, track("storage")),
+      providers: Layer.mergeAll(Source, Layer.succeed(Tenant, "acme"), track("providers")),
+    },
+    Effect.gen(function* () {
+      const customers = yield* Customers;
+      yield* customers.evaluate(Rows.insert([{ id: 1 }]), { id: "first" });
+
+      const rows = yield* customers.evaluate(
+        Query.from(Rows).select((r) => ({ name: Lookup.call(r.id) })),
+      );
+
+      return { tenant: yield* Tenant, rows };
+    }),
+  );
+
+  return Effect.gen(function* () {
+    expect(opened).toEqual([]);
+
+    // Each run starts from its own storage and closes everything it opened.
+    for (let runs = 1; runs <= 2; runs++) {
+      const result = yield* program;
+      expect(result).toEqual({ tenant: "acme", rows: [{ name: "acme/Ada" }] });
+      expect(opened.filter((event) => event.startsWith("open"))).toHaveLength(runs * 2);
+      expect(opened.filter((event) => event.startsWith("close"))).toHaveLength(runs * 2);
+    }
+  });
+});

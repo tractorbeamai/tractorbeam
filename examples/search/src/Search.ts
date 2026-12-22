@@ -49,7 +49,6 @@ const Index = Outbox.make("Index", {
 
 const Library = Pipeline.make("Library", {
   inboxes: [Documents],
-  functions: [],
   outboxes: [Index],
 });
 

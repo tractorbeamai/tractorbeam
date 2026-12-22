@@ -292,6 +292,23 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 });
 
+it.effect("a pipeline without handlers maintains views and answers queries", () => {
+  const Orders = Inbox.make("Orders", { schema: Schema.Struct({ amount: Schema.Int }) });
+  const large = Query.from(Orders).where((o) => gt(o.amount, 10));
+  const Large = View.make("Large", { query: large.select((o) => o) });
+  const pipeline = Pipeline.make("Orders", { inboxes: [Orders], views: [Large] });
+
+  return Effect.gen(function* () {
+    const orders = yield* pipeline;
+    const batch = Orders.insert([{ amount: 5 }, { amount: 20 }]);
+    yield* orders.evaluate(batch, { id: "first" });
+    const { rows } = yield* orders.snapshot(Large);
+    expect(rows).toEqual([{ amount: 20 }]);
+    const all = yield* orders.evaluate(Query.from(Orders).select((o) => o));
+    expect(all).toHaveLength(2);
+  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+});
+
 it.effect("non-finite inputs fail as EngineError without consuming the batch ID", () => {
   const Raw = Inbox.make("Raw", { schema: Schema.Struct({ value: Schema.Unknown }) });
   const pipeline = Pipeline.make("Numbers", { inboxes: [Raw], functions: [], outboxes: [] });

@@ -5,8 +5,9 @@ import * as Schema from "effect/Schema";
 import { type Source, table, Transaction, Database, view } from "./database.ts";
 import { EngineError } from "./engineError.ts";
 import { Lease, extend } from "./leases.ts";
-import type * as PhysicalCall from "./physicalCall.ts";
+import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
+import { emit, Observers } from "./pipelineReport.ts";
 import * as PipelineStorage from "./pipelineStorage.ts";
 import { eq, type Fields, from, type Query } from "./query.ts";
 import * as Resource from "./resource.ts";
@@ -59,6 +60,7 @@ export const make = Effect.fnUntraced(function* (
   demands: ReadonlyMap<string, Schema.Schema<unknown>>,
 ) {
   const db = yield* Database;
+  const observers = yield* Observers;
 
   const ledgers = new Map(
     Array.from(demands, ([resource, demand]) => [resource, ledger(resource, demand)]),
@@ -171,18 +173,34 @@ export const make = Effect.fnUntraced(function* (
       return {
         ...storage,
         // Settles what a restart interrupted: every running call without a lease.
-        recover: Effect.flatMap(open, (held) =>
-          storage.recover(
-            new Set(held.filter((l) => l.pipeline === plan.name).map((l) => l.physicalCallId)),
-          ),
-        ),
-        start: (call: PhysicalCall.Running, grant: Grant) => storage.start(call, reserve(grant)),
+        recover: Effect.gen(function* () {
+          const held = yield* open;
+
+          const leased = new Set(
+            held.filter((l) => l.pipeline === plan.name).map((l) => l.physicalCallId),
+          );
+
+          const running = observers.length ? yield* storage.running : [];
+          yield* storage.recover(leased);
+
+          for (const call of running) {
+            if (!leased.has(call.physicalCallId)) {
+              yield* emit(observers, plan.name, call, PhysicalCall.Outcome.Unknown());
+            }
+          }
+        }),
+        start: (call: PhysicalCall.Running, grant: Grant) =>
+          Effect.andThen(storage.start(call, reserve(grant)), emit(observers, plan.name, call)),
         settle: (
           call: PhysicalCall.Running,
           outcome: PhysicalCall.Outcome,
           at: number,
           report?: { lease: Lease; exit: Schema.Json | undefined },
-        ) => storage.settle(call, outcome, at, report ? close(report.lease, report.exit) : {}),
+        ) =>
+          Effect.andThen(
+            storage.settle(call, outcome, at, report ? close(report.lease, report.exit) : {}),
+            emit(observers, plan.name, call, outcome),
+          ),
       };
     }, EngineError.refail),
   };

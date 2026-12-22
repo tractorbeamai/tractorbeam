@@ -4,6 +4,7 @@ import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 
 import * as Pipeline from "../src/internal/pipeline.ts";
 import * as PipelineEngine from "../src/internal/pipelineEngine.ts";
@@ -59,6 +60,73 @@ it.prop(
       );
     }
   },
+);
+
+it.effect.prop(
+  "omitted lists register and validate like explicit empty ones",
+  {
+    inboxes: Arbitrary.schema(Schema.Boolean),
+    functions: Arbitrary.schema(Schema.Boolean),
+    views: Arbitrary.schema(Schema.Boolean),
+    outboxes: Arbitrary.schema(Schema.Boolean),
+  },
+  (present) =>
+    Effect.gen(function* () {
+      const schema = Schema.Struct({ value: Schema.Int });
+      const inbox = Inbox.make("Values", { schema });
+      const query = Query.from(inbox).select((r) => r);
+
+      const all = {
+        inboxes: [inbox],
+        functions: [Fn.make("Read", { input: schema, output: Schema.Int })],
+        views: [View.make("Copy", { query })],
+        outboxes: [Outbox.make("Send", { query })],
+      };
+
+      const explicit = {
+        inboxes: present.inboxes ? all.inboxes : [],
+        functions: present.functions ? all.functions : [],
+        views: present.views ? all.views : [],
+        outboxes: present.outboxes ? all.outboxes : [],
+      };
+
+      const omitted: Pipeline.Members = {
+        ...(present.inboxes && { inboxes: all.inboxes }),
+        ...(present.functions && { functions: all.functions }),
+        ...(present.views && { views: all.views }),
+        ...(present.outboxes && { outboxes: all.outboxes }),
+      };
+
+      const plans: Pipeline.LogicalPlan[] = [];
+
+      const engine = PipelineEngine.makeUnsafe({
+        register: (plan) => {
+          plans.push(plan);
+          return Effect.die("registered");
+        },
+      });
+
+      const pipeline = Pipeline.make("Members", omitted);
+
+      for (const { layer } of [pipeline, Pipeline.make("Members", explicit)]) {
+        yield* Effect.void.pipe(
+          Effect.provide(layer),
+          Effect.provideService(PipelineEngine.PipelineEngine, engine),
+          Effect.exit,
+        );
+      }
+
+      expect(plans).toHaveLength(2);
+      expect(plans[0]).toStrictEqual(plans[1]);
+
+      expect(Struct.pick(pipeline, ["inboxes", "functions", "views", "outboxes"])).toStrictEqual(
+        explicit,
+      );
+
+      expect(() => Pipeline.make("Conflict", { ...omitted, inboxes: [inbox, inbox] })).toThrow(
+        "Duplicate relation",
+      );
+    }),
 );
 
 it.effect("an encoded engine exchanges domain rows without replaying source codecs", () => {

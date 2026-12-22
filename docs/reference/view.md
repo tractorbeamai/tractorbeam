@@ -26,7 +26,6 @@ const WithViews = Pipeline.make("WithViews", {
   inboxes: [Failures],
   functions: [Classify],
   views: [Timeouts],
-  outboxes: [],
 });
 ```
 

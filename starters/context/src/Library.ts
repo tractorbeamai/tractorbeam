@@ -42,14 +42,14 @@ export const directory = Query.from(mentions)
   .groupBy((m) => ({ name: m.name }))
   .aggregate((m) => ({ documents: count(distinct(m.url)), mentions: count() }));
 
-export const lookup = (name: string) =>
+export const lookup = Query.makeParametric({ name: Schema.String }, ({ name }) =>
   Query.from(mentions)
     .where((m) => eq(m.name, name))
-    .select((m) => ({ url: m.url, page: m.page, kind: m.kind, text: m.text, summary: m.summary }));
+    .select((m) => ({ url: m.url, page: m.page, kind: m.kind, text: m.text, summary: m.summary })),
+);
 
 export const Library = Pipeline.make("Library", {
   inboxes: [Pages],
   functions: [ReadPage, Extract],
   views: [Catalog],
-  outboxes: [],
 });

@@ -9,7 +9,83 @@ The engine decides which calls can start, records their outcomes and makes those
 | Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history with persistent storage. |
 | Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the in-memory example host loses them. |
 
+## Run a program
+
+Put a pipeline, its storage, its providers and the code that uses it in `tractorbeam.run.ts`. With `Analytics`, `Failures`, `Totals` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
+
+```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
+import * as Effect from "effect/Effect";
+
+export default LocalPipelineEngine.run(
+  Analytics,
+  {
+    storage: SqliteClient.layer({ filename: "analytics.db" }),
+    providers: ModelLive,
+  },
+  Effect.gen(function* () {
+    const analytics = yield* Analytics;
+    const batch = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
+    yield* analytics.evaluate(batch, { id: "page-1" });
+    return yield* analytics.snapshot(Totals);
+  }),
+);
+```
+
+Then run it from the same directory:
+
+```sh
+npx tractorbeam run
+```
+
+| Option | What to supply |
+| --- | --- |
+| `storage` | A layer for the `SqlClient` that holds the pipeline's state. Use the filename `:memory:` to start empty each time. Functions can't see this client. |
+| `providers` | One layer with every service that your functions, outboxes, resource limits and program need. Combine several with `Layer.mergeAll`, and give each its own dependencies, such as an HTTP client. Pass `Layer.empty` if nothing needs a service. |
+
+If a service is missing, TypeScript reports the error on `providers` and names the service.
+
+`run` returns an ordinary Effect with the type of your program's result and every way it can fail. Importing the file doesn't open the database, contact a provider or resume unfinished work. Those start when you run the Effect, and everything closes when the program ends. To run it from a test or another program, import it and pass it to `Effect.runPromise`.
+
+### The `tractorbeam run` command
+
+The command needs Node.js 24 or later, which runs TypeScript files without a build step. It looks for `tractorbeam.run.ts` in the current directory and runs its default export.
+
+- It loads `.env` from the same directory first. A variable that's already set in your shell keeps its value.
+- Arguments after `run` reach the program as `process.argv.slice(2)`. Put `--` before an argument that starts with a dash: `npx tractorbeam run -- --all`.
+- If the program returns a value, the command prints it to standard output.
+- If the program fails, the command prints the error to standard error and exits with code 1. Ctrl+C closes the database before exiting, with code 130.
+
+A failed function call doesn't fail the program, because the pipeline [records it](fn.md#inspect-missing-results). Check for calls that didn't succeed and fail the program yourself if you want a nonzero exit code.
+
+### Plan a change and run one query
+
+The [context starter](../../starters/context/tractorbeam.run.ts) passes `queries: { directory, lookup }` to `LocalPipelineEngine.run`. The names and flag schemas stay in the CLI. The database receives only the query you choose to evaluate. Adding a name creates no continuous work and requires no change to `Pipeline.make`.
+
+```sh
+npx tractorbeam query
+npx tractorbeam plan
+npx tractorbeam plan lookup --name "Solar Turbines"
+npx tractorbeam query lookup --name "Solar Turbines"
+npx tractorbeam inspect
+```
+
+`query` lists names without opening storage. `query lookup` evaluates the same query as `library.evaluate(lookup({ name: "Solar Turbines" }))`. `Query.makeParametric` takes a record of Effect schemas and a function that builds the query. Each field becomes a required string flag. Use `Schema.NumberFromString` to decode a numeric flag.
+
+`plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. `inspect` shows stored outcomes and physical call counts across runs.
+
+Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
+
+### Observe a local run
+
+Wrap the Effect returned by `LocalPipelineEngine.run` with `program.pipe(Pipeline.onEvent(Effect.log))` to see physical calls start and finish. Keep observers short: the engine waits for them before continuing. `yield* program.pipe(Pipeline.withReport)` returns `{ value, report }`. `report.functions` counts starts and worker replies by function across the whole run. A retry can produce a failed reply and then a successful one for the same logical call.
+
+Inside a local handler, `yield* model.consume({ tokens: actualTokens })` reports consumption using the resource's demand schema. `report.consumption` holds those observations by physical call ID for this run only. An absent observation means usage is unknown. Reporting usage doesn't change reservations or persist consumption in SQLite.
+
 ## Choose local storage
+
+`LocalPipelineEngine.run` builds a layer for you. Build one yourself when your application already builds its own, when several pipelines share an engine or when functions run in a separate worker.
 
 Both layers take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
 

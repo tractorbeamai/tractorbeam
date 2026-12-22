@@ -34,9 +34,8 @@ const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
 
 // Every query runs in SQLite. TypeScript only encodes rows and decodes results.
-export const layer = Layer.effect(
-  Database,
-  Effect.gen(function* () {
+function make(existing?: ReadonlySet<string>) {
+  return Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const reactivity = yield* Reactivity.make;
     const tables = new Set<string>();
@@ -44,19 +43,21 @@ export const layer = Layer.effect(
     const installed = new Map<string, readonly View<unknown>[]>();
     const current = new Map<View<unknown>, string>();
 
-    yield* sql`CREATE TABLE IF NOT EXISTS tb_versions (
+    if (!existing) {
+      yield* sql`CREATE TABLE IF NOT EXISTS tb_versions (
     relation TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL,
     PRIMARY KEY (relation, revision))`;
 
-    // The latest transaction, so a commit whose reply was lost can be looked up.
-    yield* sql`CREATE TABLE IF NOT EXISTS tb_commit (id TEXT NOT NULL)`;
+      // The latest transaction, so a commit whose reply was lost can be looked up.
+      yield* sql`CREATE TABLE IF NOT EXISTS tb_commit (id TEXT NOT NULL)`;
 
-    // Views hold no data, and an earlier version of the pipeline may have left others.
-    const old = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
+      // Views hold no data, and an earlier version of the pipeline may have left others.
+      const old = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
       WHERE type = 'view' AND name LIKE 'tb_view_%'`;
 
-    for (const { name } of old) {
-      yield* sql`DROP VIEW ${sql.literal(quoted(name))}`;
+      for (const { name } of old) {
+        yield* sql`DROP VIEW ${sql.literal(quoted(name))}`;
+      }
     }
 
     // `sql(name)` would split a name at its dots.
@@ -123,6 +124,11 @@ export const layer = Layer.effect(
             answers: unanswered,
             key: unanswered,
             relation: (name) => {
+              // A newly declared inbox or function has no stored rows yet.
+              if (existing) {
+                return existing.has(name) ? quoted(name) : "(SELECT NULL AS row WHERE 0)";
+              }
+
               if (!tables.has(name)) {
                 throw new Error(`Unknown table: ${name}`);
               }
@@ -414,8 +420,28 @@ export const layer = Layer.effect(
           );
         }),
     });
-  }),
-);
+  });
+}
+
+export const layer = Layer.effect(Database, make());
+
+export const preview = Effect.fnUntraced(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`;
+  const tables = new Set(rows.map(({ name }) => name));
+  const { uses, query } = yield* make(tables);
+
+  const hasSnapshot = Effect.fnUntraced(function* (id: string) {
+    if (!tables.has("tb_versions")) {
+      return false;
+    }
+
+    const found = yield* sql`SELECT 1 FROM tb_versions WHERE relation = ${id} LIMIT 1`;
+    return found.length > 0;
+  });
+
+  return { uses, query, tables, hasSnapshot };
+});
 
 export const layerMemory = layer.pipe(
   Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
