@@ -23,7 +23,8 @@ type Options = number | { readonly timeout?: number } | undefined;
 const fuzzing = process.env["FUZZ"] === "1";
 const runs = Number(process.env["FUZZ_RUNS"] ?? 1000);
 const seconds = Number(process.env["FUZZ_SECONDS"] ?? Infinity);
-const seed = process.env["FUZZ_SEED"] ?? String(crypto.getRandomValues(new Uint32Array(1))[0]);
+const seed = process.env["FUZZ_SEED"] || String(crypto.getRandomValues(new Uint32Array(1))[0]);
+const roundSize = 10;
 
 /**
  * `@effect/vitest` with `it.prop` and `it.effect.prop` replaced by versions
@@ -33,7 +34,7 @@ const seed = process.env["FUZZ_SEED"] ?? String(crypto.getRandomValues(new Uint3
  * recorded for it in the test file's `.regressions.json` runs as its own test.
  * With `FUZZ=1`, each property becomes a `fuzz: <name>` test that checks
  * `FUZZ_RUNS` inputs from `FUZZ_SEED` and records the shrunk input of a failure.
- * `FUZZ_SECONDS` stops a property early, between rounds of 1000 inputs, so
+ * `FUZZ_SECONDS` stops a property early, between small rounds of inputs, so
  * slow properties can't starve later ones of a nightly job's time.
  *
  * Both modes fail a property's test when a `sometimes` assertion never held
@@ -91,15 +92,19 @@ function fuzz(file: string, name: string, arbitraries: Arbitraries, body: Body) 
   return Effect.gen(function* () {
     const deadline = wallClock() + seconds * 1000;
 
-    for (let round = 0; round * 1000 < runs && wallClock() < deadline; round++) {
+    const inputs = arbitrary(arbitraries);
+
+    for (let round = 0; round * roundSize < runs && wallClock() < deadline; round++) {
       const result = yield* Arbitrary.checkEffect(
-        arbitrary(arbitraries),
+        inputs,
         // A thrown assertion or failed Effect falsifies the input, as in `it.prop`.
         (values) =>
           holds(body, values, undefined).pipe(
+            // Release each input's workers and RPC clients before generating the next.
+            Effect.scoped,
             Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), Effect.fail),
           ),
-        { runs: Math.min(1000, runs - round * 1000), seed: `${seed}:${round}` },
+        { runs: Math.min(roundSize, runs - round * roundSize), seed: `${seed}:${round}` },
       );
 
       if (Predicate.isTagged(result, "Falsified")) {

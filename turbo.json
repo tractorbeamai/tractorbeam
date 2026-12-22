@@ -32,7 +32,7 @@
     "test:fuzz": {
       "dependsOn": ["^transit"],
       "cache": false,
-      "passThroughEnv": ["FUZZ_RUNS", "FUZZ_SEED"]
+      "passThroughEnv": ["FUZZ_RUNS", "FUZZ_SEED", "FUZZ_SECONDS"]
     },
     "//#check": {},
     "//#lint": {},
