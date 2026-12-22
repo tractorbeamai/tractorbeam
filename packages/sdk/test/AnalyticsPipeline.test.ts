@@ -27,6 +27,9 @@ import { RpcId } from "../src/internal/procedure.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
+const transaction = <A, E>(body: Effect.Effect<A, E, Database.Transaction>) =>
+  Effect.flatMap(Database.Database, (db) => db.transaction(body));
+
 const row = { traceId: "42", category: "timeout", severity: 8 };
 
 it.effect("a claim requires a positive witness in the transaction that reserves its slot", () =>
@@ -65,14 +68,14 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
       yield* tx.put(Claims, { callId, attemptId });
       yield* tx.put(Reservations, { slotId, attemptId });
       return attemptId;
-    }, Database.transaction);
+    }, transaction);
 
     const db = yield* Database.Database;
     yield* db.define(Eligible, Claims, Reservations);
 
     const allow = (callId: string, slotId: string) =>
       Effect.flatMap(Database.Transaction, (tx) => tx.put(Eligible, { callId, slotId })).pipe(
-        Database.transaction,
+        transaction,
       );
 
     const recorded = Effect.all(
