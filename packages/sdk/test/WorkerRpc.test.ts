@@ -30,7 +30,8 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Requirements } from "../src/internal/fn.ts";
-import { RpcId, Handlers, Rpcs } from "../src/internal/worker.ts";
+import { Handlers, Rpcs, take } from "../src/internal/worker.ts";
+import { RpcId } from "../src/internal/workerProtocol.ts";
 import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
 
 const assignmentIds = (size = 1) => ({
@@ -282,7 +283,7 @@ it.effect("lost renewal and completion replies replay only the original control 
       Effect.provide(worker[Handlers]),
     );
 
-    const slot = yield* Effect.forkChild(WorkerProtocol.take(client, worker[Rpcs], invoke));
+    const slot = yield* Effect.forkChild(take(client, worker[Rpcs], invoke));
     yield* TestClock.adjust(1500);
     yield* Deferred.succeed(release, undefined);
     yield* TestClock.adjust(5000);
@@ -326,10 +327,7 @@ it.effect.each([
       Effect.provide(worker[Handlers]),
     );
 
-    const slot = yield* WorkerProtocol.take(engine, worker[Rpcs], invoke).pipe(
-      Effect.flip,
-      Effect.forkChild,
-    );
+    const slot = yield* take(engine, worker[Rpcs], invoke).pipe(Effect.flip, Effect.forkChild);
 
     yield* TestClock.adjust(3000);
     expect(slot.pollUnsafe()).toMatchObject({ _tag: "Success", value: { _tag: error } });
@@ -356,7 +354,7 @@ it.effect("a handler defect stays out of the completion RPC", () => {
   return Effect.gen(function* () {
     const engine = yield* RpcTest.makeClient(protocol);
     const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true });
-    const exit = yield* Effect.exit(WorkerProtocol.take(engine, worker[Rpcs], invoke));
+    const exit = yield* Effect.exit(take(engine, worker[Rpcs], invoke));
     expect(Exit.findDefect(exit)).toEqual(Result.succeed("private diagnostic"));
   }).pipe(Effect.provide(Layer.merge(worker[Handlers], handlers)));
 });
@@ -381,10 +379,7 @@ it.effect("a superseded assignment interrupts its handler without reporting a re
     const engine = yield* RpcTest.makeClient(protocol);
     const invoke = yield* RpcTest.makeClient(worker[Rpcs], { flatten: true });
 
-    const slot = yield* WorkerProtocol.take(engine, worker[Rpcs], invoke).pipe(
-      Effect.flip,
-      Effect.forkChild,
-    );
+    const slot = yield* take(engine, worker[Rpcs], invoke).pipe(Effect.flip, Effect.forkChild);
 
     yield* TestClock.adjust(200);
     const failure = yield* Fiber.join(slot);
@@ -620,7 +615,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       ),
     );
 
-    yield* WorkerProtocol.take(engine, worker[Rpcs], invoke);
+    yield* take(engine, worker[Rpcs], invoke);
     expect(traces[1]).toBe(traceId);
 
     const rejected = yield* Effect.flip(

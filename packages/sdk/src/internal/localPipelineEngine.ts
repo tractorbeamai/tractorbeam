@@ -39,6 +39,7 @@ import { project } from "./value.ts";
 import * as Worker from "./worker.ts";
 import {
   type PhysicalRpc,
+  Resources,
   Rejected,
   Control,
   exitCodec,
@@ -217,7 +218,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const group = worker[Worker.Rpcs];
 
   const storage = yield* EngineStorage.make(
-    new Map([...worker[Worker.Resources].values()].flat().map(({ key, schema }) => [key, schema])),
+    new Map([...worker[Resources].values()].flat().map(({ key, schema }) => [key, schema])),
   );
 
   const scope = yield* Effect.scope;
@@ -244,7 +245,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     return holders.map((holder) => holder.physicalCallId);
   });
 
-  const budgets = yield* ResourceBudgets.make(storage, worker[Worker.Resources], active);
+  const budgets = yield* ResourceBudgets.make(storage, worker[Resources], active);
   const held = yield* storage.leases;
   let nextGrant = held.reduce((next, l) => Math.max(next, l.grant + 1), budgets.nextGrant);
 

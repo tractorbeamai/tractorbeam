@@ -38,7 +38,7 @@ SQLite limits how deeply views can nest, and it expands a view again for each re
 
 A connection can fail after the database commits. [The database](packages/sdk/src/internal/sqlDatabase.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 
-[Logical calls](packages/sdk/src/internal/logicalCall.ts) can suspend and replay on the same attempt. [Deliveries](packages/sdk/src/internal/outbox.ts) wait for an acknowledgement in order and keep the same delivery ID across retries. When the pipeline reopens, each applies its current retry budget to the last recorded attempt. With no attempts left, a declared failure gives `Failed` and a missing reply gives `Indeterminate`.
+[Logical calls](packages/sdk/src/internal/logicalCall.ts) can suspend and replay on the same attempt. [Deliveries](packages/sdk/src/internal/delivery.ts) wait for an acknowledgement in order and keep the same delivery ID across retries. When the pipeline reopens, each applies its current retry budget to the last recorded attempt. With no attempts left, a declared failure gives `Failed` and a missing reply gives `Indeterminate`.
 
 Each [physical call](packages/sdk/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
 

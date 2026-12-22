@@ -5,9 +5,9 @@ import type * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 
 import type * as Inbox from "../Inbox.ts";
-import type * as Outbox from "../Outbox.ts";
 import type { View } from "../View.ts";
 import * as Fn from "./fn.ts";
+import type * as Outbox from "./outbox.ts";
 import {
   PipelineEngine,
   type Evaluate,
@@ -18,7 +18,6 @@ import {
   type InvalidCursor,
 } from "./pipelineEngine.ts";
 import type { Fields, Query } from "./query.ts";
-import type { Retry } from "./retry.ts";
 import { named } from "./service.ts";
 
 export type Members = {
@@ -28,14 +27,6 @@ export type Members = {
   outboxes: readonly Outbox.Any[];
 };
 
-export type LogicalOutbox = {
-  readonly id: string;
-  readonly query: Query<Fields>;
-  readonly retry: Retry;
-  readonly deliveries: { id: string; schema: Schema.Top };
-  readonly physicalCalls: { id: string; schema: Schema.Top };
-};
-
 // Only logical data crosses into the engine. Even inline handlers belong to
 // the worker, and a namespace includes declarations unreachable from outboxes.
 export type LogicalPlan = {
@@ -43,7 +34,7 @@ export type LogicalPlan = {
   readonly inboxes: readonly Pick<Inbox.Any, "id" | "schema">[];
   readonly functions: readonly Fn.Logical[];
   readonly views: readonly { id: string; query: Query<Fields> }[];
-  readonly outboxes: readonly LogicalOutbox[];
+  readonly outboxes: readonly Outbox.Logical[];
 };
 
 export type Statement = Query<Fields> | Inbox.Insert;

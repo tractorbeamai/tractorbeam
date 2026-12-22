@@ -12,28 +12,28 @@ import type { Suspended, Results } from "./workerProtocol.ts";
 export const logicalCallId = Schema.String.check(Schema.isUUID(4));
 export const physicalCallId = Schema.String.check(Schema.isUUID(4));
 
+function fields<O extends Schema.Top, E extends Schema.Top>(output: O, error: E) {
+  return {
+    physicalCallId,
+    status: Schema.Literals(["running", "completed", "indeterminate"]),
+    authorizedAt: Schema.DateTimeUtc,
+    completedAt: Schema.Option(Schema.DateTimeUtc),
+    calls: Schema.NonEmptyArray(
+      Schema.Struct({
+        logicalCallId,
+        attempt: Schema.Int,
+        result: Schema.Option(Schema.Result(output, error)),
+      }),
+    ),
+  };
+}
+
 export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
   id: Id,
   output: O,
   error: E,
 ) {
-  return {
-    kind: "table",
-    id,
-    schema: Schema.Struct({
-      physicalCallId,
-      status: Schema.Literals(["running", "completed", "indeterminate"]),
-      authorizedAt: Schema.DateTimeUtc,
-      completedAt: Schema.Option(Schema.DateTimeUtc),
-      calls: Schema.NonEmptyArray(
-        Schema.Struct({
-          logicalCallId,
-          attempt: Schema.Int,
-          result: Schema.Option(Schema.Result(output, error)),
-        }),
-      ),
-    }),
-  } as const;
+  return { kind: "table", id, schema: Schema.Struct(fields(output, error)) } as const;
 }
 
 export type Attempt = {
@@ -61,8 +61,10 @@ export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
 
 // What queries see, and the function it called.
 export function PhysicalCall({ output, error }: { output: Schema.Top; error: Schema.Top }) {
-  const { schema } = physicalCalls("", Schema.toType(output), Schema.toType(error));
-  return Schema.Struct({ functionId: Schema.String, ...schema.fields });
+  return Schema.Struct({
+    functionId: Schema.String,
+    ...fields(Schema.toType(output), Schema.toType(error)),
+  });
 }
 
 export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];

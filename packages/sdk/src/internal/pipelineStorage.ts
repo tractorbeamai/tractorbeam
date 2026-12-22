@@ -7,7 +7,6 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import {
   type Answers,
   type DatabaseError,
@@ -21,11 +20,10 @@ import {
   view,
   type ViewError,
 } from "./database.ts";
+import * as Delivery from "./delivery.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
 import { Status } from "./logicalCall.ts";
-import * as Outbox from "./outbox.ts";
-import type { Delivery } from "./outbox.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
@@ -221,7 +219,7 @@ export const make = Effect.fnUntraced(function* (
 
   const destinations = new Map(
     pipeline.outboxes.map((outbox) => {
-      const deliveries = table(name("deliveries", outbox.id), Outbox.Delivery(outbox.query), {
+      const deliveries = table(name("deliveries", outbox.id), Delivery.Delivery(outbox.query), {
         key: (delivery) => delivery.deliveryId,
       });
 
@@ -230,18 +228,7 @@ export const make = Effect.fnUntraced(function* (
         {
           ...outbox,
           table: deliveries,
-          unacknowledged: from(deliveries)
-            .where(({ status }) =>
-              or(
-                eq(status._tag, "Queued"),
-                eq(status._tag, "Running"),
-                eq(status._tag, "Retrying"),
-                eq(status._tag, "Stopped"),
-                eq(status._tag, "Failed"),
-                eq(status._tag, "Indeterminate"),
-              ),
-            )
-            .select((delivery) => delivery),
+          unacknowledged: Delivery.unacknowledged(deliveries),
         },
       ];
     }),
@@ -269,7 +256,7 @@ export const make = Effect.fnUntraced(function* (
   }
 
   for (const outbox of destinations.values()) {
-    sources.set(outbox.deliveries.id, Outbox.visible(outbox.table));
+    sources.set(outbox.deliveries.id, Delivery.visible(outbox.table));
 
     sources.set(
       outbox.physicalCalls.id,
@@ -391,7 +378,7 @@ export const make = Effect.fnUntraced(function* (
 
   // Each outbox's deliveries without an acknowledgement, in order.
   const unacknowledged = Effect.fnUntraced(function* (read: Reads) {
-    const found = new Map<string, readonly Delivery[]>();
+    const found = new Map<string, readonly Delivery.Delivery[]>();
 
     for (const { id, unacknowledged } of destinations.values()) {
       const rows = yield* read.query(unacknowledged);
@@ -423,7 +410,7 @@ export const make = Effect.fnUntraced(function* (
   const through = (position: number) =>
     new Map(Array.from(received, ([id, inbox]) => [id, inbox.through(position)]));
 
-  type Write = { outbox: string; delivery: Delivery };
+  type Write = { outbox: string; delivery: Delivery.Delivery };
 
   // Applies one transition with everything that follows from it: new calls
   // and deliveries.
@@ -575,15 +562,7 @@ export const make = Effect.fnUntraced(function* (
       const changes = yield* tx.changes(view);
 
       if (changes.length) {
-        const delivery: Delivery = {
-          deliveryId: SecureRandom.uuidV4Unsafe(),
-          sequence: sequence++,
-          attempt: 0,
-          since: at,
-          changes,
-          status: DeliveryStatus.cases.Queued.make({}),
-        };
-
+        const delivery = Delivery.queued(changes, at, sequence++);
         yield* tx.put(destinations.get(outbox)!.table, delivery);
       }
     }
@@ -661,11 +640,11 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    for (const [outbox, [head]] of yield* unacknowledged(db)) {
-      const attempt = head && Outbox.next(head, destinations.get(outbox)!.retry);
+    for (const [outbox, rows] of yield* unacknowledged(db)) {
+      const attempt = Delivery.next(rows, destinations.get(outbox)!.retry);
 
       if (attempt) {
-        attempts.set(outbox, [attempt]);
+        attempts.set(outbox, [{ ...attempt, logicalCallId: attempt.input.deliveryId }]);
       }
     }
 
@@ -684,16 +663,14 @@ export const make = Effect.fnUntraced(function* (
         work,
       );
 
-    // An outbox delivers in order, so a later delivery waits for the first.
-    const heads = [...(yield* unacknowledged(db))].flatMap(([outbox, rows]) =>
-      rows.some(within) ? [{ outbox, ...rows[0]! }] : [],
-    );
+    const queues = yield* unacknowledged(db);
+    const deliveries = Delivery.unfinished(queues, within, stops);
 
     // Work belongs to the input that unlocked it. Once that is done, an input still
     // waits for whatever it would ask for alone, even when a later one asked first.
     let calls = waitingOn(within);
 
-    if (!calls.length && !heads.length && work.calls.size) {
+    if (!calls.length && !deliveries.remains && work.calls.size) {
       const accepted = through(position);
       const keys = new Set<string>();
 
@@ -711,24 +688,10 @@ export const make = Effect.fnUntraced(function* (
       calls = waitingOn(({ memoKey }) => keys.has(memoKey));
     }
 
-    const exhausted = heads.find(({ status }) => Outbox.exhausted(status));
-
-    const undeliverable =
-      exhausted &&
-      error(
-        Undeliverable.make({
-          outbox: exhausted.outbox,
-          deliveryId: exhausted.deliveryId,
-          attempts: exhausted.attempt,
-        }),
-      );
-
-    const failure =
-      stoppedBy(calls) ??
-      undeliverable ??
-      heads.map(({ deliveryId }) => stops.get(deliveryId)).find((stop) => stop !== undefined);
-
-    return { remains: calls.length > 0 || heads.length > 0, failure };
+    return {
+      remains: calls.length > 0 || deliveries.remains,
+      failure: stoppedBy(calls) ?? deliveries.failure,
+    };
   }, EngineError.refail);
 
   // Starts reading a query over the inputs accepted so far. Each run of
@@ -867,7 +830,7 @@ export const make = Effect.fnUntraced(function* (
               return [];
             }
 
-            const delivery = Outbox.recover(
+            const delivery = Delivery.recover(
               row,
               last.get(row.deliveryId),
               destinations.get(outbox)!.retry.maxAttempts,
@@ -886,7 +849,7 @@ export const make = Effect.fnUntraced(function* (
   const moveDelivery = Effect.fnUntraced(function* (
     outbox: string,
     deliveryId: string,
-    step: (row: Delivery) => Delivery,
+    step: (row: Delivery.Delivery) => Delivery.Delivery,
   ) {
     const tx = yield* Transaction;
     const row = (yield* tx.get(destinations.get(outbox)!.table, deliveryId))!;
@@ -906,7 +869,7 @@ export const make = Effect.fnUntraced(function* (
 
   const stop = (id: string, ids: readonly string[], error: EngineError) =>
     destinations.has(id)
-      ? moveDelivery(id, ids[0]!, (row) => Outbox.stop(row, error))
+      ? moveDelivery(id, ids[0]!, (row) => Delivery.stop(row, error))
       : moveCalls(ids, (call) => LogicalCall.stop(call, error));
 
   const finish = (
@@ -921,24 +884,28 @@ export const make = Effect.fnUntraced(function* (
         const tx = yield* Transaction;
         const { functionId: id, physicalCallId } = running;
         const outbox = destinations.get(id);
-        const ids = running.calls.map(({ logicalCallId }) => logicalCallId);
-        const known = outbox ? Outbox.diagnostic(outcome) : outcome;
-        yield* tx.put(physicalTables.get(id)!.table, PhysicalCall.finish(running, known, at));
 
-        if (PhysicalCall.Outcome.$is("Rejected")(known)) {
-          return yield* stop(id, ids, known.error);
-        }
+        const record = (result: PhysicalCall.Outcome) =>
+          tx.put(physicalTables.get(id)!.table, PhysicalCall.finish(running, result, at));
 
         if (outbox) {
-          return yield* moveDelivery(id, ids[0]!, (row) =>
-            Outbox.settle(row, PhysicalCall.replyAt(known, 0), outbox.retry.maxAttempts),
-          );
+          const row = (yield* tx.get(outbox.table, running.calls[0].logicalCallId))!;
+          const result = Delivery.finish(row, outcome, outbox.retry.maxAttempts);
+          yield* record(result.outcome);
+          return yield* advance({ writes: [{ outbox: id, delivery: result.delivery }] });
+        }
+
+        yield* record(outcome);
+        const ids = running.calls.map(({ logicalCallId }) => logicalCallId);
+
+        if (PhysicalCall.Outcome.$is("Rejected")(outcome)) {
+          return yield* moveCalls(ids, (call) => LogicalCall.stop(call, outcome.error));
         }
 
         const { maxAttempts } = retry(id);
 
         const replies = new Map(
-          ids.map((logicalCallId, index) => [logicalCallId, PhysicalCall.replyAt(known, index)]),
+          ids.map((logicalCallId, index) => [logicalCallId, PhysicalCall.replyAt(outcome, index)]),
         );
 
         return yield* moveCalls(
@@ -984,7 +951,7 @@ export const make = Effect.fnUntraced(function* (
           yield* tx.put(physicalTables.get(id)!.table, physicalCall);
 
           if (destinations.has(id)) {
-            return yield* moveDelivery(id, calls[0].logicalCallId, Outbox.start);
+            return yield* moveDelivery(id, calls[0].logicalCallId, Delivery.start);
           }
 
           return yield* moveCalls(

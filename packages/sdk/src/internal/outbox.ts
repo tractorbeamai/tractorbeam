@@ -1,132 +1,200 @@
-import * as Inspectable from "effect/Inspectable";
-import * as Result from "effect/Result";
+import * as Effect from "effect/Effect";
+import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
-import { OutboxError, Status } from "../Outbox.ts";
-import { Outcome, type Attempt, type Ended } from "./physicalCall.ts";
-import type { EngineError } from "./pipelineEngine.ts";
-import { Change, type Fields, from, type Query } from "./query.ts";
-import { delay, type Retry } from "./retry.ts";
+import { Execution } from "../Execution.ts";
+import { physicalCalls } from "./physicalCall.ts";
+import { Change, type Fields, type Output, type Query } from "./query.ts";
+import { validateRetry, type Retry } from "./retry.ts";
+import {
+  executionFields,
+  Rejected,
+  RpcId,
+  Resources,
+  type HandlerLayer,
+  type Member,
+  handler,
+} from "./workerProtocol.ts";
 
-export function Delivery(query: Query<Fields>) {
-  return Schema.Struct({
-    // An outbox delivers in this order.
-    sequence: Schema.Int,
-    since: Schema.UndefinedOr(Schema.Int),
-    deliveryId: Schema.String,
-    changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
-    attempt: Schema.Int,
-    status: Status,
+// A destination must deduplicate deliveryId or transact it with its write.
+export type Delivery<F extends Fields> = {
+  readonly deliveryId: string;
+  readonly changes: readonly Change<Schema.Struct.Type<F>>[];
+};
+type Write<F extends Fields, E, R> = (batch: Delivery<F>) => Effect.Effect<void, E, R>;
+export class OutboxError extends Schema.TaggedError<OutboxError>(
+  "@tractorbeam/sdk/Outbox/OutboxError",
+)("OutboxError", {
+  outbox: Schema.String,
+  deliveryId: Schema.String,
+  cause: Schema.Unknown,
+}) {}
+
+// A delivery used up its attempts, so it is `Failed` or `Indeterminate`. Its
+// outbox delivers nothing more, so every evaluation waiting on this or a later
+// delivery to it fails with this error.
+export class Undeliverable extends Schema.TaggedError<Undeliverable>(
+  "@tractorbeam/sdk/Outbox/Undeliverable",
+)("Undeliverable", { outbox: Schema.String, deliveryId: Schema.String, attempts: Schema.Int }) {}
+
+export const Status = Schema.TaggedUnion({
+  Queued: {},
+  Running: {},
+  Retrying: { error: Schema.String },
+  Stopped: { reason: Schema.String },
+  Indeterminate: {},
+  Succeeded: {},
+  Failed: { error: Schema.String },
+});
+export type Status = typeof Status.Type;
+
+function relations<N extends string, P extends Fields>(name: N, query: Query<P>) {
+  const changes = query.schema.pipe(Change, Schema.Array);
+  return {
+    deliveries: {
+      kind: "table",
+      id: `@tractorbeam/sdk/Outbox/${name}/deliveries`,
+      schema: Schema.Struct({
+        deliveryId: Schema.String.check(Schema.isUUID(4)),
+        changes,
+        attempt: Schema.Int,
+        status: Status,
+      }),
+    },
+    physicalCalls: physicalCalls(
+      `@tractorbeam/sdk/Outbox/${name}/physicalCalls`,
+      Schema.Void,
+      Schema.String,
+    ),
+  } as const;
+}
+
+function deliveryRpc<N extends string, P extends Fields>(
+  name: N,
+  input: Schema.Codec<Delivery<P>>,
+) {
+  return Rpc.make(name, {
+    payload: {
+      ...executionFields,
+      results: Schema.optionalKey(Schema.Never),
+      inputs: input.pipe(Schema.toType, Schema.NonEmptyArray),
+    },
+    success: Schema.Array(Schema.Result(Schema.Void, Schema.toType(OutboxError))),
+    error: Rejected,
   });
 }
 
-export type Delivery = {
-  readonly sequence: number;
-  readonly since: number | undefined;
-  readonly deliveryId: string;
-  readonly changes: readonly Change<unknown>[];
-  readonly attempt: number;
-  readonly status: Status;
-};
+// The logical declaration and its physical procedure, without a writer.
+export interface Outbox<N extends string, P extends Fields, F extends Fields> extends ReturnType<
+  typeof relations<N, P>
+> {
+  readonly [RpcId]: ReturnType<typeof deliveryRpc<N, P>>;
+  readonly retry: Retry;
+  readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
+  readonly id: N;
+  readonly schema: Schema.Struct<P> | Schema.Struct<F>;
+  readonly query: Query<P>;
+  readonly input: Schema.Codec<Delivery<P>>;
+  readonly output: Schema.Void;
+  readonly error: typeof OutboxError;
+}
 
-// Stored deliveries as queries see them.
-export const visible = (deliveries: {
-  kind: "table";
-  id: string;
-  schema: ReturnType<typeof Delivery>;
-}) =>
-  from(deliveries).select(({ deliveryId, changes, attempt, status }) => ({
-    deliveryId,
-    changes,
-    attempt,
-    status,
-  }));
+export type Implementation<N extends string, P extends Fields, F extends Fields, R> = HandlerLayer<
+  Outbox<N, P, F>,
+  Outbox<N, P, F>[typeof RpcId],
+  Exclude<R, Execution>
+>;
 
-export const exhausted = Status.isAnyOf(["Failed", "Indeterminate"]);
-const ready = Status.isAnyOf(["Queued", "Retrying"]);
-const unfinished = Status.isAnyOf(["Running", "Retrying", "Stopped"]);
+// Any declaration or implementation a pipeline can list.
+export type Any = Member<Logical>;
 
-export function next(
-  { status, deliveryId, changes, attempt }: Delivery,
-  retry: Retry,
-): Attempt | undefined {
-  if (!ready(status)) {
-    return;
-  }
+type Options<P extends Fields, F extends Fields> = Output<P, F> & { readonly retry?: Retry };
 
-  return {
-    logicalCallId: deliveryId,
-    input: { deliveryId, changes },
-    attempt: attempt + 1,
-    delay: delay(retry, attempt + 1),
+function declare<N extends string, P extends Fields, F extends Fields>(
+  name: N,
+  options: Options<P, F>,
+): Outbox<N, P, F> {
+  const schema = options.schema ?? options.query.schema;
+
+  const retry = options.retry ?? {
+    maxAttempts: 10,
+    initialDelay: "1 second",
+    maxDelay: "5 minutes",
   };
+
+  validateRetry(name, retry);
+
+  const tables = relations<N, P>(name, options.query);
+
+  const input: Schema.Codec<Delivery<P>> = Schema.Struct({
+    deliveryId: Schema.String,
+    changes: tables.deliveries.schema.fields.changes,
+  });
+
+  const rpc = deliveryRpc<N, P>(name, input);
+
+  const definition: Outbox<N, P, F> = {
+    id: name,
+    retry,
+    ...tables,
+    [RpcId]: rpc,
+    toLayer: (to) => {
+      const handlers = handler(rpc, ({ inputs, results, ...execution }) => {
+        if (results !== undefined || inputs.length !== 1 || execution.attempts.length !== 1) {
+          return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+        }
+
+        const delivery = inputs[0];
+        return to(delivery).pipe(
+          Effect.mapError((cause) =>
+            OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
+          ),
+          Effect.provideService(Execution, execution),
+          Effect.scoped,
+          Effect.result,
+          Effect.map((result) => [result]),
+        );
+      });
+
+      return Object.assign(handlers, { definition, [RpcId]: rpc, [Resources]: [] });
+    },
+    schema,
+    query: options.query,
+    input,
+    output: Schema.Void,
+    error: OutboxError,
+  };
+
+  return definition;
 }
 
-export function start(row: Delivery): Delivery {
-  if (!ready(row.status)) {
-    throw new Error(`Cannot start ${row.status._tag}`);
-  }
+export function make<
+  N extends string,
+  P extends Fields,
+  F extends Fields = P,
+  E = never,
+  R = never,
+>(
+  name: N,
+  options: Options<P, F> & { to: Write<NoInfer<P>, E, R> },
+): Outbox<N, P, F> & { readonly Live: Implementation<N, P, F, R> };
+export function make<N extends string, P extends Fields, F extends Fields = P>(
+  name: N,
+  options: Options<P, F> & { to?: never },
+): Outbox<N, P, F>;
 
-  return { ...row, attempt: row.attempt + 1, status: Status.cases.Running.make({}) };
+export function make<N extends string, P extends Fields, F extends Fields, E, R>(
+  name: N,
+  options: Options<P, F> & { to?: Write<P, E, R> },
+) {
+  const outbox = declare<N, P, F>(name, options);
+  return options.to ? Object.assign(outbox, { Live: outbox.toLayer(options.to) }) : outbox;
 }
 
-export function stop(row: Delivery, { cause }: EngineError): Delivery {
-  if (!ready(row.status) && !Status.guards.Running(row.status)) {
-    throw new Error(`Cannot stop ${row.status._tag}`);
-  }
-
-  const reason = Inspectable.toStringUnknown(cause, 0);
-  return { ...row, status: Status.cases.Stopped.make({ reason }) };
-}
-
-function acknowledgement(reply: Ended["reply"], remaining: boolean): Status {
-  if (Result.isResult(reply) && Result.isSuccess(reply)) {
-    return Status.cases.Succeeded.make({});
-  }
-
-  const error = Result.isResult(reply) ? String(reply.failure) : undefined;
-
-  if (remaining) {
-    return Status.cases.Retrying.make({ error: error ?? "No acknowledgement" });
-  }
-
-  return error === undefined
-    ? Status.cases.Indeterminate.make({})
-    : Status.cases.Failed.make({ error });
-}
-
-export function settle(row: Delivery, reply: Ended["reply"], budget: number): Delivery {
-  if (!Status.guards.Running(row.status)) {
-    throw new Error(`Cannot settle ${row.status._tag}`);
-  }
-
-  return { ...row, status: acknowledgement(reply, row.attempt < budget) };
-}
-
-export function recover(row: Delivery, last: Ended | undefined, budget: number): Delivery {
-  if (!unfinished(row.status)) {
-    return row;
-  }
-
-  const status = last
-    ? acknowledgement(last.reply, row.attempt < budget)
-    : Status.cases.Queued.make({});
-
-  return { ...row, status };
-}
-
-// Store the same diagnostic on the delivery and physical call, never a live exception.
-export function diagnostic(outcome: Outcome): Outcome {
-  if (!Outcome.$is("Replied")(outcome)) {
-    return outcome;
-  }
-
-  const reply = outcome.replies[0]!;
-
-  if (!Result.isResult(reply) || Result.isSuccess(reply)) {
-    return outcome;
-  }
-
-  const cause = Schema.is(OutboxError)(reply.failure) ? reply.failure.cause : reply.failure;
-  return Outcome.Replied({ replies: [Result.fail(Inspectable.toStringUnknown(cause))] });
-}
+export type Logical = {
+  readonly id: string;
+  readonly query: Query<Fields>;
+  readonly retry: Retry;
+  readonly deliveries: { id: string; schema: Schema.Top };
+  readonly physicalCalls: { id: string; schema: Schema.Top };
+};

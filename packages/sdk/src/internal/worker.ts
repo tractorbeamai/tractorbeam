@@ -1,63 +1,33 @@
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
-import type * as Scope from "effect/Scope";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
 
-import type { Execution } from "../Execution.ts";
 import type { Requirement } from "./resource.ts";
-import * as WorkerProtocol from "./workerProtocol.ts";
-
-export const RpcId = Symbol.for("@tractorbeam/sdk/Procedure/Rpc");
-export const Resources = Symbol.for("@tractorbeam/sdk/Procedure/Resources");
-
-export type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
-  never,
-  never,
-  object | string | symbol
-> & {
-  readonly definition: D;
-  readonly [RpcId]: P;
-  readonly [Resources]: readonly Requirement<never>[];
-};
-
-export type Member<D> = (D & { readonly [RpcId]: Rpc.Any }) | AnyImplementation<D>;
-
-export type HandlerLayer<D, P extends Rpc.Any, R, Id extends string = never> = Layer.Layer<
-  Rpc.Handler<P["_tag"]>,
-  never,
-  Exclude<Exclude<R, Execution>, Scope.Scope>
-> & {
-  readonly definition: D;
-  readonly [RpcId]: P;
-  readonly [Resources]: readonly Requirement<never, Id>[];
-};
-
-export function layer<D, P extends Rpc.Any, R, Id extends string = never>(
-  definition: D,
-  rpc: P,
-  resources: readonly Requirement<never, Id>[],
-  execute: (
-    assignment: Rpc.Payload<P>,
-  ) => Effect.Effect<Rpc.Success<P>, WorkerProtocol.Rejected, R>,
-) {
-  // Specialize RpcGroup's union lookup to this single, non-streaming procedure.
-  const group = RpcGroup.make(rpc) as RpcGroup.RpcGroup<typeof rpc> & {
-    toLayerHandler: (
-      tag: P["_tag"],
-      run: typeof execute,
-    ) => Layer.Layer<Rpc.Handler<P["_tag"]>, never, R>;
-  };
-
-  return Object.assign(group.toLayerHandler(rpc._tag, execute), {
-    definition,
-    [RpcId]: rpc,
-    [Resources]: resources,
-  });
-}
+import {
+  RpcId,
+  Resources,
+  type AnyImplementation,
+  Control,
+  type Client as EngineClient,
+  type Procedure,
+  type PhysicalRpc,
+  type InvalidCompletion,
+  type StaleAssignment,
+  UnknownProcedure,
+  exitCodec,
+} from "./workerProtocol.ts";
 
 export const Rpcs = Symbol.for("@tractorbeam/sdk/Worker/Rpcs");
 export const Handlers = Symbol.for("@tractorbeam/sdk/Worker/Handlers");
@@ -73,12 +43,12 @@ export type Implementation<R extends Rpc.Any = Rpc.Any> =
   | { readonly Live: AnyImplementation<unknown, R> };
 type Live<T> = T extends { readonly Live: infer L } ? L : T;
 
-export type Implemented<R extends Rpc.Any = WorkerProtocol.Procedure> = {
+export type Implemented<R extends Rpc.Any = Procedure> = {
   readonly functions: readonly Implementation<R>[];
   readonly outboxes: readonly Implementation<R>[];
 };
 
-export type AnyWorker<E, Services, R extends Rpc.Any = WorkerProtocol.Procedure, Id = string> = {
+export type AnyWorker<E, Services, R extends Rpc.Any = Procedure, Id = string> = {
   readonly [Rpcs]: RpcGroup.Any & { readonly requests: ReadonlyMap<string, R> };
   readonly [Handlers]: Layer.Layer<never, E, Services>;
   readonly [Resources]: Worker<R, E, Services, Id>[typeof Resources];
@@ -132,18 +102,18 @@ export function make(
 
 // The engine's control client. Provide an RpcClient.Protocol to Client.layer.
 export class Client extends Context.Service<Client>()("@tractorbeam/sdk/internal/worker/Client", {
-  make: RpcClient.make(WorkerProtocol.Control),
+  make: RpcClient.make(Control),
 }) {
   static readonly layer = Layer.effect(this)(this.make);
 }
 
-export const slot = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure>(
-  engine: WorkerProtocol.Client,
+export const slot = Effect.fnUntraced(function* <R extends Procedure>(
+  engine: EngineClient,
   group: RpcGroup.RpcGroup<R>,
 ) {
   const invoke = yield* RpcTest.makeClient(group, { flatten: true });
 
-  const run = WorkerProtocol.take(engine, group, invoke).pipe(
+  const run = take(engine, group, invoke).pipe(
     Effect.catchTag("StaleAssignment", () => Effect.void),
     Effect.forever,
   );
@@ -152,7 +122,7 @@ export const slot = Effect.fnUntraced(function* <R extends WorkerProtocol.Proced
 });
 
 // One outbound slot. Keep both clients and the handler layer alive across takes.
-const runWorker = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure, E, Services>(
+const runWorker = Effect.fnUntraced(function* <R extends Procedure, E, Services>(
   worker: Worker<R, E, Services>,
 ) {
   const engine = yield* Client;
@@ -161,7 +131,7 @@ const runWorker = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedur
   return yield* run;
 }, Effect.scoped);
 
-export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
+export function run<S extends Source<Procedure>>(source: S) {
   return runWorker(from(source));
 }
 
@@ -177,3 +147,75 @@ export function from<S extends Source>(
 export function from(source: Source): AnyWorker<unknown, unknown, Rpc.Any, unknown> {
   return Rpcs in source ? source : make(...source.functions, ...source.outboxes);
 }
+
+// One slot long-polls only when free. Renewal loss interrupts execution; finishing
+// execution stops renewal before reporting so a late renewal cannot race the ack.
+export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false })(function* <
+  R extends Procedure,
+>(
+  engine: EngineClient,
+  group: RpcGroup.RpcGroup<R>,
+  client: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
+) {
+  const { token, renewAfterMs, tag, payload, parent } = yield* engine.Acquire();
+  const rpc: Procedure | undefined = group.requests.get(tag);
+
+  if (!rpc) {
+    return yield* UnknownProcedure.make({ tag });
+  }
+
+  // The lookup and payload decoder establish the tag/input correlation that
+  // TypeScript loses when indexing a heterogeneous group by a runtime string.
+  const input = yield* Schema.decodeEffect(Schema.toCodecJson(rpc.payloadSchema))(payload);
+
+  const invoke = client as unknown as RpcClient.RpcClient.Flat<
+    PhysicalRpc,
+    RpcClientError.RpcClientError
+  >;
+
+  // Three attempts plus backoff fit within the two renewal intervals left
+  // after the first heartbeat. Only the token-bound RPCs are safe to replay.
+  const send = (
+    request: Effect.Effect<
+      void,
+      StaleAssignment | InvalidCompletion | RpcClientError.RpcClientError
+    >,
+  ) =>
+    request.pipe(
+      Effect.timeoutOrElse({
+        duration: renewAfterMs / 2,
+        orElse: () =>
+          RpcClientError.RpcClientError.make({
+            reason: HttpClientError.HttpClientErrorSchema.make({
+              kind: "TransportError",
+              cause: new Cause.TimeoutError(),
+            }),
+          }),
+      }),
+      Effect.retry({
+        times: 2,
+        schedule: Schedule.exponential(renewAfterMs / 10),
+        while: (error) =>
+          Predicate.isTagged(error, "RpcClientError") &&
+          Predicate.isTagged(error.reason, "HttpError") &&
+          (error.reason.kind === "TransportError" || error.reason.kind === "DecodeError"),
+      }),
+    );
+
+  const renew = send(engine.Renew({ token })).pipe(Effect.delay(renewAfterMs), Effect.forever);
+
+  // Only report a procedure reply. Effect.exit would also capture transport
+  // errors, local interruption and defects that may contain sensitive details.
+  const call = invoke(tag, input);
+
+  const exit = yield* (
+    parent ? Effect.withParentSpan(call, Tracer.externalSpan(parent)) : call
+  ).pipe(
+    Effect.map(Exit.succeed),
+    Effect.catchTag("Rejected", (rejection) => rejection.pipe(Exit.fail, Effect.succeed)),
+    Effect.raceFirst(renew),
+  );
+
+  const encoded = yield* Schema.encodeEffect(exitCodec(rpc))(exit);
+  yield* send(engine.Complete({ token, exit: encoded }));
+});

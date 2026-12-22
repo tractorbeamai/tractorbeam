@@ -18,8 +18,9 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { layerAssignments, Unschedulable } from "../src/internal/localPipelineEngine.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
-import { RpcId, Client } from "../src/internal/worker.ts";
+import { Client } from "../src/internal/worker.ts";
 import {
+  RpcId,
   Control,
   exitCodec,
   InvalidCompletion,
