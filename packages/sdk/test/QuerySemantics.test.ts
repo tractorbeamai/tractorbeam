@@ -339,3 +339,61 @@ it.prop(
     expect(evaluate(selected, sources, noCalls)).toEqual(expected);
   },
 );
+
+it("a callback can use columns of its own row, including those from earlier steps", () => {
+  const rows = Query.from(Pairs);
+  type Row = Parameters<Parameters<typeof rows.where>[0]>[0];
+  let captured!: Row;
+
+  const kept = rows.where((r) => {
+    captured = r;
+    return isNotNull(r.a);
+  });
+
+  const query = kept
+    .extend((r) => ({ c: r.b }))
+    .where(() => eq(captured.a, captured.b))
+    .select((r) => ({ a: captured.a, c: r.c }));
+
+  expect(evaluate(query, new Map([[Pairs.id, pairs]]), noCalls)).toEqual([
+    { a: 0, c: 0 },
+    { a: 1, c: 1 },
+  ]);
+});
+
+it("columns of another row are rejected wherever they appear in a callback", () => {
+  const rows = Query.from(Pairs);
+  type Row = Parameters<Parameters<typeof rows.where>[0]>[0];
+  let outer!: Row;
+
+  rows.where((r) => {
+    outer = r;
+    return isNotNull(r.a);
+  });
+
+  const other = Query.from(Pairs);
+  const joined = rows.crossJoin(Pairs);
+  const total = () => Query.sum(outer.a);
+  const window = () => Query.count().over({ orderBy: Query.coalesce(outer.a, 0) });
+
+  for (const build of [
+    () => other.where((r) => eq(r.a, outer.a)),
+    () => other.where((r) => and(isNull(r.a), or(isNull(r.b), isNull(outer.b)))),
+    () => other.join(Pairs, (_, right) => eq(right.a, outer.a)),
+    () => rows.join(Pairs, (_, right) => eq(right.a, outer.a)),
+    () => other.extend(() => ({ c: outer.a })),
+    () => other.select(() => ({ row: outer })),
+    () => other.select(() => ({ n: window() })),
+    () => other.groupBy(() => ({ a: outer.a })).aggregate(() => ({ n: Query.count() })),
+    () => other.aggregate(() => ({ n: total() })),
+    () => other.orderBy(() => [Query.asc(Query.coalesce(outer.a, 0))]),
+    () =>
+      other.latestBy(
+        (r) => Query.coalesce(r.a, 0),
+        () => Query.coalesce(outer.b, 0),
+      ),
+    () => joined.where(() => isNull(outer.a)),
+  ]) {
+    expect(build, String(build)).toThrow(/belongs to another row/);
+  }
+});
