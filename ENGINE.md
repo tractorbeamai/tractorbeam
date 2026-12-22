@@ -136,7 +136,7 @@ Group keys become output columns alongside the metrics. With no input, grouped q
 
 `arrayAgg` preserves nulls and multiplicity. Grouped and global collections use canonical value order so equal multisets yield identical arrays and function keys. Window collections follow the window order. `distinct` keeps one copy of each value, including null, at its first position.
 
-Division by zero, non-finite results from `add`, `sub`, `mul` or `div`, and overflowing totals in `sum` or `avg` fail evaluation at the operation. `when` evaluates only the selected branch. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
+Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `div` and overflowing totals in `sum` or `avg` fail evaluation at the operation. `when` evaluates only the selected branch. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
 
 ## Fn maps values to values and preserves multiplicity
 

@@ -112,6 +112,11 @@ export function tokenBucket<D extends Q.Fields = {}>({
 }): Policy<D> {
   checkLimit(limit);
   const ms = windowMillis(window);
+
+  // The limit is at least 1, so this never falls back.
+  const refillMs = <R extends string>(amount: Q.Expression<number, R>) =>
+    Q.coalesce(Q.div(Q.mul(amount, ms), limit), 0);
+
   return policy(({ candidate, admitted }) => {
     const request = Q.from(candidate).aggregate((c) => ({
       amount: Q.sum(tokens(c.demand)),
@@ -130,7 +135,7 @@ export function tokenBucket<D extends Q.Fields = {}>({
     }));
 
     const refill = Q.from(suffixes).aggregate((s) => ({
-      fullAt: Q.max(Q.add(s.at, Q.div(Q.mul(Q.coalesce(s.amount, 0), ms), limit))),
+      fullAt: Q.max(Q.add(s.at, refillMs(Q.coalesce(s.amount, 0)))),
     }));
 
     return Q.from(request)
@@ -138,10 +143,9 @@ export function tokenBucket<D extends Q.Fields = {}>({
       .select(({ left, right }) => {
         const amount = Q.coalesce(left.amount, 0);
         const minimum = Q.coalesce(left.minimum, 0);
-        const refillMs = Q.div(Q.mul(amount, ms), limit);
         return {
           fits: Q.and(Q.lte(amount, limit), Q.eq(Q.greatest(minimum, 0), minimum)),
-          readyAt: Q.ceil(Q.add(Q.sub(Q.coalesce(right.fullAt, 0), ms), refillMs)),
+          readyAt: Q.ceil(Q.add(Q.sub(Q.coalesce(right.fullAt, 0), ms), refillMs(amount))),
         };
       });
   });
@@ -214,6 +218,6 @@ export function prefixAffinity<D extends Q.Fields = {}>(
       .leftJoin(warm, (c, w) => Q.eq(c.prefix, w.prefix))
       .aggregate((r) => ({ n: Q.count(), warm: Q.count(r.right.prefix) }));
 
-    return Q.from(hits).select((r) => ({ score: Q.div(r.warm, r.n) }));
+    return Q.from(hits).select((r) => ({ score: Q.coalesce(Q.div(r.warm, r.n), 0) }));
   });
 }

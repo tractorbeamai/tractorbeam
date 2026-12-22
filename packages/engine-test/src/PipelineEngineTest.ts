@@ -957,7 +957,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     const Prices = View.make("Prices", {
       query: Query.from(Requests).select((r) => ({
-        price: Query.div(units.call(r.text), units.call(r.id)),
+        price: Query.mul(units.call(r.text), Number.MAX_VALUE),
       })),
     });
 
@@ -981,7 +981,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         failing.evaluate(Requests.insert([{ id: "", text: "hello" }]), { id: "zero" }),
       );
 
-      expect(String(failure.cause)).toMatch(/division by zero/i);
+      expect(String(failure.cause)).toMatch(/finite/);
       yield* healthy.evaluate(Requests.insert([a]), { id: "one" });
       const snapshot = yield* healthy.snapshot(Sizes);
       expect(snapshot.rows).toEqual([{ size: 5 }]);

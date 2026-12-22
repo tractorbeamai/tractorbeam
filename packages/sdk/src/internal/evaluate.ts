@@ -294,11 +294,7 @@ export function evaluate(
       case "mul":
         return finite(node.op, a * b);
       case "div":
-        if (b === 0) {
-          throw new RangeError("Division by zero");
-        }
-
-        return finite(node.op, a / b);
+        return b === 0 ? null : finite(node.op, a / b);
       case "greatest":
         return Math.max(a, b);
       case "ceil":

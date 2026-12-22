@@ -296,7 +296,8 @@ Import these from `@tractorbeam/sdk`. This is the complete set.
 | `isSome(a)`                         | The `Option` contains a value.                         |
 | `isSuccess(a)`                      | The `Result` is a success.                             |
 | `isFailure(a)`                      | The `Result` is a failure.                             |
-| `add`, `sub`, `mul`, `div`          | Arithmetic on numbers.                                 |
+| `add`, `sub`, `mul`                 | Arithmetic on numbers.                                 |
+| `div(a, b)`                         | `a` divided by `b`, or `null` when `b` is zero.        |
 | `greatest(a, b)`                    | The larger number.                                     |
 | `ceil(a)`                           | Rounds up.                                             |
 | `cosineSimilarity(a, b)`            | Cosine of the angle between two numeric vectors.       |
@@ -305,7 +306,7 @@ Import these from `@tractorbeam/sdk`. This is the complete set.
 
 The second argument of a comparison or arithmetic operator can be a literal or an expression. A [Fn](fn.md) call is also an expression.
 
-Division by zero fails the query. If a row can have zero units, decide what price to show for that row. For example, `Query.when(eq(r.units, 0), 0).otherwise(Query.div(r.amount, r.units))` returns zero without evaluating the division. For an amount of 7 and two units, it returns 3.5.
+Division by zero returns `null`, as it does in SQLite. If a row can have zero units, decide what price to show for that row. `Query.div(r.amount, r.units)` leaves the price empty. `Query.coalesce(Query.div(r.amount, r.units), 0)` returns zero instead. For an amount of 7 and two units, both return 3.5. The result type includes `null` even when you know the divisor is never zero, so use `coalesce` before passing the quotient to an operator that needs a number.
 
 Evaluation also fails if `add`, `sub`, `mul` or `div` produces a non-finite number, or if the running total in `sum` or `avg` overflows.
 

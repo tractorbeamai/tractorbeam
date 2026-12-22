@@ -52,17 +52,15 @@ const ratios = {
   schema: Schema.Struct({ amount: Schema.Finite, units: Schema.Finite }),
 } as const;
 
-it("division rejects zero and overflow before a comparison can hide the result", () => {
-  const query = Query.from(ratios)
-    .where((r) => Query.gt(Query.div(r.amount, r.units), 1))
-    .select((r) => r);
+it("division by zero is null and overflow fails", () => {
+  const query = Query.from(ratios).select((r) => ({ price: Query.div(r.amount, r.units) }));
 
   const run = (amount: number, units: number) =>
     evaluate(query, new Map([[ratios.id, [{ amount, units }]]]), noCalls);
 
-  expect(run(-5, -2)).toEqual([{ amount: -5, units: -2 }]);
-  expect(() => run(1, 0)).toThrow(/division by zero/i);
-  expect(() => run(0, -0)).toThrow(/division by zero/i);
+  expect(run(-5, -2)).toEqual([{ price: 2.5 }]);
+  expect(run(1, 0)).toEqual([{ price: null }]);
+  expect(run(0, -0)).toEqual([{ price: null }]);
   expect(() => run(Number.MAX_VALUE, 0.5)).toThrow(/finite/);
 });
 
@@ -90,9 +88,9 @@ it("arithmetic and aggregate totals reject overflow", () => {
   }
 });
 
-it("a conditional can skip division when the denominator is zero", () => {
+it("a conditional does not evaluate the branch it skips", () => {
   const query = Query.from(ratios).select((r) => ({
-    price: Query.when(eq(r.units, 0), 0).otherwise(Query.div(r.amount, r.units)),
+    price: Query.when(eq(r.units, 0), 0).otherwise(Query.mul(r.amount, Number.MAX_VALUE)),
   }));
 
   expect(
@@ -103,13 +101,13 @@ it("a conditional can skip division when the denominator is zero", () => {
           ratios.id,
           [
             { amount: 4, units: 0 },
-            { amount: 7, units: 2 },
+            { amount: 1, units: 2 },
           ],
         ],
       ]),
       noCalls,
     ),
-  ).toEqual([{ price: 0 }, { price: 3.5 }]);
+  ).toEqual([{ price: 0 }, { price: Number.MAX_VALUE }]);
 });
 
 it("a join can use a window computed on its input but cannot define one in its predicate", () => {
