@@ -4,6 +4,10 @@
   "supportEntry": [
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
+    // The package test copies the starter out of the workspace and runs it.
+    "starters/*/tractorbeam.run.ts",
+    "scripts/test/providers.mjs",
+    "scripts/test/fixtures/*.ts",
   ],
   // Fallow takes each package's `./*` export to cover `src/internal/` too,
   // despite the `null` export that blocks it, and by default counts every
@@ -15,6 +19,8 @@
     { "file": "packages/*/src/*.ts", "exports": ["*"] },
     { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
     { "file": "examples/**", "exports": ["*"] },
+    { "file": "starters/**", "exports": ["*"] },
+    { "file": "scripts/test/fixtures/*.ts", "exports": ["*"] },
   ],
   // The packages have no duplicated code, so any clone fails. Each example
   // stands alone, so examples repeat their setup.
@@ -27,28 +33,28 @@
     // function gets simpler.
     "thresholdOverrides": [
       {
-        "files": ["packages/sdk/src/internal/pipelineStorage.ts"],
+        "files": ["packages/pipelines/src/internal/pipelineStorage.ts"],
         "functions": ["advance"],
         "maxCyclomatic": 22,
         "maxCognitive": 34,
       },
       {
-        "files": ["packages/sdk/src/internal/sqlite/query.ts"],
+        "files": ["packages/pipelines/src/internal/sqlite/query.ts"],
         "functions": ["query"],
         "maxCognitive": 26,
       },
       {
-        "files": ["packages/sdk/src/internal/query.ts"],
+        "files": ["packages/pipelines/src/internal/query.ts"],
         "functions": ["atPath"],
         "maxCognitive": 28,
       },
       {
-        "files": ["packages/sdk/src/internal/database.ts"],
+        "files": ["packages/pipelines/src/internal/database.ts"],
         "functions": ["<anonymous>"],
         "maxCognitive": 23,
       },
       {
-        "files": ["packages/sdk/src/internal/value.ts"],
+        "files": ["packages/pipelines/src/internal/value.ts"],
         "functions": ["pack"],
         "maxCyclomatic": 21,
         "maxCognitive": 20,
@@ -58,7 +64,10 @@
   "overrides": [
     // Its imports of private modules must fail to resolve.
     {
-      "files": ["packages/engine-test/test/Sdk.types.ts"],
+      "files": [
+        "packages/engine-test/test/Pipelines.types.ts",
+        "scripts/test/fixtures/Inference.ts",
+      ],
       "rules": { "unresolved-imports": "off" },
     },
   ],
@@ -67,11 +76,11 @@
   "boundaries": {
     // First match wins. Keep the SDK's private zones ahead of the package fallback.
     "zones": [
-      { "name": "sdk-tests", "patterns": ["packages/sdk/test/**"] },
+      { "name": "pipelines-tests", "patterns": ["packages/pipelines/test/**"] },
       { "name": "tests", "patterns": ["packages/*/test/**"] },
       {
         "name": "execution",
-        "root": "packages/sdk/src/internal",
+        "root": "packages/pipelines/src/internal",
         "patterns": [
           "engineError.ts",
           "evaluation.ts",
@@ -84,17 +93,27 @@
           "value.ts",
         ],
       },
-      { "name": "worker-protocol", "patterns": ["packages/sdk/src/internal/workerProtocol.ts"] },
-      { "name": "database", "patterns": ["packages/sdk/src/internal/database.ts"] },
+      {
+        "name": "worker-protocol",
+        "patterns": ["packages/pipelines/src/internal/workerProtocol.ts"],
+      },
+      { "name": "database", "patterns": ["packages/pipelines/src/internal/database.ts"] },
       {
         "name": "sqlite",
-        "root": "packages/sdk/src/internal/sqlite",
+        "root": "packages/pipelines/src/internal/sqlite",
         "patterns": ["**"],
         "publicFiles": ["database.ts"],
       },
-      { "name": "local-engine", "patterns": ["packages/sdk/src/internal/localPipelineEngine.ts"] },
-      { "name": "sdk-internal", "patterns": ["packages/sdk/src/internal/**"] },
-      { "name": "sdk", "patterns": ["packages/sdk/**"] },
+      {
+        "name": "local-engine",
+        "patterns": [
+          "packages/pipelines/src/internal/localPipelineEngine.ts",
+          "packages/pipelines/src/internal/preview.ts",
+          "packages/pipelines/src/internal/cli.ts",
+        ],
+      },
+      { "name": "pipelines-internal", "patterns": ["packages/pipelines/src/internal/**"] },
+      { "name": "pipelines", "patterns": ["packages/pipelines/**"] },
       { "name": "testing", "patterns": ["packages/testing/**"] },
       { "name": "engine-test", "patterns": ["packages/engine-test/**"] },
       { "name": "connectors", "patterns": ["packages/connect-*/**"] },
@@ -105,41 +124,46 @@
       { "from": "execution", "allow": [] },
       { "from": "worker-protocol", "allow": ["execution"] },
       // Only the local engine selects SQLite. Only SQLite imports the compiler.
-      { "from": "database", "allow": ["execution", "sdk-internal"] },
-      { "from": "sqlite", "allow": ["database", "execution"], "allowTypeOnly": ["sdk-internal"] },
+      { "from": "database", "allow": ["execution", "pipelines-internal"] },
+      {
+        "from": "sqlite",
+        "allow": ["database", "execution"],
+        "allowTypeOnly": ["pipelines-internal"],
+      },
       {
         "from": "local-engine",
-        "allow": ["sqlite", "sdk-internal", "execution", "worker-protocol"],
+        "allow": ["sqlite", "pipelines-internal", "execution", "worker-protocol"],
+        "allowTypeOnly": ["database"],
       },
       {
-        "from": "sdk-internal",
+        "from": "pipelines-internal",
         "allow": ["execution", "worker-protocol", "database"],
-        "allowTypeOnly": ["sdk"],
+        "allowTypeOnly": ["pipelines"],
       },
-      { "from": "sdk", "allow": ["sdk-internal", "execution", "local-engine"] },
+      { "from": "pipelines", "allow": ["pipelines-internal", "execution", "local-engine"] },
       { "from": "testing", "allow": [] },
       // Fallow follows named re-exports to their definitions, including query
-      // operators in execution and PipelineEngine types in sdk-internal.
+      // operators in execution and PipelineEngine types in pipelines-internal.
       {
         "from": "engine-test",
-        "allow": ["sdk", "execution", "testing"],
-        "allowTypeOnly": ["sdk-internal"],
+        "allow": ["pipelines", "execution", "testing"],
+        "allowTypeOnly": ["pipelines-internal"],
       },
-      { "from": "connectors", "allow": ["sdk", "execution"] },
-      { "from": "examples", "allow": ["sdk", "execution", "connectors"] },
+      { "from": "connectors", "allow": ["pipelines", "execution"] },
+      { "from": "examples", "allow": ["pipelines", "execution", "connectors"] },
       {
         "from": "tests",
-        "allow": ["sdk", "execution", "testing", "engine-test", "connectors", "examples"],
+        "allow": ["pipelines", "execution", "testing", "engine-test", "connectors", "examples"],
       },
       {
-        "from": "sdk-tests",
+        "from": "pipelines-tests",
         "allow": [
-          "sdk",
+          "pipelines",
           "testing",
           "engine-test",
           "connectors",
           "examples",
-          "sdk-internal",
+          "pipelines-internal",
           "execution",
           "worker-protocol",
           "local-engine",

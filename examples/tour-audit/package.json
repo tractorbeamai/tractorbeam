@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@effect/sql-sqlite-node": "catalog:",
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

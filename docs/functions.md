@@ -8,11 +8,19 @@ You'll send two documents. The first contains the same page twice, and the secon
 
 ## Read a page
 
-After [Getting started](getting-started.md), put the following snippets in order in `examples/failures/Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
+In the project you created in [Getting started](getting-started.md), put the following snippets in order in `Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { Execution, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
+import {
+  Execution,
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+  View,
+} from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -89,7 +97,6 @@ const Library = Pipeline.make("Library", {
   inboxes: [Documents],
   functions: [ReadPage, Extract],
   views: [Texts],
-  outboxes: [],
 });
 ```
 
@@ -121,7 +128,7 @@ const live = LocalPipelineEngine.layerSql(Library).pipe(
 await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
-Run `node examples/failures/Documents.ts`. Document A contains `MAP\nMAP` and B contains `MAP`. The history queries don't ask for any more recognition. Match rows by ID, not by print order.
+Run `node Documents.ts`. Document A contains `MAP\nMAP` and B contains `MAP`. The history queries don't ask for any more recognition. Match rows by ID, not by print order.
 
 ### Replay and retry
 

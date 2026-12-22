@@ -1,0 +1,434 @@
+import { DatabaseSync } from "node:sqlite";
+
+import { describe, expect, it } from "@effect/vitest";
+import { Query } from "@tractorbeam/pipelines";
+import * as Arbitrary from "effect/Arbitrary";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
+import * as Rec from "effect/Record";
+import * as Schema from "effect/Schema";
+
+import { Database, table, Transaction, view } from "../src/internal/database.ts";
+import { Plan } from "../src/internal/query.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/resourcePolicy.ts";
+// fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
+import {
+  compile,
+  quoted,
+  row as encodeRow,
+  type Columns,
+  type Kind,
+} from "../src/internal/sqlite/query.ts";
+import { encode, parse, stringify } from "../src/internal/value.ts";
+import { evaluate, pending, unavailable } from "./evaluate.ts";
+import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
+import { Storage } from "./sqlite.ts";
+
+it.prop(
+  "SQL gives a plan the rows the evaluator gives, while some calls wait",
+  {
+    choices,
+    left: rows,
+    right: rows,
+    unanswered: Arbitrary.array(between(0, 6), { maxLength: 4 }),
+    ended: Arbitrary.array(between(0, 6), { maxLength: 4 }),
+  },
+  ({ choices, left, right, unanswered, ended }) => {
+    const plan = generate(choices);
+    const sources = tables(left, right);
+    const recorded = new Map<string, { name: string; value: unknown }>();
+    const memoKey = (name: string, value: unknown) => stringify([name, value]);
+
+    const answer = (name: string, value: unknown) => {
+      const key = memoKey(name, value);
+      const bucket = [...key].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7;
+
+      if (unanswered.includes(bucket)) {
+        return pending;
+      }
+
+      if (ended.includes(bucket)) {
+        recorded.set(key, { name, value: undefined });
+        return unavailable;
+      }
+
+      const result = functions[name]!(value);
+      recorded.set(key, { name, value: result });
+      return result;
+    };
+
+    const expected = evaluate(plan, sources, answer, memoKey);
+    const db = new DatabaseSync(":memory:");
+
+    try {
+      db.exec("CREATE TABLE T (id REAL, n REAL); CREATE TABLE U (id REAL, n REAL)");
+      db.exec("CREATE TABLE answers (name TEXT, key TEXT, value TEXT)");
+
+      for (const [name, source] of sources) {
+        for (const row of source) {
+          db.prepare(`INSERT INTO ${name} VALUES (?, ?)`).run(row.id, row.n);
+        }
+      }
+
+      for (const [key, { name, value }] of recorded) {
+        db.prepare("INSERT INTO answers VALUES (?, ?, ?)").run(
+          name,
+          key,
+          value === undefined ? null : stringify(value),
+        );
+      }
+
+      const statement = compile(plan, {
+        source: (name) => ({
+          sql: name,
+          columns: new Map([
+            ["id", "number"],
+            ["n", "number"],
+          ]),
+        }),
+        answers: (name) => `(SELECT key, value FROM answers WHERE name = '${name}')`,
+        key: (name) => ({ prefix: [name] }),
+      });
+
+      const actual = db
+        .prepare(`SELECT ${encodeRow(statement.columns, "t")} AS row FROM (${statement.sql}) AS t`)
+        .all();
+
+      const parsed = actual.map(({ row }) => encode(parse(String(row))));
+      // The evaluator can leave a computed field undefined, which JSON omits.
+      const plain = expected.map((row) => encode(parse(stringify(row))));
+      expect(parsed.toSorted()).toEqual(plain.toSorted());
+    } finally {
+      db.close();
+    }
+  },
+  { timeout: 30_000, arbitrary: { runs: 400 } },
+);
+
+const huge = Number.MAX_VALUE;
+const Size = Schema.Literals([0, 1, -2, 0.1, 0.2, huge, -huge]);
+
+const Row = Schema.Struct({
+  id: Schema.Int,
+  x: Size,
+  y: Size,
+  n: Schema.NullOr(Size),
+  far: Schema.Literals([1e21, 1e-7, 2 ** 53, 32.65765990967267]),
+  // As text, 9 sorts after 10 and -3 after -20.
+  big: Schema.Literals([0n, 9n, 10n, -3n, -20n, -21n, 2n ** 70n]),
+  s: Schema.Literals(["", "a", "9", "10", "é", 'q"\\', "\0"]),
+  flag: Schema.Boolean,
+  option: Schema.Int.pipe(Schema.NullOr, Schema.Option),
+  result: Schema.Result(Schema.Int, Schema.String),
+  maybe: Schema.optionalKey(Schema.String),
+  gap: Schema.optionalKey(Schema.Int),
+  // An order that mixes both kinds of number fails, and otherwise works for either.
+  either: Schema.Literals([1, 2, 10, 9n, 10n]),
+  at: Schema.DateTimeUtc,
+  bytes: Schema.Uint8Array,
+});
+
+const vectors = Schema.Struct({
+  id: Schema.Int,
+  v: Schema.Array(Schema.Literals([0, 1, -2.5, 1e200])).check(Schema.isMaxLength(2)),
+});
+
+const items = table("items", Row, { key: (row) => String(row.id) });
+const points = table("points", vectors, { key: (row) => String(row.id) });
+const q = () => Query.from(items);
+
+function runInObject(
+  query: Query.Query<any>,
+  tables: Record<string, readonly Record<string, unknown>[]>,
+) {
+  const db = new DatabaseSync(":memory:", {
+    limits: { exprDepth: 100, functionArg: 32, sqlLength: 100_000 },
+  });
+
+  try {
+    const sources = new Map<string, Columns>();
+
+    for (const [name, rows] of Object.entries(tables)) {
+      const columns = new Map<string, Kind>();
+
+      for (const [key, v] of Object.entries(rows[0]!)) {
+        const type = typeof v;
+        columns.set(key, type === "number" || type === "boolean" ? type : "json");
+      }
+
+      sources.set(name, columns);
+      db.exec(`CREATE TABLE ${quoted(name)} (${[...columns.keys()].map(quoted).join(", ")})`);
+
+      for (const row of rows) {
+        db.prepare(
+          `INSERT INTO ${quoted(name)} VALUES (${[...columns].map(() => "?").join(", ")})`,
+        ).run(
+          ...[...columns].map(([key, kind]) =>
+            kind === "json" ? stringify(row[key]) : Number(row[key]),
+          ),
+        );
+      }
+    }
+
+    const sql = compile(query[Plan], {
+      source: (name) => ({ sql: quoted(name), columns: sources.get(name)! }),
+      answers: (name) => name,
+      key: (name) => ({ prefix: [name] }),
+    });
+
+    db.exec(`CREATE VIEW results AS ${sql.sql}`);
+    return db
+      .prepare(`SELECT ${encodeRow(sql.columns, "t")} AS row FROM results AS t ORDER BY row`)
+      .all()
+      .map(({ row }) => parse(String(row)));
+  } finally {
+    db.close();
+  }
+}
+
+it("runs four dependent windows under Durable Object SQL limits", () => {
+  const query = q().select(({ id }) => {
+    const order = { orderBy: id };
+    const sum = Query.sum(id).over(order);
+    const n = Query.count(sum).over(order);
+    const y = Query.count(n).over(order);
+    return { x: Query.count(y).over(order), y };
+  });
+
+  expect(runInObject(query, { items: [{ id: 3 }, { id: 1 }, { id: 2 }] })).toEqual([
+    { x: 1, y: 1 },
+    { x: 2, y: 2 },
+    { x: 3, y: 3 },
+  ]);
+});
+
+it("computes the token bucket refill under Durable Object SQL limits", () => {
+  const demand = Schema.Struct({ tokens: Schema.Int });
+  const sources = policyTables("quota", demand);
+
+  const bucket = tokenBucket<typeof demand.fields>({
+    limit: 4,
+    window: 1000,
+    tokens: (d) => d.tokens,
+  });
+
+  const [query] = bucket[Build](sources);
+
+  // Three tokens spent at 1000 leave one. The next token arrives at 1250.
+  expect(
+    runInObject(query!, {
+      [sources.candidate.id]: [{ demand: { tokens: 2 } }],
+      [sources.admitted.id]: [{ grant: 1, at: 1000, demand: { tokens: 3 } }],
+    }),
+  ).toEqual([{ fits: true, readyAt: 1250 }]);
+});
+
+it("runs long predicates and arithmetic under Durable Object SQL limits", () => {
+  const query = q().select((r) => {
+    const terms = Array.from({ length: 12 }, (_, i) => Query.gt(r.id, i));
+    const sum = terms.reduce((total) => Query.add(total, 1), Query.add(r.id, 1));
+
+    return {
+      result: Query.when(Query.and(r.flag, ...terms), sum).otherwise(
+        Query.when(r.flag, Query.mul(r.x, 2)).otherwise(0),
+      ),
+    };
+  });
+
+  expect(
+    runInObject(query, {
+      items: [
+        { id: 12, flag: true, x: huge },
+        { id: 11, flag: true, x: 3 },
+        { id: 12, flag: false, x: huge },
+      ],
+    }),
+  ).toEqual([{ result: 0 }, { result: 25 }, { result: 6 }]);
+});
+
+const queries: Record<string, Query.Query<any>> = {
+  "whole rows": q().select((r) => ({ r })),
+  add: q().select((r) => ({ v: Query.add(r.x, r.y) })),
+  mul: q().select((r) => ({ v: Query.mul(r.x, r.y) })),
+  div: q().select((r) => ({ v: Query.div(r.x, r.y) })),
+  "other numbers": q().select((r) => ({
+    ceil: Query.ceil(r.x),
+    greatest: Query.greatest(r.x, r.y),
+    coalesce: Query.coalesce(r.n, r.x),
+  })),
+  "an overflow only on the branch taken": q().select((r) => ({
+    v: Query.when(Query.lt(r.x, 1), Query.mul(r.x, 1e300)).otherwise(null),
+  })),
+  predicates: q().select((r) => ({
+    lt: Query.lt(r.x, r.y),
+    lte: Query.lte(r.x, r.y),
+    text: Query.eq(r.s, "10"),
+    or: Query.or(r.flag, Query.gt(r.x, 0)),
+    isNull: Query.isNull(r.n),
+    present: Query.isNotNull(r.maybe),
+  })),
+  option: q()
+    .where((r) => Query.isSome(r.option))
+    .select((r) => ({ v: r.option.value, option: r.option })),
+  failure: q()
+    .where((r) => Query.isFailure(r.result))
+    .select((r) => ({ v: r.result.failure })),
+  distinct: q()
+    .select((r) => ({ option: r.option, maybe: r.maybe, far: r.far, big: r.big }))
+    .distinct(),
+  groups: q()
+    .groupBy((r) => ({ s: r.s, maybe: r.maybe }))
+    .aggregate((r) => ({
+      rows: Query.count(),
+      present: Query.count(r.n),
+      sizes: Query.count(Query.distinct(r.x)),
+      least: Query.min(r.n),
+      most: Query.max(r.x),
+      ids: Query.arrayAgg(r.id),
+      flags: Query.arrayAgg(Query.distinct(r.flag)),
+    })),
+  "text order": q()
+    .orderBy((r) => [Query.asc(r.s), Query.desc(r.id)])
+    .limit(3)
+    .select((r) => ({ id: r.id })),
+  "number order, if unique": q()
+    .orderBy((r) => [Query.desc(r.x)])
+    .limit(2)
+    .select((r) => ({ id: r.id })),
+  "bigint order": q()
+    .orderBy((r) => [Query.desc(r.big), Query.asc(r.id)])
+    .limit(3)
+    .select((r) => ({ id: r.id })),
+  "latest bigint, if unique": q()
+    .latestBy(
+      (r) => r.flag,
+      (r) => r.big,
+    )
+    .select((r) => ({ id: r.id })),
+  "windows by bigint, if unique": q().select((r) => ({
+    id: r.id,
+    ids: Query.arrayAgg(r.id).over({ orderBy: r.big }),
+  })),
+  "a window with ties, on any branch": q().select((r) => ({
+    v: Query.when(Query.gt(r.id, 1), Query.count().over({ orderBy: r.x })).otherwise(0),
+  })),
+  "a window that overflows, on any branch": q().select((r) => ({
+    v: Query.when(
+      r.flag,
+      Query.coalesce(Query.sum(Query.mul(r.x, 10)).over({ orderBy: r.id }), 0),
+    ).otherwise(0),
+  })),
+  "a window inside a window, on any branch": q().select((r) => ({
+    v: Query.when(
+      Query.isNull(r.n),
+      Query.count(Query.count().over({ orderBy: r.y })).over({ orderBy: r.id }),
+    ).otherwise(0),
+  })),
+  "windows over absent values": q().select((r) => ({
+    sum: Query.sum(r.gap).over({ orderBy: r.id }),
+    count: Query.count(r.gap).over({ orderBy: r.id }),
+  })),
+  "order by numbers or bigints": q()
+    .orderBy((r) => [Query.desc(r.either)])
+    .limit(2)
+    .select((r) => ({ id: r.id })),
+  "latest number or bigint": q()
+    .latestBy(
+      (r) => Query.eq(r.id, r.id),
+      (r) => r.either,
+    )
+    .select((r) => ({ id: r.id })),
+  "windows by numbers or bigints": q().select((r) => ({
+    ids: Query.arrayAgg(r.id).over({ orderBy: r.either }),
+  })),
+  "distinct windows": q().select((r) => ({
+    id: r.id,
+    texts: Query.arrayAgg(Query.distinct(r.s)).over({ orderBy: r.id, partitionBy: r.flag }),
+  })),
+  "left join": q()
+    .leftJoin(items, (a, b) => Query.and(Query.eq(a.s, b.s), Query.lt(a.id, b.id)))
+    .select((r) => ({ a: r.left.id, b: r.right.id, maybe: r.right.maybe, big: r.right.big })),
+  "an absent field stays absent": q()
+    .extend((r) => ({ again: r.maybe, far2: r.far }))
+    .select((r) => r),
+  vectors: Query.from(points)
+    .crossJoin(points)
+    .select((r) => ({ v: Query.cosineSimilarity(r.left.v, r.right.v) })),
+  unnest: Query.from(points)
+    .unnest((r) => ({ item: r.v }))
+    .select((r) => ({ id: r.id, item: r.item })),
+};
+
+// Sums can differ in their last digits.
+const rounded = (row: object) =>
+  Rec.map(row as Record<string, unknown>, (value) =>
+    typeof value === "number" && Math.abs(value) < 1e300 ? Number(value.toPrecision(12)) : value,
+  );
+
+describe("the database and the evaluator give the same rows, or fail for the same reason", () => {
+  for (const [name, query] of Object.entries(queries)) {
+    it.effect.prop(
+      name,
+      {
+        rows: Arbitrary.array(Arbitrary.schema(Row), { maxLength: 5 }),
+        vectors: Arbitrary.array(Arbitrary.schema(vectors), { maxLength: 3 }),
+      },
+      ({ rows, vectors }) => {
+        const target = view("view", query, {
+          sources: new Map<string, Query.Query<any>>([
+            ["items", q().select((r) => r)],
+            ["points", Query.from(points).select((r) => r)],
+          ]),
+          answers: new Map(),
+        });
+
+        const sorted = (found: readonly unknown[]) =>
+          found.map((row) => encode(rounded(row as object))).toSorted();
+
+        return Effect.gen(function* () {
+          const db = yield* Database;
+          yield* db.define(items, points);
+
+          // The evaluator reads the rows as the database returns them.
+          const sources = yield* db.transaction(
+            Effect.gen(function* () {
+              const tx = yield* Transaction;
+
+              const stored = yield* Effect.forEach(
+                rows,
+                (row, id) => tx.put(items, { ...row, id }),
+                { concurrency: 1 },
+              );
+
+              const placed = yield* Effect.forEach(
+                vectors,
+                (row, id) => tx.put(points, { ...row, id }),
+                { concurrency: 1 },
+              );
+
+              return new Map<string, readonly unknown[]>([
+                ["items", stored],
+                ["points", placed],
+              ]);
+            }),
+          );
+
+          const reason = (cause: unknown) => (Predicate.isError(cause) ? cause.message : "unknown");
+
+          const expected = yield* Effect.try({
+            try: () => sorted(evaluate(query, sources, () => expect.fail("No calls here"))),
+            catch: reason,
+          }).pipe(Effect.catch(Effect.succeed));
+
+          const actual = yield* db.rows(target).pipe(
+            Effect.map(sorted),
+            Effect.catchTag("ViewError", ({ cause }) => Effect.succeed(reason(cause))),
+          );
+
+          expect(actual).toEqual(expected);
+        }).pipe(Effect.provide(Layer.fresh(Storage)));
+      },
+    );
+  }
+});

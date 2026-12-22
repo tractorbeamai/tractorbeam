@@ -1,4 +1,4 @@
-import { Connection, eq, Fn, Query, Inbox, View } from "@tractorbeam/sdk";
+import { Connection, eq, Fn, Query, Inbox, View } from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

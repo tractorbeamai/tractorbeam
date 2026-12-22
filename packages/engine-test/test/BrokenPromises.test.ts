@@ -15,8 +15,8 @@ import {
   Query,
   sum,
   View,
-} from "@tractorbeam/sdk";
-import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
+} from "@tractorbeam/pipelines";
+import { EngineError } from "@tractorbeam/pipelines/PipelineEngine";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -443,7 +443,7 @@ describe("broken promises", () => {
     }),
   );
 
-  // packages/sdk/test/Query.types.ts checks the same rule at compile time.
+  // packages/pipelines/test/Query.types.ts checks the same rule at compile time.
   it("a join on a captured column is rejected", () => {
     const Orders = Inbox.make("Orders", { schema: Schema.Struct({ id: Schema.Int }) });
     const Refunds = Inbox.make("Refunds", { schema: Schema.Struct({ id: Schema.Int }) });

@@ -2,11 +2,10 @@
 
 ### Product
 
-- Before designing an SDK feature, choosing an example or writing user-facing docs, read the [user profiles](profiles/) and pick the decision you're helping someone make. For an introduction, lead with the workload and why it matters before showing the API.
+- Before designing an SDK feature, choosing an example or writing user-facing docs, pick the reader's decision from [Who the docs are for](docs/AGENTS.md#who-the-docs-are-for). For an introduction, lead with the workload and why it matters before showing the API.
 - Start with user-facing TypeScript. Work backward from the ideal user experience.
 - Prioritize real, expensive, continuously running computations over infrastructure demonstrations.
-- Make the programming model useful independently of Tractorbeam's proprietary database.
-- Make Tractorbeam Database the best execution target by a considerable margin.
+- Make the programming model useful on any engine that honors [ENGINE.md](ENGINE.md).
 - Preserve the information necessary for future optimizations without exposing optimization machinery to users.
 - Make execution inspectable through ordinary queries. Users shouldn't have to build accounting systems, dead-letter queues or custom infrastructure.
 - Prefer expressiveness over preventing every potentially expensive or pathological program.
@@ -45,7 +44,6 @@
 - Keep physical representations, serialization and backend-specific machinery below the SDK.
 - Separate execution retry, transport retry and delivery retry.
 - Support arbitrary worker environments, particularly outbound-only customer workers and push-based serverless workers.
-- Preserve sensitive optimization and scheduling capabilities on Tractorbeam's side.
 - Prefer property-based tests, especially for ASTs, type inference, schema transformations and state machines.
 - Periodically reconsider the architecture from first principles. Rapid iteration accumulates unnecessary abstractions.
 
@@ -55,6 +53,7 @@ For design precedents and source implementations, see [REFERENCES.md](REFERENCES
 
 - Keep a helper beside its caller. Use `src/internal/` for implementation code that needs its own file or serves several modules within the package. A service, class or `export` alone doesn't make a module public.
 - Put contracts that consumers import directly in `src/`. Package exports map `./*` to `./src/*.ts` and block `./internal/*` and direct `index` imports. Add a matching `null` export for each nested `internal/` directory. Never import another package's internals by relative path.
+- `@tractorbeam/pipelines` is the only package npm publishes. Its `publishConfig.exports` repeats the map for the compiled files in `lib/`, so change both together. Keep every other package `private`.
 - Name connector packages `@tractorbeam/connect-<provider>`.
 - Use PascalCase for named modules (`PipelineEngine.ts`, `LocalPipelineEngine.ts`) and their test subjects (`QuerySemantics.test.ts`, `LocalPipelineEngine.types.ts`). Use lower camel case under `src/internal/` (`sqlDatabase.ts`, `logicalCall.ts`), even when a file defines a class or service.
 - Use lower camel case for test helpers and setup files (`generatedQueries.ts`, `setup.ts`). Keep `index.ts` for package exports.
@@ -63,7 +62,7 @@ For design precedents and source implementations, see [REFERENCES.md](REFERENCES
 
 - Make programs portable across supported engines. Expose the choices applications make and the results they can inspect. Keep plan representations, registration, scheduling policies and worker protocols private to the SDK. A local engine or a test that needs them belongs beside the implementation, not behind a public adapter contract.
 - Resolve disagreements against [ENGINE.md](ENGINE.md). Test portable behavior through `PipelineEngine` in `packages/engine-test`. Keep storage and scheduling details in the implementation's own tests.
-- Favor clarity in [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md). SQLite provides local persistence. Keep production recovery requirements and throughput optimizations in the [Tractorbeam Database design](DATABASE.md).
+- Favor clarity in [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md). SQLite provides local persistence. Choose the obvious way to get the right answer over a faster one.
 
 # Tests
 

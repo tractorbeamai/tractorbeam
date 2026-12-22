@@ -12,7 +12,7 @@ To choose [where to run a worker](../concepts/engines-and-workers.md), first che
 
 Neither the assignment host nor the HTTP handler authenticates callers. Protect both endpoints. Anyone who can request an assignment can receive its inputs.
 
-The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/sdk` and the [failure dashboard](../../examples/failures/src/Failures.ts).
+The examples use `LocalPipelineEngine`, `Worker` and `WorkerHttp` from `@tractorbeam/pipelines` and the [failure dashboard](../../examples/failures/src/Failures.ts).
 
 ## Make a worker
 
@@ -42,7 +42,7 @@ const InProcess = Analytics.layer.pipe(
 );
 ```
 
-Run `pnpm --filter @tractorbeam/sdk local` from the workspace root to try an in-process worker.
+Run `pnpm --filter @tractorbeam/pipelines local` from the workspace root to try an in-process worker.
 
 ## Run it in another process
 
@@ -55,7 +55,7 @@ const runWorker = (url: string) =>
 
 Each `Worker.run` handles one assignment at a time. Run several copies if your service can handle several requests at once. A function waiting for a [child call](../concepts/replay-and-retry.md) can finish even if you run just one copy.
 
-To try this locally, run `pnpm --filter @tractorbeam/sdk customer` from the workspace root. The example starts a host and runs the worker in a separate Node.js process. Use `pnpm --filter @tractorbeam/sdk managed` to try the same HTTP connection with both in one process.
+To try this locally, run `pnpm --filter @tractorbeam/pipelines customer` from the workspace root. The example starts a host and runs the worker in a separate Node.js process. Use `pnpm --filter @tractorbeam/pipelines managed` to try the same HTTP connection with both in one process.
 
 ## Serve it over HTTP
 
@@ -71,7 +71,7 @@ const Engine = LocalPipelineEngine.layerSql(Analytics, protocol).pipe(
 );
 ```
 
-For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) uses a service binding to reach a private Worker from a Durable Object.
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how an engine in a Durable Object reaches a private Worker over a service binding.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 

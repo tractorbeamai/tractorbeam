@@ -22,7 +22,7 @@
   "dependencies": {
     "@anomaly/tear": "catalog:",
     "@effect/vitest": "catalog:",
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "@tractorbeam/testing": "workspace:*",
     "effect": "catalog:",
     "vitest": "catalog:"

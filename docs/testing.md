@@ -6,14 +6,28 @@ You can test both expectations in the same program. Read the rows the dashboard 
 
 ## Give each test a fresh pipeline
 
-After `pnpm install`, put the following snippets in `packages/sdk/test/Failures.test.ts`, in order. The SDK package already has the test dependencies.
+In a project that has `@tractorbeam/pipelines` and `effect`, install the test dependencies:
+
+```sh
+npm install --save-dev vitest @effect/vitest @effect/sql-sqlite-node
+```
+
+Then put the following snippets in `Failures.test.ts`, in order.
 
 Start with the data that lets you tell the sessions apart. Even when two messages match, each session has its own `traceId`.
 
-```ts title="packages/sdk/test/Failures.test.ts"
+```ts title="Failures.test.ts"
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View, count } from "@tractorbeam/sdk";
+import {
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+  View,
+  count,
+} from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -51,7 +65,6 @@ const Analytics = Pipeline.make("Analytics", {
   inboxes: [Failures],
   functions: [Classify],
   views: [Totals],
-  outboxes: [],
 });
 ```
 
@@ -91,10 +104,10 @@ it.effect("two traces share one classification even after a duplicate insert", (
 );
 ```
 
-Run the file from the repository root:
+Run the file:
 
 ```sh
-pnpm --filter @tractorbeam/sdk exec vitest run test/Failures.test.ts
+npx vitest run Failures.test.ts
 ```
 
 The test should pass. The total of two rules out two mistakes: counting the retried page would give you three failures, and dropping the new trace because its message looked familiar would give you one.

@@ -9,7 +9,7 @@ import {
   Pipeline,
   Query,
   View,
-} from "@tractorbeam/sdk";
+} from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

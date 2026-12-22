@@ -4,7 +4,7 @@ Suppose you want to count how often an agent repeats a failed action. A paragrap
 
 Use `Ai.generateObject` to ask for a structured answer, such as an object with a boolean `detected` field. You can filter and aggregate those answers and [choose when to repeat inference](../models.md#decide-when-to-ask-again).
 
-Import `Ai` from `@tractorbeam/sdk`. The prompt and output schema define a [function](fn.md) you can call from a query. If your application already handles the prompt and parses the response, [wrap your existing client](../models.md) instead.
+Import `Ai` from `@tractorbeam/pipelines`. The prompt and output schema define a [function](fn.md) you can call from a query. If your application already handles the prompt and parses the response, [wrap your existing client](../models.md) instead.
 
 ## Generate a structured answer
 

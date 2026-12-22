@@ -1,6 +1,6 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import * as NestedCallSimulation from "@tractorbeam/engine-test/NestedCallSimulation";
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
 import * as Layer from "effect/Layer";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });

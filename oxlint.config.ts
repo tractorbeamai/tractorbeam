@@ -41,8 +41,25 @@ export default defineConfig({
     // End-to-end tests boot real processes, so they take longer than a unit
     // test's default timeout.
     {
-      files: ["packages/sdk/test/Placements.test.ts"],
+      files: ["packages/pipelines/test/Placements.test.ts"],
       rules: { "landmines/no-flake-masking": "off" },
+    },
+    // The release job that can publish installs nothing, so these scripts use only
+    // Node's own APIs. Their tests run npm, git and the installed package as
+    // separate processes, which takes longer than a unit test's timeout.
+    {
+      files: ["scripts/**"],
+      rules: {
+        "effecttsgo/async-function": "off",
+        "effecttsgo/global-console": "off",
+        "effecttsgo/global-json": "off",
+        "effecttsgo/new-promise": "off",
+        "effecttsgo/node-builtin-import": "off",
+        "effecttsgo/process-env": "off",
+        "eslint/no-await-in-loop": "off",
+        "landmines/no-cold-start-in-test": "off",
+        "landmines/no-flake-masking": "off",
+      },
     },
     // Negative type fixtures deliberately construct invalid effects without executing them.
     {

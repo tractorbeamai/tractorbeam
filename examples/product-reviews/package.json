@@ -13,7 +13,7 @@
     "@effect/ai-openai": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/sql-sqlite-node": "catalog:",
-    "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/pipelines": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

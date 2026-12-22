@@ -32,7 +32,7 @@ import {
   max,
   mul,
   sum,
-} from "@tractorbeam/sdk";
+} from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 const Orders = Inbox.make("Orders", {
@@ -285,7 +285,7 @@ const bigSpenders = Query.from(spend)
 
 ## Scalar operators
 
-Import these from `@tractorbeam/sdk`. This is the complete set.
+Import these from `@tractorbeam/pipelines`. This is the complete set.
 
 | Operator                            | Result                                                 |
 | ----------------------------------- | ------------------------------------------------------ |

@@ -1,5 +1,5 @@
 import * as GitHub from "@tractorbeam/connect-github";
-import { eq, Pipeline, Query, Outbox } from "@tractorbeam/sdk";
+import { eq, Pipeline, Query, Outbox } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 
 export const Work = GitHub.make("Work");

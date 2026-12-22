@@ -3,11 +3,13 @@ configDependencies:
 packages:
   - examples/*
   - packages/*
+  - scripts
 
 catalog:
   "@anomaly/tear": 0.4.0
   "@effect/ai-openai": 4.2.1
   "@effect/platform-node": 4.2.1
+  "@effect/platform-node-shared": 4.2.1
   "@effect/sql-sqlite-do": 4.2.1
   "@effect/sql-sqlite-node": 4.2.1
   "@effect/tsgo": 0.70.0

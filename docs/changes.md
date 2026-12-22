@@ -33,7 +33,7 @@ Put the TypeScript snippets below in `examples/tour-audit/src/Changes.ts` in ord
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/sdk";
+import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -71,8 +71,6 @@ const Booked = View.make("Booked", { query: booked });
 const Schedule = Pipeline.make("Schedule", {
   inboxes: [Tours],
   views: [Booked],
-  functions: [],
-  outboxes: [],
 });
 ```
 

@@ -1,5 +1,5 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import { WorkerHttp } from "@tractorbeam/sdk";
+import { WorkerHttp } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 
 import { Triage } from "./Triage";

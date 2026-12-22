@@ -4,7 +4,7 @@
 // zero always selects the simplest option, so shrinking the list simplifies the query.
 import { DatabaseSync } from "node:sqlite";
 
-import { Fn, Inbox, Query } from "@tractorbeam/sdk";
+import { Fn, Inbox, Query } from "@tractorbeam/pipelines";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

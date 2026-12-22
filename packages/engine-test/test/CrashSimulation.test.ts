@@ -1,6 +1,6 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import * as CrashSimulation from "@tractorbeam/engine-test/CrashSimulation";
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine } from "@tractorbeam/pipelines";
 
 const open = (filename: string) => SqliteClient.layer({ filename });
 
