@@ -20,6 +20,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
 import * as LogicalCall from "./logicalCall.ts";
@@ -33,7 +34,7 @@ import * as Resource from "./resource.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
 import * as Scheduler from "./scheduler.ts";
 import * as SqlStorage from "./sqlStorage.ts";
-import { type DatabaseError, Storage, layerMemory as memory } from "./storage.ts";
+import { type Storage, layerMemory as memory } from "./storage.ts";
 import { project } from "./value.ts";
 import * as Worker from "./worker.ts";
 import {
@@ -208,7 +209,11 @@ function makeInvoker<R extends Rpc.Any>(
 const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(source: S) {
   const worker = Worker.from(source);
   const group = worker[Worker.Rpcs];
-  const db = yield* Storage;
+
+  const storage = yield* EngineStorage.make(
+    new Map([...worker[Resources].values()].flat().map(({ key, schema }) => [key, schema])),
+  );
+
   const scope = yield* Effect.scope;
   const scheduler = yield* Scheduler.Scheduler;
   const pipelines = new Map<string, Registered>();
@@ -220,8 +225,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       : Effect.die(`Missing implementation for function or outbox: ${tag}`);
   };
 
-  const leases = yield* Leases.make(db).pipe(EngineError.refail);
-
   // A grant holds capacity while its call runs. Until its pipeline registers,
   // only the lease shows that.
   const active = Effect.gen(function* () {
@@ -232,15 +235,15 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       running.set(name, new Set(calls.map((call) => call.physicalCallId)));
     }
 
-    const open = yield* leases.open;
+    const open = yield* storage.leases;
 
-    return ({ pipeline, physicalCallId }: ResourceBudgets.Charge) =>
+    return ({ pipeline, physicalCallId }: EngineStorage.Charge) =>
       running.get(pipeline)?.has(physicalCallId) ??
       open.some((l) => l.pipeline === pipeline && l.physicalCallId === physicalCallId);
   });
 
-  const budgets = yield* ResourceBudgets.make(db, worker[Resources], active);
-  const held = yield* leases.open.pipe(EngineError.refail);
+  const budgets = yield* ResourceBudgets.make(storage, worker[Resources], active);
+  const held = yield* storage.leases;
   let nextGrant = held.reduce((next, l) => Math.max(next, l.grant + 1), budgets.nextGrant);
 
   const permit = yield* Semaphore.make(1);
@@ -414,41 +417,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     }
   });
 
-  // An answer can make a view fail, such as by an overflow. Stop the
-  // calls that gave it, as for a malformed reply, and keep the other pipelines
-  // running. An unavailable database says nothing about the answer.
-  const settle = Effect.fnUntraced(function* (
-    pipeline: Registered,
-    physicalCall: PhysicalCall.Running,
-    outcome: PhysicalCall.Outcome,
-    at: number,
-    close: ReturnType<typeof Leases.close> | Effect.Effect<void> = Effect.void,
-  ) {
-    const ids = physicalCall.calls.map((call) => call.logicalCallId);
-
-    const record = (outcome: PhysicalCall.Outcome) =>
-      db.transaction(Effect.andThen(close, pipeline.settle(physicalCall, outcome, at))).pipe(
-        Effect.map((history) => ({
-          history,
-          rejection: PhysicalCall.Outcome.$is("Rejected")(outcome)
-            ? { ids, cause: outcome.cause }
-            : undefined,
-        })),
-        Effect.catchTags({
-          SchemaError: (cause) => Effect.fail(EngineError.make({ cause })),
-          ViewError: ({ cause }) => Effect.fail(EngineError.make({ cause })),
-        }),
-      );
-
-    const { history, rejection } = yield* record(outcome).pipe(
-      Effect.catchTag("EngineError", (error) =>
-        record(PhysicalCall.Outcome.Rejected({ cause: Cause.fail(error) })),
-      ),
-    );
-
-    yield* pipeline.follow(history, rejection);
-  }, EngineError.refail);
-
   const settleLeased = Effect.fnUntraced(function* (
     lease: Leases.Lease,
     outcome: PhysicalCall.Outcome,
@@ -457,32 +425,31 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   ) {
     const pipeline = pipelines.get(lease.pipeline);
     const physicalCall = pipeline && (yield* pipeline.find(lease.physicalCallId));
-    const close = Leases.close(lease, exit);
 
     if (!pipeline || !physicalCall) {
       if (exit !== undefined) {
         return yield* Effect.die("Missing running call for a live report");
       }
 
-      yield* db.transaction(close);
+      yield* storage.release(lease);
       return wake();
     }
 
-    yield* settle(pipeline, physicalCall, outcome, at, close);
-  }, EngineError.refail);
+    yield* pipeline.settle(physicalCall, outcome, at, { lease, exit });
+  });
 
   const expire = Effect.fnUntraced(function* () {
     const now = yield* Clock.currentTimeMillis;
 
-    for (const lease of yield* leases.open) {
+    for (const lease of yield* storage.leases) {
       if (lease.expires <= now) {
         yield* settleLeased(lease, PhysicalCall.Outcome.Unknown(), lease.expires);
       }
     }
 
-    const open = yield* leases.open;
+    const open = yield* storage.leases;
     return open.reduce((at, lease) => Math.min(at, lease.expires), Infinity);
-  }, EngineError.refail);
+  });
 
   yield* exclusive(expire());
 
@@ -513,25 +480,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       Arr.map(items, (item) => item.call),
     );
 
-    const registered = pipelines.get(pipeline)!;
-
-    const history = yield* db.transaction(
-      Effect.gen(function* () {
-        if (lease) {
-          yield* Leases.grant(lease);
-        }
-
-        yield* budgets.charge(items, physicalCallId, grant, at);
-        return yield* registered.start(physicalCall);
-      }),
-    );
-
+    // The recorded status takes over from here. A failed start blocks these calls.
     for (const { logicalCallId } of physicalCall.calls) {
       states.delete(logicalCallId);
     }
 
-    yield* registered.follow(history);
-  }, EngineError.refail);
+    const charges = budgets.charge(items, physicalCallId, grant, at);
+    yield* pipelines.get(pipeline)!.start(physicalCall, { lease, charges });
+  });
 
   const block = Effect.fnUntraced(function* (
     items: Arr.NonEmptyReadonlyArray<Pending>,
@@ -668,9 +624,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   // The engine can't go on without its storage or after a defect in selection.
-  const orStop = <A>(work: Effect.Effect<A, DatabaseError | EngineError>) =>
+  const orStop = <A>(work: Effect.Effect<A, EngineError>) =>
     work.pipe(
-      EngineError.refail,
       Effect.onErrorIf((cause) => !Cause.hasInterruptsOnly(cause), stop),
       Effect.orDie,
     );
@@ -708,21 +663,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     Renew: Effect.fnUntraced(function* ({ token }) {
       const now = yield* Clock.currentTimeMillis;
 
-      yield* db.transaction(Leases.renew(token, now)).pipe(
-        Effect.catchTags({
-          DatabaseError: Effect.die,
-          SchemaError: Effect.die,
-          ViewError: Effect.die,
-        }),
-      );
-
+      yield* storage.renew(token, now);
       wake();
     }, exclusive),
     Complete: Effect.fnUntraced(function* ({ token, exit }) {
       while (true) {
         const revision = changed;
         const receivedAt = yield* Clock.currentTimeMillis;
-        const lease = yield* leases.report(token, exit, receivedAt);
+        const lease = yield* storage.report(token, exit, receivedAt);
 
         if (!lease) {
           return;
@@ -761,7 +709,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         return yield* exclusive(
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
-            const current = yield* leases.report(token, exit, now);
+            const current = yield* storage.report(token, exit, now);
 
             if (current) {
               yield* settleLeased(current, outcome, now, exit).pipe(Effect.orDie);
@@ -791,7 +739,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           Effect.gen(function* () {
             const running = yield* registered.find(physicalCallId);
             const now = yield* Clock.currentTimeMillis;
-            yield* settle(registered, running!, outcome, now);
+            yield* registered.settle(running!, outcome, now);
           }),
         ).pipe(orStop);
       }
@@ -816,16 +764,11 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       }
 
       const registered = yield* RegisteredPipeline.make(pipeline, {
-        db,
+        storage,
         scope,
         exclusive,
         wake,
         stopped: Deferred.await(stopped),
-        leased: Effect.map(
-          leases.open,
-          (open) =>
-            new Set(open.filter((l) => l.pipeline === pipeline.name).map((l) => l.physicalCallId)),
-        ),
         retry: (id) => Context.get(procedures.get(id)!.annotations, Requirements).retry,
         failure(id) {
           const state = states.get(id);

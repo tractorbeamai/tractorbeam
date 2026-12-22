@@ -128,6 +128,8 @@ The runtime selects a batch. In a short transaction it rechecks authorization, l
 
 The engine and the database meet at one small interface. The engine decides what a reply means, which batch to run next and when to stop. The database stores rows, answers queries, keeps installed views current and says whether a transaction landed. It knows nothing about functions, retries or workers.
 
+The engine doesn't call this interface directly. A module between them, [engine storage](packages/sdk/src/internal/engineStorage.ts) in LocalPipelineEngine, offers operations in the engine's terms, such as starting a physical call with its lease and charges. It alone defines tables and opens transactions.
+
 ```ts
 interface Storage {
   // Tables and views, once per registration. Each table names its primary key.
@@ -141,6 +143,8 @@ interface Storage {
   query<F>(query: Query<F>): Effect<readonly Row<F>[], DatabaseError>;
   // One view's rows with a cursor, then its net changes after that cursor.
   snapshot<F>(view: View<F>): Effect<Snapshot<F>, DatabaseError>;
+  // One view's current rows. The view need not be installed.
+  rows<F>(view: View<F>): Effect<readonly Row<F>[], DatabaseError | ViewError>;
   subscribe<F>(view: View<F>, after: string): Stream<Frame<F>, DatabaseError | InvalidCursor>;
 }
 
@@ -247,7 +251,7 @@ A handler that requests a child is not query demand. The engine records that req
 #### Build it in LocalPipelineEngine first
 
 1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
-2. Let storage own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. Storage evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because the engine compares an outbox's rows before and after its writes.
+2. Let storage own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. Storage evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
 3. Switch the engine to the four steps above. Delete the callback, the second evaluation that compares demand, and the copies of inputs that finite queries hold.
 
 Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.
@@ -269,7 +273,7 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 | Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
-| Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. The engine still evaluates them too, to find demand. |
+| Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. Engine storage still evaluates them too, to find demand. |
 | Change notifications | `subscribe` polls. The engine wakes its own waiters. |
 
 ### Tractorbeam's database already has these operations
