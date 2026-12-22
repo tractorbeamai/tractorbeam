@@ -254,3 +254,72 @@ it.prop(
     expect(demanded.toSorted()).toEqual(called.toSorted());
   },
 );
+
+it.prop(
+  "settling each level before the next makes only the calls that complete answers would",
+  {
+    choices: Arbitrary.array(between(0, 839), { minLength: 30, maxLength: 120 }),
+    left: rows,
+    right: rows,
+    order: Arbitrary.array(between(0, 839), { maxLength: 40 }),
+  },
+  ({ choices, left, right, order }) => {
+    const plan = generate(choices);
+    const table = (values: readonly number[]) => values.map((n, id) => ({ id, n }));
+
+    const sources = new Map([
+      ["T", table(left)],
+      ["U", table(right)],
+    ]);
+
+    const complete = new Set<string>();
+
+    evaluate(plan, sources, (name, value) => {
+      complete.add(memoKey(name, value));
+      return functions[name]!(value);
+    });
+
+    const requested = new Set<string>();
+    const answers = new Map<string, unknown>();
+
+    const answer = (name: string, value: unknown) => {
+      const key = memoKey(name, value);
+      return answers.has(key) ? answers.get(key) : pending;
+    };
+
+    const levels = [...Map.groupBy(demand(plan), ({ level }) => level)].sort(([a], [b]) => a - b);
+
+    // Answers one waiting call at a time, in any order, as workers do.
+    for (let step = 0; ; step++) {
+      const waiting = new Map<string, unknown>();
+
+      for (const [, calls] of levels) {
+        for (const { functionId, uses } of calls) {
+          for (const use of evaluate(uses, sources, answer, memoKey)) {
+            const { key, input } = use as { key: string; input: unknown };
+            requested.add(key);
+
+            if (!answers.has(key)) {
+              waiting.set(key, functions[functionId]!(input));
+            }
+          }
+        }
+
+        if (waiting.size) {
+          break;
+        }
+      }
+
+      if (!waiting.size) {
+        break;
+      }
+
+      const [key, value] = [...waiting][(order[step] ?? 0) % waiting.size]!;
+      answers.set(key, value);
+    }
+
+    expect(requested).toEqual(complete);
+  },
+  // Few plans feed one call's answers into another through an aggregate or window.
+  { arbitrary: { runs: 400 } },
+);

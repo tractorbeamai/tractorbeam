@@ -63,9 +63,10 @@ it.effect.prop(
 
       const history: LogicalCall.History = {
         logicalCalls: new Map([[logicalCallId, call]]),
-        physicalCalls: new Map(),
         dependencies: new Map(),
       };
+
+      const finishedCalls = new Map<string, PhysicalCall.PhysicalCall>();
 
       let attempt = 0;
       let replay = false;
@@ -126,7 +127,7 @@ it.effect.prop(
               : PhysicalCall.Outcome.Replied({ replies: [reply] });
 
           const finished = PhysicalCall.finish(running, outcome, step + 1);
-          history.physicalCalls.set(physicalCallId, finished);
+          finishedCalls.set(physicalCallId, finished);
           call = LogicalCall.settle(call, finished.calls[0].reply, budget);
           replay = move === "suspend";
 
@@ -137,10 +138,14 @@ it.effect.prop(
             };
 
             history.logicalCalls.set(child.logicalCallId, child);
-            yield* Replay.bind(call, physicalCallId, reply, functions, history, () => child);
+
+            yield* Replay.bind(call, physicalCallId, reply, functions, history, () =>
+              Effect.succeed(child),
+            );
+
             expect(LogicalCall.next(call, { maxAttempts: budget }, history)).toBeDefined();
 
-            expect(history.physicalCalls.get(physicalCallId)!.calls[0].reply).toEqual(
+            expect(finishedCalls.get(physicalCallId)!.calls[0].reply).toEqual(
               Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
             );
           }
@@ -163,7 +168,7 @@ it.effect.prop(
         }
 
         history.logicalCalls.set(logicalCallId, call);
-        const latest = history.physicalCalls.get(`p${step}`);
+        const latest = finishedCalls.get(`p${step}`);
 
         yield* db.transaction(
           Effect.gen(function* () {
@@ -193,9 +198,10 @@ it.effect("a shared physical call retries only the input with budget left", () =
         ["a", { ...queued("a"), attempt: 1 }],
         ["b", queued("b")],
       ]),
-      physicalCalls: new Map(),
       dependencies: new Map(),
     };
+
+    const finishedCalls: PhysicalCall.PhysicalCall[] = [];
 
     const budget = Context.get(rpc.annotations, Fn.Requirements).retry.maxAttempts;
     const functions = new Map([[Job.id, Job]]);
@@ -223,7 +229,7 @@ it.effect("a shared physical call retries only the input with budget left", () =
         batch + 1,
       );
 
-      history.physicalCalls.set(finished.physicalCallId, finished);
+      finishedCalls.push(finished);
       pending = [];
 
       for (const { logicalCallId, reply } of finished.calls) {
@@ -237,7 +243,7 @@ it.effect("a shared physical call retries only the input with budget left", () =
       }
     }
 
-    expect([...history.physicalCalls.values()]).toMatchObject([
+    expect(finishedCalls).toMatchObject([
       {
         calls: [
           { logicalCallId: "a", attempt: 2 },

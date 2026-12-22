@@ -42,7 +42,15 @@ export function table<const N extends string, F extends Fields>(
 }
 
 // A relation as queries see it: a table with each stored row reshaped.
-export type Relation = { readonly table: Table<any>; readonly row: (stored: any) => unknown };
+export type Relation = {
+  readonly table: Table<any>;
+  readonly row: (stored: any) => unknown;
+  // The stored rows it covers, if not all of them.
+  readonly where?: (stored: any) => boolean;
+};
+
+// What a name in a query refers to. Literal rows stay as they are.
+export type Source = Relation | View<any> | readonly unknown[];
 
 // Where a query finds the recorded answers to one function's calls.
 export type Answers = {
@@ -59,7 +67,7 @@ export interface View<A> {
   readonly id: string;
   readonly schema: Schema.Schema<A>;
   readonly query: Query<Fields>;
-  readonly sources: ReadonlyMap<string, Relation | View<any>>;
+  readonly sources: ReadonlyMap<string, Source>;
   readonly answers: ReadonlyMap<string, Answers>;
 }
 
@@ -69,7 +77,8 @@ type Reads = {
   readonly query: <F extends Fields>(
     query: Query<F>,
   ) => Effect.Effect<readonly Schema.Struct.Type<F>[], DatabaseError>;
-  // A view's current rows, including this transaction's writes. The view need not be installed.
+  // A view's current rows, including this transaction's writes. An installed
+  // view's rows read as stored, and any other's as its query computes them.
   readonly rows: <A>(view: View<A>) => Effect.Effect<readonly A[], DatabaseError | ViewError>;
 };
 
@@ -187,11 +196,14 @@ export function make(
         return yield* DatabaseError.make({ cause: `Unknown relation: ${id}` });
       }
 
-      const rows = yield* "query" in source
-        ? compute(from, source)
-        : Effect.map(scan(from, source.table), (stored) => stored.map(source.row));
+      if (!("table" in source)) {
+        sources.set(id, "query" in source ? yield* compute(from, source) : source);
+        continue;
+      }
 
-      sources.set(id, rows);
+      const { table, row, where = () => true } = source;
+      const stored = yield* scan(from, table);
+      sources.set(id, stored.filter(where).map(row));
     }
 
     const answers = new Map<string, ReadonlyMap<string, unknown>>();
@@ -223,6 +235,10 @@ export function make(
       try: () => evaluate(view.query, sources, lookup, key),
       catch: (cause) => ViewError.make({ view: view.id, cause }),
     });
+
+    if (!current.has(view)) {
+      return rows;
+    }
 
     // Another view must read these rows as storage will return them.
     const stored = view.schema.pipe(Schema.Array, codec);
