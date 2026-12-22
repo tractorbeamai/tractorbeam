@@ -23,8 +23,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { describe } from "vitest";
 
-// The smallest case of each documented promise that PromiseSimulation and
-// RelationProperties found broken. Each comment quotes the promise.
+// Each regression quotes the documented promise it checks.
 
 const Jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.String }) });
 const jobs = Query.from(Jobs).select((job) => ({ id: job.id }));

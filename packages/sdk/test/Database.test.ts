@@ -2,9 +2,12 @@ import { SqliteClient } from "@effect/sql-sqlite-node";
 import { describe, expect, it } from "@effect/vitest";
 import { eq, Fn, Query } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -18,12 +21,30 @@ import { encode } from "../src/internal/value.ts";
 const Text = Schema.Union([Schema.String, Schema.Literals(["", "a\0b", "\ud800", '"', "😀"])]);
 const Size = Schema.Literals([0, 5e-324, 2 ** 60, Number.MAX_VALUE, 1.5]);
 
-const Odd = Schema.Struct({
+class Money extends Schema.Class<Money, { readonly brand: unique symbol }>("Money")({
+  cents: Schema.Int,
+}) {}
+class Busy extends Schema.TaggedError<Busy>()("Busy", { reason: Schema.String }) {}
+
+const Fields = Schema.Struct({
   id: Text,
   at: Schema.UndefinedOr(Size),
   note: Text.pipe(Schema.NullOr, Schema.optionalKey),
   big: Schema.BigInt,
+  bytes: Schema.Uint8Array,
+  active: Schema.Boolean,
+  scores: Size.pipe(Schema.NullOr, Schema.Array),
   event: Schema.Struct({ "a.b": Schema.optionalKey(Text), tags: Schema.Array(Text) }),
+});
+
+const Odd = Schema.Struct({
+  ...Fields.fields,
+  option: Schema.Option(Size),
+  result: Schema.Result(Size, Text),
+  utc: Schema.DateTimeUtc,
+  date: Schema.Date,
+  price: Money,
+  error: Busy,
 });
 
 const odd = table('Odd/"rows".v1', Odd, { key: (row) => row.id });
@@ -355,9 +376,25 @@ describe("storage", () => {
 
   it.effect.prop(
     "a row reads back as put returned it, whatever its fields hold",
-    { row: Arbitrary.schema(Odd) },
-    ({ row }) =>
+    // Keep generated inputs serializable so fuzzing can save a failing case.
+    {
+      fields: Fields,
+      n: Schema.Int.check(Schema.isBetween({ minimum: -100000, maximum: 100000 })),
+    },
+    ({ fields, n }) =>
       Effect.gen(function* () {
+        const utc = DateTime.makeUnsafe(n);
+
+        const row = {
+          ...fields,
+          option: Option.fromNullishOr(fields.at),
+          result: fields.active ? Result.succeed(fields.at ?? 0) : Result.fail(fields.id),
+          utc,
+          date: DateTime.toDateUtc(utc),
+          price: Money.make({ cents: n }),
+          error: Busy.make({ reason: fields.id }),
+        };
+
         const db = yield* Database;
         yield* db.define(odd);
         const put = Effect.flatMap(Transaction, (tx) => tx.put(odd, row));

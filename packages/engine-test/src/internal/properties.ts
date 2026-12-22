@@ -29,7 +29,168 @@ export type Engine<R = never, E = PipelineEngine.EngineError> = <P extends Imple
 
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 
+const leaf = Schema.Literals(["call", "null", "present", "large"]);
+type Condition =
+  | typeof leaf.Type
+  | { readonly all: boolean; readonly left: Condition; readonly right: Condition };
+
+function condition(depth: number): Schema.Codec<Condition> {
+  if (depth === 0) {
+    return leaf;
+  }
+
+  const child = condition(depth - 1);
+  return Schema.Union([leaf, Schema.Struct({ all: Schema.Boolean, left: child, right: child })]);
+}
+
 export function properties<E>(name: string, engine: Engine<never, E>) {
+  it.effect.prop(
+    `${name}: and/or keep a row whenever their arguments prove it, in any order`,
+    {
+      rows: Arbitrary.array(
+        Arbitrary.all({
+          n: Schema.Literals([0, 1, 2]).pipe(Schema.NullOr, Arbitrary.schema),
+          answer: Schema.Boolean.pipe(Schema.UndefinedOr, Arbitrary.schema),
+        }),
+        { minLength: 1, maxLength: 6 },
+      ),
+      test: condition(3),
+    },
+    ({ rows, test }) => {
+      const Rows = Inbox.make("Rows", {
+        schema: Schema.Struct({ id: Schema.Int, n: Schema.NullOr(Schema.Int) }),
+      });
+
+      const Check = Fn.make("Check", {
+        input: Schema.Int,
+        output: Schema.Boolean,
+        error: Schema.String,
+        run: (id) => {
+          const answer = rows[id]!.answer;
+          return answer === undefined ? Effect.fail("no") : Effect.succeed(answer);
+        },
+      });
+
+      const pipeline = Pipeline.make("Logic", {
+        inboxes: [Rows],
+        functions: [Check],
+        outboxes: [],
+      });
+
+      const query = Query.from(Rows)
+        .where((r) => {
+          const build = (node: Condition): Query.Expression<boolean, "Rows"> => {
+            switch (node) {
+              case "call":
+                return Check.call(r.id);
+              case "null":
+                return Query.isNull(r.n);
+              case "present":
+                return Query.isNotNull(r.n);
+              case "large":
+                return Query.gt(r.id, 1);
+              default:
+                return (node.all ? Query.and : Query.or)(build(node.left), build(node.right));
+            }
+          };
+
+          return build(test);
+        })
+        .select((r) => ({ id: r.id }));
+
+      // A failed call has no answer. A false conjunct or a true disjunct
+      // still decides the result, regardless of which side failed.
+      const holds = (node: Condition, id: number): boolean | undefined => {
+        switch (node) {
+          case "call":
+            return rows[id]!.answer;
+          case "null":
+            return rows[id]!.n === null;
+          case "present":
+            return rows[id]!.n !== null;
+          case "large":
+            return id > 1;
+          default: {
+            const sides = [holds(node.left, id), holds(node.right, id)];
+
+            if (sides.includes(!node.all)) {
+              return !node.all;
+            }
+
+            return sides.includes(undefined) ? undefined : node.all;
+          }
+        }
+      };
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        const facts = rows.map(({ n }, id) => ({ id, n }));
+        yield* service.evaluate(Rows.insert(facts), { id: "1" });
+
+        const expected = facts
+          .filter(({ id }) => holds(test, id) === true)
+          .map(({ id }) => ({ id }));
+
+        const actual = yield* service.evaluate(query);
+        expect(multiset(actual)).toEqual(multiset(expected));
+      }).pipe(Effect.provide(engine(pipeline)));
+    },
+    { arbitrary: { runs: 100 }, timeout: 15_000 },
+  );
+
+  it.effect.prop(
+    `${name}: latestBy picks the greatest order and rejects ties or mixed types in either arrival order`,
+    {
+      orders: Arbitrary.array(Arbitrary.schema(Schema.Literals([0, 1, 2, 0n, 1n, 2n])), {
+        minLength: 1,
+        maxLength: 4,
+      }),
+    },
+    ({ orders }) =>
+      Effect.gen(function* () {
+        const Versions = Inbox.make("Versions", {
+          schema: Schema.Struct({
+            id: Schema.Int,
+            key: Schema.Int,
+            at: Schema.Union([Schema.Int, Schema.BigInt]),
+          }),
+        });
+
+        const pipeline = Pipeline.make("Latest", {
+          inboxes: [Versions],
+          functions: [],
+          outboxes: [],
+        });
+
+        const query = Query.from(Versions)
+          .latestBy(
+            (r) => r.key,
+            (r) => r.at,
+          )
+          .select((r) => ({ id: r.id }));
+
+        const rows = orders.map((at, id) => ({ id, key: 0, at }));
+        const mixed = orders.some((at) => typeof at !== typeof orders[0]);
+        const tied = new Set(orders).size !== orders.length;
+
+        for (const arrived of [rows, rows.toReversed()]) {
+          yield* Effect.gen(function* () {
+            const service = yield* pipeline;
+            yield* service.evaluate(Versions.insert(arrived), { id: "1" });
+
+            if (mixed || tied) {
+              yield* Effect.flip(service.evaluate(query));
+            } else {
+              const latest = rows.reduce((a, b) => (a.at > b.at ? a : b));
+              const actual = yield* service.evaluate(query);
+              expect(actual).toEqual([{ id: latest.id }]);
+            }
+          }).pipe(Effect.provide(engine(pipeline)));
+        }
+      }),
+    { arbitrary: { runs: 100 } },
+  );
+
   it.effect.prop(
     `${name}: distinct windows count each non-null value once per partition prefix`,
     {

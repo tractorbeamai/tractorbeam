@@ -355,6 +355,69 @@ export function suite<E>(name: string, engine: Engine<E>) {
     },
   );
 
+  it.effect(
+    `${name}: queries, snapshots and deliveries agree on results and typed failures`,
+    () => {
+      const parse = Fn.make("Parse", {
+        input: Schema.String,
+        output: Schema.Int,
+        error: Schema.Struct({ invalid: Schema.String }),
+        run: (text) => {
+          const value = Number(text);
+          return Number.isSafeInteger(value)
+            ? Effect.succeed(value)
+            : Effect.fail({ invalid: text });
+        },
+      });
+
+      const parsed = Query.from(Requests).select((r) => ({ id: r.id, value: parse.call(r.text) }));
+
+      const errors = Query.from(parse.logicalCalls)
+        .where((r) => eq(r.status._tag, "Failed"))
+        .select((r) => ({ input: r.input, error: r.status.error }));
+
+      const Parsed = View.make("Parsed", { query: parsed });
+      const Errors = View.make("Errors", { query: errors });
+      const results = destination<typeof Parsed.schema.Type>();
+      const failures = destination<typeof Errors.schema.Type>();
+
+      const pipeline = Pipeline.make("ParseRequests", {
+        inboxes: [Requests],
+        functions: [parse],
+        views: [Parsed, Errors],
+        outboxes: [
+          Outbox.make("Results", { query: parsed, to: results.to }),
+          Outbox.make("Failures", { query: errors, to: failures.to }),
+        ],
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+
+        yield* service.evaluate(
+          Requests.insert([
+            { id: "a", text: "42" },
+            { id: "b", text: "bad" },
+          ]),
+          { id: "1" },
+        );
+
+        const ok = [{ id: "a", value: 42 }];
+        const failed = [{ input: "bad", error: { invalid: "bad" } }];
+        const values = yield* service.evaluate(parsed);
+        const parsedSnapshot = yield* service.snapshot(Parsed);
+        expect(values).toEqual(ok);
+        expect(parsedSnapshot.rows).toEqual(ok);
+        yield* results.follow(ok);
+        const rejected = yield* service.evaluate(errors);
+        const errorSnapshot = yield* service.snapshot(Errors);
+        expect(rejected).toEqual(failed);
+        expect(errorSnapshot.rows).toEqual(failed);
+        yield* failures.follow(failed);
+      }).pipe(Effect.provide(layer(pipeline)));
+    },
+  );
+
   it.effect(`${name}: a mixed batch retries only failed calls and exposes every attempt`, () => {
     const batches: string[][] = [];
 
