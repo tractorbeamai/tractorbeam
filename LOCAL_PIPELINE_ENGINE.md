@@ -77,7 +77,7 @@ const concurrency = Resource.policy(({ active }) => {
 });
 ```
 
-The queue caches decisions independent of `candidate` and `clock` for one selection. The [built-in policies](packages/sdk/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine scans history; a [hosted engine](DATABASE.md#resource-policies-as-query-plans) could maintain grouped results incrementally.
+The [built-in policies](packages/sdk/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine scans history; a [hosted engine](DATABASE.md#resource-policies-as-query-plans) could maintain grouped results incrementally.
 
 ### The scheduler selects one batch per free slot
 
