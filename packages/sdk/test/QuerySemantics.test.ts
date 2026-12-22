@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  Fn,
   Query,
   and,
   eq,
@@ -15,7 +16,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { evaluate } from "./evaluate.ts";
+import { evaluate, pending, unavailable } from "./evaluate.ts";
 
 const operations = Arbitrary.array(
   Arbitrary.schema(
@@ -395,5 +396,81 @@ it("columns of another row are rejected wherever they appear in a callback", () 
     () => joined.where(() => isNull(outer.a)),
   ]) {
     expect(build, String(build)).toThrow(/belongs to another row/);
+  }
+});
+
+it("a call that hasn't answered holds back the calls after it, and one that never will doesn't", () => {
+  const Ids = { kind: "table", id: "Ids", schema: Schema.Struct({ id: Schema.Int }) } as const;
+  const fn = (name: string) => Fn.make(name, { input: Schema.Int, output: Schema.Boolean });
+  const Cheap = fn("Cheap");
+  const Costly = fn("Costly");
+
+  const run = (query: Parameters<typeof evaluate>[0], cheap: unknown) => {
+    const asked: string[] = [];
+
+    const rows = evaluate(query, new Map([[Ids.id, [{ id: 1 }]]]), (name) => {
+      asked.push(name);
+      return name === "Cheap" ? cheap : true;
+    });
+
+    return { asked, rows };
+  };
+
+  const ids = Query.from(Ids);
+  const all = ids.where((r) => and(Cheap.call(r.id), Costly.call(r.id))).select((r) => r);
+  const any = ids.where((r) => or(Cheap.call(r.id), Costly.call(r.id))).select((r) => r);
+  const kept = [{ id: 1 }];
+
+  for (const query of [all, any]) {
+    expect(run(query, pending)).toEqual({ asked: ["Cheap"], rows: [] });
+  }
+
+  expect(run(all, unavailable)).toEqual({ asked: ["Cheap"], rows: [] });
+  expect(run(any, unavailable)).toEqual({ asked: ["Cheap", "Costly"], rows: kept });
+  expect(run(all, true)).toEqual({ asked: ["Cheap", "Costly"], rows: kept });
+  expect(run(any, true)).toEqual({ asked: ["Cheap"], rows: kept });
+
+  // Selected instead of filtered, `false` and "no value" differ.
+  const flag = ids.select((r) => ({ ok: and(Cheap.call(r.id), Query.gt(r.id, 1)) }));
+  expect(run(flag, unavailable).rows).toEqual([{ ok: false }]);
+  expect(run(flag, pending).rows).toEqual([]);
+});
+
+it("every ranking operator rejects numbers mixed with bigints in either order", () => {
+  const Versions = {
+    kind: "table",
+    id: "Versions",
+    schema: Schema.Struct({
+      key: Schema.Int,
+      at: Schema.Union([Schema.Int, Schema.BigInt]),
+    }),
+  } as const;
+
+  const versions = Query.from(Versions);
+  const count = Query.count();
+
+  const queries = [
+    versions
+      .latestBy(
+        (r) => r.key,
+        (r) => r.at,
+      )
+      .select((r) => r),
+    versions
+      .orderBy((r) => [Query.asc(r.at)])
+      .limit(1)
+      .select((r) => r),
+    versions.select((r) => ({ n: count.over({ orderBy: r.at, partitionBy: r.key }) })),
+  ];
+
+  const mixed = [
+    { key: 0, at: 1 },
+    { key: 0, at: 1n },
+  ];
+
+  for (const query of queries) {
+    for (const rows of [mixed, mixed.toReversed()]) {
+      expect(() => evaluate(query, new Map([[Versions.id, rows]]), noCalls)).toThrow(/comparable/);
+    }
   }
 });

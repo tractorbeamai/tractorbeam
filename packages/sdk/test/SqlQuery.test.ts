@@ -13,7 +13,7 @@ import { Database, table, Transaction, view } from "../src/internal/database.ts"
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { compile } from "../src/internal/sqlQuery.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
-import { evaluate, pending } from "./evaluate.ts";
+import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
 
 it.prop(
@@ -23,8 +23,9 @@ it.prop(
     left: rows,
     right: rows,
     unanswered: Arbitrary.array(between(0, 6), { maxLength: 4 }),
+    ended: Arbitrary.array(between(0, 6), { maxLength: 4 }),
   },
-  ({ choices, left, right, unanswered }) => {
+  ({ choices, left, right, unanswered, ended }) => {
     const plan = generate(choices);
     const sources = tables(left, right);
     const recorded = new Map<string, { name: string; value: unknown }>();
@@ -36,6 +37,11 @@ it.prop(
 
       if (unanswered.includes(bucket)) {
         return pending;
+      }
+
+      if (ended.includes(bucket)) {
+        recorded.set(key, { name, value: undefined });
+        return unavailable;
       }
 
       const result = functions[name]!(value);
@@ -60,7 +66,7 @@ it.prop(
         db.prepare("INSERT INTO answers VALUES (?, ?, ?)").run(
           name,
           stringify(key),
-          stringify(value),
+          value === undefined ? null : stringify(value),
         );
       }
 
@@ -98,6 +104,9 @@ const Row = Schema.Struct({
   option: Schema.Int.pipe(Schema.NullOr, Schema.Option),
   result: Schema.Result(Schema.Int, Schema.String),
   maybe: Schema.optionalKey(Schema.String),
+  gap: Schema.optionalKey(Schema.Int),
+  // An order that mixes both kinds of number fails, and otherwise works for either.
+  either: Schema.Literals([1, 2, 10, 9n, 10n]),
   at: Schema.DateTimeUtc,
   bytes: Schema.Uint8Array,
 });
@@ -188,6 +197,23 @@ const queries: Record<string, Query.Query<any>> = {
       Query.isNull(r.n),
       Query.count(Query.count().over({ orderBy: r.y })).over({ orderBy: r.id }),
     ).otherwise(0),
+  })),
+  "windows over absent values": q().select((r) => ({
+    sum: Query.sum(r.gap).over({ orderBy: r.id }),
+    count: Query.count(r.gap).over({ orderBy: r.id }),
+  })),
+  "order by numbers or bigints": q()
+    .orderBy((r) => [Query.desc(r.either)])
+    .limit(2)
+    .select((r) => ({ id: r.id })),
+  "latest number or bigint": q()
+    .latestBy(
+      (r) => Query.eq(r.id, r.id),
+      (r) => r.either,
+    )
+    .select((r) => ({ id: r.id })),
+  "windows by numbers or bigints": q().select((r) => ({
+    ids: Query.arrayAgg(r.id).over({ orderBy: r.either }),
   })),
   "distinct windows": q().select((r) => ({
     id: r.id,

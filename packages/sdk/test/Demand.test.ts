@@ -3,7 +3,7 @@ import * as Arbitrary from "effect/Arbitrary";
 
 import { demand } from "../src/internal/demand.ts";
 import { encode } from "../src/internal/value.ts";
-import { evaluate, pending } from "./evaluate.ts";
+import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
 
 const memoKey = (name: string, value: unknown) => encode([name, value]);
@@ -15,8 +15,9 @@ it.prop(
     left: rows,
     right: rows,
     unanswered: Arbitrary.array(between(0, 6), { maxLength: 4 }),
+    ended: Arbitrary.array(between(0, 6), { maxLength: 4 }),
   },
-  ({ choices, left, right, unanswered }) => {
+  ({ choices, left, right, unanswered, ended }) => {
     const plan = generate(choices);
     const sources = tables(left, right);
 
@@ -24,7 +25,12 @@ it.prop(
     const answer = (name: string, value: unknown) => {
       const key = memoKey(name, value);
       const bucket = [...key].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7;
-      return unanswered.includes(bucket) ? pending : functions[name]!(value);
+
+      if (unanswered.includes(bucket)) {
+        return pending;
+      }
+
+      return ended.includes(bucket) ? unavailable : functions[name]!(value);
     };
 
     const called: string[] = [];

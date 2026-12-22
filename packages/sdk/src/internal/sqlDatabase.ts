@@ -170,12 +170,14 @@ export const layer = Layer.effect(
 
       const answers = new Map<string, string>();
 
-      for (const [name, { recorded }] of view.answers) {
-        const rows = yield* compileQuery(recorded);
+      for (const [name, { recorded, settled }] of view.answers) {
+        const values = yield* compileQuery(recorded);
+        const ended = yield* compileQuery(settled);
 
         answers.set(
           name,
-          `(SELECT row -> '$.key' AS key, row -> '$.value' AS value FROM (${rows}))`,
+          `(SELECT row -> '$.key' AS key, row -> '$.value' AS value FROM (${values})
+            UNION ALL SELECT row -> '$.key', NULL FROM (${ended}))`,
         );
       }
 

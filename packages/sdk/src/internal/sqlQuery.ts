@@ -16,12 +16,14 @@ import { stringify } from "./value.ts";
 //
 // Every value is canonical JSON text: object keys sorted, and each number
 // written the way `number` below writes it. Equal values therefore have equal
-// text, so `=`, GROUP BY and DISTINCT need no other notion of equality. SQL
-// NULL means a value still waits for a function's answer, and `undefined`,
-// which is not JSON, marks an absent field.
+// text, so `=`, GROUP BY and DISTINCT need no other notion of equality.
+//
+// Three markers aren't JSON. `undefined` is an absent field. An expression that
+// needs a call's answer is `pending` while the call may still give one, and SQL
+// NULL once it never will.
 
-// What a compiled query reads. Relations have a `row` column, and answers have
-// the call's `key` and its `value`.
+// What a compiled query reads. Relations have a `row` column. Answers have a
+// `key` and a `value` for each call that ended, with NULL if it gave no value.
 export type Names = {
   readonly relation: (name: string) => string;
   readonly answers: (functionId: string) => string;
@@ -32,6 +34,14 @@ const text = (value: string) => `'${value.replaceAll("'", "''")}'`;
 const json = (value: unknown) => text(stringify(value));
 const absent = text("undefined");
 const empty = `(${text("null")}, ${absent})`;
+const pending = text("pending");
+
+const ready = (...values: readonly string[]) =>
+  values.map((value) => `${value} <> ${pending}`).join(" AND ") || "1";
+
+// `body` once every value is ready. One NULL settles it, whatever the others wait for.
+const given = (values: readonly string[], body: string) =>
+  `CASE WHEN ${ready(...values)} THEN ${body} WHEN ${values.join(" || ")} IS NOT NULL THEN ${pending} END`;
 
 // SQLite has no function that fails with a message outside a trigger, but it
 // repeats a malformed JSON path in its error.
@@ -59,31 +69,28 @@ const literal = (value: string | number | boolean | null) =>
     : json(Object.is(value, -0) ? 0 : value);
 
 // Bigints are JSON strings of any length. Compare their signs, then their
-// lengths, then their digits. Numbers give the same first two terms for every row.
+// lengths, then their digits. Numbers differ in the first term already.
 function order(value: string, direction: "asc" | "desc", type: "string" | "number" | "bigint") {
   const down = direction === "desc" ? " DESC" : "";
+  const plain = `(${value} ->> '$')`;
 
-  if (type !== "bigint") {
-    return `(${value} ->> '$')${down}`;
+  if (type === "string") {
+    return `${plain}${down}`;
   }
 
-  const digits = `(${value} ->> '$')`;
-  const negative = `(${digits} LIKE '-%')`;
+  const negative = `(${plain} LIKE '-%')`;
   const flipped = direction === "desc" ? "" : " DESC";
 
   return [
+    `CASE WHEN ${quoted(value)} THEN NULL ELSE ${plain} END${down}`,
     `${negative}${flipped}`,
-    `CASE WHEN ${negative} THEN -length(${digits}) ELSE length(${digits}) END${down}`,
-    `CASE WHEN ${negative} THEN NULL ELSE ${digits} END${down}`,
-    `${digits}${flipped}`,
+    `CASE WHEN ${negative} THEN -length(${plain}) ELSE length(${plain}) END${down}`,
+    `CASE WHEN ${negative} THEN NULL ELSE ${plain} END${down}`,
+    `${plain}${flipped}`,
   ].join(", ");
 }
 
-// Windows and latestBy accept only numbers and bigints, so a string is a bigint.
-const position = (value: string, direction: "asc" | "desc") =>
-  `CASE WHEN json_type(${value}) = 'text' THEN NULL ELSE (${value} ->> '$') END${
-    direction === "desc" ? " DESC" : ""
-  }, ${order(value, direction, "bigint")}`;
+const quoted = (value: string) => `(${value} LIKE '"%')`;
 
 function object(fields: readonly (readonly [string, string])[]) {
   if (!fields.length) {
@@ -174,12 +181,19 @@ export function compile(root: RelationPlan, names: Names): string {
     }
 
     if ("memoKey" in node) {
-      return bind(expr(node.argument, scope), (v) => keyOf(node.memoKey, v));
+      return bind(expr(node.argument, scope), (v) => given([v], keyOf(node.memoKey, v)));
     }
 
     if ("call" in node) {
-      const key = bind(expr(node.argument, scope), (v) => keyOf(node.call, v));
-      return bind(key, (k) => `(SELECT value FROM ${names.answers(node.call)} WHERE key = ${k})`);
+      const key = bind(expr(node.argument, scope), (v) => given([v], keyOf(node.call, v)));
+
+      return bind(key, (k) =>
+        given(
+          [k],
+          `(SELECT CASE WHEN count(*) THEN max(value) ELSE ${pending} END
+            FROM ${names.answers(node.call)} WHERE key = ${k})`,
+        ),
+      );
     }
 
     if ("window" in node) {
@@ -193,7 +207,7 @@ export function compile(root: RelationPlan, names: Names): string {
         return bind(
           expr(first, scope),
           (v) =>
-            `CASE WHEN ${v} IS NULL THEN NULL WHEN ${v} = 'true' THEN ${expr(second, scope)} ELSE ${expr(third, scope)} END`,
+            `CASE WHEN ${v} = 'true' THEN ${expr(second, scope)} WHEN ${ready(v)} THEN ${expr(third, scope)} ELSE ${v} END`,
         );
       case "coalesce":
         return bind(
@@ -204,11 +218,15 @@ export function compile(root: RelationPlan, names: Names): string {
       case "or": {
         const identity = text(String(node.op === "and"));
 
+        // An argument that will never have a value lets the rest decide, but they
+        // can't make the result the identity.
         return node.args.reduceRight(
           (rest, arg) =>
             bind(
               expr(arg, scope),
-              (v) => `CASE WHEN ${v} IS ${identity} THEN ${rest} ELSE ${v} END`,
+              (v) =>
+                `CASE WHEN coalesce(${v}, ${identity}) = ${identity}
+                  THEN nullif(${rest}, CASE WHEN ${v} IS NULL THEN ${identity} END) ELSE ${v} END`,
             ),
           identity,
         );
@@ -217,13 +235,10 @@ export function compile(root: RelationPlan, names: Names): string {
     }
 
     return bind(expr(first, scope), (a) => {
-      const unary = (body: string) => `CASE WHEN ${a} IS NOT NULL THEN ${body} END`;
+      const unary = (body: string) => given([a], body);
 
       const binary = (body: (b: string) => string) =>
-        bind(
-          expr(second, scope),
-          (b) => `CASE WHEN ${a} IS NOT NULL AND ${b} IS NOT NULL THEN ${body(b)} END`,
-        );
+        bind(expr(second, scope), (b) => given([a, b], body(b)));
 
       const tagged = (tag: string) =>
         unary(
@@ -277,18 +292,19 @@ export function compile(root: RelationPlan, names: Names): string {
 
   // An aggregate over the text in `value`. `over` turns it into a window. Compute it
   // as a column, since inside a scalar subquery it would range over that subquery.
-  function reduce({ op, distinct }: AggregateNode, value: string, ready: string, over = "") {
+  function reduce({ op, distinct }: AggregateNode, value: string, counted: string, over = "") {
     const each = distinct && !over ? "DISTINCT " : "";
 
     if (op === "arrayAgg") {
       const item = `CASE WHEN ${value} = ${absent} THEN 'null' ELSE ${value} END`;
       // Equal multisets give equal arrays. A window follows its own order.
       const sorted = over ? "" : ` ORDER BY ${item}`;
-      return `group_concat(${each}${item}${sorted}) FILTER (WHERE ${ready})${over}`;
+      return `group_concat(${each}${item}${sorted}) FILTER (WHERE ${counted})${over}`;
     }
 
+    // A window computes its operand before FILTER applies, so test for markers here.
     const operand = op === "count" ? value : real(value);
-    return `${op}(${each}${operand}) FILTER (WHERE ${ready} AND ${value} NOT IN ${empty})${over}`;
+    return `${op}(${each}CASE WHEN ${counted} AND ${value} NOT IN ${empty} THEN ${operand} END)${over}`;
   }
 
   // The text of an aggregate's column.
@@ -304,7 +320,28 @@ export function compile(root: RelationPlan, names: Names): string {
       : `CASE WHEN ${column} IS NULL THEN 'null' WHEN abs(${column}) = 9e999 THEN ${failed} ELSE ${number(column)} END`;
   }
 
-  const unique = (message: string) => `CASE WHEN copies > 1 THEN ${raise(message)} ELSE 1 END`;
+  // Every operator that ranks rows needs a total order, so replay and arrival
+  // order can't change the result. `test` picks the rows that are ranked.
+  function ranked(
+    operator: string,
+    from: string,
+    partition: readonly string[],
+    keys: readonly string[],
+    test = "1",
+  ) {
+    const mixed = keys.map((key, i) => {
+      const peers = [...partition, ...keys.slice(0, i)];
+      const over = `OVER (${peers.length ? `PARTITION BY ${peers.join(", ")}` : ""})`;
+      return `min(${quoted(key)}) ${over} <> max(${quoted(key)}) ${over}`;
+    });
+
+    const counted = add(`SELECT *, ${mixed.join(" OR ")} AS mixed,
+      count(*) OVER (PARTITION BY ${[...partition, ...keys].join(", ")}) AS copies FROM ${from}`);
+
+    return add(`SELECT * FROM ${counted} WHERE CASE WHEN (${test}) IS NOT 1 THEN 1
+      WHEN mixed THEN ${raise(`${operator} needs comparable values for each key`)}
+      WHEN copies > 1 THEN ${raise(`${operator} needs a unique order`)} ELSE 1 END`);
+  }
 
   // Computes a step's windows, as extra columns. SQLite expands a step again for
   // each read of it, so read each one only once.
@@ -315,33 +352,29 @@ export function compile(root: RelationPlan, names: Names): string {
     for (const node of new Set(expressions(step).flatMap(windowsIn))) {
       const [p, o, v] = windowParts(node).map((part) => expr(part, inRow("t", windows)));
       const inputs = add(`SELECT t.*, ${p} AS p, ${o} AS o, ${v} AS v FROM ${source} AS t`);
-      const ready = "(p IS NOT NULL AND o IS NOT NULL AND v IS NOT NULL)";
+      const known = ready("p", "o", "v");
+      const orderBy = order(`nullif(o, ${pending})`, "asc", "number");
 
-      const checked = add(`SELECT *, ${ready} AS ready,
-        count(*) FILTER (WHERE ${ready}) OVER (PARTITION BY p, o) AS copies,
-        ${node.window.distinct ? `row_number() OVER (PARTITION BY ${ready}, p, v ORDER BY ${position("o", "asc")}) = 1` : "1"} AS novel
+      const marked = add(`SELECT *,
+        ${node.window.distinct ? `row_number() OVER (PARTITION BY ${known}, p, v ORDER BY ${orderBy}) = 1` : "1"} AS novel
         FROM ${inputs}`);
 
-      const over = ` OVER (PARTITION BY p ORDER BY ${position("o", "asc")} ROWS UNBOUNDED PRECEDING)`;
-      const message = "Window needs a unique order per partition";
+      const checked = ranked("over", marked, [known, "p"], ["o"], known);
+      const over = ` OVER (PARTITION BY p ORDER BY ${orderBy} ROWS UNBOUNDED PRECEDING)`;
       const kept = Array.from(windows.values(), (column) => `, ${column}`).join("");
       const name = fresh("w");
 
-      const totals = add(`SELECT row, original${kept}, ready,
-        ${reduce(node.window, "v", "ready AND novel", over)} AS total
-        FROM ${checked} WHERE ${unique(message)}`);
+      const totals = add(`SELECT row, original${kept}, p, o, v,
+        ${reduce(node.window, "v", `${known} AND novel`, over)} AS total FROM ${checked}`);
 
       source = add(`SELECT row, original${kept},
-        CASE WHEN ready THEN ${reduced(node.window, "total")} END AS ${name} FROM ${totals}`);
+        ${given(["p", "o", "v"], reduced(node.window, "total"))} AS ${name} FROM ${totals}`);
 
       windows.set(node, name);
     }
 
     return { source, windows };
   }
-
-  const project = (fields: Readonly<Record<string, Node>>, scope: Scope) =>
-    object(Object.entries(fields).map(([name, node]) => [name, expr(node, scope)]));
 
   function relation({ from, steps, select }: RelationPlan): string {
     let rows = add(`SELECT row, row AS original FROM ${names.relation(from)}`);
@@ -364,7 +397,7 @@ export function compile(root: RelationPlan, names: Names): string {
 
         rows =
           add(`SELECT json_set(row, ${pathText([step.as])}, json(items -> key)) AS row, original
-          FROM (SELECT row, original, items, e.key AS key FROM ${items}, json_each(items) AS e)`);
+          FROM (SELECT row, original, items, e.key AS key FROM ${items}, json_each(nullif(items, ${pending})) AS e)`);
       } else if ("limit" in step) {
         const { source, scope } = each(step);
         const keys = step.orderBy.map((_, index) => `k${index}`);
@@ -373,12 +406,8 @@ export function compile(root: RelationPlan, names: Names): string {
           `SELECT row, original, ${step.orderBy.map(({ node }, i) => `${expr(node, scope)} AS ${keys[i]}`).join(", ")} FROM ${source}`,
         );
 
-        const counted = add(`SELECT *, count(*) OVER (PARTITION BY ${keys.join(", ")}) AS copies
-          FROM ${keyed} WHERE ${keys.map((key) => `${key} IS NOT NULL`).join(" AND ")}`);
-
-        const checked = add(
-          `SELECT * FROM ${counted} WHERE ${unique("orderBy needs a unique order")}`,
-        );
+        const known = add(`SELECT * FROM ${keyed} WHERE ${ready(...keys)}`);
+        const checked = ranked("orderBy", known, [], keys);
 
         rows = add(`SELECT row, original FROM ${checked}
           ORDER BY ${step.orderBy.map(({ direction, type }, i) => order(keys[i]!, direction, type)).join(", ")}
@@ -457,9 +486,7 @@ export function compile(root: RelationPlan, names: Names): string {
 
         const inputs = add(`SELECT ${columns.join(", ") || "1"} FROM ${source}`);
 
-        const ready = [...keys, ...values]
-          .map(({ column }) => `${column} IS NOT NULL`)
-          .join(" AND ");
+        const known = ready(...[...keys, ...values].map(({ column }) => column));
 
         const results = [
           ...keys.map(({ column }) => column),
@@ -468,7 +495,7 @@ export function compile(root: RelationPlan, names: Names): string {
 
         // Without keys, SQL also gives an empty input one group.
         const grouped =
-          add(`SELECT ${results.join(", ") || "count(*)"} FROM ${inputs} WHERE ${ready || "1"}
+          add(`SELECT ${results.join(", ") || "count(*)"} FROM ${inputs} WHERE ${known}
           ${keys.length ? `GROUP BY ${keys.map(({ column }) => column).join(", ")}` : ""}`);
 
         const built = add(
@@ -486,36 +513,40 @@ export function compile(root: RelationPlan, names: Names): string {
           `SELECT row, original, ${expr(step.latestBy, scope)} AS k, ${expr(step.orderBy, scope)} AS o FROM ${source}`,
         );
 
-        const ranked = add(`SELECT row, original, count(*) OVER (PARTITION BY k, o) AS copies,
-          row_number() OVER (PARTITION BY k ORDER BY ${position("o", "desc")}) AS rank
-          FROM ${keyed} WHERE k IS NOT NULL AND o IS NOT NULL`);
+        const known = add(`SELECT * FROM ${keyed} WHERE ${ready("k", "o")}`);
+        const checked = ranked("latestBy", known, ["k"], ["o"]);
 
-        const checked = add(
-          `SELECT * FROM ${ranked} WHERE ${unique("latestBy needs a unique order")}`,
-        );
+        const placed = add(`SELECT row, original,
+          row_number() OVER (PARTITION BY k ORDER BY ${order("o", "desc", "number")}) AS place
+          FROM ${checked}`);
 
-        rows = add(`SELECT row, original FROM ${checked} WHERE rank = 1`);
-      } else if ("extend" in step) {
-        const fields = Object.entries(step.extend);
+        rows = add(`SELECT row, original FROM ${placed} WHERE place = 1`);
+      } else {
+        const fields = Object.entries("extend" in step ? step.extend : step.select);
+        const names = fields.map((_, i) => `f${i}`);
         const { source, scope } = each(step);
 
         const valued = add(
-          `SELECT row, original, ${fields.map(([, node], i) => `${expr(node, scope)} AS f${i}`).join(", ")} FROM ${source}`,
+          `SELECT ${["row", "original", ...fields.map(([, node], i) => `${expr(node, scope)} AS f${i}`)].join(", ")} FROM ${source}`,
         );
 
-        const extended = fields.reduce(
-          (row, [name], i) =>
-            `CASE WHEN f${i} = ${absent} THEN ${row} ELSE json_set(${row}, ${pathText([name])}, json(f${i})) END`,
-          "row",
-        );
+        const known = add(`SELECT * FROM ${valued} WHERE ${ready(...names)}`);
 
-        rows = add(
-          `SELECT ${extended} AS row, original FROM ${valued} WHERE ${fields.map((_, i) => `f${i} IS NOT NULL`).join(" AND ") || "1"}`,
-        );
-      } else {
-        const { source, scope } = each(step);
-        const selected = add(`SELECT ${project(step.select, scope)} AS row FROM ${source}`);
-        rows = add(`SELECT row, row AS original FROM ${selected} WHERE row IS NOT NULL`);
+        if ("extend" in step) {
+          const extended = fields.reduce(
+            (row, [name], i) =>
+              `CASE WHEN f${i} = ${absent} THEN ${row} ELSE json_set(${row}, ${pathText([name])}, json(f${i})) END`,
+            "row",
+          );
+
+          rows = add(`SELECT ${extended} AS row, original FROM ${known}`);
+        } else {
+          const selected = add(
+            `SELECT ${object(fields.map(([name], i) => [name, `f${i}`]))} AS row FROM ${known}`,
+          );
+
+          rows = add(`SELECT row, row AS original FROM ${selected}`);
+        }
       }
     }
 
