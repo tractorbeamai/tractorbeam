@@ -28,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -895,6 +896,46 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expectRows(log.rows, [{ at: 1 }, { at: 2 }, { at: 3 }, { at: 4 }]);
       yield* mirror.follow(final.rows);
     }).pipe(Effect.provide(layer(pipeline)));
+  });
+
+  it.effect(`${name}: views register in any order, but not without an input or in a cycle`, () => {
+    const Echo = Fn.make("Echo", {
+      input: Schema.String,
+      output: Schema.String,
+      run: (text) => Effect.succeed(text),
+    });
+
+    const Ids = View.make("Ids", { query: Query.from(Requests).select((r) => ({ id: r.id })) });
+    const Copy = View.make("Copy", { query: Query.from(Ids).select((r) => ({ id: r.id })) });
+
+    // Reads the history of the function it calls, so its own calls would feed it.
+    const Loop = View.make("Loop", {
+      query: Query.from(Echo.logicalCalls).select((c) => ({ text: Echo.call(c.memoKey) })),
+    });
+
+    const register = (...views: readonly (typeof Ids | typeof Copy | typeof Loop)[]) => {
+      const pipeline = Pipeline.make("Ordered", {
+        inboxes: [Requests],
+        functions: [Echo],
+        views,
+        outboxes: [],
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        yield* service.evaluate(Requests.insert([a]), { id: "1" });
+        return yield* service.evaluate(Query.from(Copy).select((r) => ({ id: r.id })));
+      }).pipe(Effect.provide(layer(pipeline)));
+    };
+
+    return Effect.gen(function* () {
+      const rows = yield* register(Copy, Ids);
+      expectRows(rows, [{ id: "a" }]);
+      const missing = yield* Effect.flip(register(Copy));
+      expect(Predicate.isTagged(missing, "EngineError")).toBe(true);
+      const cyclic = yield* Effect.flip(register(Copy, Ids, Loop));
+      expect(Predicate.isTagged(cyclic, "EngineError")).toBe(true);
+    });
   });
 
   it.effect(`${name}: registration dies on missing workers even for unreferenced functions`, () => {
