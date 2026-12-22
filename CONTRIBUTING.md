@@ -11,7 +11,7 @@ pnpm run ci
 
 `pnpm run ci` runs every check that a pull request must pass. While you work, run one file, such as `pnpm -C packages/pipelines test QuerySemantics.test.ts`. [AGENTS.md](AGENTS.md) describes the design preferences, package boundaries and test conventions, for people as well as agents.
 
-In the workspace, packages import each other's TypeScript sources, so there is nothing to build. npm installs compiled files instead, because Node doesn't run TypeScript under `node_modules`. [`Package.test.ts`](scripts/test/Package.test.ts) covers that difference: it packs the package, installs the tarball into a copy of the [context library starter](starters/context) and runs the starter against simulated providers.
+In the workspace, packages import each other's TypeScript sources, so there is nothing to build. npm installs compiled files instead, because Node doesn't run TypeScript under `node_modules`. [`Package.test.ts`](scripts/test/Package.test.ts) packs the package, installs the tarball into a copy of the [starters](starters) and runs both against simulated providers.
 
 To try an unreleased build in your own project, pack it and install the tarball:
 
@@ -26,6 +26,31 @@ npm install /tmp/pipelines.tgz effect
 Release notes come from [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/) that change `packages/pipelines`. `feat`, `fix` and `perf` commits appear under their own headings. Mark a breaking change with `!` and explain what a user must do in a `BREAKING CHANGE:` footer, on one line.
 
 ## Release
+
+### Set up npm once
+
+[npm requires an existing package](https://docs.npmjs.com/cli/v11/commands/npm-trust/) before it can trust a workflow. Create the `npm` environment in GitHub and restrict it to `main`. Use npm 11.15 or later with an account that has 2FA enabled and can create packages in `@tractorbeam`.
+
+From a clean `main` checkout at version `0.0.0`, build and inspect the bootstrap package:
+
+```sh
+npm whoami
+pnpm -C packages/pipelines run build
+pnpm -C packages/pipelines pack --out "$PWD/pipelines.tgz"
+npm publish ./pipelines.tgz --access public --tag bootstrap --dry-run
+```
+
+The next command makes `0.0.0` public. npm can point `latest` at the first version even with a separate tag. Register only the publishing job's identity, then check it:
+
+```sh
+npm publish ./pipelines.tgz --access public --tag bootstrap
+npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish
+npm trust list @tractorbeam/pipelines
+```
+
+The workflow uses [short-lived credentials](https://docs.npmjs.com/trusted-publishers/). Don't add an npm token to GitHub. Use **`0.1.0-beta.1`** for the first workflow run. Verify `npm view @tractorbeam/pipelines dist-tags` shows that version as `latest` before sharing the install command.
+
+### Choose a version
 
 A maintainer runs the [Release workflow](.github/workflows/release.yml) on `main` and chooses a version:
 
