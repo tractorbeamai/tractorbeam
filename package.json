@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "prepare": "effect-tsgo patch --oxlint --tsrs",
-    "ci": "turbo run check lint format test",
+    "ci": "turbo run check lint format test --concurrency=50%",
     "fuzz": "turbo run test:fuzz --continue",
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet oxfmt.config.ts oxlint.config.ts",
