@@ -1,4 +1,3 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { describe, expect, it } from "@effect/vitest";
 import { eq, Fn, Query } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
@@ -16,6 +15,7 @@ import * as Internal from "../src/internal/database.ts";
 import { Database, table, Transaction, type View } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { encode } from "../src/internal/value.ts";
+import { Sql, Storage } from "./sqlite.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
 const Text = Schema.Union([Schema.String, Schema.Literals(["", "a\0b", "\ud800", '"', "😀"])]);
@@ -111,8 +111,6 @@ const Write = Schema.Union([
 
 const Step = Schema.Struct({ writes: Schema.Array(Write), abort: Schema.Boolean });
 const byId = (a: Job, b: Job) => a.id.localeCompare(b.id);
-
-const Storage = SqlDatabase.layerMemory;
 
 describe("storage", () => {
   it.effect.prop(
@@ -408,8 +406,6 @@ describe("storage", () => {
       }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 });
-
-const Sql = SqliteClient.layer({ filename: ":memory:" });
 
 it.effect("storage exposes typed columns and rejects incompatible layouts and names", () =>
   Effect.gen(function* () {

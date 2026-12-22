@@ -35,14 +35,18 @@ List every declaration, including functions used only in one-off queries or nest
 - **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and history tables for functions and outboxes must have unique names within the second. A duplicate in either set throws an error.
 - **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. If the worker lacks an implementation for a function or outbox, registration fails with a defect even if no query uses it yet.
 
-The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, batch history or outcomes. Building the layer again against the same storage reopens the pipeline with that name. If one engine provides the same declaration to several parts of your application, they share one running pipeline. Building a different declaration under a name the engine is already running fails with a defect.
+The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, record keys or outcomes. Building the layer again against the same storage reopens the pipeline with that name. If one engine provides the same declaration to several parts of your application, they share one running pipeline. Building a different declaration under a name the engine is already running fails with a defect.
 
 ## Provide an engine
 
 When every function and outbox is implemented, pass the pipeline to `LocalPipelineEngine` from `@tractorbeam/sdk`. It provides the layer for you:
 
 ```ts
-const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
+import { SqliteClient } from "@effect/sql-sqlite-node";
+
+const Live = LocalPipelineEngine.layerSql(Analytics).pipe(
+  Layer.provide([ModelLive, SqliteClient.layer({ filename: ":memory:" })]),
+);
 ```
 
 When you assemble a [Worker](worker.md) separately, provide the engine to the pipeline's layer instead:
@@ -50,7 +54,8 @@ When you assemble a [Worker](worker.md) separately, provide the engine to the pi
 ```ts
 const worker = Worker.make(Classify, Metrics);
 const FromWorker = Analytics.layer.pipe(
-  Layer.provide(LocalPipelineEngine.layerMemory(worker)),
+  Layer.provide(LocalPipelineEngine.layerSql(worker)),
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(ModelLive),
 );
 ```
@@ -67,7 +72,7 @@ To read totals that include processing through a new batch, evaluate an insert b
 const program = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const batch = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
-  yield* analytics.evaluate(batch, { id: "page-1" });
+  yield* analytics.evaluate(batch);
   return yield* analytics.snapshot(Totals);
 });
 ```
@@ -79,7 +84,7 @@ const program = Effect.gen(function* () {
 | `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls. Its deliveries are in the outbox, but the destination may not have them yet. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
 | `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation` returns the rows. |
 
-Only inserts require an `id` option, and only their evaluations expose `evaluation.id`.
+Only insert evaluations expose `evaluation.id`. It identifies the commit you're waiting for. The [inbox key](inbox.md#identify-a-record) determines whether a row is new.
 
 An evaluation is an Effect that waits for work you've already started. Within the engine's scope, you can `yield*` the same evaluation as many times as you need. For example, if more failures arrive while you're reading a report, yielding the evaluation again gives you the same report. To include the new failures, run `yield* analytics.evaluate(totals)` again.
 
@@ -91,18 +96,13 @@ To keep accepting input while the classifier runs, keep the layer open and pass 
 const accept = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const batch = Failures.insert([{ traceId: "b", message: "Permission denied" }]);
-  return yield* analytics.evaluate(batch, { id: "page-2", wait: false });
+  return yield* analytics.evaluate(batch, { wait: false });
 });
 ```
 
-Within one pipeline and inbox, the first valid submission of a batch ID wins.
+The engine validates the whole insert before accepting any rows. If validation fails, fix the rows and try again. No keys have been claimed.
 
-| What happened? | What to send next |
-| --- | --- |
-| You lost the reply. | Retry with the same ID. If the first batch committed, you can wait for it without appending rows again. |
-| The same failure occurred again. | Use a new ID to count another occurrence, even if the rows are identical. |
-| You need to correct an accepted batch. | Append a new revision with a new ID. Reusing the old ID with different valid rows ignores the new rows. |
-| The engine rejected invalid input with `EngineError`. | Fix the rows and try again. Validation doesn't consume a new ID. |
+With a keyed inbox, you can retry any subset of the records or send them alongside new ones. The engine commits all new records together. If every key is already present, you get the evaluation for the latest commit among those records. Without a key, a retry appends every row again.
 
 If you insert A and then B, A can finish while B is running. B waits for both. If A needs a call that B requested first, A waits for that call too. This boundary is the same whether you wait immediately or later with `yield* evaluation`.
 
@@ -170,7 +170,7 @@ const firstChange = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const start = yield* analytics.snapshot(Totals);
   const batch = Failures.insert([{ traceId: "d", message: "Disk full" }]);
-  yield* analytics.evaluate(batch, { id: "page-3", wait: false }).pipe(Effect.asVoid);
+  yield* analytics.evaluate(batch, { wait: false }).pipe(Effect.asVoid);
   return yield* analytics.subscribe(Totals, start.cursor).pipe(
     Stream.filter((frame) => frame.changes.length > 0),
     Stream.take(1),

@@ -43,7 +43,7 @@ For each lowering, test both laws independently. Shift the recorded inputs toget
 
 ## Production deployments need additional guarantees
 
-These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. LocalPipelineEngine with a SQLite file supports single-writer recovery only, and its in-memory layer makes no restart guarantee.
+These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. LocalPipelineEngine with a SQLite file supports single-writer recovery only, and an in-memory SQLite database loses its records when the connection closes.
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/internal/outbox.ts#L13) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 

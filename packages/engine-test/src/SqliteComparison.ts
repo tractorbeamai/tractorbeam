@@ -9,6 +9,7 @@ import {
   data,
   doubling,
   generate,
+  insertRight,
   L,
   normalize,
   R,
@@ -36,8 +37,8 @@ export function suite<E>(name: string, engine: Engine<never, E>) {
 
         const exit = yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.evaluate(L.insert(left), { id: "left" });
-          yield* service.evaluate(R.insert(right), { id: "right" });
+          yield* service.evaluate(L.insert(left));
+          yield* service.evaluate(insertRight(right));
           return yield* service.evaluate(generated.query);
         }).pipe(Effect.provide(engine(pipeline)), Effect.exit);
 

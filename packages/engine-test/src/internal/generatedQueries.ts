@@ -15,6 +15,7 @@ const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 
 export const L = Inbox.make("L", {
+  key: (row) => String(row.id),
   schema: Schema.Struct({
     id: Schema.Int,
     k: Schema.Int,
@@ -26,11 +27,16 @@ export const L = Inbox.make("L", {
 });
 
 export const R = Inbox.make("R", {
-  schema: Schema.Struct({ k: Schema.Int, w: Schema.Int, tag: Schema.String }),
+  schema: Schema.Struct({ id: Schema.Int, k: Schema.Int, w: Schema.Int, tag: Schema.String }),
+  key: (row) => String(row.id),
 });
 
-export type LRow = (typeof L.schema)["Type"];
-export type RRow = (typeof R.schema)["Type"];
+type LRow = (typeof L.schema)["Type"];
+type RRow = Omit<(typeof R.schema)["Type"], "id">;
+
+// The right input is sent as a whole. Its position distinguishes identical join partners on replay.
+export const insertRight = (rows: readonly RRow[]) =>
+  R.insert(rows.map((row, id) => ({ ...row, id })));
 
 // Queries call the declaration. Each run implements it with its own call log.
 export const Double = Fn.make("Double", { input: Schema.Finite, output: Schema.Finite });
@@ -389,7 +395,7 @@ const lColumns: Column[] = [
   { name: "flag", path: ["flag"], ref: "", kind: "bool", nullable: false, unique: false },
 ];
 
-export type Generated = {
+type Generated = {
   readonly query: Query.Query<any>;
   readonly sql: string;
   readonly text: string;

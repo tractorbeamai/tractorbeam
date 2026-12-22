@@ -17,9 +17,10 @@ import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import type { Database } from "./database.ts";
 import { EngineError } from "./engineError.ts";
 import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
@@ -44,72 +45,71 @@ export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/sdk/internal/assignments/Unschedulable",
 )("Unschedulable", { tag: Schema.String, logicalCallId: Schema.String }) {}
 
-export const layerMemory = withDatabase(SqlDatabase.layerMemory);
-export const layerSql = withDatabase(SqlDatabase.layer);
+export function layerSql<P extends Worker.Implemented, Id, Err, Services>(
+  pipeline: P & {
+    layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
+  },
+  protocol: Layer.Layer<RpcClient.Protocol, Err, Services>,
+): Layer.Layer<
+  Id,
+  SqlError.SqlError | EngineError | Err,
+  SqlClient.SqlClient | Services | Worker.From<P>["resources"]
+>;
+export function layerSql<P extends Worker.Implemented, Id>(
+  pipeline: P & {
+    layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
+  },
+): Layer.Layer<
+  Id,
+  SqlError.SqlError | EngineError,
+  SqlClient.SqlClient | Worker.LocalRequirements<P>
+>;
+export function layerSql<Err, Services, ResourceId extends string>(
+  worker: Worker.AnyWorker<Err, Services, Procedure, ResourceId>,
+): Layer.Layer<
+  PipelineEngine.PipelineEngine,
+  SqlError.SqlError | Err | EngineError,
+  SqlClient.SqlClient | Services | ResourceId
+>;
 
-function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
-  function local<P extends Worker.Implemented, Id, Err, Services>(
-    pipeline: P & {
-      layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
-    },
-    protocol: Layer.Layer<RpcClient.Protocol, Err, Services>,
-  ): Layer.Layer<Id, E | EngineError | Err, R | Services | Worker.From<P>["resources"]>;
-  function local<P extends Worker.Implemented, Id>(
-    pipeline: P & {
-      layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
-    },
-  ): Layer.Layer<Id, E | EngineError, R | Worker.LocalRequirements<P>>;
-  function local<Err, Services, ResourceId extends string>(
-    worker: Worker.AnyWorker<Err, Services, Procedure, ResourceId>,
-  ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err | EngineError, R | Services | ResourceId>;
+export function layerSql<S extends Worker.Source<Procedure>, Id, Err, Services>(
+  source: S & (Worker.AnyWorker<Err, Services> | { layer: Layer.Layer<Id, Err, Services> }),
+  protocol?: Layer.Layer<RpcClient.Protocol, Err, Services>,
+) {
+  const worker = Worker.from(source);
+  const rpcs = worker[Worker.Rpcs];
 
-  function local<S extends Worker.Source<Procedure>, Id, Err, Services>(
-    source: S & (Worker.AnyWorker<Err, Services> | { layer: Layer.Layer<Id, Err, Services> }),
-    protocol?: Layer.Layer<RpcClient.Protocol, Err, Services>,
-  ) {
-    const worker = Worker.from(source);
-    const rpcs = worker[Worker.Rpcs];
+  const client = protocol
+    ? RpcClient.make(rpcs, { flatten: true })
+    : // A defect in one handler must not end the other calls this client is running.
+      RpcTest.makeClient(rpcs, { flatten: true, disableFatalDefects: true });
 
-    const client = protocol
-      ? RpcClient.make(rpcs, { flatten: true })
-      : // A defect in one handler must not end the other calls this client is running.
-        RpcTest.makeClient(rpcs, { flatten: true, disableFatalDefects: true });
+  const Engine = Layer.effect(
+    PipelineEngine.PipelineEngine,
+    Effect.gen(function* () {
+      const invoke = yield* client;
+      const { direct, engine } = yield* make(worker);
+      const slot = direct(makeInvoker(invoke));
 
-    const Engine = Layer.effect(
-      PipelineEngine.PipelineEngine,
-      Effect.gen(function* () {
-        const invoke = yield* client;
-        const { direct, engine } = yield* make(worker);
-        const slot = direct(makeInvoker(invoke));
+      yield* Effect.forEach(Effect.replicate(slot, 16), (run) => Effect.forkScoped(run), {
+        concurrency: 1,
+        discard: true,
+      });
 
-        yield* Effect.forEach(Effect.replicate(slot, 16), (run) => Effect.forkScoped(run), {
-          concurrency: 1,
-          discard: true,
-        });
+      return engine;
+    }),
+  ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(SqlDatabase.layer)]));
 
-        return engine;
-      }),
-      // Layers build once per runtime, so without `fresh` two engines would
-      // share the first one's database.
-    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(database)]));
-
-    return Worker.Rpcs in source ? Engine : source.layer.pipe(Layer.provide(Engine));
-  }
-
-  return local;
+  return Worker.Rpcs in source ? Engine : source.layer.pipe(Layer.provide(Engine));
 }
 
 /** @internal */
-export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, R = never>(
-  source: S,
-  database: Layer.Layer<Database, E, R> = SqlDatabase.layerMemory,
-) =>
+export const layerAssignments = <S extends Worker.Source<Procedure>>(source: S) =>
   make(source).pipe(
     Effect.map(({ engine, layer }) =>
       Layer.merge(layer, Layer.succeed(PipelineEngine.PipelineEngine, engine)),
     ),
     Layer.unwrap,
-    Layer.provide(database),
   );
 
 type Registered = Effect.Success<ReturnType<typeof RegisteredPipeline.make>>;

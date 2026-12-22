@@ -8,12 +8,14 @@ You'll send two documents. The first contains the same page twice, and the secon
 
 ## Read a page
 
-After [Getting started](getting-started.md), put the following snippets in order in `examples/Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
+After [Getting started](getting-started.md), put the following snippets in order in `examples/failures/Documents.ts`. The reader stands in for an OCR service: it reports a busy server on the first attempt and returns uppercase text on the second.
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { Execution, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 const ReadPage = Fn.make("ReadPage", {
@@ -102,8 +104,8 @@ Send document A first and wait for its text. Then send document B. This lets you
 ```ts
 const program = Effect.gen(function* () {
   const library = yield* Library;
-  yield* library.evaluate(Documents.insert([{ id: "A", pages: ["map", "map"] }]), { id: "first" });
-  yield* library.evaluate(Documents.insert([{ id: "B", pages: ["map"] }]), { id: "second" });
+  yield* library.evaluate(Documents.insert([{ id: "A", pages: ["map", "map"] }]));
+  yield* library.evaluate(Documents.insert([{ id: "B", pages: ["map"] }]));
 
   yield* Console.log((yield* library.snapshot(Texts)).rows);
   yield* Console.log(yield* library.evaluate(Query.from(Extract.dependencies).select((d) => d)));
@@ -112,10 +114,14 @@ const program = Effect.gen(function* () {
   yield* Console.dir({ parents, children }, { depth: 5 });
 });
 
-await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Library))));
+const live = LocalPipelineEngine.layerSql(Library).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
-Run `node examples/Documents.ts`. Document A contains `MAP\nMAP` and B contains `MAP`. The history queries don't ask for any more recognition. Match rows by ID, not by print order.
+Run `node examples/failures/Documents.ts`. Document A contains `MAP\nMAP` and B contains `MAP`. The history queries don't ask for any more recognition. Match rows by ID, not by print order.
 
 ### Replay and retry
 

@@ -16,13 +16,9 @@ import {
   Analyses,
 } from "./Analytics";
 
-const filename = process.argv[2];
-
-const Engine = filename
-  ? LocalPipelineEngine.layerSql(AnalyticsWorker).pipe(
-      Layer.provide(SqliteClient.layer({ filename })),
-    )
-  : LocalPipelineEngine.layerMemory(AnalyticsWorker);
+const Engine = LocalPipelineEngine.layerSql(AnalyticsWorker).pipe(
+  Layer.provide(SqliteClient.layer({ filename: process.argv[2] ?? ":memory:" })),
+);
 
 const Live = AgentAnalytics.layer.pipe(Layer.provide(Engine), Layer.provide(ModelTest));
 
@@ -31,7 +27,7 @@ const demo = Effect.gen(function* () {
   const deliveries = yield* Deliveries;
 
   yield* Stream.runForEach(deliveries, (delivery) =>
-    analytics.evaluate(Deliveries.insert([delivery]), { id: delivery.id }),
+    analytics.evaluate(Deliveries.insert([delivery])),
   );
 
   const failures = yield* analytics.evaluate(

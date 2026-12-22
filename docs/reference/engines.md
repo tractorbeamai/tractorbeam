@@ -4,21 +4,19 @@ The engine decides which calls can start, records their outcomes and makes those
 
 | If you need to… | Use | What survives a restart? |
 | --- | --- | --- |
-| Start each test with an empty pipeline | `LocalPipelineEngine.layerMemory` | Nothing. Closing the layer discards the data and recorded answers. |
+| Start each test with an empty pipeline | SQLite with `filename: ":memory:"` | Nothing. Closing the connection discards the data and recorded answers. |
 | Keep yesterday's results and resume unfinished work | `LocalPipelineEngine.layerSql` with a SQLite file | Reopen the same named pipeline in the same file to recover its history. |
 | Send calls directly to a worker | [HTTP handler](worker.md#serve-it-over-http) | The engine keeps its history with persistent storage. |
 | Run a worker that can only connect outbound | [Polling worker](worker.md#run-it-in-another-process) | Restarting a worker preserves the host's records. Restarting the in-memory example host loses them. |
 
 ## Choose local storage
 
-Both layers take an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
+`LocalPipelineEngine.layerSql` takes an implemented pipeline or a worker. With `Analytics` and `ModelLive` from the [failure dashboard](../../examples/failures/src/Failures.ts):
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine } from "@tractorbeam/sdk";
 import * as Layer from "effect/Layer";
-
-const Memory = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
 
 const Sqlite = LocalPipelineEngine.layerSql(Analytics).pipe(
   Layer.provide(SqliteClient.layer({ filename: "analytics.db" })),
@@ -26,7 +24,9 @@ const Sqlite = LocalPipelineEngine.layerSql(Analytics).pipe(
 );
 ```
 
-Both choices return a layer for `Analytics`. Both need `ModelLive` because the classifier uses a model. `LocalPipelineEngine.layerSql` also needs a `SqlClient`, which tells it where to store the pipeline. `LocalPipelineEngine.layerMemory` opens its own temporary database with Node's built-in SQLite. Cloudflare Workers can't open one, so use `layerSql` with a Durable Object's storage there.
+The classifier needs `ModelLive`. The engine needs a SQLite `SqlClient`. To reopen a pipeline after a restart, use the same file and pipeline name. On Cloudflare Workers, supply a Durable Object's SQLite storage instead of the Node client.
+
+Use `filename: ":memory:"` for a temporary database. SQLite discards its records when the connection closes. If you build two independent engines together, give each its own `SqliteClient.layer(...)`. Effect shares a connection when you reuse the same layer, so the engines would also share records and resource budgets.
 
 If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`. You'll get a `PipelineEngine` layer to provide to `Analytics.layer`.
 
@@ -73,7 +73,8 @@ A deployment is the engine and its storage. Import the same `Inference` declarat
 
 ```ts
 const Live = Layer.merge(ProductReviews.layer, TraceAnalytics.layer).pipe(
-  Layer.provide(LocalPipelineEngine.layerMemory(Worker.make(Extract, Classify))),
+  Layer.provide(LocalPipelineEngine.layerSql(Worker.make(Extract, Classify))),
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(InferenceLive),
 );
 ```
@@ -105,7 +106,7 @@ When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, th
 - Recorded answers remain available. Interrupted in-process and direct HTTP calls count as attempts with unknown outcomes. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`, or `Failed` if its last attempt reported a typed failure.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
-- If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.
+- With a [keyed inbox](inbox.md#identify-a-record), you can send the same records again to wait for their processing without appending another copy. An unkeyed inbox appends every occurrence.
 
 **Persistent storage keeps quota history across pipelines.** If a backfill spends the last token before a restart, a live pipeline must wait for the bucket to refill even if you reopen it first. Each retry needs fresh capacity. The engine records the demand it authorized. Your provider may bill a different amount.
 

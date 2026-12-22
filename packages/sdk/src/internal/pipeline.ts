@@ -40,6 +40,7 @@ export type LogicalPlan = {
 export type Statement = Query<Fields> | Inbox.Insert;
 export type Evaluation<A, E = ReadError> = Effect.Effect<A, E>;
 export type InsertEvaluation = Evaluation<void, EngineError> & { readonly id: string };
+export type Input = { readonly key?: string; readonly value: unknown };
 
 /**
  * Backend operations for one registered pipeline. Rows use the encoded side
@@ -48,8 +49,7 @@ export type InsertEvaluation = Evaluation<void, EngineError> & { readonly id: st
 export interface Encoded {
   readonly send: (
     inbox: string,
-    id: string,
-    rows: readonly unknown[],
+    rows: readonly Input[],
   ) => Effect.Effect<InsertEvaluation, EngineError>;
   readonly submit: (
     query: Query<Fields>,
@@ -122,7 +122,7 @@ export function make<const N extends string, const M extends Members>(name: N, m
 
   const Live = Layer.effect(
     service,
-    PipelineEngine.use((engine) => engine.register(logicalPlan)),
+    PipelineEngine.use((engine) => engine.register(logicalPlan, members.inboxes)),
   );
 
   return Object.assign(service, members, { id: name, layer: Live });

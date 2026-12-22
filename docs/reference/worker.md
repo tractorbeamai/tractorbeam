@@ -33,8 +33,11 @@ Assemble the worker before providing dependencies. `Worker.make` needs the names
 Give the worker to a local engine and the engine to the pipeline:
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
+
 const InProcess = Analytics.layer.pipe(
-  Layer.provide(LocalPipelineEngine.layerMemory(worker)),
+  Layer.provide(LocalPipelineEngine.layerSql(worker)),
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(ModelLive),
 );
 ```
@@ -56,13 +59,14 @@ To try this locally, run `pnpm --filter @tractorbeam/sdk customer` from the work
 
 ## Serve it over HTTP
 
-Pass `WorkerHttp.layerProtocol` as the second argument to `layerMemory` or `layerSql`. The engine enforces resource limits and sends each batch directly to that endpoint. Supply the model where the worker runs.
+Pass `WorkerHttp.layerProtocol` as the second argument to `LocalPipelineEngine.layerSql`. The engine enforces resource limits and sends each batch directly to that endpoint. Supply the model where the worker runs.
 
 ```ts
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 const protocol = WorkerHttp.layerProtocol({ url: "http://localhost:3000" });
-const Engine = LocalPipelineEngine.layerMemory(Analytics, protocol).pipe(
+const Engine = LocalPipelineEngine.layerSql(Analytics, protocol).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(FetchHttpClient.layer),
 );
 ```
@@ -90,7 +94,7 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-The polling examples use an in-memory host built with private SDK modules. Restarting that host loses batch IDs, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
+The polling examples use an in-memory host built with private SDK modules. Restarting that host loses inbox records, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
 
 ### When a worker disconnects
 

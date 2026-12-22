@@ -19,6 +19,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as Scheduler from "../src/internal/scheduler.ts";
+import { Sql } from "./sqlite.ts";
 
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
@@ -26,6 +27,25 @@ const Requests = Inbox.make("Requests", {
 
 const a = { id: "a", text: "hello" };
 const b = { id: "b", text: "hello" };
+
+it.effect("only keyed inboxes discard repeats across initial rows and later inserts", () => {
+  const changed = { ...a, text: "changed" };
+  const initial = [a, changed] as const;
+  const keyed = Inbox.make("Keyed", { initial, key: (row) => row.id });
+  const all = Inbox.make("All", { initial });
+  const pipeline = Pipeline.make("Inputs", { inboxes: [keyed, all], functions: [], outboxes: [] });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    const more = [changed, b, { ...b, text: "changed" }];
+    yield* service.evaluate(keyed.insert(more));
+    yield* service.evaluate(all.insert(more));
+    const unique = yield* service.evaluate(Query.from(keyed).select((row) => row));
+    const every = yield* service.evaluate(Query.from(all).select((row) => row));
+    expect(unique).toEqual([a, b]);
+    expect(every).toEqual([...initial, ...more]);
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+});
 
 it.effect(
   "an earlier input joins a shared call even when the later input requested it first",
@@ -71,11 +91,9 @@ it.effect(
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const first = yield* service.evaluate(Requests.insert([a]), { id: "first", wait: false });
+      const first = yield* service.evaluate(Requests.insert([a]), { wait: false });
 
-      yield* service
-        .evaluate(Requests.insert([b]), { id: "second", wait: false })
-        .pipe(Effect.asVoid);
+      yield* service.evaluate(Requests.insert([b]), { wait: false }).pipe(Effect.asVoid);
 
       yield* Deferred.await(started);
       yield* Deferred.succeed(allowFirst, undefined);
@@ -87,7 +105,7 @@ it.effect(
       const snapshot = yield* service.snapshot(embeddings);
       expect(snapshot.rows).toHaveLength(2);
       expect(calls).toBe(1);
-    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
 );
 
@@ -179,7 +197,7 @@ it.effect.prop(
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service.evaluate(Requests.insert(inputs), { id: "inputs" });
+      yield* service.evaluate(Requests.insert(inputs));
 
       const rows = yield* service.evaluate(query);
       expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
@@ -189,7 +207,7 @@ it.effect.prop(
       expect(physical.size).toBe(planned.length);
       expect(logical.size).toBe(inputs.length);
     }).pipe(
-      Effect.provide(LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(Scattered))),
+      Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([Sql, Scattered]))),
     );
   },
   // The timeout covers all 20 pipeline startups and up to 24 calls in each.
@@ -226,9 +244,7 @@ it.effect(
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service.evaluate(Requests.insert([a, a, b, { id: "c", text: "other" }]), {
-        id: "batch",
-      });
+      yield* service.evaluate(Requests.insert([a, a, b, { id: "c", text: "other" }]));
 
       expect(batches).toEqual([["a", "b"], ["c"]]);
       const snapshot = yield* service.snapshot(Labeled);
@@ -239,7 +255,7 @@ it.effect(
         { id: "b", label: "B" },
         { id: "c", label: "C" },
       ]);
-    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
 );
 
@@ -282,32 +298,37 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
         { id: "c", text: "bad" },
         { id: "d", text: "bad" },
       ]),
-      { id: "1" },
     );
 
     expect(batches).toEqual([
       ["hello", "slow", "bad"],
       ["slow", "bad"],
     ]);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
-it.effect("non-finite inputs fail as EngineError without consuming the batch ID", () => {
-  const Raw = Inbox.make("Raw", { schema: Schema.Struct({ value: Schema.Unknown }) });
+it.effect("non-finite inputs fail as EngineError without consuming the record key", () => {
+  const Raw = Inbox.make("Raw", {
+    schema: Schema.Struct({ value: Schema.Unknown }),
+    key: () => "same",
+  });
+
   const pipeline = Pipeline.make("Numbers", { inboxes: [Raw], functions: [], outboxes: [] });
 
-  const Live = LocalPipelineEngine.layerMemory(pipeline);
+  const Live = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql));
 
   return Effect.gen(function* () {
     const engine = yield* pipeline;
 
     for (const value of [NaN, Infinity, -Infinity]) {
-      const failed = yield* Effect.flip(engine.evaluate(Raw.insert([{ value }]), { id: "one" }));
+      const failed = yield* Effect.flip(engine.evaluate(Raw.insert([{ value }])));
 
       expect(failed.cause).toBeInstanceOf(TypeError);
     }
 
-    yield* engine.evaluate(Raw.insert([{ value: 1 }]), { id: "one" });
+    yield* engine.evaluate(Raw.insert([{ value: 1 }]));
+    const rows = yield* engine.evaluate(Query.from(Raw).select((row) => row));
+    expect(rows).toEqual([{ value: 1 }]);
   }).pipe(Effect.provide(Live));
 });
 
@@ -330,7 +351,7 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = LocalPipelineEngine.layerMemory(pipeline);
+    const Live = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
@@ -338,18 +359,18 @@ it.effect(
       const y = row(3, "y");
       const z = row(5, "z");
 
-      yield* engine.evaluate(Events.insert([row(3, "other", "b")]), { id: "ok" });
+      yield* engine.evaluate(Events.insert([row(3, "other", "b")]));
 
       for (const delta of [
         [z, x, y],
         [x, y, z],
       ]) {
-        const failed = yield* Effect.flip(engine.evaluate(Events.insert(delta), { id: "tie" }));
+        const failed = yield* Effect.flip(engine.evaluate(Events.insert(delta)));
 
         expect(failed.cause).toMatchObject({ message: "latestBy needs a unique order" });
       }
 
-      yield* engine.evaluate(Events.insert([x, z]), { id: "tie" });
+      yield* engine.evaluate(Events.insert([x, z]));
     }).pipe(Effect.provide(Live));
   },
 );
@@ -382,7 +403,6 @@ it.effect("a malformed batch reply fails processing without retrying the handler
     const service = yield* pipeline;
 
     const evaluation = yield* service.evaluate(Requests.insert([a, { ...b, text: "other" }]), {
-      id: "1",
       wait: false,
     });
 
@@ -399,7 +419,7 @@ it.effect("a malformed batch reply fails processing without retrying the handler
     const queryFailure = yield* Effect.flip(service.evaluate(query));
     expect(queryFailure).toEqual(failure);
     expect(calls).toBe(1);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
 it.effect("a child without a known result leaves its waiting parent indeterminate too", () => {
@@ -429,7 +449,7 @@ it.effect("a child without a known result leaves its waiting parent indeterminat
 
   return Effect.gen(function* () {
     const service = yield* pipeline;
-    yield* service.evaluate(Requests.insert([a]), { id: "1" });
+    yield* service.evaluate(Requests.insert([a]));
 
     for (const fn of [Read, Extract]) {
       const calls = yield* service.evaluate(
@@ -438,7 +458,7 @@ it.effect("a child without a known result leaves its waiting parent indeterminat
 
       expect(calls).toEqual([{ status: { _tag: "Indeterminate" } }]);
     }
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
 it.effect(
@@ -473,17 +493,17 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = LocalPipelineEngine.layerMemory(pipeline);
+    const Live = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
 
-      yield* engine.evaluate(Requests.insert([{ ...b, text: "skip" }]), { id: "skip" });
+      yield* engine.evaluate(Requests.insert([{ ...b, text: "skip" }]));
 
-      yield* engine.evaluate(Requests.insert([a]), { id: "deny" });
-      yield* engine.evaluate(Requests.insert([a]), { id: "deny" });
+      yield* engine.evaluate(Requests.insert([a]));
+      yield* engine.evaluate(Requests.insert([a]));
 
-      yield* engine.evaluate(Requests.insert([{ ...a, text: "pass" }]), { id: "accept" });
+      yield* engine.evaluate(Requests.insert([{ ...a, text: "pass" }]));
 
       expect(calls).toEqual(["hello", "pass"]);
       const snapshot = yield* engine.snapshot(Scores);

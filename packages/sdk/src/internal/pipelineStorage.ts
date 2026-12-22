@@ -69,7 +69,7 @@ const error = (cause: unknown) => EngineError.make({ cause });
 
 const Receipt = Schema.Struct({
   inbox: Schema.String,
-  batch: Schema.String,
+  key: Schema.String,
   id: Schema.String,
   since: Schema.Int,
 });
@@ -115,8 +115,8 @@ export const make = Effect.fnUntraced(function* (
     },
   );
 
-  const receipts = table(name("batches"), Receipt, {
-    key: ({ inbox, batch }) => encode([inbox, batch]),
+  const receipts = table(name("records"), Receipt, {
+    key: ({ inbox, key }) => encode([inbox, key]),
   });
 
   const received = new Map(
@@ -414,19 +414,25 @@ export const make = Effect.fnUntraced(function* (
   const advance = Effect.fnUntraced(function* ({
     updates = [],
     suspended,
-    input,
+    position,
     requests = [],
   }: {
     updates?: readonly LogicalCall.LogicalCall[];
     // The replies that a physical call's members may be waiting on.
     suspended?: { physicalCallId: string; replies: ReadonlyMap<string, LogicalCall.Reply> };
-    input?: { receipt: typeof Receipt.Type; events: readonly unknown[] };
+    position?: number;
     // What a finite query uses. It has no input position.
     requests?: readonly Use[];
   }) {
     const tx = yield* Transaction;
     const last = (yield* tx.get(clock, "")) ?? { position: 0, sequence: 0 };
     let { sequence } = last;
+
+    // Even an empty insert can produce a first result, such as count() = 0.
+    // Advance the input before reading the changes that outboxes will deliver.
+    if (position !== undefined) {
+      yield* tx.put(clock, { position, sequence });
+    }
 
     const span = yield* Effect.option(Effect.currentSpan);
 
@@ -475,22 +481,6 @@ export const make = Effect.fnUntraced(function* (
 
       return yield* save({ ...call, since });
     });
-
-    if (input) {
-      const inbox = received.get(input.receipt.inbox);
-
-      if (!inbox) {
-        return yield* error(`Unknown inbox: ${input.receipt.inbox}`);
-      }
-
-      yield* Effect.try({ try: () => encode(input.events), catch: error });
-      yield* tx.put(receipts, input.receipt);
-      const { since } = input.receipt;
-
-      for (const [index, event] of input.events.entries()) {
-        yield* inbox.put(tx, since, index, event);
-      }
-    }
 
     const saved = yield* Effect.forEach(updates, save, { concurrency: 1 });
 
@@ -546,7 +536,7 @@ export const make = Effect.fnUntraced(function* (
     // A worker can answer calls from several inputs together. Everything that
     // follows counts toward the earliest, so no wait ends before its work does.
     const earliest = Math.min(...causes.map(({ since }) => since ?? Infinity));
-    const at = input?.receipt.since ?? (Number.isFinite(earliest) ? earliest : undefined);
+    const at = position ?? (Number.isFinite(earliest) ? earliest : undefined);
 
     for (const use of requests) {
       yield* need(use, undefined);
@@ -579,7 +569,9 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    yield* tx.put(clock, { position: input?.receipt.since ?? last.position, sequence });
+    if (sequence !== last.sequence) {
+      yield* tx.put(clock, { position: position ?? last.position, sequence });
+    }
   });
 
   const commit = <A>(
@@ -741,23 +733,47 @@ export const make = Effect.fnUntraced(function* (
     return { resume };
   }, EngineError.refail);
 
-  // Appends a batch, or returns the receipt of the one that used this ID first.
-  const accept = (inbox: string, id: string, events: readonly unknown[]) =>
+  const accept = (inbox: string, rows: readonly Pipeline.Input[]) =>
     commit(
       Effect.gen(function* () {
         const tx = yield* Transaction;
-        const accepted = yield* tx.get(receipts, encode([inbox, id]));
+        const target = received.get(inbox);
 
-        if (accepted) {
-          return { receipt: accepted, created: false };
+        if (!target) {
+          return yield* error(`Unknown inbox: ${inbox}`);
         }
 
-        // A receipt fences an input prefix. Descendants inherit the position of
-        // the work that unlocked them, even when newer inputs have arrived.
+        yield* Effect.try({ try: () => encode(rows), catch: error });
         const { position } = (yield* tx.get(clock, "")) ?? { position: 0 };
-        const since = position + 1;
-        const receipt = { inbox, batch: id, id: SecureRandom.uuidV4Unsafe(), since };
-        yield* advance({ input: { receipt, events } });
+        const receipt = { id: SecureRandom.uuidV4Unsafe(), since: position + 1 };
+        let latest: typeof Receipt.Type | undefined;
+        let index = 0;
+
+        for (const { key, value } of rows) {
+          if (key !== undefined) {
+            const accepted = yield* tx.get(receipts, encode([inbox, key]));
+
+            if (accepted) {
+              if (!latest || accepted.since > latest.since) {
+                latest = accepted;
+              }
+
+              continue;
+            }
+
+            yield* tx.put(receipts, { inbox, key, ...receipt });
+          }
+
+          yield* target.put(tx, receipt.since, index++, value);
+        }
+
+        // A replay can span several commits. Waiting through the latest covers
+        // every requested record without picking up unrelated later work.
+        if (index === 0 && latest) {
+          return { receipt: latest, created: false };
+        }
+
+        yield* advance({ position: receipt.since });
         return { receipt, created: true };
       }),
     ).pipe(EngineError.refail);

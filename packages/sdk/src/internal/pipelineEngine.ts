@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import type { Insert } from "../Inbox.ts";
+import type { Any as Inbox, Insert } from "../Inbox.ts";
 import { EngineError } from "./engineError.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { Change, type Fields, type Query } from "./query.ts";
@@ -22,11 +22,14 @@ export type Frame<A> = { readonly cursor: string; readonly changes: readonly Cha
 export class PipelineEngine extends Context.Service<
   PipelineEngine,
   {
-    readonly register: (plan: Pipeline.LogicalPlan) => Effect.Effect<Pipeline.Service, EngineError>;
+    readonly register: (
+      plan: Pipeline.LogicalPlan,
+      inboxes: readonly Inbox[],
+    ) => Effect.Effect<Pipeline.Service, EngineError>;
   }
 >()("@tractorbeam/sdk/internal/pipelineEngine") {}
 
-export interface Encoded {
+interface Encoded {
   readonly register: (plan: Pipeline.LogicalPlan) => Effect.Effect<Pipeline.Encoded, EngineError>;
 }
 
@@ -35,21 +38,39 @@ export type Evaluate = ReturnType<typeof makeEvaluate>;
 type Rows<F extends Fields> = readonly Schema.Struct.Type<F>[];
 export type ReadError = EngineError | Schema.SchemaError;
 
-function makeEvaluate(impl: Pipeline.Encoded) {
+const send = Effect.fnUntraced(function* (
+  impl: Pipeline.Encoded,
+  inbox: Inbox,
+  rows: readonly unknown[],
+  initial = false,
+) {
+  const encode = inbox.schema.pipe(Schema.toType, Schema.Array, Schema.encodeEffect);
+  const valid = yield* encode(rows).pipe(EngineError.refail);
+
+  const inputs = yield* Effect.try({
+    try: () =>
+      valid.map((value, index) => {
+        if (inbox.recordKey) {
+          return { value, key: `record:${inbox.recordKey(value)}` };
+        }
+
+        return initial ? { value, key: `initial:${index}` } : { value };
+      }),
+    catch: (cause) => EngineError.make({ cause }),
+  });
+
+  return yield* impl.send(inbox.id, inputs);
+});
+
+function makeEvaluate(impl: Pipeline.Encoded, inboxes: readonly Inbox[]) {
   function start(
     statement: Pipeline.Statement,
-    id?: string,
   ): Effect.Effect<Pipeline.Evaluation<void | readonly unknown[]>, EngineError> {
     if ("inbox" in statement) {
-      if (id === undefined) {
-        return Effect.fail(EngineError.make({ cause: "An insert requires a batch ID" }));
-      }
-
-      const encode = statement.schema.pipe(Schema.toType, Schema.Array, Schema.encodeEffect);
-      return encode(statement.rows).pipe(
-        EngineError.refail,
-        Effect.flatMap((valid) => impl.send(statement.inbox, id, valid)),
-      );
+      const inbox = inboxes.find(({ id }) => id === statement.inbox);
+      return inbox
+        ? send(impl, inbox, statement.rows)
+        : Effect.fail(EngineError.make({ cause: `Unknown inbox: ${statement.inbox}` }));
     }
 
     const decode = statement.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);
@@ -58,37 +79,37 @@ function makeEvaluate(impl: Pipeline.Encoded) {
 
   function evaluate(
     statement: Insert,
-    options: { readonly id: string; readonly wait?: true },
+    options?: { readonly wait?: true },
   ): Effect.Effect<void, EngineError>;
   function evaluate(
     statement: Insert,
-    options: { readonly id: string; readonly wait: false },
+    options: { readonly wait: false },
   ): Effect.Effect<Pipeline.InsertEvaluation, EngineError>;
   function evaluate(
     statement: Insert,
-    options: { readonly id: string; readonly wait?: boolean },
+    options?: { readonly wait?: boolean },
   ): Effect.Effect<void | Pipeline.InsertEvaluation, EngineError>;
   function evaluate<F extends Fields>(
     statement: Query<F>,
-    options?: { readonly wait?: true; readonly id?: never },
+    options?: { readonly wait?: true },
   ): Effect.Effect<Rows<F>, ReadError>;
   function evaluate<F extends Fields>(
     statement: Query<F>,
-    options: { readonly wait: false; readonly id?: never },
+    options: { readonly wait: false },
   ): Effect.Effect<Pipeline.Evaluation<Rows<F>>, EngineError>;
   function evaluate<F extends Fields>(
     statement: Query<F>,
-    options?: { readonly wait?: boolean; readonly id?: never },
+    options?: { readonly wait?: boolean },
   ): Effect.Effect<Rows<F> | Pipeline.Evaluation<Rows<F>>, ReadError>;
 
   function evaluate(
     statement: Pipeline.Statement,
-    options?: { id?: string; wait?: boolean },
+    options?: { wait?: boolean },
   ): Effect.Effect<
     void | readonly unknown[] | Pipeline.Evaluation<void | readonly unknown[]>,
     ReadError
   > {
-    const started = start(statement, options?.id);
+    const started = start(statement);
     return options?.wait === false ? started : Effect.flatten(started);
   }
 
@@ -102,11 +123,17 @@ function makeEvaluate(impl: Pipeline.Encoded) {
  */
 export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
   PipelineEngine.of({
-    register: Effect.fnUntraced(function* (plan) {
+    register: Effect.fnUntraced(function* (plan, inboxes) {
       const impl = yield* backend.register(plan);
 
+      for (const inbox of inboxes) {
+        if (inbox.initial?.length) {
+          yield* Effect.flatten(send(impl, inbox, inbox.initial, true));
+        }
+      }
+
       return {
-        evaluate: makeEvaluate(impl),
+        evaluate: makeEvaluate(impl, inboxes),
         snapshot: (view) =>
           Effect.flatMap(
             impl.snapshot(view.id),

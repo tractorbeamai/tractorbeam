@@ -1,9 +1,21 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import * as NestedCallSimulation from "@tractorbeam/engine-test/NestedCallSimulation";
 import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import * as Layer from "effect/Layer";
 
-NestedCallSimulation.suite("uniform order", LocalPipelineEngine.layerMemory, "uniform");
+const Sql = SqliteClient.layer({ filename: ":memory:" });
 
-NestedCallSimulation.suite("PCT order", LocalPipelineEngine.layerMemory, {
-  kind: "pct",
-  depth: 3,
-});
+NestedCallSimulation.suite(
+  "uniform order",
+  (pipeline) => LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql)),
+  "uniform",
+);
+
+NestedCallSimulation.suite(
+  "PCT order",
+  (pipeline) => LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql)),
+  {
+    kind: "pct",
+    depth: 3,
+  },
+);

@@ -6,6 +6,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import { Sql } from "./sqlite.ts";
+
 const GPU = Resource.make("GPU");
 const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
 
@@ -35,7 +37,7 @@ for (const limit of [1, 2]) {
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
         const rows = [{ id: 1 }, { id: 2 }, { id: 3 }];
-        const done = yield* service.evaluate(jobs.insert(rows), { id: "batch", wait: false });
+        const done = yield* service.evaluate(jobs.insert(rows), { wait: false });
         yield* TestClock.adjust(0);
 
         const calls = yield* service.evaluate(
@@ -49,8 +51,8 @@ for (const limit of [1, 2]) {
         expect(snapshot.rows).toEqual(rows);
       }).pipe(
         Effect.provide(
-          LocalPipelineEngine.layerMemory(pipeline).pipe(
-            Layer.provide(GPU.layer(Resource.maxConcurrency(limit))),
+          LocalPipelineEngine.layerSql(pipeline).pipe(
+            Layer.provide([Sql, GPU.layer(Resource.maxConcurrency(limit))]),
           ),
         ),
       );
@@ -88,13 +90,13 @@ for (const [problem, policy, output] of [
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(jobs.insert([{ id: 1 }]), { id: "batch" });
+      yield* service.evaluate(jobs.insert([{ id: 1 }]));
       const query = Query.from(jobs).select((row) => ({ id: render.call(row.id) }));
       const failure = yield* Effect.flip(service.evaluate(query));
       expect(failure._tag).toBe("EngineError");
     }).pipe(
       Effect.provide(
-        LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(GPU.layer(policy))),
+        LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([Sql, GPU.layer(policy)])),
       ),
     );
   });

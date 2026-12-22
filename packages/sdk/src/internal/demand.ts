@@ -3,7 +3,7 @@ import { expressions, windowParts, type Node, type Plan, type Step } from "./que
 // One row per use of a function: the call's memo key and its input. A finite
 // query settles every call at one level before it reads the uses at the next,
 // so it never sees a partial aggregate, join or window.
-export type Demand = {
+type Demand = {
   readonly functionId: string;
   readonly level: number;
   readonly uses: Plan;

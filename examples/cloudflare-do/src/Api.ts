@@ -10,7 +10,7 @@ import TriageObject from "./TriageObject";
 
 const Batch = Schema.Array(Failures.schema);
 
-// POST /failures/:batchId sends a batch. GET /causes reads the totals, and
+// POST /failures sends a batch. GET /causes reads the totals, and
 // GET /unclassified lists messages whose classification failed.
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
@@ -23,9 +23,8 @@ export default class Api extends Cloudflare.Worker<Api>()(
         const request = yield* HttpServerRequest.HttpServerRequest;
         const triage = objects.getByName("triage");
         const path = request.url.split("?")[0]!;
-        const batch = /^\/failures\/([\w-]+)$/u.exec(path);
 
-        if (request.method === "POST" && batch) {
+        if (request.method === "POST" && path === "/failures") {
           const failures = yield* request.json.pipe(
             Effect.flatMap(Schema.decodeUnknownEffect(Batch)),
             Effect.option,
@@ -33,13 +32,13 @@ export default class Api extends Cloudflare.Worker<Api>()(
 
           if (Option.isNone(failures)) {
             return yield* HttpServerResponse.json(
-              { error: "Expected a JSON array of { traceId, tool, message }" },
+              { error: "Expected a JSON array of { traceId, callIndex, tool, message }" },
               { status: 400 },
             );
           }
 
-          yield* triage.send(batch[1]!, failures.value);
-          return yield* HttpServerResponse.json({ batchId: batch[1] }, { status: 201 });
+          yield* triage.send(failures.value);
+          return HttpServerResponse.empty({ status: 204 });
         }
 
         if (request.method === "GET" && path === "/causes") {

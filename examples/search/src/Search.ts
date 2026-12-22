@@ -1,8 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
@@ -13,6 +15,7 @@ const Documents = Inbox.make("Documents", {
     text: Schema.String,
     deleted: Schema.Boolean,
   }),
+  key: (document) => `${document.id}:${document.revision}`,
 });
 
 const current = Query.from(Documents)
@@ -73,11 +76,14 @@ const demo = Effect.gen(function* () {
     { id: "guide", revision: 2, text: "Free returns by mail", deleted: false },
     { id: "faq", revision: 2, text: "", deleted: true },
   ]) {
-    const batch = `${row.id}:${row.revision}`;
-    yield* library.evaluate(Documents.insert([row]), { id: batch });
+    yield* library.evaluate(Documents.insert([row]));
     yield* indexed;
-    yield* Console.log(batch, "free", search("free"), "paid", search("paid"));
+    yield* Console.log(`${row.id}:${row.revision}`, "free", search("free"), "paid", search("paid"));
   }
 });
 
-await Effect.runPromise(demo.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Library))));
+const Live = LocalPipelineEngine.layerSql(Library).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+await Effect.runPromise(demo.pipe(Effect.provide(Live)));

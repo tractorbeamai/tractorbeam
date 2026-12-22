@@ -8,7 +8,7 @@ import * as Layer from "effect/Layer";
 import { Causes, Failures, Triage, Unclassified } from "./Triage";
 
 // One object owns the pipeline: it is the single writer to its SQLite
-// database, which keeps batch IDs, classifications and pending calls.
+// database, which keeps failures, classifications and pending calls.
 export default class TriageObject extends Cloudflare.DurableObject<TriageObject>()(
   "TriageObject",
   Effect.gen(function* () {
@@ -35,10 +35,8 @@ export default class TriageObject extends Cloudflare.DurableObject<TriageObject>
       const triage = Context.get(services, Triage);
 
       return {
-        // Waits until every failure in the batch is classified or has run
-        // out of attempts. Resending a batch ID waits for it without adding its rows again.
-        send: (batchId: string, failures: readonly (typeof Failures.schema.Type)[]) =>
-          triage.evaluate(Failures.insert(failures), { id: batchId }).pipe(Effect.orDie),
+        send: (failures: readonly (typeof Failures.schema.Type)[]) =>
+          triage.evaluate(Failures.insert(failures)).pipe(Effect.orDie),
         causes: () =>
           triage.snapshot(Causes).pipe(
             Effect.map(({ rows }) => rows),

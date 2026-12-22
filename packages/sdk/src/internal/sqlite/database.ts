@@ -1,4 +1,3 @@
-import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -591,9 +590,4 @@ export const layer = Layer.effect(
         }),
     });
   }),
-);
-
-export const layerMemory = layer.pipe(
-  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
-  Layer.orDie,
 );

@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import { Database, table, Transaction, view } from "../src/internal/database.ts";
 import { Plan } from "../src/internal/query.ts";
 import { Build, policyTables, tokenBucket } from "../src/internal/resourcePolicy.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
+// fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import {
   compile,
   quoted,
@@ -23,6 +23,7 @@ import {
 import { encode, parse, stringify } from "../src/internal/value.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
+import { Storage } from "./sqlite.ts";
 
 it.prop(
   "SQL gives a plan the rows the evaluator gives, while some calls wait",
@@ -426,7 +427,7 @@ describe("the database and the evaluator give the same rows, or fail for the sam
           );
 
           expect(actual).toEqual(expected);
-        }).pipe(Effect.provide(Layer.fresh(SqlDatabase.layerMemory)));
+        }).pipe(Effect.provide(Layer.fresh(Storage)));
       },
     );
   }

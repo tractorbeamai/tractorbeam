@@ -1,15 +1,18 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query } from "@tractorbeam/sdk";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { Sql } from "./sqlite.ts";
+
 const Traces = Inbox.make("Traces", {
   schema: Schema.Struct({ id: Schema.String, details: Schema.Struct({ text: Schema.String }) }),
+  key: (row) => row.id,
 });
 
 it("prompts cannot borrow references from a different input with the same function name", () => {
@@ -52,14 +55,13 @@ it.effect("two traces with the same text share one embedding", () =>
 
       yield* search.evaluate(
         Traces.insert(["a", "b"].map((id) => ({ id, details: { text: "timeout" } }))),
-        { id: "one" },
       );
 
       return yield* search.evaluate(
         Query.from(Traces).select((t) => ({ vector: Embed.call(t.details.text) })),
       );
     }).pipe(
-      Effect.provide(LocalPipelineEngine.layerMemory(Search)),
+      Effect.provide(LocalPipelineEngine.layerSql(Search).pipe(Layer.provide(Sql))),
       Effect.provideService(EmbeddingModel.EmbeddingModel, model),
     );
 
@@ -115,7 +117,7 @@ it.effect.prop(
 
         return Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.evaluate(Traces.insert([trace]), { id: "one" });
+          yield* service.evaluate(Traces.insert([trace]));
           return yield* service.evaluate(
             Query.from(Traces).select((t) => ({ result: detect.call(t) })),
           );
@@ -137,5 +139,5 @@ it.effect.prop(
       const right = yield* quote(trace.details.text);
       const first = `${left}:${right} ${question}`;
       expect(prompts).toEqual(key === "default" ? [first, `${first}!`] : [first]);
-    }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+    }).pipe(Effect.provide(Sql)),
 );

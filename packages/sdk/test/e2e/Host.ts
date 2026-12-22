@@ -7,6 +7,7 @@ import * as RpcServer from "effect/rpc/RpcServer";
 
 import { layerAssignments } from "../../src/internal/localPipelineEngine.ts";
 import { Control } from "../../src/internal/workerProtocol.ts";
+import { Storage } from "../sqlite.ts";
 import { AgentAnalytics, run, worker } from "./Analytics.ts";
 
 export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R>) {
@@ -14,7 +15,10 @@ export function host<E, R>(startSlot: (url: string) => Effect.Effect<never, E, R
     Effect.gen(function* () {
       const services = yield* Layer.build(
         Layer.mergeAll(
-          AgentAnalytics.layer.pipe(Layer.provideMerge(layerAssignments(worker))),
+          AgentAnalytics.layer.pipe(
+            Layer.provideMerge(layerAssignments(worker)),
+            Layer.provide(Storage),
+          ),
           RpcSerialization.layerJson,
           NodeHttpServer.layerTest,
         ),

@@ -64,6 +64,7 @@ it.prop(
 it.effect("an encoded engine exchanges domain rows without replaying source codecs", () => {
   const Counts = Inbox.make("Counts", {
     schema: Schema.Struct({ count: Schema.FiniteFromString, id: Schema.Int }),
+    key: (row) => row.count.toFixed(),
   });
 
   const Stats = Pipeline.make("Stats", { inboxes: [Counts], functions: [], outboxes: [] });
@@ -74,15 +75,16 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
   const engine = PipelineEngine.makeUnsafe({
     register: (plan) =>
       Effect.succeed({
-        send: (inbox, id, rows) =>
+        send: (inbox, rows) =>
           Effect.sync(() => {
-            writes.push([plan.name, inbox, id, rows]);
+            writes.push([plan.name, inbox, rows]);
+            const id = String(writes.length);
 
             const wait = Effect.sync(() => {
               waits.push(id);
             });
 
-            return Object.assign(wait, { id: "first" });
+            return Object.assign(wait, { id });
           }),
         submit: () => Effect.succeed(Effect.succeed([{ count: 7, id: 1 }])),
         snapshot: () => Effect.succeed({ cursor: "first", rows: [{ count: "7", id: 1 }] }),
@@ -93,14 +95,16 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
   return Effect.gen(function* () {
     const stats = yield* Stats;
 
-    const invalid = yield* stats
-      .evaluate(Counts.insert([{ count: 7, id: 1.5 }]), { id: "a" })
-      .pipe(Effect.flip);
+    const invalid = yield* stats.evaluate(Counts.insert([{ count: 7, id: 1.5 }])).pipe(Effect.flip);
 
     expect(invalid._tag).toBe("EngineError");
-    yield* stats.evaluate(Counts.insert([{ count: 7, id: 1 }]), { id: "a" });
-    expect(writes).toEqual([["Stats", "Counts", "a", [{ count: 7, id: 1 }]]]);
-    expect(waits).toEqual(["a"]);
+    yield* stats.evaluate(Counts.insert([{ count: 7, id: 1 }]));
+
+    expect(writes).toEqual([
+      ["Stats", "Counts", [{ key: expect.any(String), value: { count: 7, id: 1 } }]],
+    ]);
+
+    expect(waits).toEqual(["1"]);
     const rows = yield* stats.evaluate(query);
     expect(rows).toEqual([{ count: 7, id: 1 }]);
     const handle = yield* stats.evaluate(query, { wait: false });

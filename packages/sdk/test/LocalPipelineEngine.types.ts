@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import type * as Types from "effect/Types";
 
 import {
@@ -19,7 +20,7 @@ import {
 } from "../../../examples/analytics/src/Analytics.ts";
 
 // @ts-expect-error EmbedTrace is declared but has no local implementation.
-LocalPipelineEngine.layerMemory(AgentAnalytics);
+LocalPipelineEngine.layerSql(AgentAnalytics);
 
 const analytics = Pipeline.make("Local", {
   inboxes: AgentAnalytics.inboxes,
@@ -27,12 +28,27 @@ const analytics = Pipeline.make("Local", {
   outboxes: AgentAnalytics.outboxes,
 });
 
-const Local = LocalPipelineEngine.layerMemory(analytics);
-Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError, Model>;
+const Local = LocalPipelineEngine.layerSql(analytics);
+
+Local satisfies Layer.Layer<
+  "Pipeline/Local",
+  PipelineEngine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient | Model
+>;
+
 // @ts-expect-error Pipelines with the same operations have distinct service keys.
-Local satisfies Layer.Layer<"Pipeline/Other", PipelineEngine.EngineError, Model>;
+Local satisfies Layer.Layer<
+  "Pipeline/Other",
+  PipelineEngine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient | Model
+>;
+
 // @ts-expect-error Deriving the worker must preserve AnalyzeTrace's model dependency.
-Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError>;
+Local satisfies Layer.Layer<
+  "Pipeline/Local",
+  PipelineEngine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient
+>;
 
 const GPU = Resource.make("GPU");
 
@@ -44,11 +60,15 @@ const render = Fn.make("Render", {
 });
 
 const pipeline = Pipeline.make("Rendering", { inboxes: [], functions: [render], outboxes: [] });
-const Memory = LocalPipelineEngine.layerMemory(pipeline);
+const Rendering = LocalPipelineEngine.layerSql(pipeline);
 const worker = Worker.make(render);
 const Sql = LocalPipelineEngine.layerSql(worker);
 const outbound = Worker.run(worker);
-true satisfies Types.Equals<Layer.Services<typeof Memory>, Model | "Resource/GPU">;
+
+true satisfies Types.Equals<
+  Layer.Services<typeof Rendering>,
+  SqlClient.SqlClient | Model | "Resource/GPU"
+>;
 
 true satisfies Types.Equals<
   Layer.Services<typeof Sql>,
