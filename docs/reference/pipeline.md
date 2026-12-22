@@ -76,7 +76,7 @@ const program = Effect.gen(function* () {
 
 | Statement | `wait: true` (default) | `wait: false` |
 | --- | --- | --- |
-| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls and deliveries. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
+| `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls. Its deliveries are in the outbox, but the destination may not have them yet. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
 | `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation` returns the rows. |
 
 Only inserts require an `id` option, and only their evaluations expose `evaluation.id`.
@@ -106,11 +106,11 @@ Within one pipeline and inbox, the first valid submission of a batch ID wins.
 
 If you insert A and then B, A can finish while B is running. B waits for both. If A needs a call that B requested first, A waits for that call too. This boundary is the same whether you wait immediately or later with `yield* evaluation`.
 
-A wait covers the deliveries its input caused. Suppose an outbox uses `distinct`, and B's delivery already carries the only row A would add. A causes no delivery, so its wait can finish while B's is still being written.
+A wait ends once the changes are recorded in the pipeline's [outboxes](outbox.md). Tractorbeam then writes them to each destination, retrying if it needs to. That means a search index or dashboard can be a moment behind when the wait returns. If your next step reads from the destination, [wait for the deliveries](outbox.md#wait-for-the-destination) first.
 
 A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls.
 
-If a delivery from A needs another attempt, both waits include automatic retries. If it [exhausts its attempts](outbox.md#failed-deliveries), both waits fail with `EngineError` whose `cause` is `Outbox.Undeliverable`. Neither input rolls back. A failed delivery from B doesn't affect the wait for A.
+A destination that is slow or unavailable doesn't hold up or fail the wait. To find out whether a write succeeded, [inspect the deliveries](outbox.md#inspect-deliveries).
 
 #### Run a query
 
@@ -189,6 +189,6 @@ Net changes can cancel out: a row inserted and removed between two frames does n
 
 | Error | Raised when |
 | --- | --- |
-| `EngineError` | A row fails its inbox schema, a query reads an unknown input, an outbox delivery exhausts its attempts, or storage fails. `cause` holds the detail. |
+| `EngineError` | A row fails its inbox schema, a query reads an unknown input, a handler throws, or storage fails. `cause` holds the detail. |
 | `SchemaError` | A result does not decode with the query's schema. |
 | `InvalidCursor` | `subscribe` receives a cursor the engine cannot resume from. |

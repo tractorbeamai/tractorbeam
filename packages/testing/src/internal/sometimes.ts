@@ -27,7 +27,8 @@ export function sometimes(condition: boolean, message: string) {
 /**
  * Tallies the sometimes assertions of each test that runs `body`. When `check`
  * is set and the test otherwise passes, it fails if a message never held.
- * Replaying one recorded input checks nothing: a single run can't cover them.
+ * The corpus owns coverage. A single regression or a time-limited fuzz run
+ * need not reach every state.
  */
 export function track<F extends (...args: never[]) => unknown>(
   property: string,

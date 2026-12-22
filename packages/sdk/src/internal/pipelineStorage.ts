@@ -388,7 +388,7 @@ export const make = Effect.fnUntraced(function* (
     return found;
   });
 
-  // The live error behind each `Stopped` status. Reopening ends both.
+  // Only stopped function calls can fail a wait. Deliveries keep their diagnostic in storage.
   const stops = new Map<string, EngineError>();
 
   const holding =
@@ -436,10 +436,7 @@ export const make = Effect.fnUntraced(function* (
     const save = (call: LogicalCall.LogicalCall) =>
       tx.put(recorded.get(call.functionId)!.table, call);
 
-    const causes: { since: number | undefined }[] = [
-      ...updates,
-      ...writes.map(({ delivery }) => delivery),
-    ];
+    const causes = [...updates];
 
     // Creates the call for a key on its first use. A later use from an earlier
     // input position moves unfinished work there, so that input waits for it.
@@ -562,7 +559,7 @@ export const make = Effect.fnUntraced(function* (
       const changes = yield* tx.changes(view);
 
       if (changes.length) {
-        const delivery = Delivery.queued(changes, at, sequence++);
+        const delivery = Delivery.queued(changes, sequence++);
         yield* tx.put(destinations.get(outbox)!.table, delivery);
       }
     }
@@ -651,47 +648,33 @@ export const make = Effect.fnUntraced(function* (
     return attempts;
   }, EngineError.refail);
 
-  // Whether the inputs through `position` still wait for calls or deliveries, and
-  // the error that will never let them finish, if there is one.
+  // Whether the inputs through `position` still wait for calls, and the error that
+  // will never let them finish, if there is one. A delivery is done once recorded.
   const unfinished = Effect.fnUntraced(function* (position: number, awaited: ReadonlySet<string>) {
     const work = yield* needed(awaited);
-    const within = ({ since }: { since: number | undefined }) => (since ?? Infinity) <= position;
+    const accepted = through(position);
+    const keys = new Set<string>();
 
-    const waitingOn = (test: (call: LogicalCall.LogicalCall) => boolean) =>
-      LogicalCall.waitingOn(
-        [...work.calls.values()].filter(test).map(({ logicalCallId }) => logicalCallId),
-        work,
+    // An input waits for whatever it would ask for alone, even when a later one
+    // asked first.
+    for (const { view } of plans) {
+      const uses = yield* db.uses(over(view, accepted)).pipe(
+        // The pipeline may never have been in this state, so it can't fail there.
+        Effect.catchTag("ViewError", () => Effect.succeed([])),
       );
 
-    const queues = yield* unacknowledged(db);
-    const deliveries = Delivery.unfinished(queues, within, stops);
-
-    // Work belongs to the input that unlocked it. Once that is done, an input still
-    // waits for whatever it would ask for alone, even when a later one asked first.
-    let calls = waitingOn(within);
-
-    if (!calls.length && !deliveries.remains && work.calls.size) {
-      const accepted = through(position);
-      const keys = new Set<string>();
-
-      for (const { view } of plans) {
-        const uses = yield* db.uses(over(view, accepted)).pipe(
-          // The pipeline may never have been in this state, so it can't fail there.
-          Effect.catchTag("ViewError", () => Effect.succeed([])),
-        );
-
-        for (const { key } of uses) {
-          keys.add(key);
-        }
+      for (const { key } of uses) {
+        keys.add(key);
       }
-
-      calls = waitingOn(({ memoKey }) => keys.has(memoKey));
     }
 
-    return {
-      remains: calls.length > 0 || deliveries.remains,
-      failure: stoppedBy(calls) ?? deliveries.failure,
-    };
+    // It also waits for calls that its answers unlocked together with later inputs.
+    const ids = [...work.calls.values()]
+      .filter(({ since, memoKey }) => (since ?? Infinity) <= position || keys.has(memoKey))
+      .map(({ logicalCallId }) => logicalCallId);
+
+    const calls = LogicalCall.waitingOn(ids, work);
+    return { remains: calls.length > 0, failure: stoppedBy(calls) };
   }, EngineError.refail);
 
   // Starts reading a query over the inputs accepted so far. Each run of
@@ -867,11 +850,6 @@ export const make = Effect.fnUntraced(function* (
     return yield* advance({ updates, ...(suspended && { suspended }) });
   });
 
-  const stop = (id: string, ids: readonly string[], error: EngineError) =>
-    destinations.has(id)
-      ? moveDelivery(id, ids[0]!, (row) => Delivery.stop(row, error))
-      : moveCalls(ids, (call) => LogicalCall.stop(call, error));
-
   const finish = (
     running: PhysicalCall.Running,
     outcome: PhysicalCall.Outcome,
@@ -915,7 +893,7 @@ export const make = Effect.fnUntraced(function* (
         );
       }),
     ).pipe(
-      PhysicalCall.Outcome.$is("Rejected")(outcome)
+      PhysicalCall.Outcome.$is("Rejected")(outcome) && !destinations.has(running.functionId)
         ? holding(
             running.calls.map(({ logicalCallId }) => logicalCallId),
             outcome.error,
@@ -962,7 +940,14 @@ export const make = Effect.fnUntraced(function* (
       ).pipe(EngineError.refail),
     // Records work that could not be dispatched as stopped.
     stop: (id: string, ids: readonly string[], error: EngineError) =>
-      commit(stop(id, ids, error)).pipe(holding(ids, error), EngineError.refail),
+      destinations.has(id)
+        ? commit(moveDelivery(id, ids[0]!, (row) => Delivery.stop(row, error))).pipe(
+            EngineError.refail,
+          )
+        : commit(moveCalls(ids, (call) => LogicalCall.stop(call, error))).pipe(
+            holding(ids, error),
+            EngineError.refail,
+          ),
     // An answer can make a view fail, such as by an overflow. Stop the call then,
     // as for a malformed reply. An unavailable database says nothing about the answer.
     settle: (

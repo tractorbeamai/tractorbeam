@@ -25,6 +25,6 @@ When the destination supports transactions, store the delivery ID and apply the 
 
 ## Check progress separately from success
 
-By default, evaluating an insert waits for processing through that batch. A document that the extractor couldn't read can be missing from the index even after the wait succeeds. Check the [function outcomes](../reference/fn.md#inspect-missing-results) to tell a failed extraction from one that's still running.
+By default, evaluating an insert waits for processing through that batch, up to the point where its changes are in the outbox. The search index may receive them a moment later. A document that the extractor couldn't read can be missing from the index even after the wait succeeds. Check the [function outcomes](../reference/fn.md#inspect-missing-results) to tell a failed extraction from one that's still running.
 
 See [Recover after a failure](../recovery.md) for restart scenarios and [Pipeline](../reference/pipeline.md#evaluate) for when to wait.

@@ -1,6 +1,7 @@
 import { Query, Worker } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import {
@@ -69,6 +70,16 @@ export const run = Effect.gen(function* () {
       .unnest((p) => ({ call: p.calls }))
       .select((p) => ({ attempt: p.call.attempt })),
   );
+
+  // An insert is done once its changes are in the outbox. Wait for the writes too.
+  yield* pipeline
+    .evaluate(Query.from(Investigations.deliveries).select((d) => ({ tag: d.status._tag })))
+    .pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced("10 millis"),
+        until: (deliveries) => deliveries.every(({ tag }) => tag === "Succeeded"),
+      }),
+    );
 
   yield* print({ rows, embeddings: embeddings.rows, attempts });
 });

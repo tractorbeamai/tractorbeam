@@ -489,7 +489,5 @@ it.effect.prop(
       sometimes(reached.acknowledged, "a repeated identical completion was acknowledged");
       sometimes(reached.unschedulable, "an input too large for capacity failed its wave");
     }),
-  // Refused renewals and retries each occur in about one run in eight, so
-  // 100 runs almost never miss either.
-  { timeout: 60_000, arbitrary: { runs: 100 } },
+  60_000,
 );

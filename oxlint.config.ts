@@ -18,7 +18,6 @@ export default defineConfig({
         "packages/engine-test/src/CrashSimulation.ts",
         "packages/engine-test/src/NestedCallSimulation.ts",
         "packages/engine-test/src/PromiseSimulation.ts",
-        "packages/engine-test/src/RelationProperties.ts",
         "packages/engine-test/src/internal/simulate.ts",
         "packages/engine-test/src/internal/properties.ts",
       ],

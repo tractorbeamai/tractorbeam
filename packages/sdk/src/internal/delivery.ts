@@ -3,9 +3,9 @@ import * as Inspectable from "effect/Inspectable";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { OutboxError, Status, Undeliverable } from "./outbox.ts";
+import { OutboxError, Status } from "./outbox.ts";
 import { Outcome, type Ended } from "./physicalCall.ts";
-import { EngineError } from "./pipelineEngine.ts";
+import type { EngineError } from "./pipelineEngine.ts";
 import { Change, eq, type Fields, from, type Query } from "./query.ts";
 import { delay, type Retry } from "./retry.ts";
 
@@ -13,7 +13,6 @@ export function Delivery(query: Query<Fields>) {
   return Schema.Struct({
     // An outbox delivers in this order.
     sequence: Schema.Int,
-    since: Schema.UndefinedOr(Schema.Int),
     deliveryId: Schema.String,
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
     attempt: Schema.Int,
@@ -23,16 +22,11 @@ export function Delivery(query: Query<Fields>) {
 
 export type Delivery = ReturnType<typeof Delivery>["Type"];
 
-export function queued(
-  changes: Delivery["changes"],
-  since: number | undefined,
-  sequence: number,
-): Delivery {
+export function queued(changes: Delivery["changes"], sequence: number): Delivery {
   return {
     deliveryId: SecureRandom.uuidV4Unsafe(),
     sequence,
     attempt: 0,
-    since,
     changes,
     status: Status.cases.Queued.make({}),
   };
@@ -58,37 +52,8 @@ export const visible = (deliveries: Table) =>
     status,
   }));
 
-const exhausted = Status.isAnyOf(["Failed", "Indeterminate"]);
 const ready = Status.isAnyOf(["Queued", "Retrying"]);
 const recoverable = Status.isAnyOf(["Running", "Retrying", "Stopped"]);
-
-// Any delivery in the input prefix has to wait for its queue's head.
-export function unfinished(
-  queues: ReadonlyMap<string, readonly Delivery[]>,
-  within: (row: Delivery) => boolean,
-  stops: ReadonlyMap<string, EngineError>,
-) {
-  let remains = false;
-  let failure: EngineError | undefined;
-
-  for (const [outbox, rows] of queues) {
-    if (!rows.some(within)) {
-      continue;
-    }
-
-    remains = true;
-    const { deliveryId, attempt, status } = rows[0]!;
-
-    if (exhausted(status)) {
-      const cause = Undeliverable.make({ outbox, deliveryId, attempts: attempt });
-      return { remains, failure: EngineError.make({ cause }) };
-    }
-
-    failure ??= stops.get(deliveryId);
-  }
-
-  return { remains, failure };
-}
 
 export function next([head]: readonly Delivery[], retry: Retry) {
   if (!head || !ready(head.status)) {

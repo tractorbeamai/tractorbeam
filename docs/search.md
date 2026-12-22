@@ -20,7 +20,7 @@ After `pnpm install`, run this from the repository root with Node.js 26.15.1:
 pnpm --filter @tractorbeam/example-search dev
 ```
 
-The program inserts one revision at a time. By default, `evaluate` waits for delivery to the index, so both searches reflect the latest change.
+The program inserts one revision at a time. An insert finishes once its changes are in the outbox, which can be a moment before the index has them. So before each search, the program [waits for the deliveries to succeed](reference/outbox.md#wait-for-the-destination).
 
 | Revision received                                  | Search for `free` | Search for `paid` |
 | -------------------------------------------------- | ----------------- | ----------------- |

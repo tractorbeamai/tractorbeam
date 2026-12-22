@@ -38,7 +38,7 @@ const refusals = Arbitrary.schema(Schema.Literals([0, 2, 2, 4]));
  */
 const promises = {
   // ENGINE.md: "returns `void` after outstanding work through that input
-  // finishes, including downstream calls and deliveries it unlocks".
+  // finishes, including downstream calls it unlocks".
   wait: "a finished insert has no unfinished work behind it",
   // docs/reference/pipeline.md, Errors: `evaluate` fails with `EngineError`.
   error: "a failed insert reports an EngineError",
@@ -152,7 +152,7 @@ export function suite<E, SE>(
       },
       ({ seed, docs, revisions, cuts, script, lives, swarm }) =>
         run({ seed, docs, revisions, cuts, script, lives, swarm }).pipe(simulate(seed, strategy)),
-      { timeout: 60_000, arbitrary: { runs: 25 } },
+      60_000,
     );
 
     type Input = {
@@ -388,13 +388,8 @@ export function suite<E, SE>(
         };
 
         // After a wait, the latest text of each key that arrived in this
-        // batch or an earlier one has its embedding and has been delivered.
-        const checkWait = Effect.fnUntraced(function* (
-          service: Service,
-          deployment: Deployment,
-          batch: number,
-        ) {
-          const delivered = yield* deliveries(service, deployment);
+        // batch or an earlier one has its embedding.
+        const checkWait = Effect.fnUntraced(function* (service: Service, batch: number) {
           const observed = yield* calls(service);
           const covered = new Set(batches.slice(0, batch + 1).flatMap((b) => b.map((d) => d.id)));
           const live = latest(observed).filter((row) => covered.has(row.id));
@@ -411,23 +406,10 @@ export function suite<E, SE>(
 
             require("wait", status !== undefined && !unfinished(status), () =>
               `Batch ${batch} finished while Embed(${row.text}) for document ${row.id} was ${status?._tag ?? "missing"}`);
-
-            for (const delivery of delivered) {
-              const carries = delivery.changes.some(
-                (change) => Predicate.isTagged(change, "Insert") && change.row.id === row.id,
-              );
-
-              require("wait", !carries || Predicate.isTagged(delivery.status, "Succeeded"), () =>
-                `Batch ${batch} finished while the delivery of document ${row.id} was ${delivery.status._tag}`);
-            }
           }
         });
 
-        const insert = Effect.fnUntraced(function* (
-          service: Service,
-          deployment: Deployment,
-          batch: number,
-        ) {
+        const insert = Effect.fnUntraced(function* (service: Service, batch: number) {
           log.push(`  insert batch ${batch}: ${encode(batches[batch])}`);
 
           const evaluation = yield* service.evaluate(Docs.insert(batches[batch]!), {
@@ -440,7 +422,7 @@ export function suite<E, SE>(
 
             if (Exit.isSuccess(exit)) {
               log.push(`  batch ${batch} finished`);
-              yield* checkWait(service, deployment, batch);
+              yield* checkWait(service, batch);
               return;
             }
 
@@ -453,8 +435,6 @@ export function suite<E, SE>(
 
             require("error", error !== undefined, () =>
               `Batch ${batch} ended with ${String(exit.cause)}`);
-
-            seen.undeliverable ||= Schema.is(Outbox.Undeliverable)(error?.cause);
           });
 
           yield* Effect.forkChild(wait);
@@ -604,7 +584,7 @@ export function suite<E, SE>(
                   case 0:
                   case 1:
                     if (sent < batches.length) {
-                      yield* insert(service, deployment, sent++);
+                      yield* insert(service, sent++);
                     }
 
                     break;
@@ -631,7 +611,7 @@ export function suite<E, SE>(
         yield* live(10, (service, deployment) =>
           Effect.gen(function* () {
             for (const batch of batches.keys()) {
-              yield* insert(service, deployment, batch);
+              yield* insert(service, batch);
             }
 
             yield* checkIdle(service, deployment);
@@ -657,7 +637,9 @@ export function suite<E, SE>(
               Predicate.isTagged("Indeterminate"),
             );
 
-            if (!queue.some((d) => exhausted(d.status))) {
+            seen.undeliverable = queue.some((d) => exhausted(d.status));
+
+            if (!seen.undeliverable) {
               for (const { status } of queue) {
                 require("recovery", !unfinished(status), () => `A delivery is ${status._tag}`);
               }

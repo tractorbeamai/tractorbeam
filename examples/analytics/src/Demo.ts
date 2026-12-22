@@ -1,7 +1,8 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { LocalPipelineEngine } from "@tractorbeam/sdk";
+import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 
 import {
@@ -9,6 +10,7 @@ import {
   AnalyticsWorker,
   Deliveries,
   FailedTraces,
+  Investigations,
   LocalInbox,
   ModelTest,
   Analyses,
@@ -39,6 +41,16 @@ const demo = Effect.gen(function* () {
   yield* Effect.log(failures);
   const snapshot = yield* analytics.snapshot(Analyses);
   yield* Effect.log(snapshot.rows);
+
+  // An insert finishes once its changes are in the outbox. Let the writes finish before exiting.
+  yield* analytics
+    .evaluate(Query.from(Investigations.deliveries).select((d) => ({ tag: d.status._tag })))
+    .pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced("10 millis"),
+        until: (rows) => rows.every(({ tag }) => tag === "Succeeded"),
+      }),
+    );
 });
 
 await Effect.runPromise(demo.pipe(Effect.provide(Layer.merge(LocalInbox, Live))));
