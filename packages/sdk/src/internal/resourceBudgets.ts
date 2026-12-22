@@ -1,29 +1,9 @@
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 
-import { EngineError } from "./pipelineEngine.ts";
-import { from } from "./query.ts";
+import type { Charge, EngineStorage } from "./engineStorage.ts";
+import type { EngineError } from "./pipelineEngine.ts";
 import * as Resource from "./resource.ts";
-import { type DatabaseError, table, Transaction, type Storage } from "./storage.ts";
-import { encode } from "./value.ts";
-
-const chargeTable = (key: string, demand: Schema.Schema<unknown>) =>
-  table(
-    `assignments/charges/${key}`,
-    Schema.Struct({
-      pipeline: Schema.String,
-      physicalCallId: Schema.String,
-      grant: Schema.Int,
-      // The input's position in its batch.
-      member: Schema.Int,
-      at: Schema.Finite,
-      demand,
-    }),
-    { key: ({ grant, member }) => encode([grant, member]) },
-  );
-
-export type Charge = ReturnType<typeof chargeTable>["schema"]["Type"];
 
 export type Demand = {
   pipeline: string;
@@ -33,8 +13,8 @@ export type Demand = {
 
 type Budget = {
   tables: Resource.Requirement<never>["tables"];
-  table: ReturnType<typeof chargeTable>;
-  charges: Effect.Effect<readonly Charge[], DatabaseError>;
+  key: string;
+  charges: Effect.Effect<readonly Charge[], EngineError>;
 };
 
 // A selection sees a single revision, even when a custom selector suspends.
@@ -68,9 +48,9 @@ function snapshot(
 }
 
 export const make = Effect.fnUntraced(function* <Id extends string>(
-  db: Storage["Service"],
+  storage: EngineStorage,
   resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
-  active: Effect.Effect<(row: Charge) => boolean, DatabaseError>,
+  active: Effect.Effect<(row: Charge) => boolean, EngineError>,
 ) {
   let next = 0;
 
@@ -84,14 +64,12 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
   for (const [tag, declarations] of resources) {
     const checks = new Map<Budget, Effect.Success<Resource.Requirement<never>["prepare"]>>();
 
-    for (const { key, tables, prepare, schema } of declarations) {
+    for (const { key, tables, prepare } of declarations) {
       const check = yield* prepare;
       let budget = budgets.get(key);
 
       if (!budget) {
-        const table = chargeTable(key, schema);
-        yield* db.define(table).pipe(EngineError.refail);
-        budget = { tables, table, charges: db.query(from(table).select((charge) => charge)) };
+        budget = { tables, key, charges: storage.charges(key) };
         budgets.set(key, budget);
       }
 
@@ -106,7 +84,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
   }
 
   for (const budget of budgets.values()) {
-    const charges = yield* budget.charges.pipe(EngineError.refail);
+    const charges = yield* budget.charges;
 
     for (const row of charges) {
       next = Math.max(next, row.grant + 1);
@@ -124,22 +102,29 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
     return demands;
   });
 
-  const charge = Effect.fnUntraced(function* (
+  // What starting these inputs costs, by resource.
+  const charge = (
     items: Arr.NonEmptyReadonlyArray<Demand>,
     physicalCallId: string,
     grant: number,
     at: number,
-  ) {
-    const tx = yield* Transaction;
+  ) => {
     const { pipeline, demands } = items[0];
 
-    for (const [{ table }, { rows }] of demands) {
-      for (const [member, { index }] of items.entries()) {
-        const demand = rows[index];
-        yield* tx.put(table, { grant, member, at, pipeline, physicalCallId, demand });
-      }
-    }
-  });
+    return new Map(
+      Array.from(demands, ([{ key }, { rows }]): [string, readonly Charge[]] => [
+        key,
+        items.map(({ index }, member) => ({
+          grant,
+          member,
+          at,
+          pipeline,
+          physicalCallId,
+          demand: rows[index],
+        })),
+      ]),
+    );
+  };
 
   return {
     prepare,

@@ -1,0 +1,144 @@
+import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Schema from "effect/Schema";
+
+import { Lease, extend } from "./leases.ts";
+import type * as PhysicalCall from "./physicalCall.ts";
+import type * as Pipeline from "./pipeline.ts";
+import { EngineError } from "./pipelineEngine.ts";
+import * as PipelineStorage from "./pipelineStorage.ts";
+import { from } from "./query.ts";
+import { table, Transaction, Storage } from "./storage.ts";
+import { encode } from "./value.ts";
+import { StaleAssignment } from "./workerProtocol.ts";
+
+const leases = table("assignments/leases", Lease, { key: (lease) => lease.token });
+
+const receipts = table(
+  "assignments/receipts",
+  Schema.Struct({ token: Schema.String, exit: Schema.Json }),
+  { key: (receipt) => receipt.token },
+);
+
+const ledger = (resource: string, demand: Schema.Schema<unknown>) =>
+  table(
+    `assignments/charges/${resource}`,
+    Schema.Struct({
+      pipeline: Schema.String,
+      physicalCallId: Schema.String,
+      grant: Schema.Int,
+      // The input's position in its batch.
+      member: Schema.Int,
+      at: Schema.Finite,
+      demand,
+    }),
+    { key: ({ grant, member }) => encode([grant, member]) },
+  );
+
+export type Charge = ReturnType<typeof ledger>["schema"]["Type"];
+
+// What starting a physical call reserves: a lease for an outbound worker, and
+// charges by resource.
+export type Grant = {
+  lease: Lease | undefined;
+  charges: ReadonlyMap<string, readonly Charge[]>;
+};
+
+const close = Effect.fnUntraced(function* ({ token }: Lease, exit?: Schema.Json) {
+  const tx = yield* Transaction;
+  yield* tx.delete(leases, token);
+
+  if (exit !== undefined) {
+    yield* tx.put(receipts, { token, exit });
+  }
+});
+
+/**
+ * Everything the local engine records, in the engine's terms. Each operation
+ * lands whole or not at all. The engine's writer lock orders them. `demands`
+ * gives the schema of what a call can be charged for each resource.
+ */
+export const make = Effect.fnUntraced(function* (
+  demands: ReadonlyMap<string, Schema.Schema<unknown>>,
+) {
+  const db = yield* Storage;
+
+  const ledgers = new Map(
+    Array.from(demands, ([resource, demand]) => [resource, ledger(resource, demand)]),
+  );
+
+  yield* db.define(leases, receipts, ...ledgers.values());
+
+  const open = db.query(from(leases).select((lease) => lease)).pipe(EngineError.refail);
+
+  const live = Effect.fnUntraced(function* (token: string, now: number) {
+    const lease = yield* db.get(leases, token).pipe(Effect.orDie);
+    return lease && now < lease.expires ? lease : yield* StaleAssignment.make();
+  });
+
+  const reserve = Effect.fnUntraced(function* ({ lease, charges }: Grant) {
+    const tx = yield* Transaction;
+
+    if (lease) {
+      yield* tx.put(leases, lease);
+    }
+
+    for (const [resource, rows] of charges) {
+      for (const row of rows) {
+        yield* tx.put(ledgers.get(resource)!, row);
+      }
+    }
+  });
+
+  return {
+    leases: open,
+    // The lease a report may still settle, or undefined if it already did.
+    report: Effect.fnUntraced(function* (token: string, exit: Schema.Json, now: number) {
+      const receipt = yield* db.get(receipts, token).pipe(Effect.orDie);
+
+      if (!receipt) {
+        return yield* live(token, now);
+      }
+
+      return Equal.equals(receipt.exit, exit) ? undefined : yield* StaleAssignment.make();
+    }),
+    renew: Effect.fnUntraced(function* (token: string, now: number) {
+      const lease = yield* live(token, now);
+
+      yield* db
+        .transaction(Effect.flatMap(Transaction, (tx) => tx.put(leases, extend(lease, now))))
+        .pipe(Effect.orDie);
+    }),
+    // Closes a lease whose call no registered pipeline is running.
+    release: (lease: Lease) => db.transaction(close(lease)).pipe(EngineError.refail),
+    // The charges recorded against a resource.
+    charges: (resource: string) =>
+      db.query(from(ledgers.get(resource)!).select((charge) => charge)).pipe(EngineError.refail),
+    pipeline: Effect.fnUntraced(function* (
+      plan: Pipeline.LogicalPlan,
+      maxAttempts: (id: string) => number,
+    ) {
+      const store = yield* PipelineStorage.make(plan, db, maxAttempts);
+
+      return {
+        ...store,
+        // Settles what a restart interrupted: every running call without a lease.
+        recover: Effect.flatMap(open, (held) =>
+          store.recover(
+            new Set(held.filter((l) => l.pipeline === plan.name).map((l) => l.physicalCallId)),
+          ),
+        ),
+        start: (call: PhysicalCall.Running, grant: Grant) => store.start(call, reserve(grant)),
+        settle: (
+          call: PhysicalCall.Running,
+          outcome: PhysicalCall.Outcome,
+          at: number,
+          report?: { lease: Lease; exit: Schema.Json | undefined },
+        ) =>
+          store.settle(call, outcome, at, report ? close(report.lease, report.exit) : Effect.void),
+      };
+    }, EngineError.refail),
+  };
+}, EngineError.refail);
+
+export type EngineStorage = Effect.Success<ReturnType<typeof make>>;
