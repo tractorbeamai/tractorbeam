@@ -1,16 +1,12 @@
-import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
+import type * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Rpc from "effect/rpc/Rpc";
-import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcGroup from "effect/rpc/RpcGroup";
-import * as RpcTest from "effect/rpc/RpcTest";
 import type * as Scope from "effect/Scope";
 
 import type { Execution } from "./execution.ts";
 import type { Procedure, Rejected } from "./physicalRpc.ts";
 import type { Requirement } from "./resource.ts";
-import * as WorkerProtocol from "./workerProtocol.ts";
 
 export const Rpcs = Symbol.for("@tractorbeam/sdk/Worker/Rpcs");
 export const Handlers = Symbol.for("@tractorbeam/sdk/Worker/Handlers");
@@ -127,41 +123,6 @@ export function make(
     [Handlers]: Layer.mergeAll(Layer.empty, ...layers),
     [Resources]: new Map(layers.map((layer) => [layer[RpcId]._tag, layer[Resources]])),
   };
-}
-
-// The engine's control client. Provide an RpcClient.Protocol to Client.layer.
-export class Client extends Context.Service<Client>()("@tractorbeam/sdk/internal/worker/Client", {
-  make: RpcClient.make(WorkerProtocol.Control),
-}) {
-  static readonly layer = Layer.effect(this)(this.make);
-}
-
-export const slot = Effect.fnUntraced(function* <R extends Procedure>(
-  engine: WorkerProtocol.Client,
-  group: RpcGroup.RpcGroup<R>,
-) {
-  const invoke = yield* RpcTest.makeClient(group, { flatten: true });
-
-  const run = WorkerProtocol.take(engine, group, invoke).pipe(
-    Effect.catchTag("StaleAssignment", () => Effect.void),
-    Effect.forever,
-  );
-
-  return { run };
-});
-
-// One outbound slot. Keep both clients and the handler layer alive across takes.
-const runWorker = Effect.fnUntraced(function* <R extends Procedure, E, Services>(
-  worker: Worker<R, E, Services>,
-) {
-  const engine = yield* Client;
-  const handlers = yield* Layer.build(worker[Handlers]);
-  const { run } = yield* slot(engine, worker[Rpcs]).pipe(Effect.provideContext(handlers));
-  return yield* run;
-}, Effect.scoped);
-
-export function run<S extends Source<Procedure>>(source: S) {
-  return runWorker(from(source));
 }
 
 export function from<S extends Source>(

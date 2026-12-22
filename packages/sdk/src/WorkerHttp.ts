@@ -7,6 +7,7 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
+import { Client } from "./internal/outboundWorker.ts";
 import * as Worker from "./internal/worker.ts";
 
 // Push physical calls to a worker using the host's HTTP client.
@@ -15,10 +16,7 @@ export const layerProtocol = (options: Parameters<typeof RpcClient.layerProtocol
 
 // Poll an engine for assignments from an outbound-only worker.
 export const layer = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
-  Worker.Client.layer.pipe(
-    Layer.provide(layerProtocol(options)),
-    Layer.provide(FetchHttpClient.layer),
-  );
+  Client.layer.pipe(Layer.provide(layerProtocol(options)), Layer.provide(FetchHttpClient.layer));
 
 const serve = Effect.fnUntraced(function* <R extends Rpc.Any, E, Services>(
   worker: Worker.Worker<R, E, Services>,
