@@ -18,7 +18,7 @@ import {
 import type { Engine } from "./internal/properties.ts";
 
 export function suite<E>(name: string, engine: Engine<never, E>) {
-  // SQLite is a second, independent implementation of the same relations. A
+  // SQLite is a second, independent implementation of the same queries. A
   // disagreement is a finding about one of them, decided against ENGINE.md.
   it.effect.prop(
     `${name}: generated queries return the same rows, with duplicates, as SQLite`,

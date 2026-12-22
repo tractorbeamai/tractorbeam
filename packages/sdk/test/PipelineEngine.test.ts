@@ -9,7 +9,7 @@ import * as Pipeline from "../src/internal/pipeline.ts";
 import * as PipelineEngine from "../src/internal/pipelineEngine.ts";
 
 it.prop(
-  "a name identifies one relation and one procedure independently",
+  "query sources and procedures have separate namespaces",
   { id: Arbitrary.schema(Schema.String) },
   ({ id }) => {
     const schema = Schema.Struct({ value: Schema.Int });
@@ -40,22 +40,22 @@ it.prop(
     ).toThrow("Duplicate function or outbox name");
 
     expect(() => Pipeline.make("Conflict", { ...members, inboxes: [inbox, inbox] })).toThrow(
-      "Duplicate relation",
+      "Duplicate query source",
     );
 
     expect(() => Pipeline.make("Conflict", { ...members, views: [view] })).toThrow(
-      "Duplicate relation",
+      "Duplicate query source",
     );
 
     expect(() =>
       Pipeline.make("Conflict", { ...members, inboxes: [], views: [view, view] }),
-    ).toThrow("Duplicate relation");
+    ).toThrow("Duplicate query source");
 
     for (const table of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
       const shadow = Inbox.make(table.id, { schema });
 
       expect(() => Pipeline.make("Conflict", { ...members, inboxes: [shadow] })).toThrow(
-        "Duplicate relation",
+        "Duplicate query source",
       );
     }
   },

@@ -1,11 +1,11 @@
 import * as Arbitrary from "effect/Arbitrary";
 import * as Schema from "effect/Schema";
 
-import type { AggregateNode, Node, RelationPlan } from "../src/internal/query.ts";
+import type { AggregateNode, Node, Plan } from "../src/internal/query.ts";
 export const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 
-type Step = RelationPlan["steps"][number];
+type Step = Plan["steps"][number];
 
 // `unique` columns can order a window. Every column holds a number, a boolean or null.
 type Column = { readonly path: readonly string[]; readonly unique: boolean };
@@ -103,7 +103,7 @@ export function generate(choices: readonly number[]) {
     );
   }
 
-  function relation(nested: number): RelationPlan {
+  function query(nested: number): Plan {
     const from = item(["T", "U"]);
 
     let columns: readonly Column[] = [
@@ -155,7 +155,7 @@ export function generate(choices: readonly number[]) {
         case 4:
           if (nested) {
             const join = item(["inner", "left", "semi", "anti"] as const);
-            const right = relation(nested - 1);
+            const right = query(nested - 1);
 
             const under = (side: string, of: readonly Column[]) =>
               of.map(({ path }) => ({ path: [side, ...path], unique: false }));
@@ -203,7 +203,7 @@ export function generate(choices: readonly number[]) {
     return { from, steps, select: { x: num(columns, 3), y: num(columns, 2) } };
   }
 
-  return relation(2);
+  return query(2);
 }
 
 export const choices = Arbitrary.array(between(0, 839), { minLength: 30, maxLength: 120 });

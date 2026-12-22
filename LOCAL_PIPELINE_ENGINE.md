@@ -10,7 +10,7 @@ Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. `layerSql` accepts a p
 
 With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
-Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Rows can hold plain data, byte arrays, bigints, dates and instances of schema classes. The database retains every version of a view and gives subscribers net differences.
+Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` rejects files with the old single-JSON-column layout. It never migrates or resets them. Rows can hold plain data, byte arrays, bigints, dates and instances of schema classes. The database retains every version of a view and gives subscribers net differences.
 
 Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. A logical call that exhausts its attempts without a reply stays `Indeterminate` with no typed outcome.
 
@@ -20,19 +20,22 @@ The engine and its storage are separate modules. The engine schedules work, runs
 
 Each of those operations lands as one transaction. [Pipeline storage](packages/sdk/src/internal/pipelineStorage.ts) writes the triggering fact (receipt and inputs or execution progress), call history and outbox changes. The [database](packages/sdk/src/internal/database.ts) then recomputes every view of that pipeline and commits a new version of each with those writes. Calls without an outcome tell the engine what to resume.
 
-The engine keeps no copy of stored state, and only reopening a pipeline loads the whole call history, to find how each unfinished call's last attempt ended. Storage finds a call by its memo key and asks the database for the rest: the calls and deliveries without an outcome, and what those calls requested. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. Each operation reads the current rows, applies the change with everything that follows from it, and writes the rows that changed. Each read decodes whole tables and evaluates the query over them, with no index or cache. This is a reference engine: it favors one obvious way to get the right answer over speed. Once an operation lands, the engine wakes waiters and free slots. Each free slot asks storage again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
+Storage finds a call by its memo key and asks SQLite for the calls and deliveries without an outcome and what those calls requested. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. SQLite evaluates the query and the SDK decodes the result rows.
+
+Once an operation lands, the engine wakes waiters and free slots. Each free slot asks storage again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
 
 Each inbox, function and outbox has its own tables, named `<pipeline>/<kind>/<id>`. Open the file with any SQLite client to read them:
 
 ```sql
-SELECT row ->> '$.event.traceId', row ->> '$.event.message' FROM "Analytics/inbox/Failures";
-SELECT row ->> '$.input', row ->> '$.status._tag' FROM "Analytics/calls/Classify";
-SELECT row ->> '$.input.changes', row ->> '$.status._tag' FROM "Analytics/calls/Metrics";
+SELECT id, event FROM "AgentAnalytics/inbox/Deliveries";
+SELECT input, status ->> '$._tag' FROM "AgentAnalytics/calls/AnalyzeTrace";
+SELECT input ->> '$.changes', status ->> '$._tag' FROM "AgentAnalytics/calls/Investigations";
+SELECT name, sql FROM sqlite_master WHERE type = 'view';
 ```
 
-Each table has a `key` and a `row`, which holds the row as JSON. SQLite's `->>` operator reads any field of it. Each installed query is a SQLite view named `tb_view_<n>`, and `tb_versions` holds every version of its rows. SQLite writes every number and memo key, so opening a file with a SQLite version that prints decimals differently can make calls run again.
+Each top-level field has its own column. SQLite stores strings as text, numbers as reals and booleans as 0 or 1. Structured values and mixed types use canonical JSON. Optional fields use the text `undefined` for an absent field, distinct from JSON `null`. An unkeyed inbox counts identical events separately. A keyed inbox stores only the first record for each key, even across overlapping inserts.
 
-SQLite limits how deeply views can nest, and it expands a view again for each read. About 75 views that filter and project can build on each other, but only 5 that each join the previous one to itself. Past the limit, the first insert fails with "VIEWs and/or subqueries nested too deep".
+Each installed query becomes a SQLite view named `tb_view_<n>`. A one-off query runs as a `SELECT`. SQLite expands view definitions when it reads them, so deeply nested queries can still hit the database's limits. The engine saves snapshots separately in `tb_versions` for cursors and subscriptions. SQLite formats numbers in memo keys, so opening a file with a SQLite version that prints decimals differently can make calls run again.
 
 A connection can fail after the database commits. [The database](packages/sdk/src/internal/sqlite/database.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 

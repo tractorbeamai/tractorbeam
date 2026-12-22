@@ -104,9 +104,7 @@ export const make = Effect.fnUntraced(function* (
   const name = (kind: string, ...id: readonly string[]) =>
     [pipeline.name, kind, ...id].map(escape).join("/");
 
-  // Every relation the engine stores, with the schema storage encodes it
-  // with. A function's calls and an outbox's deliveries get their own
-  // tables so each table has one row type.
+  // Each function and outbox gets its own tables so each table has one row type.
 
   // The latest input's position and the next sequence number.
   const clock = table(
@@ -123,29 +121,40 @@ export const make = Effect.fnUntraced(function* (
 
   const received = new Map(
     pipeline.inboxes.map(({ id, schema }) => {
+      const fields = (schema as Schema.Struct<Fields>).fields;
+      // Keep the inbox's own names even when an event contains our bookkeeping fields.
+      const names = new Set(Object.keys(fields).map((key) => key.toLowerCase()));
+      let prefix = "tb_";
+
+      while (names.has(`${prefix}since`) || names.has(`${prefix}index`)) {
+        prefix += "_";
+      }
+
+      const position = `${prefix}since`;
+      const offset = `${prefix}index`;
+
       const row = Schema.Struct({
-        since: Schema.Int,
-        index: Schema.Int,
-        event: Schema.toType(schema),
+        ...Rec.map(fields, Schema.toType),
+        [position]: Schema.Int,
+        [offset]: Schema.Int,
       });
 
       const events = table(name("inbox", id), row, {
-        key: ({ since, index }) => encode([since, index]),
+        key: (value) => encode([value[position], value[offset]]),
       });
 
-      // Queries see only the event's own fields.
-      const event = Rec.map((schema as Schema.Struct<Fields>).fields, (field, key) =>
-        expression(events.id, field, { path: ["event", key] }),
-      );
+      const event = Rec.map(fields, (field, key) => expression(field, { path: [key] }));
 
       return [
         id,
         {
           table: events,
+          put: (tx: Transaction["Service"], since: number, index: number, value: unknown) =>
+            tx.put(events, { ...(value as object), [position]: since, [offset]: index }),
           all: from(events).select(() => event),
-          through: (position: number) =>
+          through: (through: number) =>
             from(events)
-              .where((row) => lte(row.since, position))
+              .where(() => lte(expression(Schema.Int, { path: [position] }), through))
               .select(() => event),
         },
       ];
@@ -358,7 +367,7 @@ export const make = Effect.fnUntraced(function* (
       edges,
       physicalCalls,
     ]),
-    ...plans.map(({ view }) => view),
+    ...queries.map(({ view }) => view),
   );
 
   // The calls and deliveries without an outcome, and what they have requested.
@@ -755,7 +764,7 @@ export const make = Effect.fnUntraced(function* (
             yield* tx.put(receipts, { inbox, key, ...receipt });
           }
 
-          yield* tx.put(target.table, { since: receipt.since, index: index++, event: value });
+          yield* target.put(tx, receipt.since, index++, value);
         }
 
         // A replay can span several commits. Waiting through the latest covers

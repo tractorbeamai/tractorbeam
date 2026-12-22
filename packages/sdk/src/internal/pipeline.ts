@@ -106,7 +106,7 @@ export function plan(name: string, members: Members) {
 
   unique("function or outbox name", [...logicalPlan.functions, ...logicalPlan.outboxes]);
 
-  unique("relation", [
+  unique("query source", [
     ...logicalPlan.inboxes,
     ...logicalPlan.views,
     ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.dependencies]),

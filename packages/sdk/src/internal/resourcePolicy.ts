@@ -6,7 +6,7 @@ import type { Decision } from "./resource.ts";
 
 type Input<D extends Q.Fields> = { demand: Schema.Struct<D> };
 
-export function relations<D extends Q.Fields>(key: string, demand: Schema.Struct<D>) {
+export function policyTables<D extends Q.Fields>(key: string, demand: Schema.Struct<D>) {
   const input = Schema.Struct({ demand });
   const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand });
 
@@ -24,7 +24,7 @@ export function relations<D extends Q.Fields>(key: string, demand: Schema.Struct
   } as const;
 }
 
-type Sources<D extends Q.Fields> = ReturnType<typeof relations<D>>;
+type Sources<D extends Q.Fields> = ReturnType<typeof policyTables<D>>;
 
 type Check<F extends Q.Fields> = keyof F extends never
   ? never

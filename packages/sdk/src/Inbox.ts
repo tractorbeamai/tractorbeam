@@ -12,7 +12,7 @@ import type { Fields } from "./Query.ts";
 // A webhook adapter authenticates the original bytes before acknowledging durable
 // receipt. Keep the provider delivery id separate from the user's row key. Replay
 // from the inbox so a decoder can change without asking the sender to redeliver.
-// The pipeline inbox is an append-only relation. Each connection sees only its
+// The pipeline inbox is append-only. Each connection sees only its
 // authorized slice. Offset orders receipt, never the provider's revisions.
 export const Delivery = Schema.Struct({
   endpoint: Schema.String,

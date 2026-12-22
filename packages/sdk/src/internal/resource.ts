@@ -5,7 +5,7 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { calledFunctions, type Fields, inputs, type Query } from "./query.ts";
-import { Build, type Policy, relations, type Tables } from "./resourcePolicy.ts";
+import { Build, type Policy, policyTables, type Tables } from "./resourcePolicy.ts";
 import { named } from "./service.ts";
 
 export type Evaluation =
@@ -71,7 +71,7 @@ export function make<N extends string, F extends Fields = {}>(
   const key = service.key;
   const schema = options?.demand ?? Schema.Struct({} as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
-  const tables = relations(key, schema);
+  const tables = policyTables(key, schema);
   const ids = new Set<string>(Object.values(tables).map((table) => table.id));
   const demand = Schema.toType(schema);
   const stored = demand.annotate({ parseOptions: { onExcessProperty: "error" } });
@@ -117,7 +117,7 @@ export function make<N extends string, F extends Fields = {}>(
       }
 
       if (calledFunctions(query).length || !sources.isSubsetOf(ids)) {
-        throw new Error(`Policies for ${name} can only read this resource's relations`);
+        throw new Error(`Policies for ${name} can only read this resource's tables`);
       }
     }
 
