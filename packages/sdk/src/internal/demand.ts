@@ -17,7 +17,10 @@ const path = (name: string): Node => ({ path: [name] });
 const when = (test: Node, yes: Node, no: Node): Node => ({ op: "when", args: [test, yes, no] });
 
 // What must hold before the evaluator reads an operator's nth argument.
-function guards({ op, args }: Extract<Node, { op: string }>, index: number): readonly Node[] {
+export function guards(
+  { op, args }: Extract<Node, { op: string }>,
+  index: number,
+): readonly Node[] {
   const [first] = args;
 
   switch (op) {

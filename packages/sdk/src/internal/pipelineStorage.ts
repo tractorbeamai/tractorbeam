@@ -243,7 +243,7 @@ export const make = Effect.fnUntraced(function* (
     pipeline.functions.map((fn): [string, Answers] => [
       fn.id,
       {
-        key: (input) => Fn.memoKey(fn, input),
+        key: Fn.keyParts(fn),
         recorded: from(recorded.get(fn.id)!.table)
           .where((call) => eq(call.status._tag, "Succeeded"))
           .select((call) => ({ key: call.memoKey, value: call.status.value })),
@@ -527,8 +527,11 @@ export const make = Effect.fnUntraced(function* (
             suspended.replies.get(parent.logicalCallId),
             functions,
             history,
-            (functionId, input) =>
-              need({ functionId, key: Fn.memoKey(functions.get(functionId)!, input), input }, at),
+            Effect.fnUntraced(function* (functionId, input) {
+              const schema = Schema.toType(functions.get(functionId)!.input);
+              const key = yield* tx.memoKey(answers.get(functionId)!, input, schema);
+              return yield* need({ functionId, key, input }, at);
+            }),
           );
 
           for (const edge of edges) {
@@ -794,8 +797,9 @@ export const make = Effect.fnUntraced(function* (
         // Calls have no input position, so copy the history this step reads.
         for (const id of inputs(step)) {
           if (!frozen.has(id)) {
-            const rows = yield* db.query(sources.get(id) as Query<Fields>);
-            frozen.set(id, rows);
+            const history = sources.get(id) as Query<Fields>;
+            const copied = yield* db.query(history);
+            frozen.set(id, { schema: Schema.toType(history.schema), copied });
           }
         }
 

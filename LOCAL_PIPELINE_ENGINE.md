@@ -1,13 +1,13 @@
 # LocalPipelineEngine
 
-[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) runs a pipeline in your process. Use it when the input history fits in memory and one writer can handle the pipeline. It evaluates queries in TypeScript over full snapshots and saves state in [memory](packages/sdk/src/internal/database.ts) or [SQL](packages/sdk/src/internal/sqlDatabase.ts). Neither the storage format nor the cost of recomputing a snapshot defines the [programming model](ENGINE.md).
+[LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) runs a pipeline in your process. Use it when the input history fits in memory and one writer can handle the pipeline. It evaluates queries over full snapshots. State lives in [memory](packages/sdk/src/internal/database.ts), where TypeScript evaluates queries, or in [SQLite](packages/sdk/src/internal/sqlDatabase.ts), which runs them itself. Neither the storage format nor the cost of recomputing a snapshot defines the [programming model](ENGINE.md).
 
 ## Run locally or reopen a file
 
 | Layer | Evaluation | Lifetime and costs |
 | --- | --- | --- |
 | `LocalPipelineEngine.layerMemory(pipeline)` | Full snapshots, in-process worker | Tests and examples. No SQL client. Closing the layer loses all state, including receipts. |
-| `LocalPipelineEngine.layerSql(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores rows by key and every version of each view. Polls for changes. One writer. |
+| `LocalPipelineEngine.layerSql(pipeline)` | Queries compiled to SQLite, through Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores rows by key and every version of each view. Polls for changes. One writer. |
 
 Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerMemory(worker)))`. `LocalPipelineEngine.layerSql` additionally requires `SqlClient`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
@@ -32,7 +32,9 @@ SELECT row ->> '$.event.traceId', row ->> '$.event.message' FROM "Analytics/inbo
 SELECT row ->> '$.input', row ->> '$.status._tag' FROM "Analytics/calls/Classify";
 ```
 
-Each table has a `key` and a `row`, which holds the row as JSON. SQLite's `->>` operator reads any field of it. Views have no tables yet: `tb_versions` holds every version of each view's rows.
+Each table has a `key` and a `row`, which holds the row as JSON. SQLite's `->>` operator reads any field of it. Each installed query is a SQLite view named `tb_view_<n>`, and `tb_versions` holds every version of its rows. SQLite writes every number and memo key, so opening a file with a SQLite version that prints decimals differently can make calls run again.
+
+SQLite limits how deeply views can nest, and it expands a view again for each read. About 75 views that filter and project can build on each other, but only 5 that each join the previous one to itself. Past the limit, the first insert fails with "VIEWs and/or subqueries nested too deep". The memory engine has no such limit.
 
 A connection can fail after the database commits. [The SQL database](packages/sdk/src/internal/sqlDatabase.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 

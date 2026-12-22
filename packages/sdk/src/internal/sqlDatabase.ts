@@ -2,15 +2,41 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { DatabaseError, make, Database, type Backend, type Version } from "./database.ts";
+import {
+  type Answers,
+  codec,
+  DatabaseError,
+  Database,
+  feeds,
+  type Reads,
+  type Source,
+  type Table,
+  Transaction,
+  type View,
+  ViewError,
+} from "./database.ts";
+import { inputs } from "./evaluate.ts";
+import { type Fields, Plan, type Query } from "./query.ts";
+import { compile, failure, keyText, number } from "./sqlQuery.ts";
+import { parse, stringify } from "./value.ts";
 
+const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
+
+// Every query runs in SQLite. TypeScript only encodes rows and decodes results.
 export const layer = Layer.effect(
   Database,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const tables = new Set<string>();
+    // The views defined together with each table, and each view's name in SQLite.
+    const installed = new Map<string, readonly View<unknown>[]>();
+    const current = new Map<View<unknown>, string>();
 
     yield* sql`CREATE TABLE IF NOT EXISTS tb_versions (
     relation TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL,
@@ -19,51 +45,219 @@ export const layer = Layer.effect(
     // The latest transaction, so a commit whose reply was lost can be looked up.
     yield* sql`CREATE TABLE IF NOT EXISTS tb_commit (id TEXT NOT NULL)`;
 
+    // Views hold no data, and an earlier version of the pipeline may have left others.
+    const old = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
+      WHERE type = 'view' AND name LIKE 'tb_view_%'`;
+
+    for (const { name } of old) {
+      yield* sql`DROP VIEW ${sql.literal(quoted(name))}`;
+    }
+
     // `sql(name)` would split a name at its dots.
-    const named = (relation: string) => sql.literal(`"${relation.replaceAll('"', '""')}"`);
+    const named = (relation: string) => sql.literal(quoted(relation));
 
-    const backend: Backend = {
-      create: Effect.fnUntraced(function* ({ id }) {
-        yield* sql`CREATE TABLE IF NOT EXISTS ${named(id)}
-      (key TEXT PRIMARY KEY, row TEXT NOT NULL)`;
+    // SQLite writes each number, so that equal values always have equal text.
+    const canonical = Effect.fnUntraced(function* (payload: string) {
+      const found = new Set<number>();
 
-        // SQLite ignores case in table names, so another relation may already own this one.
-        const found =
-          yield* sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${id}`;
-
-        if (!found.length) {
-          return yield* DatabaseError.make({
-            cause: `Another table's name differs from ${id} only by case`,
-          });
+      const visit = (item: unknown) => {
+        if (typeof item === "number" && !Number.isSafeInteger(item)) {
+          found.add(item);
+        } else if (Predicate.isObjectOrArray(item)) {
+          for (const child of Object.values(item)) {
+            visit(child);
+          }
         }
-      }, DatabaseError.refail),
-      get: (relation, key) =>
-        sql<{ row: string }>`SELECT row FROM ${named(relation)} WHERE key = ${key}`.pipe(
-          Effect.map(([found]) => found?.row),
-          DatabaseError.refail,
-        ),
-      scan: (relation) =>
-        sql<{ row: string }>`SELECT row FROM ${named(relation)}`.pipe(
-          Effect.map((rows) => rows.map(({ row }) => row)),
-          DatabaseError.refail,
-        ),
-      put: (relation, key, payload) =>
-        sql`INSERT INTO ${named(relation)} (key, row) VALUES (${key}, ${payload})
-      ON CONFLICT (key) DO UPDATE SET row = excluded.row`.pipe(DatabaseError.refail),
-      delete: (relation, key) =>
-        sql`DELETE FROM ${named(relation)} WHERE key = ${key}`.pipe(DatabaseError.refail),
-      version: (relation, revision) =>
-        sql<Version>`SELECT revision, row_data AS payload FROM tb_versions
-      WHERE relation = ${relation} ${revision === undefined ? sql`` : sql`AND revision = ${revision}`}
-      ORDER BY revision DESC LIMIT 1`.pipe(
-          Effect.map(([record]) => record),
-          DatabaseError.refail,
-        ),
-      publish: (relation, payload) =>
-        sql`INSERT INTO tb_versions (relation,revision,row_data)
-      SELECT ${relation}, COALESCE(MAX(revision), 0) + 1, ${payload}
-      FROM tb_versions WHERE relation = ${relation}`.pipe(DatabaseError.refail),
+      };
+
+      const value = parse(payload);
+      visit(value);
+
+      const numbers = [...found];
+      const texts = new Map<number, string>();
+
+      if (numbers.length) {
+        const spelled = yield* sql<{ text: string }>`SELECT
+          ${sql.literal(number("CAST(value AS REAL)"))} AS text
+          FROM json_each(${stringify(numbers.map(String))}) ORDER BY key`;
+
+        for (const [index, { text }] of spelled.entries()) {
+          texts.set(numbers[index]!, text);
+        }
+      }
+
+      const write = (item: unknown): string => {
+        if (typeof item === "number") {
+          return texts.get(item) ?? String(item);
+        }
+
+        if (Array.isArray(item)) {
+          return `[${item.map(write).join(",")}]`;
+        }
+
+        if (item === null || typeof item !== "object") {
+          return stringify(item);
+        }
+
+        const fields = Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1));
+        return `{${fields.map(([key, field]) => `${stringify(key)}:${write(field)}`).join(",")}}`;
+      };
+
+      return write(value);
+    });
+
+    const unanswered = () => {
+      throw new Error("Database queries require recorded function results");
     };
+
+    const compileQuery = (query: Query<any>) =>
+      Effect.try({
+        try: () =>
+          compile(query[Plan], {
+            answers: unanswered,
+            key: unanswered,
+            relation: (name) => {
+              if (!tables.has(name)) {
+                throw new Error(`Unknown table: ${name}`);
+              }
+
+              return quoted(name);
+            },
+          }),
+        catch: (cause) => DatabaseError.make({ cause }),
+      });
+
+    // A view's query as SQL, with everything it reads inlined or named.
+    const compileView = Effect.fnUntraced(function* (
+      view: View<any>,
+    ): Effect.fn.Return<string, DatabaseError> {
+      const relations = new Map<string, string>();
+
+      const relation = Effect.fnUntraced(function* (source: Source) {
+        if (Plan in source) {
+          return `(${yield* compileQuery(source)})`;
+        }
+
+        if ("query" in source) {
+          const name = current.get(source);
+          return name === undefined ? `(${yield* compileView(source)})` : quoted(name);
+        }
+
+        const payload = yield* Schema.encodeEffect(source.schema.pipe(Schema.Array, codec))(
+          source.copied,
+        ).pipe(Effect.flatMap(canonical), DatabaseError.refail);
+
+        const rows = literal(payload);
+        return `(SELECT ${rows} -> key AS row FROM json_each(${rows}))`;
+      });
+
+      for (const name of inputs(view.query)) {
+        const source = view.sources.get(name);
+
+        if (!source) {
+          return yield* DatabaseError.make({ cause: `Unknown relation: ${name}` });
+        }
+
+        const statement = yield* relation(source);
+        relations.set(name, statement);
+      }
+
+      const answers = new Map<string, string>();
+
+      for (const [name, { recorded }] of view.answers) {
+        const rows = yield* compileQuery(recorded);
+
+        answers.set(
+          name,
+          `(SELECT row -> '$.key' AS key, row -> '$.value' AS value FROM (${rows}))`,
+        );
+      }
+
+      return yield* Effect.try({
+        try: () =>
+          compile(view.query[Plan], {
+            relation: (name) => relations.get(name)!,
+            answers: (name) => answers.get(name)!,
+            key: (name) => view.answers.get(name)!.key,
+          }),
+        catch: (cause) => DatabaseError.make({ cause }),
+      });
+    });
+
+    const select = (statement: string) =>
+      sql<{ rows: string }>`SELECT '[' || coalesce(group_concat(row), '') || ']' AS rows
+        FROM (${sql.literal(statement)})`.pipe(Effect.map(([found]) => found!.rows));
+
+    const decode = <A>(schema: Schema.Schema<A>, payload: string) =>
+      Schema.decodeEffect(codec(schema))(payload);
+
+    const load = Effect.fnUntraced(function* <A>(view: View<A>, revision?: number) {
+      const [record] = yield* sql<{ revision: number; payload: string }>`
+        SELECT revision, row_data AS payload FROM tb_versions WHERE relation = ${view.id}
+        ${revision === undefined ? sql`` : sql`AND revision = ${revision}`}
+        ORDER BY revision DESC LIMIT 1`;
+
+      return {
+        revision: record?.revision ?? 0,
+        rows: record ? yield* decode(Schema.Array(view.schema), record.payload) : [],
+      };
+    }, DatabaseError.refail);
+
+    const payloadOf = Effect.fnUntraced(function* (view: View<any>) {
+      const name = current.get(view);
+
+      const statement =
+        name === undefined ? yield* compileView(view) : `SELECT row FROM ${quoted(name)}`;
+
+      return yield* select(statement).pipe(
+        Effect.mapError((cause) => {
+          const reason = failure(cause.reason.cause);
+
+          return reason === undefined
+            ? DatabaseError.make({ cause })
+            : ViewError.make({ view: view.id, cause: new RangeError(reason) });
+        }),
+      );
+    });
+
+    const reads = (stale: ReadonlySet<View<unknown>> = new Set()): Reads => ({
+      get: Effect.fnUntraced(function* <A>(table: Table<A>, key: string) {
+        const [found] = yield* sql<{ row: string }>`
+          SELECT row FROM ${named(table.id)} WHERE key = ${key}`;
+
+        return found && (yield* decode(table.schema, found.row));
+      }, DatabaseError.refail),
+      query: Effect.fnUntraced(function* <F extends Fields>(query: Query<F>) {
+        const statement = yield* compileQuery(query);
+        const payload = yield* select(statement);
+        return yield* decode(query.schema.pipe(Schema.toType, Schema.Array), payload);
+      }, DatabaseError.refail),
+      rows: Effect.fnUntraced(function* <A>(view: View<A>) {
+        if (current.has(view) && !stale.has(view)) {
+          const { rows } = yield* load(view);
+          return rows;
+        }
+
+        const payload = yield* payloadOf(view);
+
+        return yield* decode(Schema.Array(view.schema), payload).pipe(
+          Effect.mapError((cause) => ViewError.make({ view: view.id, cause })),
+        );
+      }),
+      memoKey: Effect.fnUntraced(function* (
+        { key }: Answers,
+        input: unknown,
+        schema: Schema.Schema<any>,
+      ) {
+        const payload = yield* Schema.encodeEffect(codec(schema))(input);
+        const text = yield* canonical(payload).pipe(DatabaseError.refail);
+
+        const [found] = yield* sql<{ key: string }>`SELECT
+          ${sql.literal(keyText(key, literal(text)))} AS key`.pipe(DatabaseError.refail);
+
+        return found!.key;
+      }),
+    });
 
     let unknown: DatabaseError | undefined;
 
@@ -80,9 +274,7 @@ export const layer = Layer.effect(
         }),
       );
 
-    const transact = Effect.fnUntraced(function* <A, E>(
-      body: (backend: Backend) => Effect.Effect<A, E>,
-    ) {
+    const transact = Effect.fnUntraced(function* <A, E>(body: Effect.Effect<A, E>) {
       // An unknown outcome leaves callers unsure which rows are current, so
       // nothing more may be written until the database reopens.
       if (unknown) {
@@ -92,7 +284,7 @@ export const layer = Layer.effect(
       const id = SecureRandom.uuidV4Unsafe();
       let written = Option.none<A>();
 
-      return yield* body(backend).pipe(
+      return yield* body.pipe(
         Effect.tap((value) =>
           Effect.gen(function* () {
             yield* sql`DELETE FROM tb_commit`;
@@ -117,6 +309,94 @@ export const layer = Layer.effect(
       );
     });
 
-    return make(backend, transact);
+    return Database.of({
+      ...reads(),
+      ...feeds(load),
+      define: Effect.fnUntraced(function* (...definitions) {
+        const views = definitions.filter((definition) => "query" in definition);
+
+        for (const definition of definitions) {
+          if ("query" in definition) {
+            continue;
+          }
+
+          const { id } = definition;
+
+          yield* sql`CREATE TABLE IF NOT EXISTS ${named(id)}
+            (key TEXT PRIMARY KEY, row TEXT NOT NULL)`;
+
+          // SQLite ignores case in table names, so another relation may already own this one.
+          const found =
+            yield* sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${id}`;
+
+          if (!found.length) {
+            return yield* DatabaseError.make({
+              cause: `Another table's name differs from ${id} only by case`,
+            });
+          }
+
+          tables.add(id);
+          installed.set(id, views);
+        }
+
+        for (const view of views) {
+          const statement = yield* compileView(view);
+          const name = `tb_view_${current.size}`;
+          yield* sql`CREATE VIEW ${named(name)} AS ${sql.literal(statement)}`;
+          current.set(view, name);
+        }
+      }, DatabaseError.refail),
+      transaction: <A, E>(body: Effect.Effect<A, E, Transaction>) =>
+        Effect.suspend(() => {
+          const stale = new Set<View<unknown>>();
+
+          const touch = (table: string) => {
+            for (const view of installed.get(table) ?? []) {
+              stale.add(view);
+            }
+          };
+
+          const tx = Transaction.of({
+            ...reads(stale),
+            put: Effect.fnUntraced(function* (table, row) {
+              const encoded = yield* Schema.encodeEffect(codec(table.schema))(row);
+              const payload = yield* canonical(encoded).pipe(DatabaseError.refail);
+              // JSON has no undefined, so where a schema also allows null, an
+              // undefined value reads back as null.
+              const saved = yield* Schema.decodeEffect(codec(table.schema))(payload);
+
+              yield* sql`INSERT INTO ${named(table.id)} (key, row)
+                VALUES (${table.key(saved)}, ${payload})
+                ON CONFLICT (key) DO UPDATE SET row = excluded.row`.pipe(DatabaseError.refail);
+
+              touch(table.id);
+              return saved;
+            }),
+            delete: (table, key) => {
+              touch(table.id);
+              return sql`DELETE FROM ${named(table.id)} WHERE key = ${key}`.pipe(
+                DatabaseError.refail,
+              );
+            },
+          });
+
+          const refresh = Effect.gen(function* () {
+            for (const view of stale) {
+              const payload = yield* payloadOf(view);
+
+              yield* sql`INSERT INTO tb_versions (relation, revision, row_data)
+                SELECT ${view.id}, COALESCE(MAX(revision), 0) + 1, ${payload}
+                FROM tb_versions WHERE relation = ${view.id}`.pipe(DatabaseError.refail);
+            }
+          });
+
+          return transact(
+            body.pipe(
+              Effect.provideService(Transaction, tx),
+              Effect.tap(() => refresh),
+            ),
+          );
+        }),
+    });
   }),
 );
