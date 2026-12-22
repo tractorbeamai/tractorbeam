@@ -44,13 +44,9 @@ export type Grant = {
   charges: ReadonlyMap<string, readonly Charge[]>;
 };
 
-const close = Effect.fnUntraced(function* ({ token }: Lease, exit?: Schema.Json) {
-  const tx = yield* Transaction;
-  yield* tx.delete(leases, token);
-
-  if (exit !== undefined) {
-    yield* tx.put(receipts, { token, exit });
-  }
+const close = ({ token }: Lease, exit?: Schema.Json): PipelineStorage.Alongside => ({
+  delete: [{ table: leases, key: token }],
+  put: exit === undefined ? [] : [{ table: receipts, row: { token, exit } }],
 });
 
 /**
@@ -71,23 +67,22 @@ export const make = Effect.fnUntraced(function* (
 
   const open = db.query(from(leases).select((lease) => lease)).pipe(EngineError.refail);
 
-  const live = Effect.fnUntraced(function* (token: string, now: number) {
-    const lease = yield* db.get(leases, token).pipe(Effect.orDie);
+  const live = Effect.fnUntraced(function* (
+    read: Pick<Database["Service"], "get">,
+    token: string,
+    now: number,
+  ) {
+    const lease = yield* read.get(leases, token).pipe(Effect.orDie);
     return lease && now < lease.expires ? lease : yield* StaleAssignment.make();
   });
 
-  const reserve = Effect.fnUntraced(function* ({ lease, charges }: Grant) {
-    const tx = yield* Transaction;
-
-    if (lease) {
-      yield* tx.put(leases, lease);
-    }
-
-    for (const [resource, rows] of charges) {
-      for (const row of rows) {
-        yield* tx.put(ledgers.get(resource)!, row);
-      }
-    }
+  const reserve = ({ lease, charges }: Grant): PipelineStorage.Alongside => ({
+    put: [
+      ...(lease ? [{ table: leases, row: lease }] : []),
+      ...[...charges].flatMap(([resource, rows]) =>
+        rows.map((row) => ({ table: ledgers.get(resource)!, row })),
+      ),
+    ],
   });
 
   return {
@@ -97,20 +92,24 @@ export const make = Effect.fnUntraced(function* (
       const receipt = yield* db.get(receipts, token).pipe(Effect.orDie);
 
       if (!receipt) {
-        return yield* live(token, now);
+        return yield* live(db, token, now);
       }
 
       return Equal.equals(receipt.exit, exit) ? undefined : yield* StaleAssignment.make();
     }),
-    renew: Effect.fnUntraced(function* (token: string, now: number) {
-      const lease = yield* live(token, now);
-
-      yield* db
-        .transaction(Effect.flatMap(Transaction, (tx) => tx.put(leases, extend(lease, now))))
-        .pipe(Effect.orDie);
-    }),
+    renew: (token: string, now: number) =>
+      db
+        .transaction(
+          Effect.gen(function* () {
+            const tx = yield* Transaction;
+            const lease = yield* live(tx, token, now);
+            yield* tx.put(leases, extend(lease, now)).pipe(Effect.orDie);
+          }),
+        )
+        .pipe(Effect.catchTag(["DatabaseError", "ViewError"], Effect.die)),
     // Closes a lease whose call no registered pipeline is running.
-    release: (lease: Lease) => db.transaction(close(lease)).pipe(EngineError.refail),
+    release: (lease: Lease) =>
+      db.transaction(PipelineStorage.land(close(lease))).pipe(EngineError.refail),
     // The charges recorded against a resource.
     charges: (resource: string) =>
       db.query(from(ledgers.get(resource)!).select((charge) => charge)).pipe(EngineError.refail),
@@ -134,13 +133,7 @@ export const make = Effect.fnUntraced(function* (
           outcome: PhysicalCall.Outcome,
           at: number,
           report?: { lease: Lease; exit: Schema.Json | undefined },
-        ) =>
-          storage.settle(
-            call,
-            outcome,
-            at,
-            report ? close(report.lease, report.exit) : Effect.void,
-          ),
+        ) => storage.settle(call, outcome, at, report ? close(report.lease, report.exit) : {}),
       };
     }, EngineError.refail),
   };
