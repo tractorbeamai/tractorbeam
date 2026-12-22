@@ -1,7 +1,7 @@
 name: Checks
 
-# `pnpm run ci`: every package's check, lint, format, and test, as Turborepo
-# graphs them.
+# `pnpm run ci`: Fallow and every package's check, lint, format, and test, as
+# Turborepo graphs them.
 on:
   pull_request:
   push:

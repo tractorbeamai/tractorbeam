@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "prepare": "effect-tsgo patch --oxlint --tsrs",
-    "ci": "turbo run check lint format test --concurrency=50%",
+    "ci": "turbo run check check:fallow lint format test --concurrency=50%",
     "fuzz": "turbo run test:fuzz --continue",
     "check": "tsc --noEmit",
+    "check:fallow": "fallow dead-code",
     "lint": "oxlint --type-aware --quiet oxfmt.config.ts oxlint.config.ts",
     "fmt": "oxfmt .",
     "format": "oxfmt --check ."
@@ -18,6 +19,7 @@
     "@tractorbeam/oxlint-config": "catalog:",
     "@tractorbeam/typescript-config": "catalog:",
     "@types/node": "catalog:",
+    "fallow": "catalog:",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
     "oxlint-plugin-effect": "catalog:",

@@ -35,6 +35,10 @@
       "passThroughEnv": ["FUZZ_RUNS", "FUZZ_SEED", "FUZZ_SECONDS"]
     },
     "//#check": {},
+    // Fallow reads every package's sources and manifests.
+    "//#check:fallow": {
+      "inputs": ["$TURBO_DEFAULT$", "!docs/**", "!*.md"]
+    },
     "//#lint": {},
     "//#format": {
       "inputs": ["**", "!**/node_modules/**", "!**/.turbo/**"]

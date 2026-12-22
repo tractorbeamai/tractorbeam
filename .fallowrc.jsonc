@@ -1,0 +1,58 @@
+{
+  "$schema": "./node_modules/fallow/schema.json",
+  "supportEntry": [
+    // TypeScript checks these assertions without running them.
+    "packages/*/test/*.types.ts",
+  ],
+  // Exports a module uses itself, such as the tagged errors in a failure union,
+  // stay exported.
+  "ignoreExportsUsedInFile": true,
+  // Fallow takes each package's `./*` export to cover `src/internal/` too,
+  // despite the `null` export that blocks it, and by default counts every
+  // export of an entry point as used. Check them all, except the modules in
+  // `src/` that consumers import and the type fixtures.
+  "includeEntryExports": true,
+  "ignoreExports": [
+    { "file": "packages/*/src/*.ts", "exports": ["*"] },
+    { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
+  ],
+  "overrides": [
+    // Its imports of private modules must fail to resolve.
+    {
+      "files": ["packages/engine-test/test/Sdk.types.ts"],
+      "rules": { "unresolved-imports": "off" },
+    },
+  ],
+  // Dependencies point one way: the SDK imports no other workspace code, and
+  // only tests import the examples.
+  "boundaries": {
+    "zones": [
+      { "name": "tests", "patterns": ["packages/*/test/**"] },
+      { "name": "sdk", "patterns": ["packages/sdk/**"] },
+      { "name": "testing", "patterns": ["packages/testing/**"] },
+      { "name": "engine-test", "patterns": ["packages/engine-test/**"] },
+      { "name": "connectors", "patterns": ["packages/connect-*/**"] },
+      { "name": "examples", "patterns": ["examples/**"] },
+    ],
+    "rules": [
+      { "from": "sdk", "allow": [] },
+      { "from": "testing", "allow": [] },
+      { "from": "engine-test", "allow": ["sdk", "testing"] },
+      { "from": "connectors", "allow": ["sdk"] },
+      { "from": "examples", "allow": ["sdk", "connectors"] },
+      { "from": "tests", "allow": ["sdk", "testing", "engine-test", "connectors", "examples"] },
+    ],
+  },
+  "rules": {
+    // Each dependency and catalog entry is in use, and every binary a script
+    // runs is installed.
+    "unused-dev-dependencies": "error",
+    "unused-optional-dependencies": "error",
+    "unlisted-binaries": "error",
+    "unused-catalog-entries": "error",
+    "empty-catalog-groups": "error",
+    // Modules name their exports for what they are, such as each service's
+    // `layer`, rather than uniquely across the workspace.
+    "duplicate-exports": "off",
+  },
+}

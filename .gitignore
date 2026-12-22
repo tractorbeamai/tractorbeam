@@ -1,4 +1,6 @@
 node_modules/
+# Fallow's cache ignores itself, but Turborepo still hashes its .gitignore.
+.fallow/
 .turbo/
 *.db
 .amp/portals/*
