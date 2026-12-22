@@ -220,6 +220,9 @@ const unknown = logicalCalls.where((c) => eq(c.status._tag, "Indeterminate"));
 // @ts-expect-error An indeterminate logical call has no typed failure.
 unknown.select((c) => ({ error: c.status.error }));
 
+logicalCalls.where((c) => eq(c.status._tag, "Stopped")).select((c) => ({ reason: c.status.reason }))
+  .schema satisfies Schema.Schema<{ reason: string }>;
+
 const failures = logicalCalls.where((c) => eq(c.status._tag, "Failed"));
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}

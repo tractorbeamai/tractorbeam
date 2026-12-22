@@ -1,4 +1,5 @@
 import * as Duration from "effect/Duration";
+import * as Inspectable from "effect/Inspectable";
 import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -6,7 +7,8 @@ import * as Schema from "effect/Schema";
 import { Status as DeliveryStatus } from "../Outbox.ts";
 import * as Fn from "./fn.ts";
 import type { Delivery } from "./outbox.ts";
-import type { replyAt } from "./physicalCall.ts";
+import type { Ended, replyAt } from "./physicalCall.ts";
+import type { EngineError } from "./pipelineEngine.ts";
 import { from } from "./query.ts";
 import { Call, type Results } from "./workerProtocol.ts";
 
@@ -52,7 +54,6 @@ export type Unsettled = {
 
 export const Status = Fn.status(Schema.Unknown, Schema.Unknown);
 export const queued = Status.cases.Queued.make({});
-const indeterminate = Status.cases.Indeterminate.make({});
 const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
 
 export function settled({ status }: LogicalCall) {
@@ -69,7 +70,9 @@ const delay = (policy: Retry, attempt: number) =>
       )
     : 0;
 
-function ordinal(call: LogicalCall | Delivery) {
+type Work = LogicalCall | Delivery;
+
+function ordinal(call: Work) {
   const advance = () => call.attempt + 1;
   const idle = () => undefined;
   return Match.valueTags(call.status, {
@@ -77,17 +80,47 @@ function ordinal(call: LogicalCall | Delivery) {
     Retrying: advance,
     Suspended: () => call.attempt,
     Running: idle,
+    Stopped: idle,
     Succeeded: idle,
     Failed: idle,
     Indeterminate: idle,
   });
 }
 
-export function next(
-  call: LogicalCall | Delivery,
-  retry: Retry,
-  unsettled: Unsettled,
-): Attempt | undefined {
+// The children a suspended call last asked for. Earlier results are replayed
+// but must not wake the parent again.
+function awaited(logicalCallId: string, requests: Unsettled["requests"]) {
+  const edges = requests.get(logicalCallId)!;
+  const latest = edges.at(-1)!.physicalCallId;
+
+  return edges
+    .filter(({ physicalCallId }) => physicalCallId === latest)
+    .map(({ childLogicalCallId }) => childLogicalCallId);
+}
+
+/** The unsettled calls among these, with every unsettled call they wait for. */
+export function waitingOn(ids: Iterable<string>, { calls, requests }: Unsettled) {
+  const reached = new Set(ids);
+  const found: LogicalCall[] = [];
+
+  for (const id of reached) {
+    const call = calls.get(id);
+
+    if (call) {
+      found.push(call);
+
+      if (Status.guards.Suspended(call.status)) {
+        for (const child of awaited(id, requests)) {
+          reached.add(child);
+        }
+      }
+    }
+  }
+
+  return found;
+}
+
+export function next(call: Work, retry: Retry, unsettled: Unsettled): Attempt | undefined {
   const attempt = ordinal(call);
 
   if (attempt === undefined) {
@@ -103,33 +136,15 @@ export function next(
       : call;
 
   if (Status.guards.Suspended(call.status)) {
-    // Earlier results are replayed but must not wake the parent again.
-    const edges = unsettled.requests.get(logicalCallId)!;
-    const latest = edges.at(-1)!.physicalCallId;
-
-    if (
-      !edges.some(
-        ({ physicalCallId, childLogicalCallId }) =>
-          physicalCallId === latest && !unsettled.calls.has(childLogicalCallId),
-      )
-    ) {
-      return;
-    }
-
-    return { logicalCallId, input, attempt, delay: 0 };
-  }
-
-  if (attempt > retry.maxAttempts) {
-    return;
+    return awaited(logicalCallId, unsettled.requests).some((id) => !unsettled.calls.has(id))
+      ? { logicalCallId, input, attempt, delay: 0 }
+      : undefined;
   }
 
   return { logicalCallId, input, attempt, delay: delay(retry, attempt) };
 }
 
-export function start(call: Delivery): Delivery;
-export function start(call: LogicalCall): LogicalCall;
-
-export function start(call: LogicalCall | Delivery): LogicalCall | Delivery {
+export function start<W extends Work>(call: W): W {
   const attempt = ordinal(call);
 
   if (attempt === undefined) {
@@ -140,93 +155,86 @@ export function start(call: LogicalCall | Delivery): LogicalCall | Delivery {
 }
 
 export type Reply = ReturnType<typeof replyAt>;
-export function settle(call: Delivery, reply: Reply, budget: number): Delivery;
-export function settle(call: LogicalCall, reply: Reply, budget: number): LogicalCall;
 
-export function settle(
-  call: LogicalCall | Delivery,
-  reply: Reply,
-  budget: number,
-): LogicalCall | Delivery {
+// Decides what follows from how the last physical call ended, if there was one.
+// Nothing else compares attempts with the budget.
+function close<W extends Work>(call: W, last: Ended | undefined, budget: number): W {
+  if (!last) {
+    return { ...call, status: queued };
+  }
+
+  const { reply } = last;
+
+  if (Predicate.isTagged(reply, "Suspended")) {
+    return { ...call, status: Status.cases.Suspended.make({}) };
+  }
+
+  const failure = Predicate.isTagged(reply, "Failure") ? reply : undefined;
+
+  if (call.attempt < budget) {
+    const status =
+      "deliveryId" in call
+        ? DeliveryStatus.cases.Retrying.make({
+            error: failure ? String(failure.failure) : "No acknowledgement",
+          })
+        : Status.cases.Retrying.make({});
+
+    return { ...call, status };
+  }
+
+  const status = failure
+    ? Status.cases.Failed.make({ error: failure.failure })
+    : Status.cases.Indeterminate.make({});
+
+  return { ...call, status };
+}
+
+export function settle<W extends Work>(call: W, reply: Ended["reply"], budget: number): W {
   if (!Status.guards.Running(call.status)) {
     throw new Error(`Cannot settle ${call.status._tag}`);
   }
 
-  const retry = call.attempt < budget;
+  if (Predicate.isTagged(reply, "Success")) {
+    const status =
+      "deliveryId" in call
+        ? DeliveryStatus.cases.Succeeded.make({})
+        : Status.cases.Succeeded.make({ value: reply.success });
 
-  if ("deliveryId" in call) {
-    if (Predicate.isTagged(reply, "Success")) {
-      return { ...call, status: DeliveryStatus.cases.Succeeded.make({}) };
-    }
-
-    const error = Predicate.isTagged(reply, "Failure")
-      ? String(reply.failure)
-      : "No acknowledgement";
-
-    return deliveryFailure(call, error, retry);
+    return { ...call, status };
   }
 
-  if (retry && (!reply || Predicate.isTagged(reply, "Failure"))) {
-    return { ...call, status: Status.cases.Retrying.make({}) };
-  }
-
-  switch (reply?._tag) {
-    case "Suspended":
-      return { ...call, status: Status.cases.Suspended.make({}) };
-    case "Success":
-      return { ...call, status: Status.cases.Succeeded.make({ value: reply.success }) };
-    case "Failure":
-      return { ...call, status: Status.cases.Failed.make({ error: reply.failure }) };
-    case undefined:
-      return { ...call, status: indeterminate };
-  }
+  return close(call, { reply }, budget);
 }
 
-function deliveryFailure(call: Delivery, error: string, retry: boolean): Delivery {
-  const status = retry ? DeliveryStatus.cases.Retrying : DeliveryStatus.cases.Failed;
-  return { ...call, status: status.make({ error }) };
-}
-
-export function reject(call: Delivery): Delivery;
-export function reject(call: LogicalCall): LogicalCall;
-
-export function reject(call: LogicalCall | Delivery): LogicalCall | Delivery {
-  if (!Status.guards.Running(call.status)) {
-    throw new Error(`Cannot reject ${call.status._tag}`);
+/** Holds unfinished work until the pipeline is reopened. */
+export function stop<W extends Work>(call: W, { cause }: EngineError): W {
+  if (!Status.guards.Running(call.status) && ordinal(call) === undefined) {
+    throw new Error(`Cannot stop ${call.status._tag}`);
   }
 
-  return "deliveryId" in call
-    ? deliveryFailure(call, "No acknowledgement", true)
-    : { ...call, status: queued };
+  const reason = Inspectable.toStringUnknown(cause, 0);
+  return { ...call, status: Status.cases.Stopped.make({ reason }) };
 }
 
-export function abandon(call: LogicalCall): LogicalCall {
-  return settled(call) ? call : { ...call, status: indeterminate };
+/** Applies the current budget to work that the previous process left behind. */
+export function recover<W extends Work>(call: W, last: Ended | undefined, budget: number): W {
+  const { Running, Retrying, Stopped } = Status.guards;
+
+  return Running(call.status) || Retrying(call.status) || Stopped(call.status)
+    ? close(call, last, budget)
+    : call;
 }
 
-export function recover(call: Delivery, budget: number): Delivery;
-export function recover(call: LogicalCall, budget: number): LogicalCall;
-
-export function recover(call: LogicalCall | Delivery, budget: number): LogicalCall | Delivery {
-  const retry = call.attempt < budget;
-
-  if ("deliveryId" in call) {
-    if (DeliveryStatus.guards.Running(call.status)) {
-      return deliveryFailure(call, "No acknowledgement before restart", retry);
-    }
-
-    if (DeliveryStatus.guards.Retrying(call.status) && !retry) {
-      return deliveryFailure(call, call.status.error, false);
-    }
-
-    return call;
-  }
-
-  if (Status.guards.Suspended(call.status) || settled(call)) {
-    return call;
-  }
-
-  return { ...call, status: retry ? queued : indeterminate };
+/** A suspended call can never finish once a child it needs has no known result. */
+export function abandon(
+  call: LogicalCall,
+  requests: Unsettled["requests"],
+  indeterminate: ReadonlySet<string>,
+): LogicalCall {
+  return Status.guards.Suspended(call.status) &&
+    awaited(call.logicalCallId, requests).some((id) => indeterminate.has(id))
+    ? { ...call, status: Status.cases.Indeterminate.make({}) }
+    : call;
 }
 
 type CallTable = { kind: "table"; id: string; schema: ReturnType<typeof LogicalCall> };

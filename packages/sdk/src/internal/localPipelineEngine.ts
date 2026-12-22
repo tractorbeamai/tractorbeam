@@ -62,7 +62,6 @@ export class Unschedulable extends Schema.TaggedError<Unschedulable>(
 type State = Data.TaggedEnum<{
   Preparing: {};
   Pending: { item: Pending };
-  Blocked: { cause: Cause.Cause<EngineError> };
 }>;
 
 export const layerMemory = withDatabase(SqlDatabase.layerMemory);
@@ -101,7 +100,8 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
 
     const client = protocol
       ? RpcClient.make(rpcs, { flatten: true })
-      : RpcTest.makeClient(rpcs, { flatten: true });
+      : // A defect in one handler must not end the other calls this client is running.
+        RpcTest.makeClient(rpcs, { flatten: true, disableFatalDefects: true });
 
     const Engine = Layer.effect(
       PipelineEngine.PipelineEngine,
@@ -160,6 +160,12 @@ function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Logica
   });
 }
 
+// A defect reaches the caller as the cause of an EngineError.
+function failure(cause: Cause.Cause<EngineError>) {
+  const error = Cause.squash(cause);
+  return Schema.is(EngineError)(error) ? error : EngineError.make({ cause: error });
+}
+
 // Both direct placements invoke an already authorized call. RpcTest skips wire codecs.
 function makeInvoker<R extends Rpc.Any>(
   typed: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
@@ -199,7 +205,7 @@ function makeInvoker<R extends Rpc.Any>(
     if (Exit.isFailure(exit)) {
       return Cause.hasInterruptsOnly(exit.cause)
         ? PhysicalCall.Outcome.Unknown()
-        : PhysicalCall.Outcome.Rejected({ cause: exit.cause });
+        : PhysicalCall.Outcome.Rejected({ error: failure(exit.cause) });
     }
 
     return exit.value === undefined
@@ -342,11 +348,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     for (const item of ready) {
       const id = item.call.logicalCallId;
 
-      if (!State.$is("Blocked")(states.get(id))) {
-        // Preserve enqueue order, independent of how long preparation took.
-        states.delete(id);
-        states.set(id, State.Pending({ item }));
-      }
+      // Preserve enqueue order, independent of how long preparation took.
+      states.delete(id);
+      states.set(id, State.Pending({ item }));
     }
 
     yield* wake;
@@ -380,15 +384,34 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>
           exclusive(
-            Effect.gen(function* () {
-              const ids = fresh.map((call) => call.logicalCallId).filter((key) => states.has(key));
-              yield* pipelines.get(pipeline)!.block(ids, cause);
-              yield* wake;
+            Effect.suspend(() => {
+              const reserved = fresh.filter((call) => states.has(call.logicalCallId));
+              return halt(pipeline, rpc, reserved, failure(cause));
             }),
-          ).pipe(EngineError.refail, Effect.catchCause(stop)),
+          ).pipe(Effect.catchCause(stop)),
       ),
       Effect.forkIn(scope),
     );
+  });
+
+  // Records work that failed to start as `Stopped`. If storage can't record that
+  // either, the engine stops.
+  const halt = Effect.fnUntraced(function* (
+    pipeline: string,
+    rpc: Procedure,
+    calls: readonly LogicalCall.Attempt[],
+    error: EngineError,
+  ) {
+    const registered = pipelines.get(pipeline)!;
+    const eligible = yield* registered.eligible(rpc._tag, calls);
+
+    for (const { logicalCallId } of calls) {
+      states.delete(logicalCallId);
+    }
+
+    if (eligible.size) {
+      yield* registered.stop(rpc._tag, [...eligible], error);
+    }
   });
 
   const wait = Effect.fnUntraced(function* (seen: number, deadline: number) {
@@ -463,25 +486,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       Arr.map(items, (item) => item.call),
     );
 
-    // The recorded status takes over from here. A failed start blocks these calls.
+    // The recorded status takes over from here. A failed start stops these calls.
     for (const { logicalCallId } of physicalCall.calls) {
       states.delete(logicalCallId);
     }
 
     const charges = budgets.charge(items, physicalCallId, grant, at);
     yield* pipelines.get(pipeline)!.start(physicalCall, { lease, charges });
-  });
-
-  const block = Effect.fnUntraced(function* (
-    items: Arr.NonEmptyReadonlyArray<Pending>,
-    cause: EngineError,
-  ) {
-    yield* pipelines.get(items[0].pipeline)!.block(
-      items.map((item) => item.call.logicalCallId),
-      Cause.fail(cause),
-    );
-
-    yield* wake;
   });
 
   const acquire = Effect.fnUntraced(function* <A>(
@@ -525,14 +536,12 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         if (selected) {
           const items = batch(selected);
           const { pipeline, rpc } = items[0];
+          const calls = Arr.map(items, (item) => item.call);
           const physicalCallId = SecureRandom.uuidV4Unsafe();
 
           const encoded = yield* Effect.result(
             Effect.gen(function* () {
-              const request = yield* payload(
-                physicalCallId,
-                Arr.map(items, (item) => item.call),
-              );
+              const request = yield* payload(physicalCallId, calls);
 
               return yield* prepare(items[0], physicalCallId, request);
             }),
@@ -548,10 +557,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
               const registered = pipelines.get(pipeline)!;
 
-              const eligible = yield* registered.eligible(
-                rpc._tag,
-                items.map(({ call }) => call),
-              );
+              const eligible = yield* registered.eligible(rpc._tag, calls);
 
               const stale = items.filter(({ call }) => !eligible.has(call.logicalCallId));
 
@@ -565,7 +571,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
               }
 
               if (Result.isFailure(encoded)) {
-                yield* block(items, EngineError.make({ cause: encoded.failure }));
+                const error = EngineError.make({ cause: encoded.failure });
+                yield* halt(pipeline, rpc, calls, error).pipe(Effect.orDie);
                 return;
               }
 
@@ -592,7 +599,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
               );
 
               if (Result.isFailure(result)) {
-                yield* block(items, result.failure);
+                yield* halt(pipeline, rpc, calls, result.failure).pipe(Effect.orDie);
                 return;
               }
 
@@ -694,7 +701,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         const outcome = Exit.isSuccess(reply)
           ? PhysicalCall.Outcome.Replied({ replies: reply.value })
           : PhysicalCall.Outcome.Rejected({
-              cause: Cause.map(reply.cause, (cause) => EngineError.make({ cause })),
+              error: EngineError.make({ cause: Cause.squash(reply.cause) }),
             });
 
         return yield* exclusive(
@@ -761,19 +768,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         wake,
         stopped: Deferred.await(stopped),
         retry: (id) => Context.get(procedures.get(id)!.annotations, Requirements).retry,
-        blocked: () =>
-          new Map(
-            [...states].flatMap(([id, state]) =>
-              State.$is("Blocked")(state) ? [[id, state.cause] as const] : [],
-            ),
-          ),
-        failure(id) {
-          const state = states.get(id);
-          return State.$is("Blocked")(state) ? state.cause : undefined;
-        },
-        block(id, cause) {
-          states.set(id, State.Blocked({ cause }));
-        },
         schedule: (id, calls) => schedule(pipeline.name, procedures.get(id)!, calls),
       });
 

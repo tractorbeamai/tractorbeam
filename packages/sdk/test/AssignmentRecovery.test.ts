@@ -140,6 +140,25 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
+it.effect("a start that storage can't even record as stopped fails the wait", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const { service, client } = yield* open;
+
+    const evaluation = yield* service.evaluate(jobs.insert([{ id: 7 }]), {
+      id: "one",
+      wait: false,
+    });
+
+    yield* sql`CREATE TRIGGER reject_all BEFORE INSERT ON tb_versions
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
+
+    yield* client.Acquire().pipe(Effect.exit, Effect.forkChild);
+    const failed = yield* Effect.flip(evaluation);
+    expect(failed._tag).toBe("EngineError");
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
+
 it.effect("a failed receipt commit leaves the grant live and the reply unpublished", () =>
   Effect.gen(function* () {
     const grant = yield* acquire;

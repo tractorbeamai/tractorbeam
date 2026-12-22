@@ -54,6 +54,8 @@ Register each function once in your [pipeline](pipeline.md), including functions
 | `error`  | `Schema.Never` | Schema of declared failures.                                      |
 | `key`    | implicit       | `"input"` or a list of top-level field names for an object input. |
 
+The input, output and error can use any value [an inbox accepts](inbox.md#declare-an-inbox). Tagged errors work as failures, so you can filter on `status.error` and deliver it to an outbox.
+
 ## Keys decide which calls are shared
 
 Suppose three traces contain the same message. You want to keep all three trace IDs, but you only need to classify the message once. Tractorbeam calls that one question a **logical call**. A single successful physical call can produce all three result rows.
@@ -128,7 +130,7 @@ Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
 The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
 
-Handler defects and protocol errors stop the affected calls until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
+Handler defects and protocol errors leave the affected calls `Stopped` until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
 
 An answer can also make a view or outbox query fail, for example when the query multiplies a score past the largest number it can represent. The engine reports an `EngineError` and stops the calls that returned the answer. Other calls and pipelines keep running. Handle the value in the query with [`when`](query.md#scalar-operators) or a filter before reopening the pipeline.
 
@@ -176,6 +178,7 @@ You can query history without running the function again. Start with `logicalCal
 The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
 
 - `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished. A call can stay `Queued` because the rows that needed it are gone. It runs if a row needs it again.
+- `Stopped` means the engine can't run the call and won't try again until you [reopen the pipeline](engines.md#storage-and-recovery). `status.reason` says why, for example because the handler threw.
 - `Succeeded` carries the function's output in `status.value`, even when that value is `null`.
 - `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
 - `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.

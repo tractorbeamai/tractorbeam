@@ -1,0 +1,149 @@
+{
+  "sqlite: a finished insert has no unfinished work behind it": [
+    {
+      "seed": 0,
+      "docs": [
+        {
+          "key": 1,
+          "text": "a"
+        },
+        {
+          "key": 1,
+          "text": "a"
+        },
+        {
+          "key": 0,
+          "text": "b"
+        }
+      ],
+      "revisions": [17, 0, 0, 0, 0, 0],
+      "cuts": [false, true, false, false, false, false],
+      "script": [
+        2252, 0, 3152, 0, 13967, 0, 0, 0, 3, 32702, 57877, 22938, 60073, 65534, 5, 50880, 1668, 1,
+        28757, 42415, 34896, 65521, 10842, 1474, 32371, 65523, 27591, 38835, 48255, 62145, 39399,
+        14644, 13, 64926, 1850, 43812, 13501, 65260, 1493, 30835, 17294, 13, 65527, 42710, 8564, 11,
+        58295, 10, 65525, 57674, 12, 62292, 3, 65528, 60765, 47121, 65529, 29572, 41148, 51428
+      ],
+      "lives": [2, 2],
+      "swarm": {
+        "declined": 2,
+        "refused": 0,
+        "defect": 0,
+        "lost": 0,
+        "hung": 8,
+        "miscounted": 8
+      }
+    }
+  ],
+  "sqlite: a failed insert reports an EngineError": [
+    {
+      "seed": 0,
+      "docs": [
+        {
+          "key": 0,
+          "text": "b"
+        }
+      ],
+      "revisions": [0, 0, 0, 0, 0, 0],
+      "cuts": [false, false, false, false, false, false],
+      "script": [
+        0, 0, 0, 0, 0, 0, 2, 0, 0, 2431, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      ],
+      "lives": [1],
+      "swarm": {
+        "declined": 4,
+        "refused": 2,
+        "defect": 8,
+        "lost": 4,
+        "hung": 2,
+        "miscounted": 0
+      }
+    }
+  ],
+  "sqlite: a status that promises progress is followed by progress": [
+    {
+      "seed": 0,
+      "docs": [
+        {
+          "key": 0,
+          "text": "a"
+        }
+      ],
+      "revisions": [0, 0, 0, 0, 0, 0],
+      "cuts": [false, false, false, false, false, false],
+      "script": [
+        27882, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 2507, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0
+      ],
+      "lives": [3],
+      "swarm": {
+        "declined": 0,
+        "refused": 2,
+        "defect": 4,
+        "lost": 0,
+        "hung": 0,
+        "miscounted": 0
+      }
+    }
+  ],
+  "sqlite: a finished call reports how its last attempt ended": [
+    {
+      "seed": 0,
+      "docs": [
+        {
+          "key": 0,
+          "text": "a"
+        }
+      ],
+      "revisions": [0, 0, 0, 0, 0, 0],
+      "cuts": [false, false, false, false, false, false],
+      "script": [
+        0, 35394, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+      ],
+      "lives": [2, 1],
+      "swarm": {
+        "declined": 8,
+        "refused": 2,
+        "defect": 0,
+        "lost": 0,
+        "hung": 0,
+        "miscounted": 4
+      }
+    }
+  ],
+  "sqlite: an answer that a handler returned is recorded": [
+    {
+      "seed": 0,
+      "docs": [
+        {
+          "key": 0,
+          "text": "a"
+        },
+        {
+          "key": 0,
+          "text": "b"
+        }
+      ],
+      "revisions": [0, 0, 0, 0, 0, 0],
+      "cuts": [false, false, false, false, false, false],
+      "script": [
+        2, 0, 0, 0, 36857, 0, 0, 0, 0, 25999, 0, 0, 0, 15909, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20838,
+        104, 60067, 27023, 10, 56578, 2, 32147, 28558, 36838, 28688, 24253, 34995, 36463, 4, 62508,
+        42, 50515, 65530, 65529, 62396, 10855, 23577, 17000, 65520, 59734, 42452, 38161, 1241,
+        62808, 65529, 1773, 2, 39449, 8, 60948
+      ],
+      "lives": [2],
+      "swarm": {
+        "declined": 0,
+        "refused": 2,
+        "defect": 8,
+        "lost": 4,
+        "hung": 2,
+        "miscounted": 8
+      }
+    }
+  ]
+}

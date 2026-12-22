@@ -104,7 +104,9 @@ Within one pipeline and inbox, the first valid submission of a batch ID wins.
 | You need to correct an accepted batch. | Append a new revision with a new ID. Reusing the old ID with different valid rows ignores the new rows. |
 | The engine rejected invalid input with `EngineError`. | Fix the rows and try again. Validation doesn't consume a new ID. |
 
-If you insert A and then B, A can finish while B is running. B waits for both. This boundary is the same whether you wait immediately or later with `yield* evaluation`.
+If you insert A and then B, A can finish while B is running. B waits for both. If A needs a call that B requested first, A waits for that call too. This boundary is the same whether you wait immediately or later with `yield* evaluation`.
+
+A wait covers the deliveries its input caused. Suppose an outbox uses `distinct`, and B's delivery already carries the only row A would add. A causes no delivery, so its wait can finish while B's is still being written.
 
 A successful wait means processing finished, not that every function returned a value. Inspect [function outcomes](../functions.md) for typed failures and indeterminate calls.
 

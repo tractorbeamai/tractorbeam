@@ -1,5 +1,4 @@
 import * as Arr from "effect/Array";
-import type * as Cause from "effect/Cause";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -17,7 +16,7 @@ export type Outcome = Data.TaggedEnum<{
     readonly replies: readonly (Result.Result<unknown, unknown> | typeof Suspended.Type)[];
   };
   Unknown: {};
-  Rejected: { readonly cause: Cause.Cause<EngineError> };
+  Rejected: { readonly error: EngineError };
 }>;
 export const Outcome = Data.taggedEnum<Outcome>();
 
@@ -47,6 +46,20 @@ export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
 
 export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
 export type Running = PhysicalCall & { readonly status: "running" };
+
+// How a physical call ended for one of its members. Undefined if nobody knows.
+export function replyOf(
+  { status }: PhysicalCall,
+  { result }: PhysicalCall["calls"][number],
+): Ended["reply"] {
+  return status === "completed"
+    ? Option.getOrElse(result, () => ({ _tag: "Suspended" as const }))
+    : undefined;
+}
+
+export type Ended = {
+  readonly reply: Result.Result<unknown, unknown> | { readonly _tag: "Suspended" } | undefined;
+};
 
 export function running(
   functionId: string,

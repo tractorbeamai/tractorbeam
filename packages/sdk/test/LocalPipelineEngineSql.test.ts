@@ -885,17 +885,17 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       }),
   });
 
-  const failed = View.make("Failed", {
+  const unknown = View.make("Unknown", {
     query: Query.from(sink.deliveries)
-      .where((d) => eq(d.status._tag, "Failed"))
-      .select((d) => ({ id: d.deliveryId, error: d.status.error })),
+      .where((d) => eq(d.status._tag, "Indeterminate"))
+      .select((d) => ({ id: d.deliveryId })),
   });
 
   const pipeline = Pipeline.make("Interrupted", {
     inboxes: [Requests],
     functions: [],
     outboxes: [sink],
-    views: [failed],
+    views: [unknown],
   });
 
   const Engine = LocalPipelineEngine.layerSql(pipeline);
@@ -912,11 +912,11 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
       const failure = yield* Effect.flip(first);
       const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
-      const snapshot = yield* service.snapshot(failed);
+      const snapshot = yield* service.snapshot(unknown);
       expect(writes).toBe(1);
       expect(calls).toMatchObject([{ status: "indeterminate" }]);
       const id = calls[0]!.calls[0].logicalCallId;
-      expect(snapshot.rows).toEqual([{ id, error: "No acknowledgement before restart" }]);
+      expect(snapshot.rows).toEqual([{ id }]);
       expect(failure.cause).toMatchObject({ deliveryId: id, attempts: 1 });
     }).pipe(Effect.provide(Engine));
   }).pipe(Effect.provide(Sql));
