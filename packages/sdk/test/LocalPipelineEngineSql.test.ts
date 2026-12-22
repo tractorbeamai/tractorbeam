@@ -603,19 +603,19 @@ for (const [transport, interrupted] of [
           expect(attempts).toEqual([1, 2]);
 
           const restored = yield* service.evaluate(dependencies);
-          const invocations = yield* service.evaluate(physical);
+          const physicalCalls = yield* service.evaluate(physical);
           expect(restored).toEqual(edges);
-          expect(invocations).toHaveLength(3);
+          expect(physicalCalls).toHaveLength(3);
 
           for (const edge of restored) {
             expect(edge.parentLogicalCallId).toBe(id);
 
-            expect(invocations.find((p) => p.physicalCallId === edge.physicalCallId)).toMatchObject(
-              {
-                status: "completed",
-                calls: [{ logicalCallId: id, attempt: 1 }],
-              },
-            );
+            expect(
+              physicalCalls.find((p) => p.physicalCallId === edge.physicalCallId),
+            ).toMatchObject({
+              status: "completed",
+              calls: [{ logicalCallId: id, attempt: 1 }],
+            });
           }
         }).pipe(Effect.provide(Engine));
       }).pipe(Effect.provide(Sql)),

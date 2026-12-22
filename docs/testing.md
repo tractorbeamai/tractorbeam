@@ -100,7 +100,7 @@ Could the test also pass if the engine reused the first answer for _every_ messa
 
 For this version of the test, change the expected attempts to `[{ attempt: 1 }, { attempt: 1 }]`. Each distinct message starts its own first attempt. An attempt numbered `2` would mean the engine retried the same call, which isn't what happened here.
 
-This test uses one model input per invocation and no retries. If you add batching or child calls, [distinguish invocations from attempts](reference/fn.md#inspect-missing-results). To check actual provider usage, count inputs at the provider as in [trace mining](trace-mining.md#check-the-inference-cost).
+This test uses one model input per physical call and no retries. If you add batching or child calls, [distinguish physical calls from attempts](reference/fn.md#inspect-missing-results). To check actual provider usage, count inputs at the provider as in [trace mining](trace-mining.md#check-the-inference-cost).
 
 ## Choose what to run for real
 

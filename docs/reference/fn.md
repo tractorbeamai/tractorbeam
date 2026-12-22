@@ -56,7 +56,7 @@ Register each function once in your [pipeline](pipeline.md), including functions
 
 ## Keys decide which calls are shared
 
-Suppose three traces contain the same message. You want to keep all three trace IDs, but you only need to classify the message once. Tractorbeam calls that one question a **logical call**. A single successful invocation can produce all three result rows.
+Suppose three traces contain the same message. You want to keep all three trace IDs, but you only need to classify the message once. Tractorbeam calls that one question a **logical call**. A single successful physical call can produce all three result rows.
 
 Within a pipeline, the function ID and **memo key** identify that logical call across queries, views, outboxes and parent functions. Different functions never share results. Choose what goes into the key:
 
@@ -116,13 +116,13 @@ Given the same input and recorded child outcomes, request the same work and retu
 
 Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
-| Option          | Default     | Meaning                                                    |
-| --------------- | ----------- | ---------------------------------------------------------- |
-| `run`           | required    | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
-| `deterministic` | `false`     | Permit recomputation in place of retaining an outcome.     |
-| `batch`         | none        | `{ maxSize, maxWait, key? }` for a leaf handler.           |
-| `timeout`       | none        | Duration limit for an invocation, excluding retry backoff. |
-| `retry`         | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`.  |
+| Option          | Default     | Meaning                                                      |
+| --------------- | ----------- | ------------------------------------------------------------ |
+| `run`           | required    | `(input) => Effect`, or `(inputs) => Effect` with `batch`.   |
+| `deterministic` | `false`     | Permit recomputation in place of retaining an outcome.       |
+| `batch`         | none        | `{ maxSize, maxWait, key? }` for a leaf handler.             |
+| `timeout`       | none        | Duration limit for a physical call, excluding retry backoff. |
+| `retry`         | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`.    |
 
 **Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
 

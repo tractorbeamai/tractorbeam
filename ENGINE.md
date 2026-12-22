@@ -75,7 +75,7 @@ const current = Query.from(Events)
 | --- | --- | --- |
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/sdk/src/internal/pipeline.ts), [Query](packages/sdk/src/internal/query.ts), [Fn](packages/sdk/src/internal/fn.ts), views, inboxes and outboxes |
 | Engine contract | Register a plan. Provide `Pipeline.Service` for `evaluate`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/sdk/src/internal/pipelineEngine.ts) and its [schema checks](packages/sdk/test/AnalyticsPipeline.test.ts) |
-| Engine implementation | Pick a physical plan, discover demand, admit and dispatch calls, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) orders views, [schedules](packages/sdk/src/internal/scheduler.ts) each wave of misses and [dispatches](packages/sdk/src/internal/dispatch.ts) through Effect RPC. |
+| Engine implementation | Pick a physical plan, discover demand, admit and dispatch work, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/sdk/src/internal/localPipelineEngine.ts) checks the [scheduler’s](packages/sdk/src/internal/scheduler.ts) choice against shared [resource budgets](packages/sdk/src/internal/resourceBudgets.ts), commits the physical call and dispatches it through Effect RPC. |
 | Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine can store snapshots in [SQL](packages/sdk/src/internal/sqlStorage.ts). The [database design](DATABASE.md) uses incremental circuits and persistent traces. |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `evaluate`. Both can implement `PipelineEngine` without implementing a shared database API.
@@ -116,7 +116,7 @@ The engine commits each start before dispatch and each result before acknowledge
 | Before acknowledging a report | Validate current authority and input correspondence. Commit the reply, its effects on calls or deliveries, release of occupancy and a receipt together. | A repeat of the accepted report gets the same acknowledgement without executing again. A conflicting or superseded report cannot overwrite it. |
 | Authority expires without a report | Close the physical call without a known result and release occupancy once. Retain consumed demand. | Retry only with budget left, a new physical call and fresh admission. A late worker cannot change the result. |
 
-The scheduler proposes a batch. Only the engine can grant it, after rechecking that the work is still pending, the worker can run it and all resources allow it at the same observation. Never hold a storage transaction open across a worker invocation. A deployment can optimize local dispatch only if it preserves these boundaries.
+The scheduler proposes a batch. Only the engine can grant it, after rechecking that the work is still pending, the worker can run it and all resources allow it at the same observation. Never hold a storage transaction open across a physical call. A deployment can optimize local dispatch only if it preserves these boundaries.
 
 Keep authority private. Applications should be able to answer three questions with ordinary queries: which work is waiting and why, which physical call spent capacity, and which result did the engine accept? Use the same physical call ID in resource history and execution history. Count a batch once for concurrency and once per input for demand. Neither number establishes what a provider billed.
 
@@ -148,7 +148,7 @@ Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engi
 
 Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
 
-A logical call ID stays stable across retries. A physical call ID identifies one authorized invocation. Each row of `Fn.physicalCalls` lists the logical calls it served in `calls`, with an attempt number and optional result for each. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
+A logical call ID stays stable across retries. A physical call ID identifies one authorized batch. Each row of `Fn.physicalCalls` lists the logical calls it served in `calls`, with an attempt number and optional result for each. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
 
 Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Keep each physical reply immutable across retries and replay. Record dependencies separately, linking a suspension's physical call and parent logical call to each child logical call.
 
@@ -177,7 +177,7 @@ WHERE o.status = 'success';
 
 ### Determinism lets an engine reconstruct outcomes
 
-`deterministic` defaults to `false`. Preserve committed observations, including typed failures, because another read or model invocation may produce a different answer. Durability does not guarantee exactly one external invocation before commit.
+`deterministic` defaults to `false`. Preserve committed observations, including typed failures, because another read or model call may produce a different answer. Durability does not guarantee exactly one external call before commit.
 
 `deterministic: true` promises that every representative of a key produces the same value or typed failure under the fixed implementation. Repeating it must be safe. Decoding immutable bytes qualifies. Fetching current GitHub state, reading a clock or sending a notification does not. This promise comes from the author; TypeScript cannot verify it.
 
@@ -195,7 +195,7 @@ Use ordinary TypeScript for control flow inside a function. For `if (invoice.con
 
 ### Call functions directly from replayable handlers
 
-Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. The handler needs no client or separate child list. Ordinary helpers run on the worker without creating logical calls. Batch handlers can serve as leaves; the engine can regroup their inputs between invocations.
+Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. The handler needs no client or separate child list. Ordinary helpers run on the worker without creating logical calls. Batch handlers can serve as leaves; the engine can regroup their inputs between physical calls.
 
 ```ts
 const Extract = Fn.make("Extract", {
@@ -211,11 +211,11 @@ const Extract = Fn.make("Extract", {
 
 `Fn.all` lets each branch discover missing calls independently and returns results in input order. Ordinary concurrent `Effect.all` can interrupt siblings on the first suspension. The worker uses Effect's `Workflow.suspend` and `Workflow.intoResult` and releases its slot when it reports missing inputs. Tractorbeam owns the dependency graph. It doesn't implement `WorkflowEngine` or inherit parent interruption, durable clocks or deferreds.
 
-Each physical invocation returns an Effect `Result` per input or suspends with a list of child calls. The engine preserves the suspension reply and records each requested input and its child logical call ID in a separate dependency record. `Query.from(Extract.dependencies)` exposes the parent and child IDs, the physical call ID and the child function ID. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
+Each physical call returns an Effect `Result` per input or suspends with a list of child calls. The engine preserves the suspension reply and records each requested input and its child logical call ID in a separate dependency record. `Query.from(Extract.dependencies)` exposes the parent and child IDs, the physical call ID and the child function ID. Two different inputs can share one child ID. On replay the worker receives the result paired with each input the parent requested.
 
 The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
 
-`Query.from(Extract.physicalCalls).unnest((p) => ({ call: p.calls }))` shows the attempt number the engine authorized for each physical invocation. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
+`Query.from(Extract.physicalCalls).unnest((p) => ({ call: p.calls }))` shows the attempt number the engine authorized for each physical call. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
 
 The engine may restart the handler from the beginning as child results arrive. **Authors must keep the code between calls deterministic.** Given the same input and recorded child outcomes, the handler must request the same work and produce the same result. The SDK does not enforce this contract.
 

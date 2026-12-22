@@ -73,7 +73,7 @@ export const pending: CallStatus = { _tag: "Queued" };
 export const failed: CallStatus = { _tag: "Failed", error: { _tag: "InvalidTrace" } };
 // @ts-expect-error Worker defects are not declared failures.
 export const defect: CallStatus = { _tag: "Failed", error: new Error() };
-// @ts-expect-error Successful calls must carry an output.
+// @ts-expect-error Successful logical calls must carry an output.
 export const missingOutput: CallStatus = { _tag: "Succeeded" };
 
 AnalyzeTrace.toLayer({
@@ -174,15 +174,51 @@ joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: 
 
 FailedTraces.select((t) => t).schema satisfies Schema.Schema<{ status: "failed" }>;
 
-const calls = Query.from(AnalyzeTrace.logicalCalls);
-// @ts-expect-error Only a successful call has a value.
-calls.select((c) => ({ value: c.status.value }));
-// @ts-expect-error Only a failed call has an error.
-calls.select((c) => ({ error: c.status.error }));
-const unknown = calls.where((c) => eq(c.status._tag, "Indeterminate"));
-// @ts-expect-error An unanswered call has no typed failure.
+AnalyzeTrace.logicalCalls.id satisfies `${string}/logicalCalls`;
+AnalyzeTrace.physicalCalls.id satisfies `${string}/physicalCalls`;
+Investigations.physicalCalls.id satisfies `${string}/physicalCalls`;
+Query.from(Investigations.deliveries).select((d) => ({ id: d.deliveryId }));
+// @ts-expect-error Outboxes track deliveries rather than function calls.
+Query.from(Investigations.logicalCalls);
+
+const physicalCalls = Query.from(AnalyzeTrace.physicalCalls);
+
+physicalCalls
+  .unnest((e) => ({ item: e.calls }))
+  .select((e) => ({
+    physicalCallId: e.physicalCallId,
+    logicalCallId: e.item.logicalCallId,
+    attempt: e.item.attempt,
+  })).schema satisfies Schema.Schema<{
+  physicalCallId: string;
+  logicalCallId: string;
+  attempt: number;
+}>;
+
+Query.from(Investigations.physicalCalls)
+  .unnest((e) => ({ item: e.calls }))
+  .select((e) => ({ physicalCallId: e.physicalCallId, logicalCallId: e.item.logicalCallId }));
+
+Query.from(AnalyzeTrace.dependencies).select((d) => ({
+  parent: d.parentLogicalCallId,
+  child: d.childLogicalCallId,
+  physicalCallId: d.physicalCallId,
+}));
+
+const logicalCalls = Query.from(AnalyzeTrace.logicalCalls);
+
+logicalCalls.select((i) => ({ id: i.logicalCallId })).schema satisfies Schema.Schema<{
+  id: string;
+}>;
+
+// @ts-expect-error Only a successful logical call has a value.
+logicalCalls.select((c) => ({ value: c.status.value }));
+// @ts-expect-error Only a failed logical call has an error.
+logicalCalls.select((c) => ({ error: c.status.error }));
+const unknown = logicalCalls.where((c) => eq(c.status._tag, "Indeterminate"));
+// @ts-expect-error An indeterminate logical call has no typed failure.
 unknown.select((c) => ({ error: c.status.error }));
-const failures = calls.where((c) => eq(c.status._tag, "Failed"));
+const failures = logicalCalls.where((c) => eq(c.status._tag, "Failed"));
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
 const Parse = Fn.make("Parse", { input: Schema.String, output: Schema.Int, error: BadTrace });
@@ -213,7 +249,7 @@ failures.select((c) => ({ status: c.status })).schema satisfies Schema.Schema<{
 // @ts-expect-error The failed result has no success payload.
 failures.select((c) => ({ output: c.status.value }));
 
-calls
+logicalCalls
   .pipe((q) => q.where((c) => eq(c.status._tag, "Succeeded")))
   .select((c) => ({ category: c.status.value.category })).schema satisfies Schema.Schema<{
   category: string;

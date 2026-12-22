@@ -1,6 +1,7 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Resource, Worker } from "@tractorbeam/sdk";
+import { Fn, type Pipeline, Resource, Worker } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -11,9 +12,11 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Assignments from "../src/internal/assignments.ts";
+import { Unschedulable } from "../src/internal/localPipelineEngine.ts";
+import type { ReadError } from "../src/internal/pipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
-import { exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
+import { Control, exitCodec, Rejected } from "../src/internal/workerProtocol.ts";
+import * as Assignments from "./assignments.ts";
 import { Inference } from "./scheduling.ts";
 
 const Item = Schema.Struct({ id: Schema.Int, tokens: Schema.Finite, group: Schema.String });
@@ -33,11 +36,8 @@ const between = (minimum: number, maximum: number) =>
 
 const lifetime = 30_000;
 
-type Payload = {
-  physicalCallId: string;
-  attempts: { logicalCallId: string; attempt: number }[];
-  inputs: (typeof Item.Type)[];
-};
+const payloadSchema = Job[RpcId].payloadSchema;
+type Payload = typeof payloadSchema.Type;
 
 type Grant = {
   token: string;
@@ -45,7 +45,7 @@ type Grant = {
   expires: number;
   payload: Payload;
   // The first accepted exit. An identical report is acknowledged again.
-  settled?: unknown;
+  settled?: Schema.Json;
 };
 
 type Slot =
@@ -75,7 +75,7 @@ class Choices {
 }
 
 // A deterministic simulation: generated choices interleave submissions,
-// withdrawals, acquisitions, renewals, completions, crashes and clock jumps.
+// waiter interruptions, acquisitions, renewals, completions, crashes and clock jumps.
 // A model of the lease rules predicts every Renew and Complete reply.
 it.effect.prop(
   "workers that crash, stall, retry and report late never overdraw capacity or deadlock",
@@ -101,16 +101,15 @@ it.effect.prop(
         ),
       );
 
-      const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(
-        Effect.provide(queue.layer),
-      );
+      const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
       const now = Clock.currentTimeMillis;
 
       const waves: {
         inputs: (typeof Item.Type)[];
-        fiber: Fiber.Fiber<readonly Result.Result<number, unknown>[], unknown>;
-        withdrawn: boolean;
+        done: Pipeline.Evaluation<Fn.Status<number, never>[]>;
+        fiber: Fiber.Fiber<Fn.Status<number, never>[], ReadError>;
+        interrupted: boolean;
       }[] = [];
 
       const owner = new Map<number, (typeof waves)[number]>();
@@ -216,23 +215,16 @@ it.effect.prop(
         const held = new Set(live(at).flatMap((g) => g.payload.inputs.map((i) => i.id)));
 
         const waiting = waves
-          .filter((w) => !w.fiber.pollUnsafe())
-          .flatMap(({ inputs }) => {
-            // Retry eligibility is evaluated after every item in the first wave finishes.
-            const fresh = inputs.filter((i) => !latest.has(i.id));
-
-            if (
-              fresh.length ||
-              inputs.some((i) => held.has(i.id) && latest.get(i.id)?.attempt === 1)
-            ) {
-              return fresh;
-            }
-
-            return inputs.filter((i) => {
-              const item = latest.get(i.id)!;
-              return item.attempt < maxAttempts && !settled.has(item.logicalCallId);
-            });
-          });
+          .filter(({ inputs }) => inputs.every((i) => i.tokens <= capacity))
+          .flatMap(({ inputs }) =>
+            inputs.filter(({ id }) => {
+              const item = latest.get(id);
+              return (
+                !held.has(id) &&
+                (!item || (item.attempt < maxAttempts && !settled.has(item.logicalCallId)))
+              );
+            }),
+          );
 
         if (
           waiting.length &&
@@ -276,13 +268,12 @@ it.effect.prop(
       const acquire = (w: number) =>
         Effect.gen(function* () {
           const fiber = yield* engine.Acquire().pipe(
-            Effect.flatMap((grant) =>
-              Effect.map(now, (at): Grant => ({
-                token: grant.token,
-                at,
-                expires: at + lifetime,
-                payload: grant.payload as Payload,
-              })),
+            Effect.flatMap(({ token, payload }) =>
+              Effect.gen(function* () {
+                const at = yield* now;
+                const decoded = yield* Schema.decodeUnknownEffect(payloadSchema)(payload);
+                return { token, at, expires: at + lifetime, payload: decoded };
+              }),
             ),
             Effect.orDie,
             Effect.forkChild,
@@ -291,13 +282,11 @@ it.effect.prop(
           slots[w] = { state: "acquiring", fiber };
         });
 
-      const complete = (grant: Grant, exit: unknown, valid: boolean) =>
+      const complete = (grant: Grant, exit: Schema.Json, valid: boolean) =>
         Effect.gen(function* () {
           const at = yield* now;
 
-          const result = yield* Effect.result(
-            engine.Complete({ token: grant.token, exit: exit as never }),
-          );
+          const result = yield* Effect.result(engine.Complete({ token: grant.token, exit }));
 
           const tag = Result.isSuccess(result) ? "ok" : result.failure._tag;
 
@@ -341,8 +330,9 @@ it.effect.prop(
             group: c.item(["a", "b"]),
           }));
 
-          const fiber = yield* queue.run("Job", inputs).pipe(Effect.forkChild);
-          const wave = { inputs, fiber, withdrawn: false };
+          const { done } = yield* queue.submit(Job, inputs);
+          const fiber = yield* done.pipe(Effect.forkChild);
+          const wave = { inputs, done, fiber, interrupted: false };
           waves.push(wave);
 
           for (const input of inputs) {
@@ -350,11 +340,13 @@ it.effect.prop(
           }
 
           log.push(`submit ${inputs.map((i) => `${i.id}:${i.group}/${i.tokens}`).join(" ")}`);
-        } else if (action === 2 && waves.some((w) => !w.withdrawn && !w.fiber.pollUnsafe())) {
-          const wave = c.item(waves.filter((w) => !w.withdrawn && !w.fiber.pollUnsafe()));
-          wave.withdrawn = true;
-          log.push(`withdraw [${wave.inputs.map((i) => i.id)}]`);
+        } else if (action === 2 && waves.some((w) => !w.interrupted && !w.fiber.pollUnsafe())) {
+          const wave = c.item(waves.filter((w) => !w.interrupted && !w.fiber.pollUnsafe()));
+          wave.interrupted = true;
+          log.push(`interrupt waiter [${wave.inputs.map((i) => i.id)}]`);
           yield* Fiber.interrupt(wave.fiber);
+          // The insert is durable. Observe the same receipt again without resubmitting the inputs.
+          wave.fiber = yield* wave.done.pipe(Effect.forkChild);
         } else if (slots.some((slot) => slot.state !== "acquiring")) {
           // Waiting workers cannot act until a grant arrives.
           const ready = [...slots.keys()].filter((i) => slots[i]!.state !== "acquiring");
@@ -379,11 +371,7 @@ it.effect.prop(
             } else if (kind === 2) {
               const at = yield* now;
               const result = yield* Effect.result(engine.Renew({ token: grant.token }));
-              const wave = owner.get(grant.payload.inputs[0]!.id)!;
-
-              // A finished wave, including one failed by a rejected batch, withdraws its other grants.
-              const ok =
-                grant.settled === undefined && !wave.fiber.pollUnsafe() && at < grant.expires;
+              const ok = grant.settled === undefined && at < grant.expires;
 
               if (Result.isSuccess(result) !== ok) {
                 fail(`Renew at ${at} returned ${Result.isSuccess(result) ? "ok" : "stale"}`);
@@ -450,32 +438,22 @@ it.effect.prop(
           fail(`Wave [${wave.inputs.map((i) => i.id)}] never finished`);
         } else if (Exit.isSuccess(exit)) {
           expect(exit.value, log.join("\n")).toEqual(
-            wave.inputs.map((input) => Result.succeed(input.id * 10)),
-          );
-        } else if (!wave.withdrawn) {
-          const error = exit.cause.reasons.map((r) => ("error" in r ? r.error : r)).at(0) as {
-            _tag?: string;
-          };
-
-          if (!["Unschedulable", "Rejected", "TimeoutError"].includes(error?._tag ?? "")) {
-            fail(`Wave [${wave.inputs.map((i) => i.id)}] failed with ${String(error?._tag)}`);
-          }
-
-          if (
-            error._tag === "TimeoutError" &&
-            !wave.inputs.some(({ id }) => {
+            wave.inputs.map(({ id }) => {
               const item = latest.get(id);
-              return item?.attempt === maxAttempts && !settled.has(item.logicalCallId);
-            })
-          ) {
-            fail("Wave timed out without exhausting any item's attempt budget");
-          }
+              return item?.attempt === maxAttempts && !settled.has(item.logicalCallId)
+                ? { _tag: "Indeterminate" }
+                : { _tag: "Succeeded", value: id * 10 };
+            }),
+          );
+        } else {
+          const error = exit.cause.pipe(Cause.findError, Result.getOrThrow);
 
-          if (
-            error._tag === "Unschedulable" &&
-            !wave.inputs.some((input) => input.tokens > capacity)
-          ) {
-            fail(`Wave [${wave.inputs.map((i) => i.id)}] was unschedulable within capacity`);
+          if (error._tag !== "EngineError") {
+            fail(String(error));
+          } else if (wave.inputs.some((input) => input.tokens > capacity)) {
+            expect(error.cause, log.join("\n")).toBeInstanceOf(Unschedulable);
+          } else {
+            expect(error.cause, log.join("\n")).toBeInstanceOf(Rejected);
           }
         }
       }
@@ -486,4 +464,5 @@ it.effect.prop(
         }
       }
     }),
+  { timeout: 20_000 },
 );

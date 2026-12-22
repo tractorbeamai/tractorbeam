@@ -53,7 +53,7 @@ it("a worker exposes only its chosen procedures and rejects duplicate names", ()
 });
 
 it.effect(
-  "workers declare batching and determinism independently and scope each invocation",
+  "workers declare batching and determinism independently and scope each physical call",
   () => {
     const released: string[] = [];
 

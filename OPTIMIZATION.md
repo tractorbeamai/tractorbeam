@@ -74,7 +74,7 @@ The planner can predict prefix sharing from the registered plan: the three detec
 | Reuse | What is shared | Condition |
 | --- | --- | --- |
 | Logical memoization | A pending call or retained answer | Same function and memo key. The default includes the whole input and the curated function's tag and configuration. `key: "input"` or a field list explicitly omits the tag and configuration, so a prompt edit can reuse an older answer. |
-| Physical batching | A worker invocation | The implementation can process the inputs together under its batch and resource limits. Each input keeps its own outcome and retry budget. |
+| Physical batching | A physical call | The implementation can process the inputs together under its batch and resource limits. Each input keeps its own outcome and retry budget. |
 | Prefix reuse | Attention state for leading tokens | The rendered token prefix and execution context are compatible. Each detector still produces a separate answer. |
 
 - TODO: Represent model and decoding choices that affect the answer. A change to a provider Layer alone does not change a memo key.

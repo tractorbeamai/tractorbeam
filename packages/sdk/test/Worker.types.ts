@@ -60,6 +60,6 @@ Effect.gen(function* () {
   client.AnalyzeTrace({ ...attempt, inputs: ["text"] });
   // @ts-expect-error Inputs retain the function's domain schema.
   client.EmbedTrace({ ...attempt, inputs: [42] });
-  // @ts-expect-error A physical invocation cannot be empty.
+  // @ts-expect-error A physical call cannot be empty.
   client.EmbedTrace({ ...attempt, inputs: [] });
 });

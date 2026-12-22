@@ -4,9 +4,9 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { calledFunctions, inputs } from "./evaluate.ts";
+import { calledFunctions, evaluate, inputs } from "./evaluate.ts";
 import type { Fields, Query } from "./query.ts";
-import { Build, type Policy, type Tables } from "./resourcePolicy.ts";
+import { Build, type Policy, relations, type Tables } from "./resourcePolicy.ts";
 import { named } from "./service.ts";
 
 export type Evaluation =
@@ -22,13 +22,59 @@ const Decision = Schema.Struct({
 });
 
 export type Decision = typeof Decision.Type;
-export const isDecision = Schema.is(Decision);
+const isDecision = Schema.is(Decision);
 
 type Plan = { readonly query: Query<Fields>; readonly shared: boolean };
 export type Demand = {
   readonly rows: readonly unknown[];
   readonly plans: readonly Plan[];
 };
+
+// A selector can try several batches against one snapshot. Only decisions
+// independent of both the candidate and the clock survive those changes.
+export function snapshot(
+  tables: Tables,
+  active: readonly unknown[],
+  admitted: readonly unknown[],
+  pending: readonly unknown[],
+) {
+  const sources = new Map<string, readonly unknown[]>([
+    [tables.active.id, active],
+    [tables.admitted.id, admitted],
+    [tables.pending.id, pending],
+  ]);
+
+  const cache = new Map<Query<Fields>, Decision>();
+
+  return (plans: readonly Plan[], candidate: readonly unknown[], now: number) => {
+    sources.set(tables.candidate.id, candidate);
+    sources.set(tables.clock.id, [{ now }]);
+
+    return plans.map(({ query, shared }) => {
+      const cached = cache.get(query);
+
+      if (cached) {
+        return cached;
+      }
+
+      const result = evaluate(query, sources, () => {
+        throw new Error("Resource queries cannot invoke functions");
+      });
+
+      const decision = result[0];
+
+      if (result.length !== 1 || !isDecision(decision)) {
+        throw new Error("A resource policy must return exactly one valid decision");
+      }
+
+      if (shared) {
+        cache.set(query, decision);
+      }
+
+      return decision;
+    });
+  };
+}
 
 export type Requirement<I, Id = string> = {
   readonly key: string;
@@ -53,46 +99,44 @@ export function make<N extends string, F extends Fields = {}>(
   const key = service.key;
   const schema = options?.demand ?? Schema.Struct({} as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
-
-  const tables = {
-    active: { id: `${key}/active` },
-    admitted: { id: `${key}/admitted` },
-    pending: { id: `${key}/pending` },
-    candidate: { id: `${key}/candidate` },
-    clock: { id: `${key}/clock` },
-  };
-
-  const decode = schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);
+  const tables = relations(key, schema);
+  const ids = new Set<string>(Object.values(tables).map((table) => table.id));
+  const demand = Schema.toType(schema);
+  const stored = demand.annotate({ parseOptions: { onExcessProperty: "error" } });
+  const decode = Schema.decodeUnknownEffect(Schema.Array(demand));
 
   function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
     return {
       key,
-      schema: Schema.toType(schema).annotate({ parseOptions: { onExcessProperty: "error" } }),
+      schema: stored,
       fields,
       tables,
       prepare: Effect.gen(function* () {
-        const binding = yield* service;
+        const { tables: declared, plans } = yield* service;
 
-        if (binding.tables !== tables) {
+        if (declared !== tables) {
           return yield* Effect.die(`Conflicting resource declarations: ${key}`);
         }
 
-        return (inputs: readonly unknown[]) => {
-          const rows = inputs.map((input) =>
-            Rec.map(fields, (field) =>
+        const columns = Object.entries(fields);
+
+        const project = (input: unknown) =>
+          Object.fromEntries(
+            columns.map(([name, field]) => [
+              name,
               Predicate.hasProperty(input, field) ? input[field] : undefined,
-            ),
+            ]),
           );
 
-          return Effect.map(decode(rows), (rows) => ({ rows, plans: binding.plans }));
-        };
+        return (inputs: readonly unknown[]) =>
+          Effect.map(decode(inputs.map(project)), (rows) => ({ rows, plans }));
       }),
     };
   }
 
   function layer(...policies: readonly Policy<F>[]) {
     const plans = policies
-      .flatMap((p) => p[Build](schema.fields, tables))
+      .flatMap((p) => p[Build](tables))
       .map((query) => {
         const sources = inputs(query);
         const columns = Object.keys(query.schema.fields);
@@ -101,10 +145,7 @@ export function make<N extends string, F extends Fields = {}>(
           throw new Error(`Invalid decision columns for ${name}: ${columns.join(", ")}`);
         }
 
-        if (
-          calledFunctions(query).length ||
-          !sources.isSubsetOf(new Set(Object.values(tables).map((t) => t.id)))
-        ) {
+        if (calledFunctions(query).length || !sources.isSubsetOf(ids)) {
           throw new Error(`Policies for ${name} can only read this resource's relations`);
         }
 

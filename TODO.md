@@ -78,7 +78,7 @@
 
 - [x] [P1] Describe the shared transcript and each detector's question in the logical plan so planners can identify possible prefix reuse without running handlers.
 - [x] [P1] Support [direct calls inside `Effect.fn`](ENGINE.md#call-functions-directly-from-replayable-handlers) so users can branch on results without binding clients or duplicating declarations.
-- [x] [P1] Expose child dependencies and record attempt numbers so users can distinguish a resumed invocation from a retry.
+- [x] [P1] Expose child dependencies and record attempt numbers so users can distinguish a resumed logical call from a retry.
 
 ## Recover work and keep pipelines moving
 

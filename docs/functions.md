@@ -119,7 +119,7 @@ Run `node examples/Documents.ts`. Document A contains `MAP\nMAP` and B contains 
 
 ### Replay and retry
 
-How many times did the reader actually try to recognize the page? Start with document A. Each **physical call** represents one invocation of a function. We've shortened the IDs so you can follow the two runs of the parent (`P`) and the two runs of its child (`C`).
+How many times did the reader actually try to recognize the page? Start with document A. Each **physical call** records one run of a worker handler. We've shortened the IDs so you can follow the two runs of the parent (`P`) and the two runs of its child (`C`).
 
 | Physical call | Logical call | Attempt | What happens |
 | --- | --- | --- | --- |
@@ -146,7 +146,7 @@ Code before a child call can run again, even with retries disabled. Pass timesta
 
 ## Batch independent work
 
-What if the service accepts several pages in one request? `Fn.all` tells Tractorbeam which pages you can read independently. **Batching** lets a worker serve several distinct logical calls in one physical invocation.
+What if the service accepts several pages in one request? `Fn.all` tells Tractorbeam which pages you can read independently. **Batching** lets a worker serve several distinct logical calls in one physical call.
 
 Two copies of `map` still need only one answer. But `map` and `legend` could travel together to a batch reader. Return one result per input in order. If only `legend` fails, the engine can retry it without `map`, so each answer must be independent of the other pages in the batch.
 

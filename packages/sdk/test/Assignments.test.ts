@@ -13,14 +13,20 @@ import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as Assignments from "../src/internal/assignments.ts";
-import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
+import { layerAssignments, Unschedulable } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
 import * as Scheduler from "../src/internal/scheduler.ts";
 import { Client } from "../src/internal/worker.ts";
-import { exitCodec, InvalidCompletion, StaleAssignment } from "../src/internal/workerProtocol.ts";
+import {
+  Control,
+  exitCodec,
+  InvalidCompletion,
+  StaleAssignment,
+} from "../src/internal/workerProtocol.ts";
+import * as Assignments from "./assignments.ts";
 import {
   EmbeddingsLive,
   Inference,
@@ -34,8 +40,9 @@ import {
 } from "./scheduling.ts";
 
 const worker = Worker.make(EmbeddingsLive);
+const embed = EmbeddingsLive.definition;
 const makeQueue = Assignments.makeMemory(worker);
-const required: Effect.Services<typeof makeQueue> = "Resource/Inference";
+const required: Exclude<Effect.Services<typeof makeQueue>, Scope.Scope> = "Resource/Inference";
 required satisfies "Resource/Inference";
 const row = (text: string) => ({ text, estimatedTokens: Math.ceil(text.length / 4) });
 
@@ -60,13 +67,8 @@ it.effect.prop(
         outboxes: [],
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(echo));
-
-      const client = yield* RpcTest.makeClient(Assignments.Control).pipe(
-        Effect.provide(queue.layer),
-      );
-
       yield* Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(Control);
         const service = yield* pipeline;
 
         const evaluation = yield* service.evaluate(jobs.insert([{ id: value }]), {
@@ -80,14 +82,14 @@ it.effect.prop(
           Schema.toCodecJson(echo.Live[RpcId].payloadSchema),
         )(grant.payload);
 
-        const physical = Query.from(echo.physicalCalls).select((r) => ({
+        const physicalCalls = Query.from(echo.physicalCalls).select((r) => ({
           id: r.physicalCallId,
           status: r.status,
           calls: r.calls,
         }));
 
         const running = yield* service
-          .evaluate(physical)
+          .evaluate(physicalCalls)
           .pipe(Effect.repeat({ until: (rows) => rows.length > 0 }));
 
         expect(running).toEqual([
@@ -104,7 +106,7 @@ it.effect.prop(
 
         yield* client.Complete({ token: grant.token, exit });
         yield* evaluation;
-        const completed = yield* service.evaluate(physical);
+        const completed = yield* service.evaluate(physicalCalls);
 
         expect(completed).toEqual([
           {
@@ -113,7 +115,11 @@ it.effect.prop(
             calls: [{ ...payload.attempts[0], result: Option.some(Result.succeed(value)) }],
           },
         ]);
-      }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(layerAssignments(queue.dispatch)))));
+      }).pipe(
+        Effect.provide(
+          pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(echo)))),
+        ),
+      );
     }),
 );
 
@@ -143,8 +149,8 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
     });
 
     const hosted = Worker.make(parent, child);
-    const queue = yield* Assignments.makeMemory(hosted);
-    const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const host = yield* Layer.build(layerAssignments(hosted));
+    const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
     yield* Worker.run(hosted).pipe(Effect.provideService(Client, client), Effect.forkChild);
 
     yield* Effect.gen(function* () {
@@ -163,7 +169,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       expect(rows).toEqual([{ id: 5 }]);
       expect(attempts).toEqual(Array(3).fill({ attempt: 1 }));
-    }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(layerAssignments(queue.dispatch)))));
+    }).pipe(Effect.provide(pipeline.layer), Effect.provideContext(host));
   }),
 );
 
@@ -171,7 +177,7 @@ it.effect("a real worker processes a closed wave through the engine control RPCs
   Effect.gen(function* () {
     const queue = yield* makeQueue.pipe(Effect.provide(InferenceLive));
 
-    const http = yield* RpcServer.toHttpEffect(Assignments.Control).pipe(
+    const http = yield* RpcServer.toHttpEffect(Control).pipe(
       Effect.provide(Layer.merge(queue.layer, RpcSerialization.layerJson)),
     );
 
@@ -183,9 +189,15 @@ it.effect("a real worker processes a closed wave through the engine control RPCs
       Effect.forkChild,
     );
 
-    const results = yield* queue.run("EmbedTrace", [row("one"), row("longer")]);
-    results satisfies Result.Result<readonly number[], never>[];
-    expect(results).toEqual([Result.succeed([3]), Result.succeed([6])]);
+    const wave = yield* queue.submit(embed, [row("one"), row("longer")]);
+    const results = yield* wave.done;
+    results satisfies Fn.Status<readonly number[], never>[];
+
+    expect(results).toEqual([
+      { _tag: "Succeeded", value: [3] },
+      { _tag: "Succeeded", value: [6] },
+    ]);
+
     yield* Fiber.interrupt(slot);
   }),
 );
@@ -201,8 +213,8 @@ const report = (token: string, sizes: number[]) =>
 it.effect("a singleton batch rejects suspension without losing the assignment", () =>
   Effect.gen(function* () {
     const queue = yield* makeQueue.pipe(Effect.provide(InferenceLive));
-    const client = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const wave = yield* queue.run("EmbedTrace", [row("one")]).pipe(Effect.forkChild);
+    const client = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+    const wave = yield* queue.submit(embed, [row("one")]);
     const { token } = yield* client.Acquire();
 
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.definition[RpcId]))(
@@ -213,8 +225,8 @@ it.effect("a singleton batch rejects suspension without losing the assignment", 
     expect(error).toBeInstanceOf(InvalidCompletion);
     const reply = yield* report(token, [3]);
     yield* client.Complete(reply);
-    const results = yield* Fiber.join(wave);
-    expect(results).toEqual([Result.succeed([3])]);
+    const results = yield* wave.done;
+    expect(results).toEqual([{ _tag: "Succeeded", value: [3] }]);
   }),
 );
 
@@ -236,11 +248,9 @@ it.effect(
         ),
       );
 
-      const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(
-        Effect.provide(queue.layer),
-      );
+      const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
-      const wave = yield* queue.run("EmbedTrace", [row("one")]).pipe(Effect.forkChild);
+      const wave = yield* queue.submit(embed, [row("one")]);
       const first = yield* engine.Acquire();
       yield* TestClock.adjust(10_000);
       yield* engine.Renew(first);
@@ -300,9 +310,9 @@ it.effect(
         Effect.flip,
       );
 
-      const results = yield* Fiber.join(wave);
+      const results = yield* wave.done;
       expect(conflict).toEqual(stale);
-      expect(results).toEqual([Result.succeed([3])]);
+      expect(results).toEqual([{ _tag: "Succeeded", value: [3] }]);
     }),
 );
 
@@ -314,16 +324,17 @@ it.effect("a timeout starts at admission and ends a renewed claim without anothe
     });
 
     const queue = yield* Assignments.makeMemory(Worker.make(timed));
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const wave = yield* queue.run("EmbedTrace", [row("one")]).pipe(Effect.flip, Effect.forkChild);
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+    const { done } = yield* queue.submit(embed, [row("one")]);
+    const wave = yield* done.pipe(Effect.forkChild);
     yield* TestClock.adjust(3000);
     const grant = yield* engine.Acquire();
     yield* TestClock.adjust(1999);
     yield* engine.Renew(grant);
     expect(wave.pollUnsafe()).toBeUndefined();
     yield* TestClock.adjust(1);
-    const failure = yield* Fiber.join(wave);
-    expect(failure._tag).toBe("TimeoutError");
+    const results = yield* Fiber.join(wave);
+    expect(results).toEqual([{ _tag: "Indeterminate" }]);
     const late = yield* report(grant.token, [3]).pipe(Effect.flatMap(engine.Complete), Effect.flip);
     expect(late).toEqual(StaleAssignment.make());
   }),
@@ -340,9 +351,31 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
       run: (items) => Effect.succeed(items.map(Result.succeed)),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(fn));
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const wave = yield* queue.run("Lookup", ["a", "b", "c"]).pipe(Effect.forkChild);
+    const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ key: Schema.String }) });
+
+    const pipeline = Pipeline.make("Retry", {
+      inboxes: [jobs],
+      functions: [fn],
+      outboxes: [],
+      views: [
+        View.make("Values", {
+          query: Query.from(jobs).select((row) => ({ value: fn.call(row.key) })),
+        }),
+      ],
+    });
+
+    const host = yield* Layer.build(
+      pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(fn)))),
+    );
+
+    const service = yield* pipeline.pipe(Effect.provideContext(host));
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
+
+    const done = yield* service.evaluate(jobs.insert(["a", "b", "c"].map((key) => ({ key }))), {
+      id: "one",
+      wait: false,
+    });
+
     const first = yield* engine.Acquire();
     const encode = Schema.encodeEffect(exitCodec(fn[RpcId]));
     const initial = [Result.succeed("ok"), Result.fail("busy"), Result.succeed("done")];
@@ -363,12 +396,16 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     const exit = yield* encode(Exit.succeed([Result.fail("still busy")]));
     yield* engine.Complete({ token: second.token, exit });
 
-    const results = yield* Fiber.join(wave);
+    yield* done;
+
+    const results = yield* service.evaluate(
+      Query.from(fn.logicalCalls).select((row) => ({ input: row.input, status: row.status })),
+    );
 
     expect(results).toEqual([
-      Result.succeed("ok"),
-      Result.fail("still busy"),
-      Result.succeed("done"),
+      { input: "a", status: { _tag: "Succeeded", value: "ok" } },
+      { input: "b", status: { _tag: "Failed", error: "still busy" } },
+      { input: "c", status: { _tag: "Succeeded", value: "done" } },
     ]);
   }),
 );
@@ -382,10 +419,10 @@ it.effect("the queue validates the whole wave before evaluating any demand", () 
     );
 
     const failure = yield* Effect.flip(
-      queue.run("EmbedTrace", [row("valid"), { text: "bad", estimatedTokens: NaN }]),
+      queue.submit(embed, [row("valid"), { text: "bad", estimatedTokens: NaN }]),
     );
 
-    expect(failure._tag).toBe("SchemaError");
+    expect(failure).toMatchObject({ _tag: "EngineError", cause: { _tag: "SchemaError" } });
   }),
 );
 
@@ -414,8 +451,9 @@ it.effect("one decoded estimate can supply two demand fields", () =>
       ),
     );
 
-    const failure = yield* Effect.flip(queue.run("Count", [{ estimate: 7 }]));
-    expect(failure._tag).toBe("Unschedulable");
+    const wave = yield* queue.submit(fn, [{ estimate: 7 }]);
+    const failure = yield* Effect.flip(wave.done);
+    expect(failure).toMatchObject({ _tag: "EngineError", cause: { _tag: "Unschedulable" } });
   }),
 );
 
@@ -475,14 +513,12 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
       ),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
-    const wave = yield* queue
-      .run("EmbedTrace", [row("a"), row("123456789")])
-      .pipe(Effect.forkChild);
+    const wave = yield* queue.submit(embed, [row("a"), row("123456789")]);
 
     const first = yield* engine.Acquire();
-    const otherWave = yield* queue.run("Other", [{ tokens: 2 }]).pipe(Effect.forkChild);
+    const otherWave = yield* queue.submit(other, [{ tokens: 2 }]);
     const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
     yield* TestClock.adjust(200);
     yield* report(first.token, [1, 9]).pipe(Effect.flatMap(engine.Complete));
@@ -494,9 +530,9 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
     const reply = Exit.succeed([Result.succeed("x")]);
     const exit = yield* Schema.encodeEffect(exitCodec(other[RpcId]))(reply);
     yield* engine.Complete({ token: second.token, exit });
-    const otherResults = yield* Fiber.join(otherWave);
-    const results = yield* Fiber.join(wave);
-    expect(otherResults).toEqual([Result.succeed("x")]);
+    const otherResults = yield* otherWave.done;
+    const results = yield* wave.done;
+    expect(otherResults).toEqual([{ _tag: "Succeeded", value: "x" }]);
     expect(results).toHaveLength(2);
   }),
 );
@@ -517,15 +553,17 @@ it.effect(
         ),
       );
 
-      const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(
-        Effect.provide(queue.layer),
-      );
+      const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
-      const impossible = yield* Effect.flip(queue.run("EmbedTrace", [row("a"), row("123456789")]));
+      const oversized = yield* queue.submit(embed, [row("a"), row("123456789")]);
+      const impossible = yield* Effect.flip(oversized.done);
 
-      expect(impossible).toEqual(Assignments.Unschedulable.make({ tag: "EmbedTrace", index: 1 }));
+      expect(impossible).toMatchObject({
+        _tag: "EngineError",
+        cause: Unschedulable.make({ tag: "EmbedTrace", index: 1 }),
+      });
 
-      const wave = yield* queue.run("EmbedTrace", [row("12345"), row("x")]).pipe(Effect.forkChild);
+      const wave = yield* queue.submit(embed, [row("12345"), row("x")]);
       const first = yield* engine.Acquire();
       expect(first.payload).toMatchObject({ inputs: [row("12345")] });
       yield* report(first.token, [5]).pipe(Effect.flatMap(engine.Complete));
@@ -533,13 +571,17 @@ it.effect(
       const second = yield* engine.Acquire();
       expect(second.payload).toMatchObject({ inputs: [row("x")] });
       yield* report(second.token, [1]).pipe(Effect.flatMap(engine.Complete));
-      const results = yield* Fiber.join(wave);
-      expect(results).toEqual([Result.succeed([5]), Result.succeed([1])]);
+      const results = yield* wave.done;
+
+      expect(results).toEqual([
+        { _tag: "Succeeded", value: [5] },
+        { _tag: "Succeeded", value: [1] },
+      ]);
     }),
 );
 
 it.effect(
-  "hard limits override preference, and withdrawal never releases an active slot early",
+  "hard limits override preference, and interrupting a waiter leaves queued and active work intact",
   () =>
     Effect.gen(function* () {
       const pool = Resource.make("Pool", { demand: Schema.Struct({ tokens: Schema.Finite }) });
@@ -567,32 +609,39 @@ it.effect(
         ),
       );
 
-      const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(
-        Effect.provide(queue.layer),
+      const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+
+      const { done } = yield* queue.submit(
+        single,
+        [1, 9, 3].map((tokens) => ({ tokens })),
       );
 
-      const wave = yield* queue
-        .run(
-          "Single",
-          [1, 9, 3].map((tokens) => ({ tokens })),
-        )
-        .pipe(Effect.forkChild);
+      const wave = yield* done.pipe(Effect.forkChild);
 
       const first = yield* engine.Acquire();
       expect(first.payload).toMatchObject({ inputs: [{ tokens: 3 }] });
       yield* Fiber.interrupt(wave);
-      const replacement = yield* queue.run("Single", [{ tokens: 2 }]).pipe(Effect.forkChild);
+      const replacement = yield* queue.submit(single, [{ tokens: 2 }]);
       const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
       yield* TestClock.adjust(100);
       expect(waiting.pollUnsafe()).toBeUndefined();
-      const renewal = yield* Effect.result(engine.Renew(first));
-      expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
+      yield* engine.Renew(first);
       const reply = Exit.succeed([Result.succeed(3)]);
       const exit = yield* Schema.encodeEffect(exitCodec(single[RpcId]))(reply);
       yield* engine.Complete({ token: first.token, exit });
+      const renewal = yield* Effect.result(engine.Renew(first));
+      expect(renewal).toEqual(Result.fail(StaleAssignment.make()));
       const next = yield* Fiber.join(waiting);
       expect(next.payload).toMatchObject({ inputs: [{ tokens: 2 }] });
-      yield* Fiber.interrupt(replacement);
+
+      const second = yield* Schema.encodeEffect(exitCodec(single[RpcId]))(
+        Exit.succeed([Result.succeed(2)]),
+      );
+
+      yield* engine.Complete({ token: next.token, exit: second });
+      yield* replacement.done;
+      const pending = yield* engine.Acquire();
+      expect(pending.payload).toMatchObject({ inputs: [{ tokens: 1 }] });
     }),
 );
 
@@ -627,8 +676,8 @@ it.effect("a custom selector cannot bypass eligibility and sleeps until the exac
       }),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const wave = yield* queue.run("Render", ["a", "b"]).pipe(Effect.forkChild);
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+    yield* queue.submit(fn, ["a", "b"]);
     const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
     yield* TestClock.adjust(712);
     expect(waiting.pollUnsafe()).toBeUndefined();
@@ -637,7 +686,6 @@ it.effect("a custom selector cannot bypass eligibility and sleeps until the exac
     const grant = yield* Fiber.join(waiting);
     expect(grant.payload).toMatchObject({ inputs: ["b"] });
     expect(observations).toEqual([0, 713]);
-    yield* Fiber.interrupt(wave);
   }),
 );
 
@@ -664,8 +712,8 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
       }),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const wave = yield* queue.run("EmbedTrace", [row("a"), row("two")]).pipe(Effect.forkChild);
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+    const wave = yield* queue.submit(embed, [row("a"), row("two")]);
     const slow = yield* engine.Acquire().pipe(Effect.forkChild);
     yield* Deferred.await(paused);
     const fast = yield* engine.Acquire();
@@ -673,8 +721,13 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
     yield* TestClock.adjust(1);
     expect(slow.pollUnsafe()).toBeUndefined();
     yield* report(fast.token, [1, 3]).pipe(Effect.flatMap(engine.Complete));
-    const results = yield* Fiber.join(wave);
-    expect(results).toEqual([Result.succeed([1]), Result.succeed([3])]);
+    const results = yield* wave.done;
+
+    expect(results).toEqual([
+      { _tag: "Succeeded", value: [1] },
+      { _tag: "Succeeded", value: [3] },
+    ]);
+
     yield* Fiber.interrupt(slow);
   }),
 );
@@ -698,16 +751,14 @@ it.effect("a window closing during selection lets the next eligible batch run", 
       }),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const early = yield* queue.run("EmbedTrace", [row("a")]).pipe(Effect.forkChild);
-    const late = yield* queue.run("EmbedTrace", [row("longer")]).pipe(Effect.forkChild);
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+    yield* queue.submit(embed, [row("a")]);
+    yield* queue.submit(embed, [row("longer")]);
     yield* TestClock.adjust(0);
     const slot = yield* engine.Acquire().pipe(Effect.forkChild);
     yield* TestClock.adjust(100);
     const grant = yield* Fiber.join(slot);
     expect(grant.payload).toMatchObject({ inputs: [row("longer")] });
-    yield* Fiber.interrupt(early);
-    yield* Fiber.interrupt(late);
   }),
 );
 
@@ -717,24 +768,24 @@ it.effect("the sliding window counts each batch once, even after completion", ()
       Effect.provide(Inference.layer(Resource.maxRequests(2, "1 second"))),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
     for (const text of ["a", "b"]) {
-      const batch = yield* queue.run("EmbedTrace", [row(text), row("xy")]).pipe(Effect.forkChild);
+      const batch = yield* queue.submit(embed, [row(text), row("xy")]);
       const grant = yield* engine.Acquire();
       yield* report(grant.token, [1, 2]).pipe(Effect.flatMap(engine.Complete));
-      yield* Fiber.join(batch);
+      yield* batch.done;
       yield* TestClock.adjust(100);
     }
 
-    const next = yield* queue.run("EmbedTrace", [row("c")]).pipe(Effect.forkChild);
+    const next = yield* queue.submit(embed, [row("c")]);
     const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
     yield* TestClock.adjust(799);
     expect(waiting.pollUnsafe()).toBeUndefined();
     yield* TestClock.adjust(1);
     const grant = yield* Fiber.join(waiting);
     yield* report(grant.token, [1]).pipe(Effect.flatMap(engine.Complete));
-    yield* Fiber.join(next);
+    yield* next.done;
   }),
 );
 
@@ -749,12 +800,12 @@ it.effect("a batch consumes one slot and every logical token", () =>
       ),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
-    const batch = yield* queue.run("EmbedTrace", [row("12345"), row("a")]).pipe(Effect.forkChild);
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+    const batch = yield* queue.submit(embed, [row("12345"), row("a")]);
     const first = yield* engine.Acquire();
-    const next = yield* queue.run("EmbedTrace", [row("b")]).pipe(Effect.forkChild);
+    const next = yield* queue.submit(embed, [row("b")]);
     const second = yield* engine.Acquire();
-    const third = yield* queue.run("EmbedTrace", [row("c")]).pipe(Effect.forkChild);
+    const third = yield* queue.submit(embed, [row("c")]);
     const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
     yield* report(second.token, [1]).pipe(Effect.flatMap(engine.Complete));
     yield* TestClock.adjust(249);
@@ -764,9 +815,9 @@ it.effect("a batch consumes one slot and every logical token", () =>
     expect(last.payload).toMatchObject({ inputs: [row("c")] });
     yield* report(first.token, [5, 1]).pipe(Effect.flatMap(engine.Complete));
     yield* report(last.token, [1]).pipe(Effect.flatMap(engine.Complete));
-    yield* Fiber.join(batch);
-    yield* Fiber.join(next);
-    yield* Fiber.join(third);
+    yield* batch.done;
+    yield* next.done;
+    yield* third.done;
   }),
 );
 
@@ -787,7 +838,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
       Effect.provide([FairShareLive, DocumentLockLive, PromptCacheLive]),
     );
 
-    const engine = yield* RpcTest.makeClient(Assignments.Control).pipe(Effect.provide(queue.layer));
+    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
 
     const inputs = [
       { organizationId: "a", documentId: "locked", prefix: "warm" },
@@ -797,7 +848,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
       { organizationId: "b", documentId: "hot", prefix: "warm" },
     ];
 
-    const wave = yield* queue.run("Task", inputs).pipe(Effect.forkChild);
+    yield* queue.submit(task, inputs);
     const first = yield* engine.Acquire();
     expect(first.payload).toMatchObject({ inputs: [inputs[0]] });
     const second = yield* engine.Acquire();
@@ -812,6 +863,5 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     yield* engine.Complete({ token: first.token, exit });
     const fourth = yield* engine.Acquire();
     expect(fourth.payload).toMatchObject({ inputs: [inputs[2]] });
-    yield* Fiber.interrupt(wave);
   }),
 );

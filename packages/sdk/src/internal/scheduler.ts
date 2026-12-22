@@ -1,28 +1,22 @@
 import type * as Arr from "effect/Array";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Order from "effect/Order";
 
 import type * as Resource from "./resource.ts";
-import { project } from "./value.ts";
 
-// Local ids are positions within a single finite queue. The application graph owns demand.
-// Tractorbeam derives candidates by excluding terminal outcomes and active claims.
-// Two consumers sharing a key still need one result when one withdraws.
-// At zero, withdraw pending work. A late result cannot recreate demand.
-// TODO: Define cancellation of running work separately from retracting its last consumer.
+// IDs name inputs in this snapshot. The engine includes the compatible
+// input group and the function's projected fields in each batch key.
 export type Computation = {
   readonly id: number;
   readonly maxSize: number;
-  readonly wave: number;
-  readonly batchKey?: readonly unknown[] | undefined;
+  readonly batchKey: readonly unknown[];
 };
 
 // Each selection describes one physical dispatch. A retry can regroup computations.
 // Only authorization consumes an attempt and starts its timeout. Selecting a batch is free.
-export type PhysicalCall = { readonly calls: Arr.NonEmptyReadonlyArray<number> };
+export type Candidate = { readonly calls: Arr.NonEmptyReadonlyArray<number> };
 
 // A policy needs the collection to compare tenants, pack batches and reuse warm prefixes.
 // A distributed scheduler should read indexed
@@ -31,7 +25,7 @@ export type State = {
   readonly pending: readonly Computation[];
   readonly now: number;
   // Every resource's verdict on one proposed batch, combined as Resource.combine does.
-  readonly evaluate: (call: PhysicalCall) => Resource.Evaluation;
+  readonly evaluate: (candidate: Candidate) => Resource.Evaluation;
 };
 
 // The application graph says which results are needed. The execution graph chooses
@@ -39,17 +33,17 @@ export type State = {
 // must recheck live demand, batch compatibility, unique claims and all hard constraints.
 // Outside-TI: delay every input including clock observations. Feed committed reservations
 // back at the next logical time. Otherwise a selection can consume the last slot, retract
-// itself, free the slot and repeat. Withdrawal never undoes a committed execution.
+// itself, free the slot and repeat. Withdrawal never undoes a committed physical call.
 // TODO: Explore user-defined relational operators with indexed partition state and
 // change batches for solvers that consume and retract many rows, beyond scalar Fn and batching.
 // One free worker slot per selection. Undefined waits for new facts or a resource deadline.
-export type Policy = { readonly select: (state: State) => Effect.Effect<PhysicalCall | undefined> };
+export type Policy = { readonly select: (state: State) => Effect.Effect<Candidate | undefined> };
 
 function compatible(first: Computation, next: Computation) {
-  return first.wave === next.wave && Equal.equals(first.batchKey, next.batchKey);
+  return Equal.equals(first.batchKey, next.batchKey);
 }
 
-export function validate(pending: ReadonlyMap<number, Computation>, { calls }: PhysicalCall) {
+export function validate(pending: ReadonlyMap<number, Computation>, { calls }: Candidate) {
   const first = pending.get(calls[0]);
 
   if (
@@ -72,7 +66,7 @@ const compareScores = Order.Array(Order.Number);
 export const fifo: Policy = {
   select: ({ pending, evaluate }) =>
     Effect.sync(() => {
-      let best: PhysicalCall | undefined;
+      let best: Candidate | undefined;
       let high: readonly number[] | undefined;
 
       for (let i = 0; i < pending.length;) {
@@ -111,49 +105,4 @@ export const fifo: Policy = {
 
 export const Scheduler = Context.Reference<Policy>("@tractorbeam/sdk/Scheduler", {
   defaultValue: () => fifo,
-});
-
-// One finite wave of distinct misses for a single procedure. The worker sees
-// only admitted assignments. Its protocol also validates remote assignments.
-export const schedule = Effect.fnUntraced(function* (
-  scheduler: Policy,
-  inputs: readonly unknown[],
-  batch?: { maxSize: number; key?: readonly string[] },
-) {
-  const maxSize = batch?.maxSize ?? 1;
-
-  if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
-    return yield* Effect.die("Invalid batch size");
-  }
-
-  const pending = new Map(
-    inputs.map((input, id) => [
-      id,
-      { id, wave: 0, maxSize, batchKey: batch?.key && project(input, batch.key) },
-    ]),
-  );
-
-  const batches: PhysicalCall[] = [];
-  const now = yield* Clock.currentTimeMillis;
-
-  while (pending.size) {
-    const selected = yield* scheduler.select({
-      now,
-      pending: Array.from(pending.values()),
-      evaluate: () => ({ status: "ready" }),
-    });
-
-    if (!selected) {
-      return yield* Effect.die("Closed wave cannot wait for new facts");
-    }
-
-    validate(pending, selected);
-    batches.push(selected);
-
-    for (const id of selected.calls) {
-      pending.delete(id);
-    }
-  }
-
-  return batches;
 });

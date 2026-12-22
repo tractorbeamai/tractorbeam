@@ -82,7 +82,7 @@ The name in `Resource.make("Inference", ...)` identifies the resource within the
 
 ## Function attempts
 
-The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one invocation. It doesn't set a deadline for the entire evaluation.
+The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one physical call. It doesn't set a deadline for the entire evaluation.
 
 | Deployment | What to allow for |
 | --- | --- |
@@ -90,7 +90,7 @@ The [function's timeout and retry policy](fn.md#implementation-options) applies 
 | HTTP handler | The timeout includes the round trip to the handler. A [disconnect](worker.md#when-a-worker-disconnects) can end an attempt early. |
 | Polling worker | A call can wait indefinitely for an available worker without using an attempt. Once it starts, the timeout includes network time to return the answer. |
 
-For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each invocation gets its own five-second timeout.
+For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDelay: "1 second" }`, the first retry waits one second and the second waits two. Each physical call gets its own five-second timeout.
 
 Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input.
 

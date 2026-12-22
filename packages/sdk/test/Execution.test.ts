@@ -1,16 +1,18 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Worker } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
+import * as Arr from "effect/Array";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Match from "effect/Match";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Dispatch from "../src/internal/dispatch.ts";
-import * as Execution from "../src/internal/execution.ts";
+import * as Fn from "../src/internal/fn.ts";
+import * as LogicalCall from "../src/internal/logicalCall.ts";
+import * as PhysicalCall from "../src/internal/physicalCall.ts";
 import * as Replay from "../src/internal/replay.ts";
 import { layerMemory, Storage, Transaction } from "../src/internal/storage.ts";
-import { Rpcs } from "../src/internal/worker.ts";
+import * as Worker from "../src/internal/worker.ts";
 import { Suspended } from "../src/internal/workerProtocol.ts";
 
 const Job = Fn.make("Job", {
@@ -21,10 +23,10 @@ const Job = Fn.make("Job", {
   run: (n) => Effect.succeed(n),
 });
 
-const logical = { id: "logical", schema: Execution.LogicalCall(Job) };
-const physical = { id: "physical", schema: Execution.PhysicalCall(Job) };
+const logicalCalls = { id: "logicalCalls", schema: LogicalCall.LogicalCall(Job) };
+const physicalCall = { id: "physicalCall", schema: PhysicalCall.PhysicalCall(Job) };
 
-function queued(logicalCallId: string): Execution.LogicalCall {
+function queued(logicalCallId: string): LogicalCall.LogicalCall {
   return {
     functionId: Job.id,
     logicalCallId,
@@ -53,9 +55,9 @@ it.effect.prop(
       const logicalCallId = "a";
       let call = queued(logicalCallId);
 
-      const history: Execution.History = {
-        logical: new Map([[logicalCallId, call]]),
-        physical: new Map(),
+      const history: LogicalCall.History = {
+        logicalCalls: new Map([[logicalCallId, call]]),
+        physicalCalls: new Map(),
         dependencies: new Map(),
       };
 
@@ -64,19 +66,17 @@ it.effect.prop(
       const functions = new Map([[Job.id, Job]]);
 
       for (const [step, move] of moves.entries()) {
-        const resume = Execution.Event.Resumed({ budget });
-
-        if (Execution.settled(call)) {
-          expect(Execution.transition(call, resume)).toBe(call);
-          expect(Execution.transition(call, Execution.Event.Abandoned())).toBe(call);
+        if (LogicalCall.settled(call)) {
+          expect(LogicalCall.recover(call, budget)).toBe(call);
+          expect(LogicalCall.abandon(call)).toBe(call);
+          expect(() => LogicalCall.start(call)).toThrow(/Cannot start/);
+          expect(() => LogicalCall.reject(call)).toThrow(/Cannot reject/);
+          expect(() => LogicalCall.settle(call, undefined, budget)).toThrow(/Cannot settle/);
           continue;
         }
 
         if (move === "restart" || move === "abandon") {
-          call = Execution.transition(
-            call,
-            move === "restart" ? resume : Execution.Event.Abandoned(),
-          );
+          call = move === "restart" ? LogicalCall.recover(call, budget) : LogicalCall.abandon(call);
 
           if (move === "restart" && replay) {
             expect(call.status._tag).toBe("Suspended");
@@ -86,13 +86,20 @@ it.effect.prop(
             attempt++;
           }
 
-          const next = yield* Replay.prepare(call, functions, history);
+          const pending = LogicalCall.next(
+            call,
+            { maxAttempts: budget, initialDelay: 100 },
+            history,
+          )!;
+
+          expect(pending.delay).toBe(replay ? 0 : [0, 100, 200][attempt - 1]);
+          const next = yield* Replay.prepare(pending, functions, history);
           expect(next.attempt).toBe(attempt);
           expect(attempt).toBeLessThanOrEqual(budget);
-          const report = { physicalCallId: `p${step}`, startedAt: step, attempt };
-          const start = Execution.Event.Started({ logicalCallId, report });
-          Execution.record(history, [start]);
-          call = Execution.transition(call, start);
+          const physicalCallId = `p${step}`;
+          const running = PhysicalCall.running(Job.id, physicalCallId, step, [next]);
+          call = LogicalCall.start(call);
+          expect(call.attempt).toBe(attempt);
           expect(call.status._tag).toBe("Running");
 
           const reply = Match.value(move).pipe(
@@ -107,14 +114,14 @@ it.effect.prop(
 
           const retry = attempt < budget && (move === "failure" || move === "lost");
 
-          const event = Execution.Event.Replied({
-            logicalCallId,
-            retry,
-            report: { ...report, completedAt: step + 1, reply },
-          });
+          const outcome =
+            reply === undefined
+              ? PhysicalCall.Outcome.Unknown()
+              : PhysicalCall.Outcome.Replied({ replies: [reply] });
 
-          Execution.record(history, [event]);
-          call = Execution.transition(call, event);
+          const finished = PhysicalCall.finish(running, outcome, step + 1);
+          history.physicalCalls.set(physicalCallId, finished);
+          call = LogicalCall.settle(call, finished.calls[0].reply, budget);
           replay = move === "suspend";
 
           if (replay) {
@@ -123,11 +130,11 @@ it.effect.prop(
               status: { _tag: "Succeeded" as const, value: step },
             };
 
-            history.logical.set(child.logicalCallId, child);
-            yield* Replay.bind(call, event.report, functions, history, () => child);
-            expect(Replay.ready(call, history)).toBe(true);
+            history.logicalCalls.set(child.logicalCallId, child);
+            yield* Replay.bind(call, physicalCallId, reply, functions, history, () => child);
+            expect(LogicalCall.next(call, { maxAttempts: budget }, history)).toBeDefined();
 
-            expect(history.physical.get(report.physicalCallId)!.calls[0].reply).toEqual(
+            expect(history.physicalCalls.get(physicalCallId)!.calls[0].reply).toEqual(
               Suspended.make({ calls: [{ functionId: Job.id, input: step }] }),
             );
           }
@@ -149,70 +156,79 @@ it.effect.prop(
           }
         }
 
-        history.logical.set(logicalCallId, call);
-        const invocations = [...history.physical.values()];
+        history.logicalCalls.set(logicalCallId, call);
+        const physicalCalls = [...history.physicalCalls.values()];
 
         yield* db.commit(
           Effect.gen(function* () {
             const tx = yield* Transaction;
-            yield* tx.replace(logical, [call]);
-            yield* tx.replace(physical, invocations);
+            yield* tx.replace(logicalCalls, [call]);
+            yield* tx.replace(physicalCall, physicalCalls);
           }),
         );
 
-        const stored = yield* db.snapshot(logical);
-        const batches = yield* db.snapshot(physical);
+        const stored = yield* db.snapshot(logicalCalls);
+        const batches = yield* db.snapshot(physicalCall);
         expect(stored.rows).toEqual([call]);
-        expect(batches.rows).toEqual(invocations);
+        expect(batches.rows).toEqual(physicalCalls);
       }
     }).pipe(Effect.provide(layerMemory)),
 );
 
 it.effect("a shared physical call retries only the input with budget left", () =>
   Effect.gen(function* () {
-    const rpc = Worker.make(Job)[Rpcs].requests.get(Job.id)!;
+    const rpc = Worker.make(Job)[Worker.Rpcs].requests.get(Job.id)!;
 
-    const history: Execution.History = {
-      logical: new Map([
-        ["a", queued("a")],
+    const history: LogicalCall.History = {
+      logicalCalls: new Map([
+        ["a", { ...queued("a"), attempt: 1 }],
         ["b", queued("b")],
       ]),
-      physical: new Map(),
+      physicalCalls: new Map(),
       dependencies: new Map(),
     };
 
+    const budget = Context.get(rpc.annotations, Fn.Requirements).retry.maxAttempts;
+    const functions = new Map([[Job.id, Job]]);
+    let pending = [...history.logicalCalls.values()];
     let batch = 0;
 
-    yield* Dispatch.retry(
-      rpc,
-      [
-        { logicalCallId: "a", input: 1, attempt: 2, wait: true },
-        { logicalCallId: "b", input: 2, attempt: 1, wait: false },
-      ],
-      (_, items, started) =>
-        Effect.gen(function* () {
-          const physicalCallId = `p${++batch}`;
-          yield* started!(items, physicalCallId, batch);
-          return items.map(({ attempt }) => ({
-            physicalCallId,
-            startedAt: batch,
-            completedAt: batch + 1,
-            attempt,
-            reply: batch === 1 ? Result.fail("boom") : Result.succeed(2),
-          }));
-        }),
-      (events) =>
-        Effect.sync(() => {
-          Execution.record(history, events);
+    while (Arr.isArrayNonEmpty(pending)) {
+      const items = yield* Effect.forEach(
+        pending,
+        (call) =>
+          Replay.prepare(
+            LogicalCall.next(call, { maxAttempts: budget }, history)!,
+            functions,
+            history,
+          ),
+        { concurrency: 1 },
+      );
 
-          for (const event of events) {
-            const call = history.logical.get(event.logicalCallId)!;
-            history.logical.set(event.logicalCallId, Execution.transition(call, event));
-          }
-        }),
-    );
+      const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
+      const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
 
-    expect([...history.physical.values()]).toMatchObject([
+      const finished = PhysicalCall.finish(
+        running,
+        PhysicalCall.Outcome.Replied({ replies }),
+        batch + 1,
+      );
+
+      history.physicalCalls.set(finished.physicalCallId, finished);
+      pending = [];
+
+      for (const { logicalCallId, reply } of finished.calls) {
+        const call = LogicalCall.start(history.logicalCalls.get(logicalCallId)!);
+        const next = LogicalCall.settle(call, reply, budget);
+        history.logicalCalls.set(logicalCallId, next);
+
+        if (LogicalCall.Status.guards.Retrying(next.status)) {
+          pending.push(next);
+        }
+      }
+    }
+
+    expect([...history.physicalCalls.values()]).toMatchObject([
       {
         calls: [
           { logicalCallId: "a", attempt: 2 },
@@ -222,7 +238,7 @@ it.effect("a shared physical call retries only the input with budget left", () =
       { calls: [{ logicalCallId: "b", attempt: 2 }] },
     ]);
 
-    expect(history.logical.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
-    expect(history.logical.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
+    expect(history.logicalCalls.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
+    expect(history.logicalCalls.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
   }),
 );

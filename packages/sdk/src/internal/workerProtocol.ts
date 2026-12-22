@@ -56,7 +56,7 @@ export const Suspended = Schema.TaggedStruct("Suspended", {
   calls: Schema.NonEmptyArray(Call),
 });
 
-// One RPC represents one physical invocation. The engine retains the ordered
+// One RPC represents one physical call. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
 // The engine sends domain values, so the payload and replies use type schemas:
 // input transformations (e.g. parsing an inbox envelope) must not run again

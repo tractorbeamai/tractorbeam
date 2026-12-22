@@ -20,12 +20,12 @@ Suppose the first request fails and the recognition function's policy allows ano
 
 When recognition succeeds, the parent replays as usual. Here's what you'd see in [function history](../reference/fn.md#inspect-missing-results) if the page didn't need any further processing:
 
-| Worker invocation | Function       | Attempt | What happened                         |
-| ----------------- | -------------- | ------- | ------------------------------------- |
-| First             | Read document  | 1       | Suspended to wait for text            |
-| Second            | Recognize text | 1       | Service was busy                      |
-| Third             | Recognize text | 2       | Returned text                         |
-| Fourth            | Read document  | 1       | Used the text and returned the result |
+| Physical call | Function       | Attempt | What happened                         |
+| ------------- | -------------- | ------- | ------------------------------------- |
+| First         | Read document  | 1       | Suspended to wait for text            |
+| Second        | Recognize text | 1       | Service was busy                      |
+| Third         | Recognize text | 2       | Returned text                         |
+| Fourth        | Read document  | 1       | Used the text and returned the result |
 
 The reader ran twice but used only one attempt. Disabling retries on the reader would still allow it to finish. Disabling retries on the recognition function would leave the reader with a failure to handle.
 
