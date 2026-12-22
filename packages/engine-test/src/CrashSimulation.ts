@@ -574,8 +574,12 @@ export function suite<E, SE>(
             keys.length,
           );
 
+          // A later input can replace the value a generated query passed to Double before
+          // that call starts. If the query still needed it, the output above would differ.
+          const allowed = fn === "Double" ? ["Succeeded", "Queued"] : ["Succeeded"];
+
           for (const call of calls) {
-            expect(call.status._tag, report(`${fn} call ${call.key}`)).toBe("Succeeded");
+            expect(allowed, report(`${fn} call ${call.key}`)).toContain(call.status._tag);
           }
         }
 

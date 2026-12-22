@@ -1168,6 +1168,80 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }).pipe(Effect.provide(Live));
   });
 
+  it.effect(`${name}: a queued call runs only while something needs it`, () => {
+    const slot = Resource.make("Slot");
+    const release = Deferred.makeUnsafe<void>();
+    const runs: string[] = [];
+
+    const Slow = Fn.make("Slow", {
+      input: Schema.String,
+      output: Schema.String,
+      resources: [slot],
+      run: (value) =>
+        Effect.suspend(() => {
+          runs.push(value);
+          return Effect.as(Deferred.await(release), value);
+        }),
+    });
+
+    const Results = View.make("Results", {
+      query: current.select((r) => ({ value: Slow.call(r.value) })),
+    });
+
+    const pipeline = Pipeline.make("Skipping", {
+      inboxes: [Events],
+      functions: [Slow],
+      views: [Results],
+      outboxes: [],
+    });
+
+    const Live = layer(pipeline).pipe(Layer.provide(slot.layer(Resource.maxConcurrency(1))));
+
+    const statuses = Query.from(Slow.logicalCalls).select((c) => ({
+      value: c.input,
+      status: c.status._tag,
+    }));
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      const rows = [row(1, "busy", "a")];
+      yield* service.evaluate(Events.insert(rows), { id: "1", wait: false }).pipe(Effect.asVoid);
+      yield* TestClock.adjust(0);
+
+      // The only slot is taken, so these two wait. One loses its row before it starts.
+      const batch = [row(1, "dropped", "b"), row(1, "read", "c")];
+      const accepted = yield* service.evaluate(Events.insert(batch), { id: "2", wait: false });
+      const gone = [row(2, "deleted", "b"), row(2, "deleted", "c")];
+      yield* service.evaluate(Events.insert(gone), { id: "3", wait: false }).pipe(Effect.asVoid);
+
+      // A finite query needs its calls even though no view does.
+      const read = yield* service.evaluate(
+        Query.from(Events)
+          .where((r) => eq(r.value, "read"))
+          .select((r) => ({ value: Slow.call(r.value) })),
+        { wait: false },
+      );
+
+      yield* Deferred.succeed(release, undefined);
+      yield* accepted;
+      const found = yield* read;
+      expect(found).toEqual([{ value: "read" }]);
+      expect(runs).toEqual(["busy", "read"]);
+      const skipped = yield* service.evaluate(statuses);
+
+      expectRows(skipped, [
+        { value: "busy", status: "Succeeded" },
+        { value: "dropped", status: "Queued" },
+        { value: "read", status: "Succeeded" },
+      ]);
+
+      yield* service.evaluate(Events.insert([row(3, "dropped", "b")]), { id: "4" });
+      expect(runs).toEqual(["busy", "read", "dropped"]);
+      const snapshot = yield* service.snapshot(Results);
+      expectRows(snapshot.rows, [{ value: "busy" }, { value: "dropped" }]);
+    }).pipe(Effect.provide(Live));
+  });
+
   it.effect(`${name}: identical projections in different functions never share work`, () => {
     const options = { input: Requests.schema, output: Schema.String, key: [] } as const;
     const calls: string[] = [];
