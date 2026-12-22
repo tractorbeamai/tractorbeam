@@ -620,7 +620,7 @@ export const make = Effect.fnUntraced(function* (
         const rows = yield* tx.rows(results.get(query)!);
         const last = before.rows.get(id)!;
         before.rows.set(id, rows);
-        const changes = yield* Effect.try({ try: () => difference(rows, last), catch: error });
+        const changes = difference(rows, last);
 
         if (changes.length) {
           const delivery: Delivery = {
