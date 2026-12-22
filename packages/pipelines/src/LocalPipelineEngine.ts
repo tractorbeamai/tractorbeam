@@ -1,1 +1,1 @@
-export { layerMemory, layerSql } from "./internal/localPipelineEngine.ts";
+export { layerMemory, layerSql, run } from "./internal/localPipelineEngine.ts";

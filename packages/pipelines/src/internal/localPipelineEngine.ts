@@ -17,6 +17,8 @@ import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { Database } from "./database.ts";
@@ -97,6 +99,38 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
   }
 
   return local;
+}
+
+/**
+ * Runs a program against one pipeline with everything it needs: `storage` holds
+ * the pipeline's state, and `providers` supplies the services that its functions,
+ * outboxes and the program use.
+ *
+ * Returns an ordinary Effect. Nothing starts until you run it: each run opens the
+ * storage, providers and engine, then closes them when the program ends. Export it as the default from `tractorbeam.run.ts` for
+ * `tractorbeam run`, or run it yourself.
+ */
+export function run<P extends Worker.Implemented, Id, StorageError, ProvidersError, A, E, R>(
+  pipeline: P & {
+    layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
+  },
+  options: {
+    readonly storage: Layer.Layer<SqlClient.SqlClient, StorageError>;
+    // Inferring from the pipeline and program alone reports a missing service here.
+    readonly providers: Layer.Layer<
+      NoInfer<Worker.LocalRequirements<P> | Exclude<R, Id>>,
+      ProvidersError
+    >;
+  },
+  program: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | EngineError | SqlError.SqlError | StorageError | ProvidersError> {
+  // Only the engine sees `storage`, so a function can use a SqlClient of its own.
+  const engine = withDatabase(SqlDatabase.layer.pipe(Layer.provide(options.storage)))(pipeline);
+  const Live = Layer.provideMerge(engine, options.providers);
+
+  // TypeScript can't subtract generic services. The options above require each one.
+  // oxlint-disable-next-line effecttsgo/strict-effect-provide -- This is the application's entry point.
+  return Effect.provide(program, Live) as Effect.Effect<A, E | Layer.Error<typeof Live>>;
 }
 
 /** @internal */

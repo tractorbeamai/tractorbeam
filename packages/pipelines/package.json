@@ -21,6 +21,9 @@
     "url": "git+https://github.com/tractorbeamai/tractorbeam.git",
     "directory": "packages/pipelines"
   },
+  "bin": {
+    "tractorbeam": "./src/internal/cli.ts"
+  },
   "files": [
     "lib",
     "src",
@@ -37,6 +40,9 @@
     "./*/index": null
   },
   "publishConfig": {
+    "bin": {
+      "tractorbeam": "./lib/internal/cli.js"
+    },
     "exports": {
       "./package.json": "./package.json",
       ".": {
@@ -64,6 +70,7 @@
     "test:fuzz": "FUZZ=1 vitest run --testTimeout=0 -t '^fuzz: '"
   },
   "dependencies": {
+    "@effect/platform-node-shared": "catalog:",
     "@effect/sql-sqlite-node": "catalog:"
   },
   "devDependencies": {
