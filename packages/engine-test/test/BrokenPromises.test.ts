@@ -89,12 +89,10 @@ describe("broken promises", () => {
         const doc = { key: "guide", text: "hello" };
 
         const newest = yield* service.evaluate(Docs.insert([{ ...doc, revision: 2 }]), {
-          id: "newest",
           wait: false,
         });
 
         const stale = yield* service.evaluate(Docs.insert([{ ...doc, revision: 1 }]), {
-          id: "stale",
           wait: false,
         });
 
@@ -159,8 +157,8 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "a", wait: false });
-        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { id: "b", wait: false });
+        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false });
+        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { wait: false });
         yield* Deferred.await(labelling);
         yield* Deferred.succeed(read, undefined);
 
@@ -212,8 +210,8 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "a", wait: false });
-        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { id: "b", wait: false });
+        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false });
+        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { wait: false });
 
         yield* service.snapshot(Total).pipe(
           Effect.repeat({
@@ -274,7 +272,7 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* Effect.exit(service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" }));
+        yield* Effect.exit(service.evaluate(Jobs.insert([{ id: "a" }])));
 
         const written = yield* Deferred.await(applied);
         expect(written).toBe("a");
@@ -314,7 +312,7 @@ describe("broken promises", () => {
 
       const exit = yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
       }).pipe(
         Effect.catchDefect((defect) => Effect.succeed({ defect })),
         Effect.flip,
@@ -340,7 +338,7 @@ describe("broken promises", () => {
 
       const deliveries = yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
 
         return yield* service
           .evaluate(Query.from(Out.deliveries).select((d) => ({ tag: d.status._tag })))
@@ -386,9 +384,7 @@ describe("broken promises", () => {
         return Effect.gen(function* () {
           const service = yield* pipeline;
 
-          yield* service
-            .evaluate(Jobs.insert([{ id: "a" }]), { id: "1", wait: false })
-            .pipe(Effect.asVoid);
+          yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false }).pipe(Effect.asVoid);
 
           // The attempt has ended once the call is no longer unfinished work
           // that is about to start or running.
@@ -427,7 +423,7 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
 
         const last = yield* service.evaluate(
           Query.from(Jobs)

@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 
 const Failures = Inbox.make("Failures", {
   schema: Schema.Struct({ traceId: Schema.String, message: Schema.String }),
+  key: (row) => row.traceId,
 });
 ```
 
@@ -56,7 +57,7 @@ const Analytics = Pipeline.make("Analytics", {
 
 ## Retry one write and send one new fact
 
-We'll insert the same page twice, as if the sender lost the reply and tried again. Use `wait: false` to compare the IDs of the two evaluations. Then insert a different session with a new batch ID and trace ID but the same message.
+We'll insert the same trace twice, as if the sender lost the reply and tried again. Use `wait: false` to compare the IDs of the two evaluations. Then insert a different session with a new trace ID but the same message.
 
 `it.effect` lets the test return an Effect directly. Build the SQLite client inside the test so each run starts without data or answers from another test. The last insert waits for processing through both pages by default, so the snapshot shows the final count.
 
@@ -69,13 +70,13 @@ it.effect("two traces share one classification even after a duplicate insert", (
   Effect.gen(function* () {
     const analytics = yield* Analytics;
     const page = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
-    const first = yield* analytics.evaluate(page, { id: "page-1", wait: false });
+    const first = yield* analytics.evaluate(page, { wait: false });
     yield* first;
-    const replay = yield* analytics.evaluate(page, { id: "page-1", wait: false });
+    const replay = yield* analytics.evaluate(page, { wait: false });
     expect(replay.id).toBe(first.id);
 
     const next = Failures.insert([{ traceId: "b", message: "Request timed out" }]);
-    yield* analytics.evaluate(next, { id: "page-2" });
+    yield* analytics.evaluate(next);
 
     const { rows } = yield* analytics.snapshot(Totals);
     expect(rows).toEqual([{ reason: "timeout", failures: 2 }]);
@@ -110,6 +111,6 @@ This test uses one model input per physical call and no retries. If you add batc
 
 ## Choose what to run for real
 
-The in-memory test tells you what happens when the same pipeline receives a page twice. To check that the engine recognizes the batch ID after a restart, run the test with a [SQLite file](getting-started.md#keep-state-in-sqlite) and reopen the same file between inserts.
+The in-memory test tells you what happens when the same pipeline receives a trace twice. To check that the engine recognizes the trace key after a restart, run the test with a [SQLite file](getting-started.md#keep-state-in-sqlite) and reopen the same file between inserts.
 
 If you deploy workers over HTTP, run the same inputs through a real worker before you ship. Check that the worker can reach its dependencies and that the destination ends up with the same rows as in your local test. Compare the changes across deliveries rather than expecting them to arrive in the same groups. Two calls that finish together on your machine may finish seconds apart over the network.

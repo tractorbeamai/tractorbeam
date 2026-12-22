@@ -46,7 +46,6 @@ export const makeQueue = Effect.fnUntraced(function* <R extends Procedure, Id ex
       const service = Context.get(context, pipeline);
 
       const receipt = yield* service.evaluate(jobs.insert(inputs.map((input) => ({ input }))), {
-        id: "one",
         wait: false,
       });
 

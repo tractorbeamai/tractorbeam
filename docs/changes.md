@@ -85,7 +85,7 @@ const load = Effect.gen(function* () {
     { id: "4pm", revision: 1, status: "booked" },
     { id: "3pm", revision: 2, status: "booked" },
   ]);
-  yield* schedule.evaluate(bookings, { id: "both" });
+  yield* schedule.evaluate(bookings);
   return yield* schedule.snapshot(Booked);
 });
 ```
@@ -103,7 +103,7 @@ const demo = Effect.gen(function* () {
   const schedule = yield* Schedule;
   const start = yield* load;
   const cancellation = Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]);
-  yield* schedule.evaluate(cancellation, { id: "correction" });
+  yield* schedule.evaluate(cancellation);
 
   let bookings = start.rows.length;
   yield* schedule.subscribe(Booked, start.cursor).pipe(

@@ -17,6 +17,7 @@ import {
   data,
   doubling,
   generate,
+  insertRight,
   L,
   normalize,
   R,
@@ -97,7 +98,7 @@ export function properties<E, R, SE>(
 
           const evaluation = yield* service.evaluate(
             source.insert((reverse ? [2, 1] : [1, 2]).map((id) => ({ id }))),
-            { id: "jobs", wait: false },
+            { wait: false },
           );
 
           const waiting = yield* Effect.forkChild(evaluation);
@@ -157,7 +158,7 @@ export function properties<E, R, SE>(
         Effect.gen(function* () {
           const service = yield* pipeline;
 
-          yield* service.evaluate(source.insert([{ id }]), { id: String(id) });
+          yield* service.evaluate(source.insert([{ id }]));
           const copied = yield* Queue.take(mirrored);
           expect(copied).toBe(id);
           yield* TestClock.adjust("1 hour");
@@ -180,7 +181,7 @@ export function properties<E, R, SE>(
       const exhaust = Effect.gen(function* () {
         const service = yield* pipeline;
         // The insert finishes even though its delivery still has retries ahead.
-        yield* service.evaluate(source.insert([{ id: 1 }]), { id: "1" });
+        yield* service.evaluate(source.insert([{ id: 1 }]));
         const copied = yield* Queue.take(mirrored);
         expect(copied).toBe(1);
 
@@ -274,14 +275,11 @@ export function properties<E, R, SE>(
 
         // Redeliver the same input after an acknowledgment loss. Acceptance
         // keeps its original ID even if delivery subsequently fails.
-        const appends = [
-          { id: "right", insert: R.insert(right) },
-          ...batches.map((rows, i) => ({ id: `left-${i}`, insert: L.insert(rows) })),
-        ];
+        const appends = [insertRight(right), ...batches.map((rows) => L.insert(rows))];
 
         const append = (service: Pipeline.Service, item: (typeof appends)[number]) =>
           Effect.gen(function* () {
-            const evaluation = yield* service.evaluate(item.insert, { id: item.id, wait: false });
+            const evaluation = yield* service.evaluate(item, { wait: false });
             const waiting = yield* Effect.forkChild(evaluation);
 
             yield* TestClock.adjust("1 second").pipe(
@@ -293,7 +291,7 @@ export function properties<E, R, SE>(
             return evaluation.id;
           });
 
-        const evaluationIds = new Map<string, string>();
+        const evaluationIds: string[] = [];
         const snapshots: { cursor: string; rows: readonly unknown[] }[] = [];
 
         const run = (from: number, to: number) =>
@@ -303,15 +301,16 @@ export function properties<E, R, SE>(
             for (const [index, item] of appends.slice(from, to).entries()) {
               const evaluationId = yield* append(service, item);
               const snapshot = yield* service.snapshot(Output).pipe(Effect.orDie);
-              evaluationIds.set(item.id, evaluationId);
+              evaluationIds.push(evaluationId);
               snapshots.push(snapshot);
 
-              // Retrying an accepted batch returns its original ID and adds nothing.
-              if (retries[from + index]) {
-                const earlier = appends[Math.floor((from + index) / 2)]!;
-                const again = yield* append(service, earlier);
+              // An empty write has no record keys to retry.
+              const earlier = Math.floor((from + index) / 2);
 
-                expect(again, context).toBe(evaluationIds.get(earlier.id));
+              if (retries[from + index] && (earlier !== 0 || right.length > 0)) {
+                const again = yield* append(service, appends[earlier]!);
+
+                expect(again, context).toBe(evaluationIds[earlier]);
                 const after = yield* service.snapshot(Output).pipe(Effect.orDie);
                 expect(multiset(after.rows), context).toEqual(multiset(snapshot.rows));
               }

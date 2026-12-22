@@ -36,6 +36,7 @@ const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" })
 
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
+  key: (row) => row.id,
 });
 
 const a = { id: "a", text: "hello" };
@@ -76,7 +77,7 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
     const insert = (row: typeof a) =>
       Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Requests.insert([row]), { id: row.id });
+        yield* service.evaluate(Requests.insert([row]));
         const snapshot = yield* service.snapshot(sizes);
         return snapshot.rows;
       }).pipe(
@@ -129,7 +130,7 @@ for (const reply of ["dropped body", "invalid JSON"]) {
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          yield* service.evaluate(Requests.insert([a]), { id: "one" });
+          yield* service.evaluate(Requests.insert([a]));
           const stopped = reply === "invalid JSON";
 
           yield* service
@@ -207,7 +208,7 @@ it.effect("HTTP timeouts exhaust the attempt budget and leave the outcome indete
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      const evaluation = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
+      const evaluation = yield* service.evaluate(Requests.insert([a]), { wait: false });
       yield* Deferred.await(first);
       yield* TestClock.adjust(1000);
       yield* Deferred.await(second);
@@ -294,9 +295,7 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
     const start = yield* Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service.evaluate(Events.insert([row(1, "hello"), row(1, "hello", "b")]), {
-        id: "one",
-      });
+      yield* service.evaluate(Events.insert([row(1, "hello"), row(1, "hello", "b")]));
 
       return yield* service.snapshot(Results);
     }).pipe(Effect.provide(Engine));
@@ -314,7 +313,7 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
       );
 
       expect(calls).toEqual([{ status: { _tag: "Succeeded", value: "HELLO" } }]);
-      yield* service.evaluate(Events.insert([row(2, "deleted")]), { id: "two" });
+      yield* service.evaluate(Events.insert([row(2, "deleted")]));
 
       const changes = yield* service
         .subscribe(Results, start.cursor)
@@ -390,9 +389,7 @@ for (const transport of ["local", "HTTP"]) {
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
 
-          yield* service
-            .evaluate(Requests.insert([a]), { id: "one", wait: false })
-            .pipe(Effect.asVoid);
+          yield* service.evaluate(Requests.insert([a]), { wait: false }).pipe(Effect.asVoid);
 
           yield* Deferred.await(started);
         }).pipe(Effect.provide(engine(pipeline)));
@@ -402,13 +399,13 @@ for (const transport of ["local", "HTTP"]) {
 
         yield* Effect.gen(function* () {
           const service = yield* other;
-          yield* service.evaluate(Requests.insert([b]), { id: "two" });
+          yield* service.evaluate(Requests.insert([b]));
           expect(executions).toHaveLength(2);
         }).pipe(Effect.provide(engine(other)));
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          const done = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
+          const done = yield* service.evaluate(Requests.insert([a]), { wait: false });
           yield* TestClock.adjust(899);
           const physical = Query.from(analyze.physicalCalls).select((r) => r);
           const first = executions[0]!;
@@ -553,7 +550,6 @@ for (const [transport, interrupted] of [
           const service = yield* pipeline;
 
           const evaluation = yield* service.evaluate(Requests.insert([a]), {
-            id: "one",
             wait: false,
           });
 
@@ -587,8 +583,7 @@ for (const [transport, interrupted] of [
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
 
-          const evaluation = yield* service.evaluate(Requests.insert([]), {
-            id: "one",
+          const evaluation = yield* service.evaluate(Requests.insert([a]), {
             wait: false,
           });
 
@@ -664,7 +659,6 @@ for (const maxAttempts of [1, 2]) {
         const service = yield* pipeline;
 
         const evaluation = yield* service.evaluate(Requests.insert([a, { ...b, text: "hi" }]), {
-          id: "one",
           wait: false,
         });
 
@@ -743,9 +737,7 @@ for (const maxAttempts of [1, 2]) {
         yield* Effect.gen(function* () {
           const service = yield* initial;
 
-          yield* service
-            .evaluate(Requests.insert([a]), { id: "one", wait: false })
-            .pipe(Effect.asVoid);
+          yield* service.evaluate(Requests.insert([a]), { wait: false }).pipe(Effect.asVoid);
 
           yield* Deferred.await(started);
         }).pipe(Effect.provide(LocalPipelineEngine.layerSql(initial)));
@@ -838,21 +830,17 @@ it.effect(
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
 
-        yield* service
-          .evaluate(Requests.insert([a]), { id: "one", wait: false })
-          .pipe(Effect.asVoid);
+        yield* service.evaluate(Requests.insert([a]), { wait: false }).pipe(Effect.asVoid);
 
-        yield* service
-          .evaluate(Requests.insert([b]), { id: "two", wait: false })
-          .pipe(Effect.asVoid);
+        yield* service.evaluate(Requests.insert([b]), { wait: false }).pipe(Effect.asVoid);
 
         yield* Deferred.await(started);
       }).pipe(Effect.provide(Engine));
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
-        const second = yield* service.evaluate(Requests.insert([]), { id: "two", wait: false });
+        const first = yield* service.evaluate(Requests.insert([a]), { wait: false });
+        const second = yield* service.evaluate(Requests.insert([b]), { wait: false });
 
         const waits = yield* Effect.forEach([first, second], (wait) => Effect.forkChild(wait), {
           concurrency: 1,
@@ -904,13 +892,13 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
   return Effect.gen(function* () {
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false }).pipe(Effect.asVoid);
+      yield* service.evaluate(Requests.insert([a]), { wait: false }).pipe(Effect.asVoid);
       yield* Deferred.await(started);
     }).pipe(Effect.provide(Engine));
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([]), { id: "one" });
+      yield* service.evaluate(Requests.insert([a]));
       const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
       const snapshot = yield* service.snapshot(unknown);
       expect(writes).toBe(1);
@@ -962,7 +950,7 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
     );
 
     expect(unreadable._tag).toBe("EngineError");
-    const first = yield* engine.evaluate(Requests.insert([a]), { id: "one", wait: false });
+    const first = yield* engine.evaluate(Requests.insert([a]), { wait: false });
     yield* Deferred.await(started);
     // The write hasn't finished, but its changes are in the outbox.
     yield* first;
@@ -977,7 +965,7 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
       },
     ]);
 
-    const second = yield* engine.evaluate(Requests.insert([b]), { id: "two", wait: false });
+    const second = yield* engine.evaluate(Requests.insert([b]), { wait: false });
     yield* Deferred.succeed(release, undefined);
 
     const pending = yield* engine.evaluate(deliveries).pipe(
@@ -1003,8 +991,8 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
 
     const resume = Effect.gen(function* () {
       const engine = yield* pipeline;
-      const first = yield* engine.evaluate(Requests.insert([]), { id: "one", wait: false });
-      const second = yield* engine.evaluate(Requests.insert([]), { id: "two", wait: false });
+      const first = yield* engine.evaluate(Requests.insert([a]), { wait: false });
+      const second = yield* engine.evaluate(Requests.insert([b]), { wait: false });
       expect([first.id, second.id]).toEqual([accepted.first, accepted.second]);
       yield* TestClock.adjust("1 second");
       yield* first;

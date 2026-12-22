@@ -10,9 +10,9 @@ The examples below use SQLite so you can reopen the pipeline after a restart. St
 
 ## When the sender loses the reply
 
-Suppose you're importing a page of traces. Give the page a batch ID you can recover after a restart. If you lose the reply, evaluate the same insert with that ID. If Tractorbeam never received the page, it can accept it now. If it already accepted the page, you wait for the original batch without appending a second copy.
+Suppose you're importing pages of traces. [Key the inbox](reference/inbox.md#identify-a-record) by trace ID. If you lose the reply, send the traces again. Even if the page boundaries change, Tractorbeam appends only the traces it hasn't seen. Without a key, a retry adds another copy of every row.
 
-Within the same pipeline and inbox, the first accepted batch wins. A new ID for the same page could count its traces twice. Conversely, changing the data under an existing ID won't correct a mistake. To do that, [send a new revision](changes.md) in a new batch.
+Within the same pipeline and inbox, the first accepted row for each key wins. Changing the data under an existing key won't correct a mistake. To do that, [send a new revision](changes.md) with its own key.
 
 Try the [dashboard](../examples/failures/src/Failures.ts) with a fresh SQLite file after `pnpm install`:
 
@@ -21,7 +21,7 @@ pnpm --filter @tractorbeam/example-failures dev recovery.db
 pnpm --filter @tractorbeam/example-failures dev recovery.db
 ```
 
-The first run sends `page-1` twice. The second run sends both pages again after a restart. Compare the totals: both runs count three failures. Only the first prints `classify` and `deliver`. SQLite kept the results and the record of successful deliveries, so neither the classifier nor the destination had to do that work again.
+The first run sends the first two traces twice. The second run sends the traces again after a restart. Compare the totals: both runs count three failures. Only the first prints `classify` and `deliver`. SQLite kept the results and the record of successful deliveries, so neither the classifier nor the destination had to do that work again.
 
 Both runs finished. What if the worker stopped before it could report an answer?
 

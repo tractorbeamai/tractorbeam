@@ -27,7 +27,7 @@ const demo = Effect.gen(function* () {
   const deliveries = yield* Deliveries;
 
   yield* Stream.runForEach(deliveries, (delivery) =>
-    analytics.evaluate(Deliveries.insert([delivery]), { id: delivery.id }),
+    analytics.evaluate(Deliveries.insert([delivery])),
   );
 
   const failures = yield* analytics.evaluate(

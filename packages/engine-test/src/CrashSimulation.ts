@@ -24,6 +24,7 @@ import {
   choices,
   Double,
   generate,
+  insertRight,
   L,
   normalize,
   R,
@@ -71,7 +72,7 @@ type Life = { readonly index: number; started: boolean; crashed: boolean; healed
  * opens the same database file. When the script runs out, every fault stops in
  * whichever process is running, and that process must finish all accepted work
  * within `convergence`. The application follows the documented recovery
- * protocol, resending each batch under its ID, then checks what it can observe
+ * protocol, resending records with the same keys, then checks what it can observe
  * through the SDK.
  */
 export function suite<E, SE>(
@@ -297,7 +298,7 @@ export function suite<E, SE>(
         }
 
         const batches = [
-          { id: "right", insert: R.insert(right) },
+          { id: "right", insert: insertRight(right) },
           ...groups.map((group, i) => ({ id: `left-${i}`, insert: L.insert(group) })),
         ];
 
@@ -401,10 +402,7 @@ export function suite<E, SE>(
                 log.push(`  insert ${batch.id}`);
                 sent.add(batch.id);
 
-                const evaluation = yield* service.evaluate(batch.insert, {
-                  id: batch.id,
-                  wait: false,
-                });
+                const evaluation = yield* service.evaluate(batch.insert, { wait: false });
 
                 const known = evaluations.get(batch.id);
 

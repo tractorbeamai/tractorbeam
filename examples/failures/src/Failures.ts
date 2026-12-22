@@ -19,6 +19,8 @@ import * as Schema from "effect/Schema";
 
 const Failures = Inbox.make("Failures", {
   schema: Schema.Struct({ traceId: Schema.String, message: Schema.String }),
+  // This exporter reports one terminal failure per trace.
+  key: (failure) => failure.traceId,
 });
 
 const Reason = Schema.Literals(["timeout", "other"]);
@@ -67,12 +69,11 @@ const program = Effect.gen(function* () {
     { traceId: "b", message: "Permission denied" },
   ];
 
-  yield* analytics.evaluate(Failures.insert(page), { id: "page-1" });
-  yield* analytics.evaluate(Failures.insert(page), { id: "page-1" });
+  yield* analytics.evaluate(Failures.insert(page));
 
-  yield* analytics.evaluate(Failures.insert([{ traceId: "c", message: "Request timed out" }]), {
-    id: "page-2",
-  });
+  yield* analytics.evaluate(
+    Failures.insert([...page, { traceId: "c", message: "Request timed out" }]),
+  );
 
   const { rows } = yield* analytics.snapshot(Totals);
   yield* Console.log("totals", rows);

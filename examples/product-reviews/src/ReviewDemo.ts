@@ -36,7 +36,7 @@ const demo = Effect.gen(function* () {
   const app = yield* ProductReviews;
   const path = yield* directory;
   const reviews = yield* amazon(path, reviewsPerProduct);
-  yield* app.evaluate(Reviews.insert(reviews), { id: "amazon" });
+  yield* app.evaluate(Reviews.insert(reviews));
 
   for (const [name, query] of Object.entries(ModelCalls)) {
     const calls = yield* app.evaluate(query);

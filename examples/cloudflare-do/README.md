@@ -8,7 +8,7 @@ The [pipeline](src/Triage.ts) is ordinary Tractorbeam code with no Cloudflare im
 
 ```
 client ──HTTP──▶ Worker (Api) ──RPC──▶ Durable Object "triage" ──binding──▶ Workers AI
-                                        └─ SQLite: inputs, batch IDs, classifications, pending calls
+                                        └─ SQLite: failures, classifications, pending calls
 ```
 
 The arrows show who opens each connection.
@@ -36,20 +36,20 @@ To run it locally instead, use `pnpm alchemy dev`. The Worker and the Durable Ob
 
 ## Try it
 
-Send a batch of failures. The response comes back once every failure in the batch has been classified or has used up its attempts:
+Send three failures. `callIndex` is the tool call's position in its trace. The API returns `204 No Content` once classification finishes or runs out of attempts:
 
 ```sh
-curl -X POST "$URL/failures/page-1" -H 'content-type: application/json' -d '[
-  {"traceId": "a", "tool": "http", "message": "Request timed out after 30s"},
-  {"traceId": "b", "tool": "fs", "message": "Permission denied: /etc/shadow"},
-  {"traceId": "c", "tool": "http", "message": "Request timed out after 30s"}
+curl -X POST "$URL/failures" -H 'content-type: application/json' -d '[
+  {"traceId": "a", "callIndex": 1, "tool": "http", "message": "Request timed out after 30s"},
+  {"traceId": "b", "callIndex": 1, "tool": "fs", "message": "Permission denied: /etc/shadow"},
+  {"traceId": "a", "callIndex": 2, "tool": "http", "message": "Request timed out after 30s"}
 ]'
 
 curl "$URL/causes"
 # [{"tool":"http","cause":"timeout","failures":2},{"tool":"fs","cause":"permission","failures":1}]
 ```
 
-On an empty database, that batch makes two model calls if both succeed on the first attempt, because the two timeouts share a message. Sending `page-1` again waits for the same batch without counting its rows twice. A new batch ID with a message seen before reuses the recorded answer. If the model finishes but the object loses the reply, a retry can incur another charge.
+On an empty database, the classifier makes two model calls if both succeed on the first attempt. The two timeouts in trace `a` share a classification but count as separate failures. The inbox keeps the first failure for each `(traceId, callIndex)` pair. Resend any subset and the counts stay the same. Send another timeout with `traceId: "a"` and `callIndex: 3` and the timeout count rises to three without another model call. If the model finishes but the object loses the reply, a retry can incur another charge.
 
 `GET /unclassified` lists messages whose classification failed after three attempts. They're missing from `/causes`, so check this list before trusting the totals.
 
@@ -61,7 +61,7 @@ Cloudflare evicts an idle object from memory and restarts it when the next reque
 | --- | --- |
 | Between batches | Totals and recorded answers are intact. Nothing is recomputed. |
 | While a call is running | The engine reopens and retries the call if attempts remain. The interrupted attempt counts against the budget of three. |
-| Before the client got its response | Send the same batch ID again. It waits for the original batch, which isn't counted twice. |
+| Before the client got its response | Resend the failures with their original trace IDs and call indices. Each failure counts once. |
 
 A request keeps the object running while it waits. If the client disconnects and the object is evicted, unfinished work resumes on the next request to the object, which can be any route.
 

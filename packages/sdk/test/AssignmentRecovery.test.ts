@@ -21,7 +21,11 @@ import { Control, exitCodec, StaleAssignment } from "../src/internal/workerProto
 import { Sql } from "./sqlite.ts";
 
 const quota = Resource.make("Quota");
-const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+
+const jobs = Inbox.make("Jobs", {
+  schema: Schema.Struct({ id: Schema.Int }),
+  key: (row) => String(row.id),
+});
 
 const echo = Fn.make("Echo", {
   input: Schema.Int,
@@ -67,9 +71,7 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
   Effect.gen(function* () {
     const { service, client } = yield* open;
 
-    const waiter = yield* service
-      .evaluate(jobs.insert([{ id: 7 }]), { id: "one" })
-      .pipe(Effect.forkChild);
+    const waiter = yield* service.evaluate(jobs.insert([{ id: 7 }])).pipe(Effect.forkChild);
 
     const grant = yield* client.Acquire();
     yield* Fiber.interrupt(waiter);
@@ -86,7 +88,7 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
 
 const acquire = Effect.gen(function* () {
   const { service, client } = yield* open;
-  yield* service.evaluate(jobs.insert([{ id: 7 }]), { id: "one", wait: false }).pipe(Effect.asVoid);
+  yield* service.evaluate(jobs.insert([{ id: 7 }]), { wait: false }).pipe(Effect.asVoid);
   const grant = yield* client.Acquire();
   yield* TestClock.adjust(10_000);
   return grant;
@@ -126,7 +128,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
         BEGIN SELECT RAISE(ABORT, 'start failed'); END`;
 
       const waiting = yield* client.Acquire().pipe(Effect.forkChild);
-      const failed = yield* Effect.flip(service.evaluate(jobs.insert([{ id: 7 }]), { id: "one" }));
+      const failed = yield* Effect.flip(service.evaluate(jobs.insert([{ id: 7 }])));
       expect(failed._tag).toBe("EngineError");
       expect(waiting.pollUnsafe()).toBeUndefined();
       const history = yield* service.evaluate(physicalCalls);
@@ -148,7 +150,6 @@ it.effect("a start that storage can't even record as stopped fails the wait", ()
     const { service, client } = yield* open;
 
     const evaluation = yield* service.evaluate(jobs.insert([{ id: 7 }]), {
-      id: "one",
       wait: false,
     });
 
@@ -208,7 +209,7 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
     const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
     const services = yield* Layer.build(other.layer).pipe(Effect.provideContext(host));
     const service = Context.get(services, other);
-    const done = yield* service.evaluate(jobs.insert([{ id: 8 }]), { id: "one", wait: false });
+    const done = yield* service.evaluate(jobs.insert([{ id: 8 }]), { wait: false });
     const waiting = yield* client.Acquire().pipe(Effect.forkChild);
     yield* client.Renew(first);
     yield* TestClock.adjust(21_000);
@@ -238,7 +239,7 @@ it.effect(
       const exit = yield* Rejected.make({ reason: "InvalidBatch" }).pipe(Exit.fail, encode);
       yield* client.Complete({ token: grant.token, exit });
       yield* client.Complete({ token: grant.token, exit });
-      const failure = yield* Effect.flip(service.evaluate(jobs.insert([]), { id: "one" }));
+      const failure = yield* Effect.flip(service.evaluate(jobs.insert([{ id: 7 }])));
       expect(failure).toMatchObject({ cause: { reason: "InvalidBatch" } });
       yield* TestClock.adjust(80_000);
       const history = yield* service.evaluate(physicalCalls);
@@ -258,7 +259,7 @@ it.effect(
         yield* client.Renew(grant);
         yield* TestClock.adjust(21_000);
         yield* client.Complete(completion);
-        yield* service.evaluate(jobs.insert([]), { id: "one" });
+        yield* service.evaluate(jobs.insert([{ id: 7 }]));
       }).pipe(Effect.scoped);
 
       const { service, client } = yield* open;
@@ -307,9 +308,7 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     yield* TestClock.adjust(19_999);
     const report = { token, exit: yield* reply(7) };
 
-    const writer = yield* service
-      .evaluate(jobs.insert([]), { id: "two", wait: false })
-      .pipe(Effect.forkChild);
+    const writer = yield* service.evaluate(jobs.insert([]), { wait: false }).pipe(Effect.forkChild);
 
     yield* Deferred.await(writing);
     const reporting = yield* client.Complete(report).pipe(Effect.flip, Effect.forkChild);
@@ -357,7 +356,7 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     const late = yield* Effect.flip(client.Complete({ token: first.token, exit: yield* reply(8) }));
     expect(late).toEqual(StaleAssignment.make());
     yield* client.Complete({ token: second.token, exit: yield* reply(7) });
-    yield* service.evaluate(jobs.insert([]), { id: "one" });
+    yield* service.evaluate(jobs.insert([{ id: 7 }]));
     const snapshot = yield* service.snapshot(results);
     expect(snapshot.rows).toEqual([{ id: 7 }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
