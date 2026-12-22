@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
+import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -113,3 +114,35 @@ it.prop(
     }
   },
 );
+
+class Point extends Schema.Class<Point, { readonly brand: unique symbol }>("Point")({
+  x: Schema.Finite,
+  y: Schema.Finite,
+}) {}
+class Other extends Schema.Class<Other, { readonly brand: unique symbol }>("Other")({
+  x: Schema.Finite,
+  y: Schema.Finite,
+}) {}
+class Missing extends Schema.TaggedError<Missing>()("Missing", { id: Schema.Int }) {}
+
+const date = (ms: number) => DateTime.toDateUtc(DateTime.makeUnsafe(ms));
+
+it("a schema class or date is equal to another with the same declared value", () => {
+  const point = Point.make({ x: 1, y: 2 });
+  expect(encode(Point.make({ y: 2, x: 1 }))).toBe(encode(point));
+  expect(encode(Point.make({ x: 2, y: 1 }))).not.toBe(encode(point));
+  expect(encode(Other.make({ x: 1, y: 2 }))).not.toBe(encode(point));
+  expect(encode({ x: 1, y: 2 })).not.toBe(encode(point));
+
+  // Two errors differ in where they were made, which isn't part of the value.
+  const errors = [Missing.make({ id: 1 }), Missing.make({ id: 1 })].map(encode);
+  expect(errors[0]).toBe(errors[1]);
+  expect(encode(Missing.make({ id: 2 }))).not.toBe(errors[0]);
+
+  expect(encode(date(5))).toBe(encode(date(5)));
+  expect(encode(date(5))).not.toBe(encode(5));
+});
+
+it("a class that isn't a schema has no declared value to compare", () => {
+  expect(() => encode(new Map())).toThrow(/Unsupported local value/);
+});
