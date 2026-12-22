@@ -6,8 +6,8 @@
   // Tests and type fixtures import the shared examples by relative path.
   "tasks": {
     // Runs nothing: a task that depends on `^transit` keys on every
-    // dependency's files without waiting on their tasks. The packages export
-    // their TypeScript sources, so there is nothing to build first.
+    // dependency's files without waiting on their tasks. In the workspace, packages
+    // export their TypeScript sources, so there is nothing to build first.
     "transit": {
       "dependsOn": ["^transit"]
     },
@@ -26,6 +26,11 @@
     "test": {
       "dependsOn": ["^transit"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/**/*.ts"]
+    },
+    // Packs the package and installs it into a copy of the starter.
+    "@tractorbeam/scripts#test": {
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/starters/**", "$TURBO_ROOT$/LICENSE"]
     },
     // Property tests against generated inputs, seeded at random unless
     // FUZZ_SEED is set, so a run is never cached.

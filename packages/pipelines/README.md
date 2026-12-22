@@ -1,0 +1,99 @@
+# @tractorbeam/pipelines
+
+Keep answers over documents, conversations and agent traces up to date without paying for the same model call twice.
+
+You write the model call as a TypeScript function and the result you want as a query. Tractorbeam runs the function for each distinct input, records every answer in SQLite and reuses it when you add data, ask a new question or restart the program.
+
+```sh
+npm install @tractorbeam/pipelines effect
+```
+
+This is a beta: releases can change the API and the storage format. Tractorbeam doesn't migrate a database between versions, so start each version with a fresh file.
+
+## Classify each message once
+
+This program needs no API key. Save it as `failures.ts` in a project whose `package.json` has `"type": "module"`, then run `node failures.ts`.
+
+```ts
+import {
+  count,
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+  View,
+} from "@tractorbeam/pipelines";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+const Failures = Inbox.make("Failures", {
+  schema: Schema.Struct({ session: Schema.String, message: Schema.String }),
+});
+
+// Your model call goes here.
+const Classify = Fn.make("Classify", {
+  input: Schema.String,
+  output: Schema.String,
+  run: (message) =>
+    Effect.sync(() => {
+      console.log("classify:", message);
+      return message.includes("timed out") ? "timeout" : "other";
+    }),
+});
+
+const Totals = View.make("Totals", {
+  query: Query.from(Failures)
+    .extend((f) => ({ reason: Classify.call(f.message) }))
+    .groupBy((f) => ({ reason: f.reason }))
+    .aggregate(() => ({ failures: count() })),
+});
+
+const Analytics = Pipeline.make("Analytics", {
+  inboxes: [Failures],
+  functions: [Classify],
+  views: [Totals],
+  outboxes: [],
+});
+
+const program = Effect.gen(function* () {
+  const analytics = yield* Analytics;
+
+  const batch = Failures.insert([
+    { session: "a", message: "Request timed out" },
+    { session: "b", message: "Permission denied" },
+    { session: "c", message: "Request timed out" },
+  ]);
+
+  yield* analytics.evaluate(batch, { id: "batch-1" });
+  const { rows } = yield* analytics.snapshot(Totals);
+  console.log(rows);
+});
+
+await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
+```
+
+Three sessions failed, but `Classify` runs twice, because two of them have the same message. The totals still count all three.
+
+## Try it on real documents
+
+The [context library starter](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/context) parses public PDFs with Reducto, extracts names and topics with OpenAI and finds the page behind each one. Ask a second question and it makes no new model calls. You need your own API keys, and both providers charge for the first run.
+
+Then read [what Tractorbeam is for](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/README.md), or build a pipeline a step at a time in [Getting started](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/getting-started.md).
+
+## Supported environments
+
+|            |                                                                                    |
+| ---------- | ---------------------------------------------------------------------------------- |
+| Node.js    | 24 and 26. Every change is tested against both.                                    |
+| Effect     | 4.2.1 or later in version 4, as a peer dependency. Install it beside this package. |
+| TypeScript | `strict`, with `nodenext` or `bundler` module resolution                           |
+| Modules    | ESM only                                                                           |
+
+The engine runs in one Node.js process and stores its state in SQLite. Cloudflare Workers and browsers aren't supported.
+
+Import from the package root or from a named module such as `@tractorbeam/pipelines/Query`. The package includes files under `internal/` because the public modules need them, but you can't import them and they can change in any release.
+
+## License
+
+[Apache-2.0](LICENSE)

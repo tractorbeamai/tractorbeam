@@ -1,7 +1,7 @@
 import { Ai, count, distinct, eq, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
-import { Pages, ReadPage } from "./Pages";
+import { Pages, ReadPage } from "./Pages.ts";
 
 export const Extract = Ai.generateObject("Extract", {
   input: Schema.String,

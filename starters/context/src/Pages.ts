@@ -11,7 +11,7 @@ const Page = Schema.Struct({ url: Schema.String, page: Schema.Int });
 export const Pages = Inbox.make("Pages", { schema: Page });
 
 export class ReductoKey extends Context.Service<ReductoKey, Redacted.Redacted<string>>()(
-  "@tractorbeam/example-context/Pages/ReductoKey",
+  "context-library/Pages/ReductoKey",
 ) {}
 
 const Chunks = Schema.Array(Schema.Struct({ content: Schema.String }));

@@ -4,6 +4,10 @@
   "supportEntry": [
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
+    // The package test copies the starter out of the workspace and runs it.
+    "starters/*/src/main.ts",
+    "scripts/test/providers.mjs",
+    "scripts/test/fixtures/*.ts",
   ],
   // Fallow takes each package's `./*` export to cover `src/internal/` too,
   // despite the `null` export that blocks it, and by default counts every
@@ -15,6 +19,8 @@
     { "file": "packages/*/src/*.ts", "exports": ["*"] },
     { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
     { "file": "examples/**", "exports": ["*"] },
+    { "file": "starters/**", "exports": ["*"] },
+    { "file": "scripts/test/fixtures/*.ts", "exports": ["*"] },
   ],
   // The packages have no duplicated code, so any clone fails. Each example
   // stands alone, so examples repeat their setup.
@@ -58,7 +64,10 @@
   "overrides": [
     // Its imports of private modules must fail to resolve.
     {
-      "files": ["packages/engine-test/test/Pipelines.types.ts"],
+      "files": [
+        "packages/engine-test/test/Pipelines.types.ts",
+        "scripts/test/fixtures/Inference.ts",
+      ],
       "rules": { "unresolved-imports": "off" },
     },
   ],

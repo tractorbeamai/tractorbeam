@@ -8,8 +8,8 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 
-import { directory, Extract, Library, lookup } from "./Library";
-import { Pages, ReadPage, ReductoKey } from "./Pages";
+import { directory, Extract, Library, lookup } from "./Library.ts";
+import { Pages, ReadPage, ReductoKey } from "./Pages.ts";
 
 const documents = [
   { url: "https://s7d2.scene7.com/is/content/Caterpillar/CM20250506-c118a-5d3cb", pages: [9, 61] },
@@ -43,9 +43,13 @@ const demo = Effect.gen(function* () {
 
   if (incomplete.length || extractions.some((c) => c.status !== "Succeeded")) {
     yield* Console.error("Incomplete downloads:", incomplete, "Extraction results:", extractions);
-    return yield* Effect.fail(
-      "Incomplete index. Check the URLs and Reducto and OpenAI credentials, then start with a fresh context.db.",
+
+    yield* Console.error(
+      "Incomplete index. Check the PDF URLs and both API keys, move context.db aside and run again.",
     );
+
+    process.exitCode = 1;
+    return;
   }
 
   const entities = yield* library.evaluate(directory);
@@ -75,4 +79,12 @@ const Live = LocalPipelineEngine.layerSql(Library).pipe(
   Layer.provide(FetchHttpClient.layer),
 );
 
-await Effect.runPromise(demo.pipe(Effect.provide(Live)));
+await Effect.runPromise(
+  demo.pipe(
+    Effect.provide(Live),
+    Effect.catchTag("ConfigError", ({ message }) => {
+      process.exitCode = 1;
+      return Console.error(`Set REDUCTO_API_KEY and OPENAI_API_KEY in .env. ${message}`);
+    }),
+  ),
+);

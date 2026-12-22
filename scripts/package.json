@@ -1,0 +1,19 @@
+{
+  "name": "@tractorbeam/scripts",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Release scripts and the test that installs the packed package outside the workspace.",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "oxlint --type-aware --quiet .",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@tractorbeam/pipelines": "workspace:*",
+    "@types/node": "catalog:",
+    "effect": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

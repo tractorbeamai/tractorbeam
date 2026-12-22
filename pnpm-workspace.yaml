@@ -3,6 +3,7 @@ configDependencies:
 packages:
   - examples/*
   - packages/*
+  - scripts
 
 catalog:
   "@anomaly/tear": 0.4.0
