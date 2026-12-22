@@ -90,11 +90,11 @@ const concurrency = Resource.policy(({ active }) => {
 });
 ```
 
-The [built-in policies](packages/sdk/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine scans history; a [hosted engine](DATABASE.md#resource-policies-as-query-plans) could maintain grouped results incrementally.
+The [built-in policies](packages/sdk/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine runs each policy in its database, over every charge on record; a [hosted engine](DATABASE.md#resource-policies-as-query-plans) could maintain grouped results incrementally.
 
 ### The scheduler selects one batch per free slot
 
-`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`, which combines the resource decisions for a candidate. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs refer to one selection snapshot. Combine only distinct entries with equal batch keys, up to `maxSize`. The [HTTP test](packages/sdk/test/Assignments.test.ts) exercises the same contract as an in-process slot.
+`Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`, an Effect that combines the resource decisions for a candidate. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs refer to one selection snapshot. Combine only distinct entries with equal batch keys, up to `maxSize`. The [HTTP test](packages/sdk/test/Assignments.test.ts) exercises the same contract as an in-process slot.
 
 Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
 

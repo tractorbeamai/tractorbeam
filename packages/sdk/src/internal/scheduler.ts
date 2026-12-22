@@ -25,7 +25,7 @@ export type State = {
   readonly pending: readonly Computation[];
   readonly now: number;
   // Every resource's verdict on one proposed batch, combined as Resource.combine does.
-  readonly evaluate: (candidate: Candidate) => Resource.Evaluation;
+  readonly evaluate: (candidate: Candidate) => Effect.Effect<Resource.Evaluation>;
 };
 
 // The application graph says which results are needed. The execution graph chooses
@@ -65,7 +65,7 @@ const compareScores = Order.Array(Order.Number);
 // logical results. Avoid enumerating every possible subset of pending calls.
 export const fifo: Policy = {
   select: ({ pending, evaluate }) =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       let best: Candidate | undefined;
       let high: readonly number[] | undefined;
 
@@ -81,11 +81,11 @@ export const fifo: Policy = {
           calls.push(pending[i + calls.length]!.id);
         }
 
-        let evaluation = evaluate({ calls });
+        let evaluation = yield* evaluate({ calls });
 
         while (evaluation.status === "impossible" && calls.length > 1) {
           calls.length = Math.floor(calls.length / 2);
-          evaluation = evaluate({ calls });
+          evaluation = yield* evaluate({ calls });
         }
 
         if (

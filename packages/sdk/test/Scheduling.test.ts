@@ -23,7 +23,7 @@ const schedule = Effect.fnUntraced(function* (
     const selected = yield* scheduler.select({
       now: 0,
       pending: Array.from(pending.values()),
-      evaluate: () => ({ status: "ready" }),
+      evaluate: () => Effect.succeed({ status: "ready" }),
     });
 
     if (!selected) {
@@ -68,7 +68,7 @@ it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =
     const selected = yield* Scheduler.fifo.select({
       pending: scores.map((_, id) => ({ id, batchKey: [], maxSize: 1 })),
       now: 0,
-      evaluate: ({ calls }) => ({ status: "ready", scores: scores[calls[0]]! }),
+      evaluate: ({ calls }) => Effect.succeed({ status: "ready", scores: scores[calls[0]]! }),
     });
 
     expect(selected?.calls).toEqual([2]);

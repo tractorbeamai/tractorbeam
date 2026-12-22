@@ -2,13 +2,14 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
-import { table, Transaction, Database } from "./database.ts";
+import { type Source, table, Transaction, Database, view } from "./database.ts";
 import { Lease, extend } from "./leases.ts";
 import type * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import * as PipelineStorage from "./pipelineStorage.ts";
-import { from } from "./query.ts";
+import { eq, type Fields, from, type Query } from "./query.ts";
+import * as Resource from "./resource.ts";
 import { encode } from "./value.ts";
 import { StaleAssignment } from "./workerProtocol.ts";
 
@@ -110,9 +111,55 @@ export const make = Effect.fnUntraced(function* (
     // Closes a lease whose call no registered pipeline is running.
     release: (lease: Lease) =>
       db.transaction(PipelineStorage.land(close(lease))).pipe(EngineError.refail),
-    // The charges recorded against a resource.
+    // Every charge recorded against a resource. Fails if its demand schema changed.
     charges: (resource: string) =>
       db.query(from(ledgers.get(resource)!).select((charge) => charge)).pipe(EngineError.refail),
+    // One policy's decision about a candidate, over the charges recorded so far.
+    decide: Effect.fnUntraced(function* (
+      resource: string,
+      tables: Resource.Requirement<never>["tables"],
+      policy: Query<Fields>,
+      { active, pending, candidate, now }: Resource.Observation,
+    ) {
+      const charges = ledgers.get(resource)!;
+      const input = Schema.Struct({ demand: demands.get(resource)! });
+
+      const holders = table("holders", Schema.Struct({ id: Schema.String }), {
+        key: ({ id }) => id,
+      });
+
+      const answers = new Map();
+
+      const held = from(charges)
+        .semiJoin(holders, (charge, holder) => eq(charge.physicalCallId, holder.id))
+        .select(({ grant, at, demand }) => ({ grant, at, demand }));
+
+      const sources = new Map<string, Source>([
+        [
+          tables.admitted.id,
+          from(charges).select(({ grant, at, demand }) => ({ grant, at, demand })),
+        ],
+        [
+          tables.active.id,
+          view("active", held, {
+            sources: new Map<string, Source>([
+              [charges.id, from(charges).select((charge) => charge)],
+              [holders.id, { schema: holders.schema, copied: active.map((id) => ({ id })) }],
+            ]),
+            answers,
+          }),
+        ],
+        [tables.pending.id, { schema: input, copied: pending.map((demand) => ({ demand })) }],
+        [tables.candidate.id, { schema: input, copied: candidate.map((demand) => ({ demand })) }],
+        [tables.clock.id, { schema: Schema.Struct({ now: Schema.Finite }), copied: [{ now }] }],
+      ]);
+
+      const rows = yield* db.rows(view("policy", policy, { sources, answers }));
+      return yield* Effect.try({
+        try: () => Resource.decision(rows),
+        catch: (cause) => EngineError.make({ cause }),
+      });
+    }, EngineError.refail),
     pipeline: Effect.fnUntraced(function* (
       plan: Pipeline.LogicalPlan,
       retry: Parameters<typeof PipelineStorage.make>[2],

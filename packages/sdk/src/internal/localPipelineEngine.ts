@@ -230,18 +230,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   // A grant holds capacity while its call runs. Until its pipeline registers,
   // only the lease shows that.
   const active = Effect.gen(function* () {
-    const running = new Map<string, ReadonlySet<string>>();
+    const open = yield* storage.leases;
+    const holders: { physicalCallId: string }[] = open.filter((l) => !pipelines.has(l.pipeline));
 
-    for (const [name, pipeline] of pipelines) {
-      const calls = yield* pipeline.running;
-      running.set(name, new Set(calls.map((call) => call.physicalCallId)));
+    for (const pipeline of pipelines.values()) {
+      holders.push(...(yield* pipeline.running));
     }
 
-    const open = yield* storage.leases;
-
-    return ({ pipeline, physicalCallId }: EngineStorage.Charge) =>
-      running.get(pipeline)?.has(physicalCallId) ??
-      open.some((l) => l.pipeline === pipeline && l.physicalCallId === physicalCallId);
+    return holders.map((holder) => holder.physicalCallId);
   });
 
   const budgets = yield* ResourceBudgets.make(storage, worker[Resources], active);
@@ -334,10 +330,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
       const item = { pipeline, rpc, call, entry, index, demands, parent };
 
-      const evaluation = yield* Effect.try({
-        try: () => check([item], now),
-        catch: (cause) => EngineError.make({ cause }),
-      });
+      const evaluation = yield* check([item], now);
 
       if (evaluation.status === "impossible") {
         return yield* Unschedulable.make({ tag: rpc._tag, index });
@@ -514,11 +507,15 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         const selected = yield* scheduler.select({
           now,
           pending,
-          evaluate: (candidate) => {
-            const evaluation = check(batch(candidate), now);
-            deadline = Math.min(deadline, recheckAt(evaluation));
-            return evaluation;
-          },
+          evaluate: (candidate) =>
+            Effect.suspend(() => check(batch(candidate), now)).pipe(
+              Effect.tap((evaluation) =>
+                Effect.sync(() => {
+                  deadline = Math.min(deadline, recheckAt(evaluation));
+                }),
+              ),
+              Effect.orDie,
+            ),
         });
 
         if (seen !== (yield* latest)) {
@@ -572,11 +569,15 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
                 return;
               }
 
-              const evaluation = check(items, at);
+              const evaluation = yield* check(items, at);
 
               if (evaluation.status !== "ready") {
-                if (at !== now && check(items, now).status === "ready") {
-                  return;
+                if (at !== now) {
+                  const before = yield* check(items, now);
+
+                  if (before.status === "ready") {
+                    return;
+                  }
                 }
 
                 deadline = Math.min(deadline, recheckAt(evaluation));
