@@ -89,10 +89,6 @@
       { "name": "sqlite", "patterns": ["packages/sdk/src/internal/sqlite/**"] },
       { "name": "local-engine", "patterns": ["packages/sdk/src/internal/localPipelineEngine.ts"] },
       { "name": "sdk-internal", "patterns": ["packages/sdk/src/internal/**"] },
-      {
-        "name": "relations",
-        "patterns": ["packages/sdk/src/Inbox.ts", "packages/sdk/src/View.ts"],
-      },
       { "name": "sdk", "patterns": ["packages/sdk/**"] },
       { "name": "testing", "patterns": ["packages/testing/**"] },
       { "name": "engine-test", "patterns": ["packages/engine-test/**"] },
@@ -115,37 +111,27 @@
       {
         "from": "sdk-internal",
         "allow": ["execution", "worker-protocol", "database"],
-        "allowTypeOnly": ["relations"],
+        "allowTypeOnly": ["sdk"],
       },
-      { "from": "relations", "allow": ["sdk-internal"], "allowTypeOnly": ["sdk", "execution"] },
-      { "from": "sdk", "allow": ["sdk-internal", "execution", "local-engine", "relations"] },
+      { "from": "sdk", "allow": ["sdk-internal", "execution", "local-engine"] },
       { "from": "testing", "allow": [] },
       // Fallow follows named re-exports to their definitions, including query
       // operators in execution and PipelineEngine types in sdk-internal.
       {
         "from": "engine-test",
-        "allow": ["sdk", "relations", "execution", "testing"],
+        "allow": ["sdk", "execution", "testing"],
         "allowTypeOnly": ["sdk-internal"],
       },
-      { "from": "connectors", "allow": ["sdk", "relations", "execution"] },
-      { "from": "examples", "allow": ["sdk", "relations", "execution", "connectors"] },
+      { "from": "connectors", "allow": ["sdk", "execution"] },
+      { "from": "examples", "allow": ["sdk", "execution", "connectors"] },
       {
         "from": "tests",
-        "allow": [
-          "sdk",
-          "relations",
-          "execution",
-          "testing",
-          "engine-test",
-          "connectors",
-          "examples",
-        ],
+        "allow": ["sdk", "execution", "testing", "engine-test", "connectors", "examples"],
       },
       {
         "from": "sdk-tests",
         "allow": [
           "sdk",
-          "relations",
           "testing",
           "engine-test",
           "connectors",
