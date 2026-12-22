@@ -68,7 +68,7 @@ export function releaseNotes(cwd: string): string {
   const previous = tags && git(cwd, "describe", "--tags", "--abbrev=0", "--match", "v*");
 
   if (!previous) {
-    return `The first public release. Start with the [README](${repository}/tree/main/packages/pipelines#readme) or the [context library starter](${repository}/tree/main/starters/context).`;
+    return `The first public release. Start with the [README](${repository}/tree/main/packages/pipelines#readme) or the [predictions starter](${repository}/tree/main/starters/predictions).`;
   }
 
   const range = `${previous}..HEAD`;

@@ -6,13 +6,13 @@ You need Node.js 24 or later, a [Reducto](https://reducto.ai) API key and an [Op
 
 ## Run it
 
-Copy this directory out of the repository and install:
+Download the starters and install their shared dependencies:
 
 ```sh
 mkdir context-library && cd context-library
 curl -fsSL https://github.com/tractorbeamai/tractorbeam/archive/main.tar.gz |
-  tar -xz --strip-components=3 tractorbeam-main/starters/context
-npm install
+  tar -xz --strip-components=2 tractorbeam-main/starters
+npm install && cd context
 ```
 
 Put your keys in `.env`, which `.gitignore` already excludes:
@@ -82,8 +82,8 @@ If a key is missing, the program names the variable and stops before it creates 
 | File | What it holds |
 | --- | --- |
 | [`src/Library.ts`](src/Library.ts) | Your application: the extraction prompt, the catalog and the queries over it |
-| [`src/Pages.ts`](src/Pages.ts) | The inbox of pages and the function that reads one |
-| [`src/Providers.ts`](src/Providers.ts) | The Reducto client that turns a URL and page number into text |
-| [`tractorbeam.run.ts`](tractorbeam.run.ts) | The documents to read, the model, the database and the printed output |
+| [`shared/Pages.ts`](../shared/Pages.ts) | The inbox of pages and the function that reads one |
+| [`shared/Providers.ts`](../shared/Providers.ts) | The Reducto client and the OpenAI model |
+| [`tractorbeam.run.ts`](tractorbeam.run.ts) | The documents to read, the database and the printed output |
 
-To use a different parser or model, change `src/Providers.ts` or the `Model` layer in `tractorbeam.run.ts`. The queries stay the same. TypeScript reports an error on `providers` if you leave out a service that your functions need. Learn how they work in the [Tractorbeam docs](https://github.com/tractorbeamai/tractorbeam/tree/main/docs).
+To use a different parser or model, change `../shared/Providers.ts`. The queries stay the same. TypeScript reports an error on `providers` if you leave out a service that your functions need. Learn how they work in the [Tractorbeam docs](https://github.com/tractorbeamai/tractorbeam/tree/main/docs).

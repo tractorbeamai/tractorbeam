@@ -12,5 +12,5 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["src", "tractorbeam.run.ts"]
+  "include": ["context", "predictions", "shared"]
 }

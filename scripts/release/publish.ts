@@ -54,7 +54,8 @@ function distTag(latest: unknown): string {
     return preview;
   }
 
-  const stable = typeof latest === "string" && !isPrerelease(latest);
+  // The manual 0.0.0 publish establishes npm trust before the first beta.
+  const stable = typeof latest === "string" && latest !== "0.0.0" && !isPrerelease(latest);
   return stable && isPrerelease(version) ? version.replace(/^.*-(\w+)\..*$/, "$1") : "latest";
 }
 

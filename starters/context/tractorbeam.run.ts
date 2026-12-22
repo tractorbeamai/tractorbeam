@@ -1,32 +1,23 @@
-import { OpenAiClient, OpenAiLanguageModel } from "@effect/ai-openai";
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine, Query } from "@tractorbeam/pipelines";
-import * as Config from "effect/Config";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
-import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 
+import { Pages, ReadPage } from "../shared/Pages.ts";
+import { Providers } from "../shared/Providers.ts";
 import { directory, Extract, Library, lookup } from "./src/Library.ts";
-import { Pages, ReadPage } from "./src/Pages.ts";
-import { Reducto } from "./src/Providers.ts";
 
 const documents = [
   { url: "https://s7d2.scene7.com/is/content/Caterpillar/CM20250506-c118a-5d3cb", pages: [9, 61] },
   { url: "https://s7d2.scene7.com/is/content/Caterpillar/CM20220311-3557f-0e839", pages: [1] },
 ];
 
-const Model = OpenAiLanguageModel.layer({ model: "gpt-4o-mini", config: { store: false } }).pipe(
-  Layer.provide(OpenAiClient.layerConfig({ apiKey: Config.Redacted("OPENAI_API_KEY") })),
-  Layer.provide(FetchHttpClient.layer),
-);
-
 export default LocalPipelineEngine.run(
   Library,
   {
     storage: SqliteClient.layer({ filename: "context.db" }),
-    providers: Layer.mergeAll(Model, Reducto),
+    providers: Providers,
     queries: { directory, lookup },
   },
   Effect.gen(function* () {

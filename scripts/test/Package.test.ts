@@ -11,7 +11,8 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pipelines-package-"));
-const app = path.join(scratch, "app");
+const starters = path.join(scratch, "starters");
+const app = path.join(starters, "context");
 const providerLog = path.join(scratch, "providers.log");
 
 // A release tests the tarball it is about to publish. Otherwise, pack one.
@@ -33,16 +34,21 @@ function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = 
 }
 
 // One run of the starter, with the number of requests it sent to each provider.
-function command(args: string[], env: NodeJS.ProcessEnv = {}) {
+function command(args: string[], env: NodeJS.ProcessEnv = {}, cwd = app) {
   fs.writeFileSync(providerLog, "");
 
-  const result = run("npx", ["tractorbeam", ...args], {
-    REDUCTO_API_KEY: "test",
-    OPENAI_API_KEY: "test",
-    NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
-    PROVIDER_LOG: providerLog,
-    ...env,
-  });
+  const result = run(
+    "npx",
+    ["tractorbeam", ...args],
+    {
+      REDUCTO_API_KEY: "test",
+      OPENAI_API_KEY: "test",
+      NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
+      PROVIDER_LOG: providerLog,
+      ...env,
+    },
+    cwd,
+  );
 
   const requests = fs.readFileSync(providerLog, "utf8").split("\n");
 
@@ -70,14 +76,14 @@ beforeAll(() => {
     execFileSync("pnpm", ["pack", "--out", tarball], { cwd, stdio: "pipe" });
   }
 
-  fs.cpSync(path.join(root, "starters/context"), app, {
+  fs.cpSync(path.join(root, "starters"), starters, {
     recursive: true,
     filter: (file) => !/^(node_modules|\.env|.*\.db.*)$/.test(path.basename(file)),
   });
 
   // Replaces the starter's registry version with this tarball. npm fetches
   // everything else from the registry, as a reader's install would.
-  const install = run("npm", ["install", "--no-audit", "--no-fund", tarball]);
+  const install = run("npm", ["install", "--no-audit", "--no-fund", tarball], {}, starters);
   expect(install.stderr).not.toMatch(/ERR|EBADENGINE/);
   expect(install.status).toBe(0);
 });
@@ -131,7 +137,7 @@ it("resolves public modules from the install and blocks the rest", () => {
   const { stdout, stderr } = run("node", ["--input-type=module", "--eval", program]);
   expect(stderr).toBe("");
 
-  const lib = `file://${fs.realpathSync(app)}/node_modules/@tractorbeam/pipelines/lib`;
+  const lib = `file://${fs.realpathSync(starters)}/node_modules/@tractorbeam/pipelines/lib`;
 
   expect(JSON.parse(stdout)).toStrictEqual({
     "": `${lib}/index.js`,
@@ -201,6 +207,38 @@ it("infers a query's row type from the published declarations", () => {
 
   fs.rmSync(fixture);
   expect(run("npm", ["run", "check"])).toMatchObject({ status: 0 });
+});
+
+it("scores only matching results and only pays for the new report", () => {
+  const cwd = path.join(starters, "predictions");
+  const predict = (...args: string[]) => command(args, {}, cwd);
+  const first = predict("run");
+  expect(first).toMatchObject({ status: 0, parses: 1, extractions: 1 });
+  expect(first.stdout.match(/Unresolved/g)).toHaveLength(3);
+
+  const entry = path.join(cwd, "tractorbeam.run.ts");
+  const original = fs.readFileSync(entry, "utf8");
+
+  try {
+    fs.writeFileSync(entry, original.replace("// { company:", "{ company:"));
+    expect(predict("run", "stage")).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+    const plan = predict("plan", "scorecard");
+    expect(plan).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+    expect(plan.stdout).toMatch(/'ReadPage'\s+│ 1\s+│ 0\s+│ 0\s+│ 1 /);
+    const second = predict("run");
+    expect(second).toMatchObject({ status: 0, parses: 1, extractions: 1 });
+    expect(second.stdout).toMatch(/Total sales and revenues.*Missed/);
+    expect(second.stdout).toMatch(/Construction Industries.*Met/);
+    expect(second.stdout).toMatch(/Resource Industries.*Unresolved/);
+
+    const lookup = predict("query", "evidence", "--metric", "Construction Industries");
+    expect(lookup).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+    expect(lookup.stdout).toContain("forecastPage: 32");
+    expect(lookup.stdout).toContain("resultPage: 31");
+    expect(lookup.stdout).not.toContain("Resource Industries");
+  } finally {
+    fs.writeFileSync(entry, original);
+  }
 });
 
 it("answers a second question in a new process without paying again", () => {
@@ -368,7 +406,7 @@ it("runs on Node 24", () => {
 
   const { status, stdout } = run(
     "npx",
-    [...npx, "node_modules/.bin/tractorbeam", "run", "Chevron"],
+    [...npx, "../node_modules/.bin/tractorbeam", "run", "Chevron"],
     {
       REDUCTO_API_KEY: "test",
       OPENAI_API_KEY: "test",

@@ -8,6 +8,8 @@ const annual =
 
 // The fact sheet repeats the text of the annual report's page 61.
 const pages = {
+  "CM20250506-c118a-5d3cb#32": "We expect lower total, construction and resource sales.",
+  "CM20260430-c61ea-6d76f#31": "Total sales grew. Construction sales fell.",
   "CM20250506-c118a-5d3cb#9": "Chevron and Caterpillar signed an agreement. Work starts next year.",
   "CM20250506-c118a-5d3cb#61": annual,
   "CM20220311-3557f-0e839#1": annual,
@@ -27,6 +29,25 @@ const json = (body, status = 200) =>
   });
 
 function extract(prompt) {
+  if (prompt.includes("We expect lower")) {
+    return {
+      statements: [
+        "Total sales and revenues",
+        "Construction Industries",
+        "Resource Industries",
+      ].map((metric) => ({ metric, direction: "down", quote: pages["CM20250506-c118a-5d3cb#32"] })),
+    };
+  }
+
+  if (prompt.includes("Total sales grew")) {
+    return {
+      statements: [
+        { metric: "Construction Industries", direction: "down", quote: "Construction sales fell." },
+        { metric: "Total sales and revenues", direction: "up", quote: "Total sales grew." },
+      ],
+    };
+  }
+
   return {
     summary: "A page about Caterpillar.",
     topics: ["energy", ...(prompt.includes("Chevron") ? ["agreements"] : [])],

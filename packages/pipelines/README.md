@@ -85,7 +85,7 @@ To keep the answers between runs, move the program to `tractorbeam.run.ts`, expo
 
 ## Try it on real documents
 
-The [context library starter](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/context) parses public PDFs with Reducto, extracts names and topics with OpenAI and finds the page behind each one. Ask a second question and it makes no new model calls. You need your own API keys, and both providers charge for the first run.
+Try the [predictions starter](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/predictions) to compare Caterpillar's forecasts with its next annual report, or the [context library](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/context) to find the pages behind a name. Both use your Reducto and OpenAI keys. You pay to process new pages and can query the stored answers again without another model call.
 
 Then read [what Tractorbeam is for](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/README.md), or build a pipeline a step at a time in [Getting started](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/getting-started.md).
 
