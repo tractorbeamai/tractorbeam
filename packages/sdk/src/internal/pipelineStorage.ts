@@ -1,6 +1,7 @@
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Graph from "effect/Graph";
 import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
@@ -316,47 +317,53 @@ export const make = Effect.fnUntraced(function* (
     ]),
   );
 
-  const dependencies = new Map(plans.map((item) => [item.query, calledFunctions(item.query)]));
+  // The views and outboxes that each name in a query depends on. A function's
+  // history depends on everything that calls the function.
+  const producers = new Map<string, readonly (typeof plans)[number][]>(
+    pipeline.inboxes.map(({ id }) => [id, []]),
+  );
 
-  const remaining = new Set(plans);
+  for (const view of pipeline.views) {
+    producers.set(view.id, [view]);
+  }
 
-  const callTables = new Map<string, Fn.Logical>();
+  for (const outbox of pipeline.outboxes) {
+    producers.set(outbox.deliveries.id, [outbox]);
+    producers.set(outbox.physicalCalls.id, [outbox]);
+  }
 
   for (const fn of pipeline.functions) {
-    for (const table of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
-      callTables.set(table.id, fn);
+    const callers = plans.filter(({ query }) => calledFunctions(query).includes(fn.id));
+
+    for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
+      producers.set(id, callers);
     }
   }
 
-  const known = new Set(pipeline.inboxes.map((i) => i.id));
-  const queries: Array<{ id: string; query: Query<Fields> }> = [];
+  const missing = plans.flatMap(({ query }) => [...inputs(query)]).find((id) => !producers.has(id));
 
-  while (remaining.size) {
-    const demanded = new Set([...remaining].flatMap((item) => dependencies.get(item.query)!));
-
-    const ready = [...remaining.keys()].find((item) =>
-      [...inputs(item.query)].every((id) => {
-        const fn = callTables.get(id);
-        return fn === undefined ? known.has(id) : !demanded.has(fn.id);
-      }),
-    );
-
-    if (!ready) {
-      return yield* error("Missing input or cyclic view/execution dependency");
-    }
-
-    queries.push(ready);
-
-    if (pipeline.views.includes(ready)) {
-      known.add(ready.id);
-    } else {
-      const outbox = destinations.get(ready.id)!;
-      known.add(outbox.deliveries.id);
-      known.add(outbox.physicalCalls.id);
-    }
-
-    remaining.delete(ready);
+  if (missing !== undefined) {
+    return yield* error(`Unknown input: ${missing}`);
   }
+
+  const order = Graph.directed<(typeof plans)[number], undefined>((graph) => {
+    const nodes = new Map(plans.map((plan) => [plan, Graph.addNode(graph, plan)]));
+
+    for (const [plan, node] of nodes) {
+      for (const id of inputs(plan.query)) {
+        for (const producer of producers.get(id)!) {
+          Graph.addEdge(graph, nodes.get(producer)!, node, undefined);
+        }
+      }
+    }
+  });
+
+  if (!Graph.isAcyclic(order)) {
+    return yield* error("Cyclic view or execution dependency");
+  }
+
+  // Each query after the ones it reads.
+  const queries = [...order.pipe(Graph.topo(), Graph.values)];
 
   yield* db.define(
     clock,
