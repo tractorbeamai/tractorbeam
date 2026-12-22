@@ -131,20 +131,20 @@ for (const reply of ["dropped body", "invalid JSON"]) {
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
-          const insert = service.evaluate(Requests.insert([a]), { id: "one" });
+          yield* service.evaluate(Requests.insert([a]), { id: "one" });
+          const stopped = reply === "invalid JSON";
 
-          if (reply === "invalid JSON") {
-            const failure = yield* Effect.flip(insert);
+          yield* service
+            .evaluate(Query.from(sink.deliveries).select((d) => ({ tag: d.status._tag })))
+            .pipe(
+              Effect.repeat({ until: ([d]) => d?.tag === (stopped ? "Stopped" : "Succeeded") }),
+            );
 
-            expect(failure).toMatchObject({
-              cause: { _tag: "RpcClientError", reason: { _tag: "RpcClientDefect" } },
-            });
-
+          if (stopped) {
             expect(ids).toHaveLength(1);
             return;
           }
 
-          yield* insert;
           expect(ids).toHaveLength(2);
           expect(ids[1]).toBe(ids[0]);
         }).pipe(
@@ -809,25 +809,30 @@ it.effect(
         }),
     });
 
-    const sink = Outbox.make("Sink", {
-      query: Query.from(Requests).select((r) => ({ id: classify.call(r.id) })),
-      to: ({ changes }) =>
+    const write = Fn.make("Write", {
+      input: Schema.String,
+      output: Schema.String,
+      run: (id) =>
         Effect.gen(function* () {
-          for (const { row } of changes) {
-            if (row.id === b.id) {
-              yield* Deferred.succeed(writing, undefined);
-              yield* Deferred.await(release);
-            }
-
-            written.push(row.id);
+          if (id === b.id) {
+            yield* Deferred.succeed(writing, undefined);
+            yield* Deferred.await(release);
           }
+
+          written.push(id);
+          return id;
         }),
+    });
+
+    const Written = View.make("Written", {
+      query: Query.from(Requests).select((r) => ({ id: write.call(classify.call(r.id)) })),
     });
 
     const pipeline = Pipeline.make("Mixed", {
       inboxes: [Requests],
-      functions: [classify],
-      outboxes: [sink],
+      functions: [classify, write],
+      views: [Written],
+      outboxes: [],
     });
 
     const Engine = LocalPipelineEngine.layerSql(pipeline);
@@ -863,8 +868,6 @@ it.effect(
         yield* Effect.forEach(waits, Fiber.join, { concurrency: 1 });
 
         expect(written.toSorted()).toEqual([a.id, b.id].toSorted());
-        const deliveries = yield* service.evaluate(Query.from(sink.deliveries).select((r) => r));
-        expect(deliveries).toHaveLength(1);
       }).pipe(Effect.provide(Engine));
     }).pipe(Effect.provide(Sql));
   },
@@ -909,15 +912,13 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
-      const first = yield* service.evaluate(Requests.insert([]), { id: "one", wait: false });
-      const failure = yield* Effect.flip(first);
+      yield* service.evaluate(Requests.insert([]), { id: "one" });
       const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
       const snapshot = yield* service.snapshot(unknown);
       expect(writes).toBe(1);
       expect(calls).toMatchObject([{ status: "indeterminate" }]);
       const id = calls[0]!.calls[0].logicalCallId;
       expect(snapshot.rows).toEqual([{ id }]);
-      expect(failure.cause).toMatchObject({ deliveryId: id, attempts: 1 });
     }).pipe(Effect.provide(Engine));
   }).pipe(Effect.provide(Sql));
 });
@@ -964,8 +965,9 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
 
     expect(unreadable._tag).toBe("EngineError");
     const first = yield* engine.evaluate(Requests.insert([a]), { id: "one", wait: false });
-    const waiting = yield* Effect.forkChild(first);
     yield* Deferred.await(started);
+    // The write hasn't finished, but its changes are in the outbox.
+    yield* first;
     const running = yield* engine.evaluate(deliveries);
 
     expect(running).toEqual([
@@ -992,7 +994,6 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
       error: "lost acknowledgement",
     });
 
-    expect(waiting.pollUnsafe()).toBeUndefined();
     expect(ids).toHaveLength(1);
     const queued = pending.find((r) => r.status._tag === "Queued")!;
     expect(queued.changes).toEqual([{ _tag: "Insert", row: { id: b.id } }]);
@@ -1010,8 +1011,12 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
       yield* TestClock.adjust("1 second");
       yield* first;
       yield* second;
+
+      const rows = yield* engine
+        .evaluate(deliveries)
+        .pipe(Effect.repeat({ until: (rows) => rows.every((r) => r.status._tag === "Succeeded") }));
+
       expect(ids).toEqual([ids[0], ids[0], accepted.queued]);
-      const rows = yield* engine.evaluate(deliveries);
       expect(rows).toHaveLength(2);
 
       for (const [deliveryId, id, attempt] of [

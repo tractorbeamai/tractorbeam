@@ -45,15 +45,15 @@ Suppose a review queue accepts an item, but the worker never receives confirmati
 
 Store the ID and apply the changes in one destination transaction. If you save the ID first and crash before adding the item, you could skip it on retry. If you add the item first and crash before saving the ID, you could add it twice. With both writes in one transaction, you can safely acknowledge a previously recorded ID without applying its changes again.
 
-By default, `evaluate` waits through automatic delivery retries. If you inserted with `wait: false`, run `yield* evaluation` to wait for the same work. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Stopped` means it won't run until you reopen the pipeline. `Failed` and `Indeterminate` mean the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
+An insert finishes once its changes are in the outbox, so it won't tell you that a write is late or failed. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Stopped` means it won't run until you reopen the pipeline. `Failed` and `Indeterminate` mean the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
 
-Once a delivery exhausts its attempts, waits covering it fail with `Outbox.Undeliverable` as the cause. If it is `Indeterminate`, use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
+If a delivery is `Indeterminate`, use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
 
 ## Exercise an interruption
 
 Before connecting a real destination, try losing a reply in a test. Have your destination record the delivery ID and apply the change, then report a failure on that first attempt. Let the next attempt succeed.
 
-The original insert should finish successfully. Check both sides: your handler should see the same delivery ID twice, and the destination should show the change only once. If you see two writes, check that the destination saves the ID and the change together. See [Outbox](reference/outbox.md#handle-a-lost-acknowledgement) for the transaction pattern.
+The insert should finish without waiting for either attempt. [Wait for the delivery to succeed](reference/outbox.md#wait-for-the-destination), then check both sides: your handler should see the same delivery ID twice, and the destination should show the change only once. If you see two writes, check that the destination saves the ID and the change together. See [Outbox](reference/outbox.md#handle-a-lost-acknowledgement) for the transaction pattern.
 
 ## Check your deployment
 

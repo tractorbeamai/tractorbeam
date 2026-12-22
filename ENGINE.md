@@ -38,9 +38,9 @@ Each query describes its operations through `from`, `steps` and `select`. `query
 
 `Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation`, an Effect that waits for that execution each time you yield it. Only inserts require an `id` option and expose an evaluation ID.
 
-For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range. A queued call that nothing needs any more is not outstanding.
+For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including the downstream calls it unlocks. By then every delivery it causes is in the outbox, but the destination may not have it yet. Later inserts cannot extend the wait's input range. A queued call that nothing needs any more is not outstanding.
 
-Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. A later batch's exhausted delivery leaves waits for earlier batches unaffected, with one exception.
+Derive completion from committed calls in that input prefix. The engine records a delivery in the same commit as the change it carries, so for an insert the delivery is done at that point. Writing it to the destination happens afterwards. A slow, failed or stopped delivery never holds or fails a wait. Applications follow it through `outbox.deliveries`.
 
 One worker reply can answer calls that different batches requested. An engine may count everything that follows from such a reply toward the earliest of those batches. A wait never ends before its own work does, but it can then also cover, or fail because of, work that a later batch unlocked.
 

@@ -14,6 +14,7 @@ import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 const Failures = Inbox.make("Failures", {
@@ -83,6 +84,16 @@ const program = Effect.gen(function* () {
   );
 
   yield* Console.log("timeouts", timeouts);
+
+  // An insert finishes once its changes are in the outbox. Let the writes finish before exiting.
+  yield* analytics
+    .evaluate(Query.from(Metrics.deliveries).select((d) => ({ tag: d.status._tag })))
+    .pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced("10 millis"),
+        until: (rows) => rows.every(({ tag }) => tag === "Succeeded"),
+      }),
+    );
 });
 
 const ModelLive = Layer.succeed(Model, {

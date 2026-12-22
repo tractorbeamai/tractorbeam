@@ -35,6 +35,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import { delivered } from "./internal/delivered.ts";
 import type { Engine as PipelineLayer, Implemented } from "./internal/properties.ts";
 import { apply, encode as canonical } from "./internal/rows.ts";
 
@@ -99,20 +100,20 @@ const follow = <A, E>(view: Replica<A>, frames: Stream.Stream<Frame<A>, E>) =>
 // A destination deduplicates deliveries by ID, which must keep their payload.
 function destination<A>() {
   const queue = Effect.runSync(Queue.unbounded<readonly Query.Change<A>[]>());
-  const delivered = new Map<string, readonly Query.Change<A>[]>();
+  const received = new Map<string, readonly Query.Change<A>[]>();
   const view = replica<A>();
 
   return {
     to: (batch: { readonly deliveryId: string; readonly changes: readonly Query.Change<A>[] }) =>
       Effect.suspend(() => {
-        const previous = delivered.get(batch.deliveryId);
+        const previous = received.get(batch.deliveryId);
 
         if (previous) {
           expect(batch.changes).toEqual(previous);
           return Effect.void;
         }
 
-        delivered.set(batch.deliveryId, batch.changes);
+        received.set(batch.deliveryId, batch.changes);
         return Queue.offer(queue, batch.changes);
       }),
     // Waits until the deliveries reach the given committed state.
@@ -1031,7 +1032,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
   });
 
   it.effect(`${name}: building one pipeline twice on an engine shares its state`, () => {
-    const delivered: string[] = [];
+    const received: string[] = [];
     const query = Query.from(Requests).select((r) => ({ id: r.id }));
     const Ids = View.make("Ids", { query });
 
@@ -1039,7 +1040,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       query,
       to: ({ changes }) =>
         Effect.sync(() => {
-          delivered.push(...changes.map((change) => change.row.id));
+          received.push(...changes.map((change) => change.row.id));
         }),
     });
 
@@ -1056,7 +1057,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
       yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]), { id: "three" });
       const snapshot = yield* second.snapshot(Ids);
       expectRows(snapshot.rows, [{ id: "a" }, { id: "b" }, { id: "c" }]);
-      expect(delivered).toEqual(["a", "b", "c"]);
+      yield* delivered(first, Out);
+      expect(received).toEqual(["a", "b", "c"]);
 
       const exit = yield* conflicting.layer.pipe(Layer.build, Effect.exit);
       expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
@@ -1507,6 +1509,7 @@ export function durability<R, E, SE>(
         const service = yield* pipeline;
         const first = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
         yield* first;
+        yield* delivered(service, mirror);
         expect(deliveries).toHaveLength(1);
         return first.id;
       }).pipe(Effect.provide(live));
@@ -1528,6 +1531,7 @@ export function durability<R, E, SE>(
         ]);
 
         expect(runs).toBe(1);
+        yield* delivered(service, mirror);
         expect(new Set(deliveries).size).toBe(2);
       }).pipe(Effect.provide(live));
     }).pipe(Effect.provide(storage));

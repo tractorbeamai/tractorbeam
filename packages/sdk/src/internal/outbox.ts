@@ -10,7 +10,6 @@ export function Delivery(query: Query<Fields>) {
   return Schema.Struct({
     // An outbox delivers in this order.
     sequence: Schema.Int,
-    since: Schema.UndefinedOr(Schema.Int),
     deliveryId: Schema.String,
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
     attempt: Schema.Int,
@@ -20,7 +19,6 @@ export function Delivery(query: Query<Fields>) {
 
 export type Delivery = {
   readonly sequence: number;
-  readonly since: number | undefined;
   readonly deliveryId: string;
   readonly changes: readonly Change<unknown>[];
   readonly attempt: number;
@@ -39,8 +37,6 @@ export const visible = (deliveries: {
     attempt,
     status,
   }));
-
-export const exhausted = Status.isAnyOf(["Failed", "Indeterminate"]);
 
 // Store the same diagnostic on the delivery and physical call, never a live exception.
 export function diagnostic(outcome: Outcome): Outcome {

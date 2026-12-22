@@ -30,7 +30,7 @@ const jobs = Query.from(Jobs).select((job) => ({ id: job.id }));
 
 describe("broken promises", () => {
   // ENGINE.md: an insert's wait "returns `void` after outstanding work through
-  // that input finishes, including downstream calls and deliveries it unlocks".
+  // that input finishes, including downstream calls it unlocks".
   it.live("an insert waits for its embedding when a stale revision asked for it first", () =>
     Effect.gen(function* () {
       const Docs = Inbox.make("Docs", {
@@ -293,7 +293,22 @@ describe("broken promises", () => {
   // "`cause` holds the detail".
   it.live("a handler defect fails the insert with an EngineError", () =>
     Effect.gen(function* () {
-      const { pipeline } = crashing();
+      const Broken = Fn.make("Broken", {
+        input: Schema.String,
+        output: Schema.String,
+        run: () => Effect.die(new Error("bug")),
+      });
+
+      const pipeline = Pipeline.make("Crashing", {
+        inboxes: [Jobs],
+        functions: [Broken],
+        views: [
+          View.make("Results", {
+            query: Query.from(Jobs).select((job) => ({ value: Broken.call(job.id) })),
+          }),
+        ],
+        outboxes: [],
+      });
 
       const exit = yield* Effect.gen(function* () {
         const service = yield* pipeline;
@@ -313,15 +328,24 @@ describe("broken promises", () => {
   // Tractorbeam will retry automatically."
   it.live("a delivery that nothing will retry is not Retrying", () =>
     Effect.gen(function* () {
-      const { Out, pipeline } = crashing();
+      const Out = Outbox.make("Out", { query: jobs, to: () => Effect.die(new Error("bug")) });
+
+      const pipeline = Pipeline.make("Crashing", {
+        inboxes: [Jobs],
+        functions: [],
+        outboxes: [Out],
+      });
 
       const deliveries = yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* Effect.exit(service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" }));
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
 
-        return yield* service.evaluate(
-          Query.from(Out.deliveries).select((d) => ({ tag: d.status._tag })),
-        );
+        return yield* service
+          .evaluate(Query.from(Out.deliveries).select((d) => ({ tag: d.status._tag })))
+          .pipe(
+            Effect.delay("10 millis"),
+            Effect.repeat({ until: ([delivery]) => !/Queued|Running/u.test(delivery!.tag) }),
+          );
       }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 
       expect(deliveries).not.toEqual([{ tag: "Retrying" }]);
@@ -446,9 +470,3 @@ describe("broken promises", () => {
     expect(refunded).toThrow(/belongs to another row/);
   });
 });
-
-function crashing() {
-  const Out = Outbox.make("Out", { query: jobs, to: () => Effect.die(new Error("bug")) });
-  const pipeline = Pipeline.make("Crashing", { inboxes: [Jobs], functions: [], outboxes: [Out] });
-  return { Out, pipeline };
-}

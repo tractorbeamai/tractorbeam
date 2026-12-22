@@ -118,7 +118,7 @@ WHERE NOT EXISTS (SELECT 1 FROM outstanding prior
   AND (d.retry_at IS NULL OR d.retry_at <= clock.now);
 ```
 
-This example uses one ordered lane per partition, with unique sequence numbers per lane. `TopK(1)` per lane can select the head. Exclude claimed, delayed or exhausted heads **after** selecting the oldest outstanding obligation. Otherwise later changes can overtake a write the destination hasn't acknowledged. An exhausted head stays outstanding and fails input receipts covering its position. An unordered connector can omit the head selection. Never split a multi-key transaction into independent lanes unless the connector allows it.
+This example uses one ordered lane per partition, with unique sequence numbers per lane. `TopK(1)` per lane can select the head. Exclude claimed, delayed or exhausted heads **after** selecting the oldest outstanding obligation. Otherwise later changes can overtake a write the destination hasn't acknowledged. An exhausted head stays outstanding and blocks its lane. Input receipts don't depend on it: they finish once the delivery is recorded. An unordered connector can omit the head selection. Never split a multi-key transaction into independent lanes unless the connector allows it.
 
 ## Feedback crosses a commit
 

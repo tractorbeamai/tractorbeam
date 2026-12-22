@@ -63,7 +63,7 @@ Two distinct deliveries can change the same review item. Deduplicating on the it
 
 ## Configure retries
 
-If the destination is temporarily unavailable, the insert waits while Tractorbeam retries the write. You don't need to send the input again. By default, each delivery gets **10 attempts including the first**. The delay before the first retry is one second. Each subsequent delay doubles up to five minutes. Time spent in the handler is separate from these delays.
+If the destination is temporarily unavailable, Tractorbeam retries the write. The insert doesn't wait for it, and you don't need to send the input again. By default, each delivery gets **10 attempts including the first**. The delay before the first retry is one second. Each subsequent delay doubles up to five minutes. Time spent in the handler is separate from these delays.
 
 To give a destination two retries, after two and four seconds respectively, set `retry` on the outbox:
 
@@ -93,7 +93,7 @@ If the [dashboard](../../examples/failures/src/Failures.ts) is behind, check whe
 const deliveries = Query.from(Metrics.deliveries).select((d) => d);
 ```
 
-Inside `program`, [insert the batch with `wait: false`](pipeline.md#insert-a-batch) and run `yield* analytics.evaluate(deliveries)` before `yield* evaluation`. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
+Inside `program`, run `yield* analytics.evaluate(deliveries)` after inserting a batch. Each row contains `deliveryId`, `changes`, `attempt` and `status`. Read `status._tag` to decide what to do:
 
 | Tag | What it means |
 | --- | --- |
@@ -120,15 +120,39 @@ const attempts = Query.from(Metrics.physicalCalls)
 
 The rows follow the [function history format](fn.md#see-what-happened-to-each-input). Each retry has a new `physicalCallId` and the same `logicalCallId`, equal to `deliveryId`. A reported failure carries a string error. If the second attempt succeeds, you'll see two physical calls but only one delivery, with `attempt: 2` and status `Succeeded`.
 
-## Failed deliveries
+## Wait for the destination
 
-When a delivery exhausts its attempts, the wait for the batch that produced it fails, as do waits for later batches. A wait for an earlier batch can fail too, if one batched function call answered inputs from both. This applies both to `evaluate` with the default `wait: true` and to `yield* evaluation` with `wait: false`. Inspect `EngineError.cause` to identify the delivery:
+An insert finishes once its changes are in the outbox, so the destination may still be a moment behind. That's usually what you want: a slow search index shouldn't slow down the code that sends you documents.
+
+Sometimes your next step reads from the destination. A test might check what was written, or a script might exit as soon as it's done. In those cases, check the deliveries until they've all succeeded:
 
 ```ts
-const stoppedOutbox = (error: { cause: unknown }) =>
-  Schema.is(Outbox.Undeliverable)(error.cause) ? error.cause : undefined;
+const written = Effect.gen(function* () {
+  const analytics = yield* Analytics;
+
+  yield* analytics
+    .evaluate(Query.from(Metrics.deliveries).select((d) => ({ tag: d.status._tag })))
+    .pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced("100 millis"),
+        until: (rows) => rows.every(({ tag }) => tag === "Succeeded"),
+      }),
+    );
+});
 ```
 
-`Outbox.Undeliverable` gives you the `outbox`, `deliveryId` and `attempts`. Look up that ID in the delivery history. If its status is `Indeterminate`, check the destination's records: the write may have succeeded even though every acknowledgement was lost.
+This covers every delivery to the outbox, including ones caused by later inserts. It doesn't end if a delivery [fails for good](#failed-deliveries), so add a timeout if that could happen.
+
+## Failed deliveries
+
+When a delivery exhausts its attempts, its status becomes `Failed` or `Indeterminate`. The insert that caused it has already finished, so nothing in your sending code reports the failure. Query the deliveries to find it:
+
+```ts
+const failed = Query.from(Metrics.deliveries)
+  .where((d) => or(eq(d.status._tag, "Failed"), eq(d.status._tag, "Indeterminate")))
+  .select((d) => ({ deliveryId: d.deliveryId, attempts: d.attempt }));
+```
+
+If the status is `Indeterminate`, check the destination's records: the write may have succeeded even though every acknowledgement was lost.
 
 Later deliveries to that outbox stay queued behind a `Failed` or `Indeterminate` one, even after you reopen the pipeline with its history. Other outboxes can continue. There is no API to skip or resume a failed delivery.

@@ -18,6 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
+import { delivered } from "./internal/delivered.ts";
 import {
   Choices,
   choices,
@@ -457,7 +458,7 @@ export function suite<E, SE>(
             }
 
             // Every fault stops, possibly in the middle of retries and
-            // recovery. Resending every batch then waits for all accepted work.
+            // recovery. Resending every batch then waits for all accepted calls.
             current.healed = true;
             stats.healedRunning ||= crashes() > 0 && actions > 0;
             stats.healedRestarted ||= crashes() > 0 && actions === 0;
@@ -468,7 +469,10 @@ export function suite<E, SE>(
               yield* attempt(insert(batch));
             }
 
-            const finished = yield* Fiber.joinAll(waits).pipe(Effect.timeoutOption(convergence));
+            const finished = yield* Fiber.joinAll(waits).pipe(
+              Effect.andThen(attempt(delivered(service, Out, Effect.sleep("1 second")))),
+              Effect.timeoutOption(convergence),
+            );
 
             if (Option.isNone(finished)) {
               fail(`Accepted work was still waiting ${convergence} after the faults stopped`);
@@ -604,12 +608,12 @@ export function suite<E, SE>(
           report("The destination received exactly the recorded deliveries"),
         ).toEqual(observed.deliveries.map((d) => d.id).toSorted());
 
-        const delivered = apply(
+        const rebuiltOutput = apply(
           [],
           order.flatMap((id) => applied.get(id)!.changes),
         );
 
-        expect(multiset(delivered), report("Deliveries applied once each")).toEqual(
+        expect(multiset(rebuiltOutput), report("Deliveries applied once each")).toEqual(
           multiset(observed.output.rows),
         );
 

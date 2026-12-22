@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 const Documents = Inbox.make("Documents", {
@@ -52,8 +53,18 @@ const Library = Pipeline.make("Library", {
   outboxes: [Index],
 });
 
+const deliveries = Query.from(Index.deliveries).select((d) => ({ tag: d.status._tag }));
+
 const demo = Effect.gen(function* () {
   const library = yield* Library;
+
+  // An insert finishes once its changes are in the outbox. This waits for the index.
+  const indexed = library.evaluate(deliveries).pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("10 millis"),
+      until: (rows) => rows.every(({ tag }) => tag === "Succeeded"),
+    }),
+  );
 
   for (const row of [
     { id: "guide", revision: 1, text: "Free returns", deleted: false },
@@ -64,6 +75,7 @@ const demo = Effect.gen(function* () {
   ]) {
     const batch = `${row.id}:${row.revision}`;
     yield* library.evaluate(Documents.insert([row]), { id: batch });
+    yield* indexed;
     yield* Console.log(batch, "free", search("free"), "paid", search("paid"));
   }
 });

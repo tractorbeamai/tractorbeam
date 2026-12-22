@@ -7,7 +7,7 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
+import { Status as DeliveryStatus } from "../Outbox.ts";
 import {
   type Answers,
   type DatabaseError,
@@ -448,10 +448,7 @@ export const make = Effect.fnUntraced(function* (
     const save = (call: LogicalCall.LogicalCall) =>
       tx.put(recorded.get(call.functionId)!.table, call);
 
-    const causes: { since: number | undefined }[] = [
-      ...updates,
-      ...writes.map(({ delivery }) => delivery),
-    ];
+    const causes = [...updates];
 
     // Creates the call for a key on its first use. A later use from an earlier
     // input position moves unfinished work there, so that input waits for it.
@@ -578,7 +575,6 @@ export const make = Effect.fnUntraced(function* (
           deliveryId: SecureRandom.uuidV4Unsafe(),
           sequence: sequence++,
           attempt: 0,
-          since: at,
           changes,
           status: DeliveryStatus.cases.Queued.make({}),
         };
@@ -671,63 +667,33 @@ export const make = Effect.fnUntraced(function* (
     return attempts;
   }, EngineError.refail);
 
-  // Whether the inputs through `position` still wait for calls or deliveries, and
-  // the error that will never let them finish, if there is one.
+  // Whether the inputs through `position` still wait for calls, and the error that
+  // will never let them finish, if there is one. A delivery is done once recorded.
   const unfinished = Effect.fnUntraced(function* (position: number, awaited: ReadonlySet<string>) {
     const work = yield* needed(awaited);
-    const within = ({ since }: { since: number | undefined }) => (since ?? Infinity) <= position;
+    const accepted = through(position);
+    const keys = new Set<string>();
 
-    const waitingOn = (test: (call: LogicalCall.LogicalCall) => boolean) =>
-      LogicalCall.waitingOn(
-        [...work.calls.values()].filter(test).map(({ logicalCallId }) => logicalCallId),
-        work,
+    // An input waits for whatever it would ask for alone, even when a later one
+    // asked first.
+    for (const { view } of plans) {
+      const uses = yield* db.uses(over(view, accepted)).pipe(
+        // The pipeline may never have been in this state, so it can't fail there.
+        Effect.catchTag("ViewError", () => Effect.succeed([])),
       );
 
-    // An outbox delivers in order, so a later delivery waits for the first.
-    const heads = [...(yield* unacknowledged(db))].flatMap(([outbox, rows]) =>
-      rows.some(within) ? [{ outbox, ...rows[0]! }] : [],
-    );
-
-    // Work belongs to the input that unlocked it. Once that is done, an input still
-    // waits for whatever it would ask for alone, even when a later one asked first.
-    let calls = waitingOn(within);
-
-    if (!calls.length && !heads.length && work.calls.size) {
-      const accepted = through(position);
-      const keys = new Set<string>();
-
-      for (const { view } of plans) {
-        const uses = yield* db.uses(over(view, accepted)).pipe(
-          // The pipeline may never have been in this state, so it can't fail there.
-          Effect.catchTag("ViewError", () => Effect.succeed([])),
-        );
-
-        for (const { key } of uses) {
-          keys.add(key);
-        }
+      for (const { key } of uses) {
+        keys.add(key);
       }
-
-      calls = waitingOn(({ memoKey }) => keys.has(memoKey));
     }
 
-    const exhausted = heads.find(({ status }) => Outbox.exhausted(status));
+    // It also waits for calls that its answers unlocked together with later inputs.
+    const ids = [...work.calls.values()]
+      .filter(({ since, memoKey }) => (since ?? Infinity) <= position || keys.has(memoKey))
+      .map(({ logicalCallId }) => logicalCallId);
 
-    const undeliverable =
-      exhausted &&
-      error(
-        Undeliverable.make({
-          outbox: exhausted.outbox,
-          deliveryId: exhausted.deliveryId,
-          attempts: exhausted.attempt,
-        }),
-      );
-
-    const failure =
-      stoppedBy(calls) ??
-      undeliverable ??
-      heads.map(({ deliveryId }) => stops.get(deliveryId)).find((stop) => stop !== undefined);
-
-    return { remains: calls.length > 0 || heads.length > 0, failure };
+    const calls = LogicalCall.waitingOn(ids, work);
+    return { remains: calls.length > 0, failure: stoppedBy(calls) };
   }, EngineError.refail);
 
   // Starts reading a query over the inputs accepted so far. Each run of
