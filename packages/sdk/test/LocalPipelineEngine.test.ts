@@ -192,6 +192,8 @@ it.effect.prop(
       Effect.provide(LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(Scattered))),
     );
   },
+  // The timeout covers all 20 pipeline startups and up to 24 calls in each.
+  15_000,
 );
 
 it.effect(

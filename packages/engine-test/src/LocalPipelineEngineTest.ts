@@ -38,12 +38,13 @@ export function properties<E, R, SE>(
 ) {
   const durable = Effect.provide(storage);
 
-  it.effect.prop(
-    `${name}: a retry reaches a healthy destination while a peer and another destination wait`,
-    {
-      failures: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 })),
-      reverse: Schema.Boolean,
-    },
+  it.effect.each(
+    [1, 2, 3].flatMap((failures) => [
+      { failures, reverse: false },
+      { failures, reverse: true },
+    ]),
+  )(
+    `${name}: a retry reaches a healthy destination while a peer and another destination wait (failures: $failures, reverse: $reverse)`,
     ({ failures, reverse }) =>
       Effect.gen(function* () {
         const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
