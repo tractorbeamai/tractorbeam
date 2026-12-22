@@ -94,7 +94,7 @@ For example, with `timeout: "5 seconds"` and `retry: { maxAttempts: 3, initialDe
 
 Suppose two inputs in a batch succeed and the third returns a typed failure. The engine keeps both successes and retries just the third input.
 
-If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and stops trying those inputs. Fix the handler and reopen the pipeline with its saved history. Tractorbeam retries unfinished calls with attempts left. You don't need to resend the inputs.
+If the worker returns only two answers for three inputs, the engine can't tell which answer belongs to which input. It reports an `EngineError` and marks those inputs `Stopped`. Fix the handler and reopen the pipeline with its saved history. Tractorbeam retries unfinished calls with attempts left. You don't need to resend the inputs.
 
 After the last attempt, a typed failure gives the call the `Failed` status. A missing reply leaves the call `Indeterminate`: the provider might have processed the request even though you have no answer. Repeating a query doesn't reset the attempt budget. Inspect [function history](fn.md#inspect-missing-results) to see why a result is missing. [Outbox delivery](outbox.md#failed-deliveries) has its own retry policy.
 
@@ -102,7 +102,7 @@ After the last attempt, a typed failure gives the call the `Failed` status. A mi
 
 When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, the engine has committed your input by the time you get the evaluation. A worker might still be classifying it, or a destination might still be waiting for an update. With persistent storage, reopen the same named pipeline to [resume after a crash](../recovery.md) without sending the data again.
 
-- Recorded answers remain available. Interrupted in-process and direct HTTP calls count as attempts with unknown outcomes. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`.
+- Recorded answers remain available. Interrupted in-process and direct HTTP calls count as attempts with unknown outcomes. If another attempt remains, the full retry delay starts again when you reopen the pipeline. Otherwise the call is `Indeterminate`, or `Failed` if its last attempt reported a typed failure.
 - A function waiting for another function can [replay](../concepts/replay-and-retry.md) within the same attempt. The child keeps its own retry budget.
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
 - If you need to wait for a batch again, evaluate the insert with the original batch ID. This won't append another copy.

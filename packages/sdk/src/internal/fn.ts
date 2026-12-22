@@ -97,6 +97,7 @@ export function status<O extends Schema.Top, E extends Schema.Top>(output: O, er
     Running: {},
     Suspended: {},
     Retrying: {},
+    Stopped: { reason: Schema.String },
     Indeterminate: {},
     Succeeded: { value: output },
     Failed: { error },

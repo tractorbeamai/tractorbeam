@@ -100,8 +100,10 @@ Inside `program`, [insert the batch with `wait: false`](pipeline.md#insert-a-bat
 | `Queued` | The delivery is waiting its turn. Check for an earlier delivery to this outbox. |
 | `Running` | A write is in progress. |
 | `Retrying` | The last attempt failed. `status.error` describes the failure as a string. Tractorbeam will retry automatically. |
+| `Stopped` | Tractorbeam can't run the write, for example because the handler threw. `status.reason` says why. Fix the cause and [reopen the pipeline](engines.md#storage-and-recovery) to resume. |
 | `Succeeded` | Tractorbeam recorded the acknowledgement. |
-| `Failed` | The delivery exhausted its attempts. `status.error` describes the last failure as a string. |
+| `Failed` | The delivery exhausted its attempts and the last one reported a failure. `status.error` describes it as a string. |
+| `Indeterminate` | The delivery exhausted its attempts and the last one never reported back. The destination may have applied it. |
 
 To see individual attempts, including failures before a success, query `Metrics.physicalCalls`:
 
@@ -127,6 +129,6 @@ const stoppedOutbox = (error: { cause: unknown }) =>
   Schema.is(Outbox.Undeliverable)(error.cause) ? error.cause : undefined;
 ```
 
-`Outbox.Undeliverable` gives you the `outbox`, `deliveryId` and `attempts`. Look up that ID in the delivery history and check the destination's records: the write may have succeeded even if every acknowledgement was lost.
+`Outbox.Undeliverable` gives you the `outbox`, `deliveryId` and `attempts`. Look up that ID in the delivery history. If its status is `Indeterminate`, check the destination's records: the write may have succeeded even though every acknowledgement was lost.
 
-Later deliveries to that outbox stay queued behind the failed one, even after you reopen the pipeline with its history. Other outboxes can continue. There is no API to skip or resume a failed delivery.
+Later deliveries to that outbox stay queued behind a `Failed` or `Indeterminate` one, even after you reopen the pipeline with its history. Other outboxes can continue. There is no API to skip or resume a failed delivery.

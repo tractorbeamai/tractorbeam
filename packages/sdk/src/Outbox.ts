@@ -20,8 +20,9 @@ export class OutboxError extends Schema.TaggedError<OutboxError>(
   cause: Schema.Unknown,
 }) {}
 
-// A delivery used up its attempts. Its outbox delivers nothing more, so every
-// evaluation waiting on this or a later delivery to it fails with this error.
+// A delivery used up its attempts, so it is `Failed` or `Indeterminate`. Its
+// outbox delivers nothing more, so every evaluation waiting on this or a later
+// delivery to it fails with this error.
 export class Undeliverable extends Schema.TaggedError<Undeliverable>(
   "@tractorbeam/sdk/Outbox/Undeliverable",
 )("Undeliverable", { outbox: Schema.String, deliveryId: Schema.String, attempts: Schema.Int }) {}
@@ -30,6 +31,8 @@ export const Status = Schema.TaggedUnion({
   Queued: {},
   Running: {},
   Retrying: { error: Schema.String },
+  Stopped: { reason: Schema.String },
+  Indeterminate: {},
   Succeeded: {},
   Failed: { error: Schema.String },
 });

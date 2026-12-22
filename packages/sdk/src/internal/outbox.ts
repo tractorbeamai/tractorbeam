@@ -40,6 +40,8 @@ export const visible = (deliveries: {
     status,
   }));
 
+export const exhausted = Status.isAnyOf(["Failed", "Indeterminate"]);
+
 // Store the same diagnostic on the delivery and physical call, never a live exception.
 export function diagnostic(outcome: Outcome): Outcome {
   if (!Outcome.$is("Replied")(outcome)) {

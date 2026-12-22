@@ -96,6 +96,18 @@ export function view<F extends Fields>(
   return { id, schema: Schema.toType(query.schema), query, sources, answers, uses };
 }
 
+// The same view over other queries, such as the inputs up to a position.
+export function over<A>(target: View<A>, fixed: ReadonlyMap<string, Query<any>>): View<A> {
+  const sources = new Map<string, Source>(target.sources);
+
+  for (const name of inputs(target.query)) {
+    const source = fixed.get(name) ?? target.sources.get(name)!;
+    sources.set(name, "query" in source ? over(source, fixed) : source);
+  }
+
+  return view(target.id, target.query, { sources, answers: target.answers }) as View<A>;
+}
+
 export type Reads = {
   // The key under which `recorded` holds the answer to a call with this input.
   readonly memoKey: (

@@ -183,7 +183,7 @@ interface Transaction {
 
 ### What stays in the engine
 
-Choosing a batch, talking to workers and interpreting a reply are decisions, so they stay above this interface. So do calls blocked by an error: reopening a pipeline is meant to clear them. Resource limits cross it. The database computes usage from recorded grants, and the engine decides whether to admit more work.
+Choosing a batch, talking to workers and interpreting a reply are decisions, so they stay above this interface. A call that can't be dispatched is recorded as `Stopped`, and reopening the pipeline resumes it. Resource limits cross it. The database computes usage from recorded grants, and the engine decides whether to admit more work.
 
 ### Demand is a relation
 

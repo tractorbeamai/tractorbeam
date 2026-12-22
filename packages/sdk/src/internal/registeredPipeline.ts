@@ -1,4 +1,3 @@
-import type * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -10,7 +9,6 @@ import type * as Fn from "./fn.ts";
 import type * as LogicalCall from "./logicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
-import type { Rejection } from "./pipelineStorage.ts";
 import type { Fields, Query } from "./query.ts";
 import * as Revision from "./revision.ts";
 
@@ -22,13 +20,7 @@ type Engine = {
   stopped: Effect.Effect<never, PipelineEngine.EngineError>;
   retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
   schedule: (id: string, calls: readonly LogicalCall.Attempt[]) => Effect.Effect<void>;
-  block: (id: string, cause: Cause.Cause<PipelineEngine.EngineError>) => void;
-  // The calls that must not run again until a restart, and why.
-  blocked: () => ReadonlyMap<string, Cause.Cause<PipelineEngine.EngineError>>;
-  failure: (id: string) => Cause.Cause<PipelineEngine.EngineError> | undefined;
 };
-
-const error = (cause: unknown) => PipelineEngine.EngineError.make({ cause });
 
 export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan, engine: Engine) {
   const retry = (id: string) => (outboxes.get(id) ?? { retry: engine.retry(id) }).retry;
@@ -58,7 +50,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     const waiting = new Set<string>();
 
     const step = Effect.gen(function* () {
-      const { rows, needs, created } = yield* resume;
+      const { rows, needs, created, failure } = yield* resume;
       waiting.clear();
 
       for (const id of needs) {
@@ -66,18 +58,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
 
       if (created) {
-        yield* follow();
+        yield* follow;
       } else if (needs.length) {
         // One of these may have been idle until now.
         yield* schedule;
       }
 
-      for (const id of needs) {
-        const failure = engine.failure(id);
-
-        if (failure) {
-          return yield* Effect.failCause(failure);
-        }
+      if (failure) {
+        return yield* failure;
       }
 
       const waitPast = yield* waitIf(needs.length > 0);
@@ -105,50 +93,16 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   });
 
   // Starts whatever a change made ready.
-  const follow = Effect.fnUntraced(function* (rejection?: Rejection) {
-    if (rejection) {
-      yield* block(rejection.ids, rejection.cause);
-    }
-
-    // A later parent can request a shared child that already failed dispatch.
-    for (const [id, cause] of engine.blocked()) {
-      for (const parent of yield* storage.dependents([id])) {
-        if (!engine.failure(parent)) {
-          engine.block(parent, cause);
-        }
-      }
-    }
-
+  const follow = Effect.gen(function* () {
     yield* wake;
     yield* engine.wake;
     yield* schedule;
   });
 
-  const block = Effect.fnUntraced(function* (
-    ids: readonly string[],
-    cause: Cause.Cause<PipelineEngine.EngineError>,
-  ) {
-    const dependents = yield* storage.dependents(ids);
-
-    for (const id of [...ids, ...dependents]) {
-      engine.block(id, cause);
-    }
-
-    yield* wake;
-  });
-
-  // What can start, by function or outbox, leaving out what is blocked.
-  const ready = Effect.suspend(() => storage.ready(awaited())).pipe(
-    Effect.map((attempts) =>
-      Array.from(attempts, ([id, calls]) => ({
-        id,
-        calls: calls.filter((call) => !engine.failure(call.logicalCallId)),
-      })),
-    ),
-  );
+  const ready = Effect.suspend(() => storage.ready(awaited()));
 
   const schedule = Effect.gen(function* () {
-    for (const { id, calls } of yield* ready) {
+    for (const [id, calls] of yield* ready) {
       yield* engine.schedule(id, calls);
     }
   });
@@ -157,13 +111,15 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     running: storage.running,
     find: storage.find,
     start: (...args: Parameters<typeof storage.start>) =>
-      Effect.andThen(storage.start(...args), follow()),
+      Effect.andThen(storage.start(...args), follow),
+    stop: (...args: Parameters<typeof storage.stop>) =>
+      Effect.andThen(storage.stop(...args), follow),
     settle: (...args: Parameters<typeof storage.settle>) =>
-      Effect.flatMap(storage.settle(...args), follow),
+      Effect.andThen(storage.settle(...args), follow),
     // The IDs of the given attempts that can still start.
     eligible: Effect.fnUntraced(function* (id: string, calls: readonly LogicalCall.Attempt[]) {
       const groups = yield* ready;
-      const current = groups.find((group) => group.id === id)?.calls ?? [];
+      const current = groups.get(id) ?? [];
       const attempts = new Map(current.map((call) => [call.logicalCallId, call.attempt]));
 
       return new Set(
@@ -172,30 +128,21 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
           .map((call) => call.logicalCallId),
       );
     }),
-    block,
   };
 
   yield* storage.recover;
-  yield* follow();
+  yield* follow;
 
-  // Whether calls or deliveries from the inputs through `position` remain.
+  // Whether the inputs through `position` still wait for work.
   // The writer lock keeps a step from landing between these reads.
   const unfinished = Effect.fnUntraced(function* (position: number) {
-    const { ids, undeliverable } = yield* storage.unfinished(position, awaited());
+    const { remains, failure } = yield* storage.unfinished(position, awaited());
 
-    for (const id of ids) {
-      const failure = engine.failure(id);
-
-      if (failure) {
-        return yield* Effect.failCause(failure);
-      }
+    if (failure) {
+      return yield* failure;
     }
 
-    if (undeliverable) {
-      return yield* error(undeliverable);
-    }
-
-    return yield* waitIf(ids.length > 0);
+    return yield* waitIf(remains);
   }, withWriterLock);
 
   const awaitThrough = Effect.fnUntraced(function* (position: number) {
@@ -214,7 +161,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     const { receipt, created } = yield* storage.accept(inbox, id, events);
 
     if (created) {
-      yield* follow();
+      yield* follow;
     }
 
     return Object.assign(Effect.raceFirst(awaitThrough(receipt.since), engine.stopped), {

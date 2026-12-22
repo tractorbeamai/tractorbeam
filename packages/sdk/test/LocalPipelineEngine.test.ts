@@ -386,10 +386,50 @@ it.effect("a malformed batch reply fails processing without retrying the handler
       Query.from(score.logicalCalls).select((c) => ({ status: c.status })),
     );
 
-    expect(history).toEqual([{ status: { _tag: "Queued" } }, { status: { _tag: "Queued" } }]);
+    const status = { _tag: "Stopped", reason: expect.stringContaining("WrongResultCount") };
+    expect(history).toEqual([{ status }, { status }]);
     const queryFailure = yield* Effect.flip(service.evaluate(query));
     expect(queryFailure).toEqual(failure);
     expect(calls).toBe(1);
+  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+});
+
+it.effect("a child without a known result leaves its waiting parent indeterminate too", () => {
+  const Read = Fn.make("Read", {
+    input: Schema.String,
+    output: Schema.String,
+    run: () => Effect.interrupt,
+  });
+
+  const Extract = Fn.make("Extract", {
+    input: Schema.String,
+    output: Schema.String,
+    retry: { maxAttempts: 3 },
+    run: (text) => Read(text),
+  });
+
+  const pipeline = Pipeline.make("LostChild", {
+    inboxes: [Requests],
+    functions: [Read, Extract],
+    views: [
+      View.make("Extracted", {
+        query: Query.from(Requests).select((r) => ({ text: Extract.call(r.text) })),
+      }),
+    ],
+    outboxes: [],
+  });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    yield* service.evaluate(Requests.insert([a]), { id: "1" });
+
+    for (const fn of [Read, Extract]) {
+      const calls = yield* service.evaluate(
+        Query.from(fn.logicalCalls).select((c) => ({ status: c.status })),
+      );
+
+      expect(calls).toEqual([{ status: { _tag: "Indeterminate" } }]);
+    }
   }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
 });
 

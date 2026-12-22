@@ -33,6 +33,7 @@ Reopen the same named pipeline with the same SQLite file and one writer. The eng
 | --- | --- |
 | The engine saved the classifier's answer | The same input can reuse it. |
 | The worker started but never reported | The attempt counts. If budget remains, the engine waits the full backoff and retries. Otherwise the call is `Indeterminate`. |
+| The handler threw or returned the wrong number of results | The call is `Stopped`. Fix the handler and reopen the pipeline. The attempt counts, so it runs again only if budget remains. |
 | A parent waited for a child | The parent can [replay within the same attempt](functions.md#replay-and-retry) with recorded child answers. |
 | A declared failure exhausted its attempts | The failure stays recorded. Asking the same question again doesn't reset the budget. |
 
@@ -44,9 +45,9 @@ Suppose a review queue accepts an item, but the worker never receives confirmati
 
 Store the ID and apply the changes in one destination transaction. If you save the ID first and crash before adding the item, you could skip it on retry. If you add the item first and crash before saving the ID, you could add it twice. With both writes in one transaction, you can safely acknowledge a previously recorded ID without applying its changes again.
 
-By default, `evaluate` waits through automatic delivery retries. If you inserted with `wait: false`, run `yield* evaluation` to wait for the same work. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Failed` means the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
+By default, `evaluate` waits through automatic delivery retries. If you inserted with `wait: false`, run `yield* evaluation` to wait for the same work. To see why the queue is behind, [inspect the delivery and its attempts](reference/outbox.md#inspect-deliveries). `Retrying` means another attempt is due. `Stopped` means it won't run until you reopen the pipeline. `Failed` and `Indeterminate` mean the delivery exhausted its attempts and blocked later deliveries to that outbox, even across restarts.
 
-In that case, waits covering the failed delivery fail with `Outbox.Undeliverable` as the cause. Use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
+Once a delivery exhausts its attempts, waits covering it fail with `Outbox.Undeliverable` as the cause. If it is `Indeterminate`, use its `deliveryId` to check whether the destination actually applied the write. There is no API to skip or resume [the blocking delivery](reference/outbox.md#failed-deliveries).
 
 ## Exercise an interruption
 
