@@ -141,6 +141,51 @@ export const min = numeric("min");
 export const max = numeric("max");
 export const avg = numeric("avg");
 
+// Which row a column was read from. `extend` and `unnest` add columns to a row,
+// so later steps can still use earlier ones. A join or aggregation replaces the
+// row, and then the same path means something else.
+type Scope = { readonly extends?: Scope };
+const scopes = new WeakMap<Node, Scope>();
+
+function requireScope(node: Node | AggregateNode, scope: Scope) {
+  if ("path" in node) {
+    const origin = scopes.get(node);
+    let current: Scope | undefined = scope;
+
+    while (current && current !== origin) {
+      current = current.extends;
+    }
+
+    if (origin && !current) {
+      throw new TypeError(
+        `Column ${node.path.join(".") || "row"} belongs to another row. Use the columns passed to this callback.`,
+      );
+    }
+
+    return;
+  }
+
+  for (const child of children(node)) {
+    requireScope(child, scope);
+  }
+}
+
+function children(node: Node | AggregateNode): readonly (Node | AggregateNode)[] {
+  if ("args" in node) {
+    return node.args;
+  }
+
+  if ("argument" in node) {
+    return [node.argument];
+  }
+
+  if ("window" in node) {
+    return [node.window, node.orderBy, ...(node.partitionBy ? [node.partitionBy] : [])];
+  }
+
+  return "value" in node ? [node.value] : [];
+}
+
 function operand(value: Scalar | Expression<unknown, string>): Node {
   return typeof value === "object" ? value[ExpressionTypeId].node : { literal: value };
 }
@@ -306,13 +351,29 @@ function schemasOf<P extends Selection<string>>(fields: P) {
   ) as Selected<P>;
 }
 
+function column<R extends string, S extends Schema.Schema<unknown>>(
+  relation: R,
+  schema: S,
+  path: readonly string[],
+  scope?: Scope,
+) {
+  const node = { path };
+
+  if (scope) {
+    scopes.set(node, scope);
+  }
+
+  return expression(relation, schema, node);
+}
+
 function columns<R extends string, F extends Fields>(
   relation: R,
   fields: F,
   prefix: string[] = [],
+  scope?: Scope,
 ) {
   const make = (schema: Schema.Schema<unknown>, path: string[]) =>
-    expression(relation, schema, { path });
+    column(relation, schema, path, scope);
 
   return Object.fromEntries(
     Object.entries(fields).map(([key, schema]) => [key, mapField(schema, make, [...prefix, key])]),
@@ -512,11 +573,15 @@ export type Step =
     }
   | { readonly latestBy: Node; readonly orderBy: Node };
 
-function project(fields: Selection<string>): Projection {
-  return Object.fromEntries(
-    Object.entries(fields).map(([key, value]) => [key, value[ExpressionTypeId].node]),
-  );
+// Every callback's result passes through here before it joins the plan.
+function resolve(value: Expression<unknown, string>, scope: Scope) {
+  const { node } = value[ExpressionTypeId];
+  requireScope(node, scope);
+  return node;
 }
+
+const project = (fields: Selection<string>, scope: Scope): Projection =>
+  Rec.map(fields, (value) => resolve(value, scope));
 
 type Selected<P extends Selection<string>> = {
   readonly [K in keyof P]: P[K][typeof ExpressionTypeId]["schema"];
@@ -623,27 +688,29 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   readonly #from: R;
   readonly #row: C;
   readonly #steps: readonly Step[];
+  readonly #scope: Scope;
 
-  constructor(from: R, row: C, steps: readonly Step[]) {
+  constructor(from: R, row: C, steps: readonly Step[], scope: Scope) {
     super();
     this.#from = from;
     this.#row = row;
     this.#steps = steps;
+    this.#scope = scope;
   }
 
   where<B extends Expression<boolean, R>>(test: (row: C) => B) {
-    const where = test(this.#row)[ExpressionTypeId].node;
+    const where = resolve(test(this.#row), this.#scope);
     const schema = filtered(Schema.Struct(schemasOf(this.#row)), where);
-    const row = columns(this.#from, schema.fields);
+    const row = columns(this.#from, schema.fields, [], this.#scope);
 
     if (ExpressionTypeId in this.#row) {
       const original = (this.#row as Expression<unknown, R>)[ExpressionTypeId]
         .schema as Schema.Struct<Fields>;
 
-      Object.assign(row, expression(this.#from, filtered(original, where), { path: [] }));
+      Object.assign(row, column(this.#from, filtered(original, where), [], this.#scope));
     }
 
-    return new Rows(this.#from, row as Filtered<R, C, B>, [...this.#steps, { where }]);
+    return new Rows(this.#from, row as Filtered<R, C, B>, [...this.#steps, { where }], this.#scope);
   }
 
   unnest<
@@ -662,16 +729,20 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       [K in keyof P]: P[K][typeof ExpressionTypeId]["schema"]["value"];
     };
 
-    return new Rows(this.#from, { ...this.#row, ...columns(this.#from, element) }, [
-      ...this.#steps,
-      { unnest: value[ExpressionTypeId].node, as },
-    ]);
+    const scope = { extends: this.#scope };
+
+    return new Rows(
+      this.#from,
+      { ...this.#row, ...columns(this.#from, element, [], scope) },
+      [...this.#steps, { unnest: resolve(value, this.#scope), as }],
+      scope,
+    );
   }
 
   // Relations have no presentation order. Ordering chooses membership in a bounded relation.
   orderBy(build: (row: C) => readonly [Order<R>, ...Order<R>[]]) {
     const orderBy = build(this.#row).map(({ value, direction }) => ({
-      node: value[ExpressionTypeId].node,
+      node: resolve(value, this.#scope),
       direction,
       type: orderType(value[ExpressionTypeId].schema.ast),
     }));
@@ -682,7 +753,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
           throw new RangeError("limit needs a non-negative safe integer");
         }
 
-        return new Rows(this.#from, this.#row, [...this.#steps, { orderBy, limit }]);
+        return new Rows(this.#from, this.#row, [...this.#steps, { orderBy, limit }], this.#scope);
       },
     };
   }
@@ -697,13 +768,21 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const right: RelationPlan =
       Plan in input
         ? input[Plan]
-        : { from: input.id, steps: [], select: project(columns(input.id, fields)) };
+        : { from: input.id, steps: [], select: project(columns(input.id, fields), {}) };
 
     const left = schemasOf(this.#row);
 
-    const on = test?.(columns(this.#from, left, ["left"]), columns(this.#from, fields, ["right"]))[
-      ExpressionTypeId
-    ].node ?? { literal: true };
+    const pair: Scope = {};
+
+    const on: Node = test
+      ? resolve(
+          test(
+            columns(this.#from, left, ["left"], pair),
+            columns(this.#from, fields, ["right"], pair),
+          ),
+          pair,
+        )
+      : { literal: true };
 
     if (windowsIn(on).length) {
       throw new TypeError(
@@ -717,15 +796,18 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       kind === "left" ? Struct.map(fields, Schema.NullOr) : fields
     ) as K extends "left" ? Nullable<F> : F;
 
-    const joined = columns(this.#from, { left: Schema.Struct(left), right: Schema.Struct(output) });
+    const joined = columns(
+      this.#from,
+      { left: Schema.Struct(left), right: Schema.Struct(output) },
+      [],
+      pair,
+    );
 
-    const row = (kind === "semi" || kind === "anti" ? this.#row : joined) as K extends
-      | "semi"
-      | "anti"
-      ? C
-      : typeof joined;
+    const filters = kind === "semi" || kind === "anti";
 
-    return new Rows(this.#from, row, [...this.#steps, step]);
+    const row = (filters ? this.#row : joined) as K extends "semi" | "anti" ? C : typeof joined;
+
+    return new Rows(this.#from, row, [...this.#steps, step], filters ? this.#scope : pair);
   }
 
   join<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
@@ -752,18 +834,24 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       ) => {
         const aggregates: A = build(this.#row);
 
-        const aggregate = Rec.map(aggregates, (m) => m[AggregateTypeId]);
+        const aggregate = Rec.map(aggregates, (m) => {
+          requireScope(m[AggregateTypeId], this.#scope);
+          return m[AggregateTypeId];
+        });
 
         const fields = Object.fromEntries([
           ...Object.entries(group).map(([k, v]) => [k, v[ExpressionTypeId].schema]),
           ...Object.entries(aggregates).map(([k, m]) => [k, m.schema]),
         ]) as Selected<G> & { [K in keyof A]: A[K]["schema"] };
 
-        const row = columns(this.#from, fields);
-        return new Rows(this.#from, row, [
-          ...this.#steps,
-          { groupBy: project(group), aggregate },
-        ]).select((r) => r);
+        const scope: Scope = {};
+
+        return new Rows(
+          this.#from,
+          columns(this.#from, fields, [], scope),
+          [...this.#steps, { groupBy: project(group, this.#scope), aggregate }],
+          scope,
+        ).select((r) => r);
       },
     };
   }
@@ -778,24 +866,24 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     group: (row: C) => Expression<Scalar, R>,
     order: (row: C) => Expression<number | bigint, R>,
   ) {
-    return new Rows(this.#from, this.#row, [
-      ...this.#steps,
-      {
-        latestBy: group(this.#row)[ExpressionTypeId].node,
-        orderBy: order(this.#row)[ExpressionTypeId].node,
-      },
-    ]);
+    const latestBy = resolve(group(this.#row), this.#scope);
+    const orderBy = resolve(order(this.#row), this.#scope);
+
+    return new Rows(this.#from, this.#row, [...this.#steps, { latestBy, orderBy }], this.#scope);
   }
 
   extend<const P extends Selection<R>>(build: (row: C) => P & Partial<Record<keyof C, never>>) {
     const fields = build(this.#row);
 
-    const bound = columns(this.#from, schemasOf<P>(fields));
+    const scope = { extends: this.#scope };
+    const bound = columns(this.#from, schemasOf<P>(fields), [], scope);
 
-    return new Rows(this.#from, { ...this.#row, ...bound }, [
-      ...this.#steps,
-      { extend: project(fields) },
-    ]);
+    return new Rows(
+      this.#from,
+      { ...this.#row, ...bound },
+      [...this.#steps, { extend: project(fields, this.#scope) }],
+      scope,
+    );
   }
 
   select<const P extends Selection<R>>(build: (row: C) => P) {
@@ -808,7 +896,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const plan: RelationPlan = {
       from: this.#from,
       steps: this.#steps,
-      select: project(fields),
+      select: project(fields, this.#scope),
     };
 
     return {
@@ -819,7 +907,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
         [Plan]: {
           from: this.#from,
           steps: [...plan.steps, { select: plan.select }, { distinct: true }],
-          select: project(columns(this.#from, schemas)),
+          select: project(columns(this.#from, schemas), {}),
         },
       }),
     };
@@ -832,11 +920,14 @@ export function from<R extends string = "subquery", F extends Fields = Fields>(
   const id = (Plan in relation ? relation[Plan].from : relation.id) as R;
   const { schema } = relation;
   // An empty path denotes the original input row, independent of later extensions.
-  const row = expression(id, schema, { path: [] });
+  const scope: Scope = {};
+  const row = column(id, schema, [], scope);
+
   return new Rows(
     id,
-    Object.assign(row, columns(id, schema.fields)),
+    Object.assign(row, columns(id, schema.fields, [], scope)),
     Plan in relation ? [...relation[Plan].steps, { select: relation[Plan].select }] : [],
+    scope,
   );
 }
 
