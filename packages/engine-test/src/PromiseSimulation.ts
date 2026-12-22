@@ -176,7 +176,7 @@ export function suite<E, SE>(
 
         // Checks run in fibers that nothing joins, so the first broken promise
         // is kept with the history that led to it and reported at the end.
-        const require = (checked: Promised, condition: boolean, message: () => string) => {
+        const check = (checked: Promised, condition: boolean, message: () => string) => {
           if (checked === promise && !condition) {
             broken ??= `${message()}\n\nSimulation:\n${log.join("\n")}`;
           }
@@ -397,15 +397,22 @@ export function suite<E, SE>(
           seen.replaced ||= live.length < covered.size;
 
           for (const read of observed.reads) {
-            require("wait", !covered.has(read.input.id) || !unfinished(read.status), () =>
-              `Batch ${batch} finished while Read(${read.input.id}) was ${read.status._tag}`);
+            check(
+              "wait",
+              !covered.has(read.input.id) || !unfinished(read.status),
+              () => `Batch ${batch} finished while Read(${read.input.id}) was ${read.status._tag}`,
+            );
           }
 
           for (const row of live) {
             const status = observed.embeds.find((e) => e.input === row.text)?.status;
 
-            require("wait", status !== undefined && !unfinished(status), () =>
-              `Batch ${batch} finished while Embed(${row.text}) for document ${row.id} was ${status?._tag ?? "missing"}`);
+            check(
+              "wait",
+              status !== undefined && !unfinished(status),
+              () =>
+                `Batch ${batch} finished while Embed(${row.text}) for document ${row.id} was ${status?._tag ?? "missing"}`,
+            );
           }
         });
 
@@ -433,8 +440,11 @@ export function suite<E, SE>(
             log.push(`  batch ${batch} failed`);
             const error = failed(exit.cause);
 
-            require("error", error !== undefined, () =>
-              `Batch ${batch} ended with ${String(exit.cause)}`);
+            check(
+              "error",
+              error !== undefined,
+              () => `Batch ${batch} ended with ${String(exit.cause)}`,
+            );
           });
 
           yield* Effect.forkChild(wait);
@@ -463,8 +473,11 @@ export function suite<E, SE>(
           for (const { id, status } of [...calls.flat(), ...writes]) {
             const label = answered.get(id);
 
-            require("answer", label === undefined || status === "completed", () =>
-              `${label} finished, but its physical call is ${status}`);
+            check(
+              "answer",
+              label === undefined || status === "completed",
+              () => `${label} finished, but its physical call is ${status}`,
+            );
           }
         });
 
@@ -483,13 +496,21 @@ export function suite<E, SE>(
           );
 
           for (const call of [...embeds, ...reads, ...fetches]) {
-            require("progress", !moving(call.status), () =>
-              `After 2 idle hours the call for ${encode(call.input)} is still ${call.status._tag}`);
+            check(
+              "progress",
+              !moving(call.status),
+              () =>
+                `After 2 idle hours the call for ${encode(call.input)} is still ${call.status._tag}`,
+            );
           }
 
           for (const delivery of yield* deliveries(service, deployment)) {
-            require("progress", !moving(delivery.status), () =>
-              `After 2 idle hours a delivery is still ${encode(delivery.status)} at attempt ${delivery.attempt}`);
+            check(
+              "progress",
+              !moving(delivery.status),
+              () =>
+                `After 2 idle hours a delivery is still ${encode(delivery.status)} at attempt ${delivery.attempt}`,
+            );
           }
         });
 
@@ -529,8 +550,12 @@ export function suite<E, SE>(
                 "no reply": "Indeterminate",
               };
 
-              require("outcome", unfinished(status) || status._tag === implied[reported], () =>
-                `${fn.id}(${encode(input)}) is ${status._tag}, but attempt ${last} ended with ${reply === undefined ? reported : encode(reply)}`);
+              check(
+                "outcome",
+                unfinished(status) || status._tag === implied[reported],
+                () =>
+                  `${fn.id}(${encode(input)}) is ${status._tag}, but attempt ${last} ended with ${reply === undefined ? reported : encode(reply)}`,
+              );
             }
           }
         });
@@ -545,8 +570,11 @@ export function suite<E, SE>(
 
           const { rows } = yield* service.snapshot(Current);
 
-          require("rows", encode(multiset(rows)) === encode(multiset(expected)), () =>
-            `The view has ${encode(rows)}. The recorded outcomes imply ${encode(expected)}`);
+          check(
+            "rows",
+            encode(multiset(rows)) === encode(multiset(expected)),
+            () => `The view has ${encode(rows)}. The recorded outcomes imply ${encode(expected)}`,
+          );
 
           const queue = yield* deliveries(service, deployment);
           const changes = queue.flatMap((d) => d.changes);
@@ -556,8 +584,11 @@ export function suite<E, SE>(
           // Insertions first: the relation doesn't promise delivery order.
           const net = apply<{ id: number; vector: string }>([], [...inserted, ...removed]);
 
-          require("rows", encode(multiset(net)) === encode(multiset(rows)), () =>
-            `Deliveries add up to ${encode(net)}. The view has ${encode(rows)}`);
+          check(
+            "rows",
+            encode(multiset(net)) === encode(multiset(rows)),
+            () => `Deliveries add up to ${encode(net)}. The view has ${encode(rows)}`,
+          );
         });
 
         const live = <A, Err>(
@@ -625,8 +656,11 @@ export function suite<E, SE>(
             );
 
             for (const call of [...needed, ...reads, ...fetches]) {
-              require("recovery", !unfinished(call.status), () =>
-                `The call for ${encode(call.input)} is ${call.status._tag}`);
+              check(
+                "recovery",
+                !unfinished(call.status),
+                () => `The call for ${encode(call.input)} is ${call.status._tag}`,
+              );
             }
 
             // A delivery that ran out of attempts holds back the later ones.
@@ -641,7 +675,7 @@ export function suite<E, SE>(
 
             if (!seen.undeliverable) {
               for (const { status } of queue) {
-                require("recovery", !unfinished(status), () => `A delivery is ${status._tag}`);
+                check("recovery", !unfinished(status), () => `A delivery is ${status._tag}`);
               }
             }
 
