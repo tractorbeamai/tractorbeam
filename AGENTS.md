@@ -68,3 +68,7 @@ For design precedents and source implementations, see [REFERENCES.md](REFERENCES
 # Tests
 
 - Prefer `@effect/vitest` property tests for behavior. For schema, AST, parser and narrowing changes, generate the structures as well as the values. Keep compile-time fixtures for inference and rejected programs.
+- While editing, run the affected test file. Narrow it by name when useful: `pnpm -C packages/engine-test test PipelineEngineProperties.test.ts -t 'nested calls share'`. Check that tests actually ran: Vitest can exit successfully with every test skipped.
+- Run the relevant simulation when changing the behavior it covers. Leave extended fuzzing (`FUZZ=1`) to the nightly job unless the user asks for it.
+- For shared changes, run `pnpm run ci` once the focused tests and affected packages' checks and lint pass. On failure, rerun the failing check first. Let GitHub run full CI for isolated changes.
+- Run tests directly and wait on the command's process handle. Avoid tmux, sleeps and log polling for test runs.
