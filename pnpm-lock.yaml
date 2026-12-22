@@ -437,6 +437,9 @@ importers:
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@effect/sql-sqlite-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
       '@tractorbeam/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -456,6 +459,9 @@ importers:
 
   examples/search:
     dependencies:
+      '@effect/sql-sqlite-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
       '@tractorbeam/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -475,6 +481,9 @@ importers:
 
   examples/tour-audit:
     dependencies:
+      '@effect/sql-sqlite-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
       '@tractorbeam/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -494,6 +503,9 @@ importers:
 
   examples/trace-mining:
     dependencies:
+      '@effect/sql-sqlite-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
       '@tractorbeam/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -520,6 +532,9 @@ importers:
         specifier: 'catalog:'
         version: 4.2.1
     devDependencies:
+      '@effect/sql-sqlite-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1)))
@@ -566,9 +581,6 @@ importers:
 
   packages/sdk:
     dependencies:
-      '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
-        version: 4.2.1(effect@4.2.1)
       effect:
         specifier: 'catalog:'
         version: 4.2.1
@@ -576,6 +588,9 @@ importers:
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@effect/sql-sqlite-node':
+        specifier: 'catalog:'
+        version: 4.2.1(effect@4.2.1)
       '@effect/vitest':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1)))

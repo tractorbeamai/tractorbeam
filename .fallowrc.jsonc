@@ -110,7 +110,6 @@
       {
         "from": "local-engine",
         "allow": ["sqlite", "sdk-internal", "execution", "worker-protocol"],
-        "allowTypeOnly": ["database"],
       },
       {
         "from": "sdk-internal",

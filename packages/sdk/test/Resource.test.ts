@@ -6,6 +6,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import { Sql } from "./sqlite.ts";
+
 const GPU = Resource.make("GPU");
 const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
 
@@ -49,8 +51,8 @@ for (const limit of [1, 2]) {
         expect(snapshot.rows).toEqual(rows);
       }).pipe(
         Effect.provide(
-          LocalPipelineEngine.layerMemory(pipeline).pipe(
-            Layer.provide(GPU.layer(Resource.maxConcurrency(limit))),
+          LocalPipelineEngine.layerSql(pipeline).pipe(
+            Layer.provide([Sql, GPU.layer(Resource.maxConcurrency(limit))]),
           ),
         ),
       );
@@ -94,7 +96,7 @@ for (const [problem, policy, output] of [
       expect(failure._tag).toBe("EngineError");
     }).pipe(
       Effect.provide(
-        LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(GPU.layer(policy))),
+        LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([Sql, GPU.layer(policy)])),
       ),
     );
   });

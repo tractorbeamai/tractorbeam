@@ -10,6 +10,7 @@
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
+    "@effect/sql-sqlite-node": "catalog:",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
   },

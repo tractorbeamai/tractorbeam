@@ -19,6 +19,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import * as Scheduler from "../src/internal/scheduler.ts";
+import { Sql } from "./sqlite.ts";
 
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
@@ -87,7 +88,7 @@ it.effect(
       const snapshot = yield* service.snapshot(embeddings);
       expect(snapshot.rows).toHaveLength(2);
       expect(calls).toBe(1);
-    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
 );
 
@@ -189,7 +190,7 @@ it.effect.prop(
       expect(physical.size).toBe(planned.length);
       expect(logical.size).toBe(inputs.length);
     }).pipe(
-      Effect.provide(LocalPipelineEngine.layerMemory(pipeline).pipe(Layer.provide(Scattered))),
+      Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([Sql, Scattered]))),
     );
   },
   // The timeout covers all 20 pipeline startups and up to 24 calls in each.
@@ -239,7 +240,7 @@ it.effect(
         { id: "b", label: "B" },
         { id: "c", label: "C" },
       ]);
-    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
 );
 
@@ -289,14 +290,14 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
       ["hello", "slow", "bad"],
       ["slow", "bad"],
     ]);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
 it.effect("non-finite inputs fail as EngineError without consuming the batch ID", () => {
   const Raw = Inbox.make("Raw", { schema: Schema.Struct({ value: Schema.Unknown }) });
   const pipeline = Pipeline.make("Numbers", { inboxes: [Raw], functions: [], outboxes: [] });
 
-  const Live = LocalPipelineEngine.layerMemory(pipeline);
+  const Live = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql));
 
   return Effect.gen(function* () {
     const engine = yield* pipeline;
@@ -330,7 +331,7 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = LocalPipelineEngine.layerMemory(pipeline);
+    const Live = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
@@ -399,7 +400,7 @@ it.effect("a malformed batch reply fails processing without retrying the handler
     const queryFailure = yield* Effect.flip(service.evaluate(query));
     expect(queryFailure).toEqual(failure);
     expect(calls).toBe(1);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
 it.effect("a child without a known result leaves its waiting parent indeterminate too", () => {
@@ -438,7 +439,7 @@ it.effect("a child without a known result leaves its waiting parent indeterminat
 
       expect(calls).toEqual([{ status: { _tag: "Indeterminate" } }]);
     }
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
 it.effect(
@@ -473,7 +474,7 @@ it.effect(
       outboxes: [],
     });
 
-    const Live = LocalPipelineEngine.layerMemory(pipeline);
+    const Live = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;

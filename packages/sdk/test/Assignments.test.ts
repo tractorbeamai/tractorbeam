@@ -38,10 +38,11 @@ import {
   PromptCache,
   PromptCacheLive,
 } from "./scheduling.ts";
+import { Storage } from "./sqlite.ts";
 
 const worker = Worker.make(EmbeddingsLive);
 const embed = EmbeddingsLive.definition;
-const makeQueue = Assignments.makeMemory(worker);
+const makeQueue = Assignments.makeQueue(worker);
 const required: Exclude<Effect.Services<typeof makeQueue>, Scope.Scope> = "Resource/Inference";
 required satisfies "Resource/Inference";
 const row = (text: string) => ({ text, estimatedTokens: Math.ceil(text.length / 4) });
@@ -118,7 +119,10 @@ it.effect.prop(
         ]);
       }).pipe(
         Effect.provide(
-          pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(echo)))),
+          pipeline.layer.pipe(
+            Layer.provideMerge(layerAssignments(Worker.make(echo))),
+            Layer.provide(Storage),
+          ),
         ),
       );
     }),
@@ -150,7 +154,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
     });
 
     const hosted = Worker.make(parent, child);
-    const host = yield* Layer.build(layerAssignments(hosted));
+    const host = yield* Layer.build(layerAssignments(hosted).pipe(Layer.provide(Storage)));
     const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
     yield* Worker.run(hosted).pipe(Effect.provideService(Client, client), Effect.forkChild);
 
@@ -241,7 +245,7 @@ it.effect(
         run: ({ text }) => Effect.succeed([text.length]),
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(retrying)).pipe(
+      const queue = yield* Assignments.makeQueue(Worker.make(retrying)).pipe(
         Effect.provide(
           Inference.layer(
             Resource.tokenBucket({ limit: 1, window: 80_000, tokens: (d) => d.tokens }),
@@ -324,7 +328,7 @@ it.effect("a timeout starts at admission and ends a renewed claim without anothe
       run: ({ text }) => Effect.succeed([text.length]),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(timed));
+    const queue = yield* Assignments.makeQueue(Worker.make(timed));
     const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
     const { done } = yield* queue.submit(embed, [row("one")]);
     const wave = yield* done.pipe(Effect.forkChild);
@@ -366,7 +370,10 @@ it.effect("only failed items retry after backoff and exhaustion retains their ty
     });
 
     const host = yield* Layer.build(
-      pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(fn)))),
+      pipeline.layer.pipe(
+        Layer.provideMerge(layerAssignments(Worker.make(fn))),
+        Layer.provide(Storage),
+      ),
     );
 
     const service = yield* pipeline.pipe(Effect.provideContext(host));
@@ -434,7 +441,10 @@ it.effect("calls from separate inserts share a batch that continues the first in
     });
 
     const host = yield* Layer.build(
-      pipeline.layer.pipe(Layer.provideMerge(layerAssignments(Worker.make(fn)))),
+      pipeline.layer.pipe(
+        Layer.provideMerge(layerAssignments(Worker.make(fn))),
+        Layer.provide(Storage),
+      ),
     );
 
     const service = yield* pipeline.pipe(Effect.provideContext(host));
@@ -489,7 +499,7 @@ it.effect("one decoded estimate can supply two demand fields", () =>
       run: ({ estimate }) => Effect.succeed(estimate),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(fn)).pipe(
+    const queue = yield* Assignments.makeQueue(Worker.make(fn)).pipe(
       Effect.provide(
         quota.layer(
           Resource.policy(({ candidate }) =>
@@ -512,7 +522,7 @@ it.effect("one decoded estimate can supply two demand fields", () =>
 it.effect("a same-name policy layer cannot silently replace the declared resource", () =>
   Effect.gen(function* () {
     const unrelated = Resource.make("Inference");
-    const setup = Assignments.makeMemory(Worker.make(EmbeddingsLive));
+    const setup = Assignments.makeQueue(Worker.make(EmbeddingsLive));
     const exit = yield* Effect.exit(setup.pipe(Effect.provide(unrelated.layer())));
 
     expect(Exit.isFailure(exit) && exit.cause.toString()).toContain(
@@ -530,7 +540,7 @@ it.effect("a shared budget requires a single resource declaration", () =>
       run: Effect.succeed,
     });
 
-    const setup = Assignments.makeMemory(Worker.make(EmbeddingsLive, other));
+    const setup = Assignments.makeQueue(Worker.make(EmbeddingsLive, other));
     const exit = yield* Effect.exit(setup.pipe(Effect.provide(InferenceLive)));
 
     expect(Exit.isFailure(exit) && exit.cause.toString()).toContain(
@@ -550,7 +560,7 @@ it.effect("two slots cannot overdraw a shared budget or refund tokens on complet
 
     const both = Worker.make(EmbeddingsLive, other);
 
-    const queue = yield* Assignments.makeMemory(both).pipe(
+    const queue = yield* Assignments.makeQueue(both).pipe(
       Effect.provide(
         Inference.layer(
           Resource.all(
@@ -593,7 +603,7 @@ it.effect(
   "oversized batches split before admission and only an impossible single input stops",
   () =>
     Effect.gen(function* () {
-      const queue = yield* Assignments.makeMemory(worker).pipe(
+      const queue = yield* Assignments.makeQueue(worker).pipe(
         Effect.provide(
           Inference.layer(
             Resource.tokenBucket({
@@ -646,7 +656,7 @@ it.effect(
         run: ({ tokens }) => Effect.succeed(tokens),
       });
 
-      const queue = yield* Assignments.makeMemory(Worker.make(single)).pipe(
+      const queue = yield* Assignments.makeQueue(Worker.make(single)).pipe(
         Effect.provide(
           Layer.merge(
             Inference.layer(Resource.maxConcurrency(1)),
@@ -711,7 +721,7 @@ it.effect("a custom selector cannot bypass eligibility and sleeps until the exac
 
     const observations: number[] = [];
 
-    const queue = yield* Assignments.makeMemory(Worker.make(fn)).pipe(
+    const queue = yield* Assignments.makeQueue(Worker.make(fn)).pipe(
       Effect.provide(
         GPU.layer(
           Resource.policy(({ clock }) =>
@@ -748,7 +758,7 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
     const resume = yield* Deferred.make<void>();
     let first = true;
 
-    const queue = yield* Assignments.makeMemory(worker).pipe(
+    const queue = yield* Assignments.makeQueue(worker).pipe(
       Effect.provide(Inference.layer(Resource.maxConcurrency(1))),
       Effect.provideService(Scheduler.Scheduler, {
         select: Effect.fnUntraced(function* (state: Scheduler.State) {
@@ -787,7 +797,7 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
 
 it.effect("a window closing during selection lets the next eligible batch run", () =>
   Effect.gen(function* () {
-    const queue = yield* Assignments.makeMemory(worker).pipe(
+    const queue = yield* Assignments.makeQueue(worker).pipe(
       Effect.provide(
         Inference.layer(
           Resource.policy(({ candidate, clock }) =>
@@ -887,7 +897,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
       run: (r) => Effect.succeed(r.documentId),
     });
 
-    const queue = yield* Assignments.makeMemory(Worker.make(task)).pipe(
+    const queue = yield* Assignments.makeQueue(Worker.make(task)).pipe(
       Effect.provide([FairShareLive, DocumentLockLive, PromptCacheLive]),
     );
 

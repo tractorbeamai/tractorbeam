@@ -4,12 +4,9 @@
 
 ## Run locally or reopen a file
 
-| Layer | SQLite database | Lifetime and costs |
-| --- | --- | --- |
-| `LocalPipelineEngine.layerMemory(pipeline)` | A new in-memory one for each engine, through Node's `node:sqlite` | Tests and examples. Closing the layer loses all state, including receipts. |
-| `LocalPipelineEngine.layerSql(pipeline)` | The one behind the `SqlClient` you provide | A file-backed SQLite client can reopen a named pipeline. One writer. |
+Provide a SQLite `SqlClient` to `LocalPipelineEngine.layerSql`. On Node, use `SqliteClient.layer({ filename: ":memory:" })` for a fresh database that lasts until the connection closes. Use a file to reopen a named pipeline across runs. Keep one writer per file.
 
-Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerMemory(worker)))`. `LocalPipelineEngine.layerSql` additionally requires `SqlClient`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
+Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. `layerSql` accepts a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerSql(worker)))`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
@@ -56,7 +53,7 @@ The [E2E runner](packages/sdk/test/e2e/Analytics.ts) feeds webhook deliveries in
 
 | From the workspace root | Where the handlers run |
 | --- | --- |
-| `pnpm --filter @tractorbeam/sdk local` | `LocalPipelineEngine.layerMemory(worker)` runs the example's handlers in process. |
+| `pnpm --filter @tractorbeam/sdk local` | `LocalPipelineEngine.layerSql(worker)` runs the example's handlers in process. |
 | `pnpm --filter @tractorbeam/sdk customer` | A separate Node process runs [Slot.ts](packages/sdk/test/e2e/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
 | `pnpm --filter @tractorbeam/sdk managed` | The [host](packages/sdk/test/e2e/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
 

@@ -57,4 +57,4 @@ The insert should finish without waiting for either attempt. [Wait for the deliv
 
 ## Check your deployment
 
-These restart guarantees require [persistent storage](reference/engines.md#storage-and-recovery). The in-memory engine and remote example host lose state when the host exits. For [remote workers](reference/worker.md#when-a-worker-disconnects), your application also owns authentication and restarting a worker that stops after a disconnect.
+These restart guarantees require [persistent storage](reference/engines.md#storage-and-recovery). An in-memory SQLite database loses its state when the connection closes. For [remote workers](reference/worker.md#when-a-worker-disconnects), your application also owns authentication and restarting a worker that stops after a disconnect.

@@ -12,6 +12,7 @@
   "dependencies": {
     "@effect/ai-openai": "catalog:",
     "@effect/platform-node": "catalog:",
+    "@effect/sql-sqlite-node": "catalog:",
     "@tractorbeam/sdk": "workspace:*",
     "effect": "catalog:"
   },

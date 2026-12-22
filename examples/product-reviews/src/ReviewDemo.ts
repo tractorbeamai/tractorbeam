@@ -1,5 +1,6 @@
 import { OpenAiClient, OpenAiEmbeddingModel, OpenAiLanguageModel } from "@effect/ai-openai";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine } from "@tractorbeam/sdk";
 import * as Config from "effect/Config";
 import * as Console from "effect/Console";
@@ -64,6 +65,8 @@ const demo = Effect.gen(function* () {
   }
 });
 
-const Live = LocalPipelineEngine.layerMemory(ProductReviews).pipe(Layer.provide(Models));
+const Live = LocalPipelineEngine.layerSql(ProductReviews).pipe(
+  Layer.provide([Models, SqliteClient.layer({ filename: ":memory:" })]),
+);
 
 await Effect.runPromise(demo.pipe(Effect.provide([Live, NodeServices.layer])));

@@ -19,7 +19,7 @@ import { multiset } from "./rows.ts";
 export type Implemented = Extract<Parameters<typeof Worker.run>[0], { functions: unknown }>;
 
 /**
- * Builds a backend's engine for any pipeline, as `LocalPipelineEngine.layerMemory` does. `R` is
+ * Builds a backend's engine for any pipeline, as `LocalPipelineEngine.layerSql` does. `R` is
  * the durable storage the engine needs, which outlives an engine restart.
  */
 export type Engine<R = never, E = PipelineEngine.EngineError> = <P extends Implemented, Id>(

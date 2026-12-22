@@ -19,10 +19,12 @@ import {
 import { EngineError } from "@tractorbeam/sdk/PipelineEngine";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { describe } from "vitest";
 
+const Sql = SqliteClient.layer({ filename: ":memory:" });
 // Each regression quotes the documented promise it checks.
 
 const Jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.String }) });
@@ -109,7 +111,7 @@ describe("broken promises", () => {
         const { rows } = yield* service.snapshot(Current);
         expect(rows).toEqual([{ revision: 2, vector: "<hello>" }]);
         yield* stale;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -172,7 +174,7 @@ describe("broken promises", () => {
         const { rows } = yield* service.snapshot(Labels);
         expect(rows).toEqual([{ label: "some" }]);
         yield* b;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -225,7 +227,7 @@ describe("broken promises", () => {
         const { rows } = yield* service.snapshot(Share);
         expect(rows).toEqual([{ share: 1 }]);
         yield* b;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -285,7 +287,7 @@ describe("broken promises", () => {
           );
 
         expect(deliveries).toEqual([{ status: { _tag: "Succeeded" } }]);
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -316,7 +318,7 @@ describe("broken promises", () => {
       }).pipe(
         Effect.catchDefect((defect) => Effect.succeed({ defect })),
         Effect.flip,
-        Effect.provide(LocalPipelineEngine.layerMemory(pipeline)),
+        Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))),
         Effect.catch(Effect.succeed),
       );
 
@@ -346,7 +348,7 @@ describe("broken promises", () => {
             Effect.delay("10 millis"),
             Effect.repeat({ until: ([delivery]) => !/Queued|Running/u.test(delivery!.tag) }),
           );
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 
       expect(deliveries).not.toEqual([{ tag: "Retrying" }]);
     }),
@@ -401,9 +403,7 @@ describe("broken promises", () => {
 
       const deploys = Effect.andThen(open(2), open(1));
 
-      const calls = yield* deploys.pipe(
-        Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
-      );
+      const calls = yield* deploys.pipe(Effect.provide(Sql));
 
       expect(calls).toEqual([{ status: { _tag: "Failed", error: "invalid document" } }]);
     }),
@@ -443,7 +443,7 @@ describe("broken promises", () => {
 
         expect(last).toEqual([{ id: "a" }]);
         expect(first).toEqual(last);
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 

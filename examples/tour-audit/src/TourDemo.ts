@@ -1,3 +1,4 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine, Query } from "@tractorbeam/sdk";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
@@ -71,5 +72,8 @@ const demo = Effect.gen(function* () {
     );
 });
 
-const Live = LocalPipelineEngine.layerMemory(TourAudit).pipe(Layer.provide(Offline));
+const Live = LocalPipelineEngine.layerSql(TourAudit).pipe(
+  Layer.provide([Offline, SqliteClient.layer({ filename: ":memory:" })]),
+);
+
 await Effect.runPromise(demo.pipe(Effect.provide(Live)));

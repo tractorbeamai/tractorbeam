@@ -1,3 +1,4 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine } from "@tractorbeam/sdk";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
@@ -141,6 +142,10 @@ const demo = Effect.gen(function* () {
 
 await Effect.runPromise(
   demo.pipe(
-    Effect.provide(LocalPipelineEngine.layerMemory(TraceMining).pipe(Layer.provide(Offline))),
+    Effect.provide(
+      LocalPipelineEngine.layerSql(TraceMining).pipe(
+        Layer.provide([Offline, SqliteClient.layer({ filename: ":memory:" })]),
+      ),
+    ),
   ),
 );

@@ -2,7 +2,7 @@
 
 Two sessions end with the same error message. Your dashboard should count two failures, but if the classifier only needs the message, you should pay to classify it once. How would you know if a change to the [function's key](concepts/functions-and-shared-work.md) doubled the work without changing the count?
 
-You can test both expectations in the same program. Read the rows the dashboard would display, then query the classifier's execution history to see how many attempts it took to produce them. We'll use the in-memory engine and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest) so you can run the test without setting up a database or a model account.
+You can test both expectations in the same program. Read the rows the dashboard would display, then query the classifier's execution history to see how many attempts it took to produce them. We'll use SQLite in memory and [Effect Vitest](https://github.com/Effect-TS/effect-smol/tree/main/packages/vitest) so you can run the test without setting up a database or a model account.
 
 ## Give each test a fresh pipeline
 
@@ -11,9 +11,11 @@ After `pnpm install`, put the following snippets in `packages/sdk/test/Failures.
 Start with the data that lets you tell the sessions apart. Even when two messages match, each session has its own `traceId`.
 
 ```ts title="packages/sdk/test/Failures.test.ts"
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View, count } from "@tractorbeam/sdk";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 const Failures = Inbox.make("Failures", {
@@ -56,9 +58,13 @@ const Analytics = Pipeline.make("Analytics", {
 
 We'll insert the same page twice, as if the sender lost the reply and tried again. Use `wait: false` to compare the IDs of the two evaluations. Then insert a different session with a new batch ID and trace ID but the same message.
 
-`it.effect` lets the test return an Effect directly. Provide `LocalPipelineEngine.layerMemory(Analytics)` inside the test so each run starts without data or answers from another test. The last insert waits for processing through both pages by default, so the snapshot shows the final count.
+`it.effect` lets the test return an Effect directly. Build the SQLite client inside the test so each run starts without data or answers from another test. The last insert waits for processing through both pages by default, so the snapshot shows the final count.
 
 ```ts
+const Live = LocalPipelineEngine.layerSql(Analytics).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
 it.effect("two traces share one classification even after a duplicate insert", () =>
   Effect.gen(function* () {
     const analytics = yield* Analytics;
@@ -80,7 +86,7 @@ it.effect("two traces share one classification even after a duplicate insert", (
         .select((p) => ({ attempt: p.call.attempt })),
     );
     expect(attempts).toEqual([{ attempt: 1 }]);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))),
+  }).pipe(Effect.provide(Live)),
 );
 ```
 
@@ -104,6 +110,6 @@ This test uses one model input per physical call and no retries. If you add batc
 
 ## Choose what to run for real
 
-The in-memory test tells you what happens when the same pipeline receives a page twice. To check that the engine recognizes the batch ID after a restart, run the test with [SQLite](getting-started.md#keep-state-in-sqlite) and reopen the same file between inserts.
+The in-memory test tells you what happens when the same pipeline receives a page twice. To check that the engine recognizes the batch ID after a restart, run the test with a [SQLite file](getting-started.md#keep-state-in-sqlite) and reopen the same file between inserts.
 
 If you deploy workers over HTTP, run the same inputs through a real worker before you ship. Check that the worker can reach its dependencies and that the destination ends up with the same rows as in your local test. Compare the changes across deliveries rather than expecting them to arrive in the same groups. Two calls that finish together on your machine may finish seconds apart over the network.

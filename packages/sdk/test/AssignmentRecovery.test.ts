@@ -1,4 +1,3 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { Fn, Inbox, Pipeline, Query, Resource, View, Worker } from "@tractorbeam/sdk";
 import * as Context from "effect/Context";
@@ -19,6 +18,7 @@ import { Rejected } from "../src/internal/physicalRpc.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { RpcId } from "../src/internal/worker.ts";
 import { Control, exitCodec, StaleAssignment } from "../src/internal/workerProtocol.ts";
+import { Sql } from "./sqlite.ts";
 
 const quota = Resource.make("Quota");
 const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
@@ -45,12 +45,12 @@ const pipeline = Pipeline.make("Queued", {
 const physicalCalls = Query.from(echo.physicalCalls).select((row) => row);
 const encode = Schema.encodeEffect(exitCodec(echo.Live[RpcId]));
 const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
-const Sql = SqliteClient.layer({ filename: ":memory:" });
 
 const connect = (database: typeof SqlDatabase.layer) =>
   Effect.gen(function* () {
     const Engine = pipeline.layer.pipe(
-      Layer.provideMerge(layerAssignments(Worker.make(echo), database)),
+      Layer.provideMerge(layerAssignments(Worker.make(echo))),
+      Layer.provide(database),
     );
 
     const services = yield* Layer.build(Engine);
@@ -104,7 +104,8 @@ it.effect("a changed demand schema cannot silently reset stored charges", () =>
       run: ({ tokens }) => Effect.succeed(tokens),
     });
 
-    const error = yield* layerAssignments(Worker.make(consume), SqlDatabase.layer).pipe(
+    const error = yield* layerAssignments(Worker.make(consume)).pipe(
+      Layer.provide(SqlDatabase.layer),
       Layer.build,
       Effect.provide(changed.layer(Resource.maxConcurrency(1))),
       Effect.flip,
@@ -198,7 +199,8 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
       outboxes: [],
     });
 
-    const host = yield* layerAssignments(Worker.make(echo), SqlDatabase.layer).pipe(
+    const host = yield* layerAssignments(Worker.make(echo)).pipe(
+      Layer.provide(SqlDatabase.layer),
       Layer.build,
       Effect.provide(quota.layer(Resource.maxConcurrency(1))),
     );

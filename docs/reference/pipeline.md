@@ -42,7 +42,11 @@ The name identifies the pipeline's state within an engine. Two pipelines with di
 When every function and outbox is implemented, pass the pipeline to `LocalPipelineEngine` from `@tractorbeam/sdk`. It provides the layer for you:
 
 ```ts
-const Live = LocalPipelineEngine.layerMemory(Analytics).pipe(Layer.provide(ModelLive));
+import { SqliteClient } from "@effect/sql-sqlite-node";
+
+const Live = LocalPipelineEngine.layerSql(Analytics).pipe(
+  Layer.provide([ModelLive, SqliteClient.layer({ filename: ":memory:" })]),
+);
 ```
 
 When you assemble a [Worker](worker.md) separately, provide the engine to the pipeline's layer instead:
@@ -50,7 +54,8 @@ When you assemble a [Worker](worker.md) separately, provide the engine to the pi
 ```ts
 const worker = Worker.make(Classify, Metrics);
 const FromWorker = Analytics.layer.pipe(
-  Layer.provide(LocalPipelineEngine.layerMemory(worker)),
+  Layer.provide(LocalPipelineEngine.layerSql(worker)),
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(ModelLive),
 );
 ```

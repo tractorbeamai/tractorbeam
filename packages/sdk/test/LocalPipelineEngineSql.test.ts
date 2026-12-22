@@ -1,4 +1,3 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import {
   LocalPipelineEngine,
@@ -29,8 +28,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { Database, table, Transaction } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
-
-const Sql = SqliteClient.layer({ filename: ":memory:" });
+import { Sql } from "./sqlite.ts";
 
 const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" }).pipe(
   Layer.provide(FetchHttpClient.layer),

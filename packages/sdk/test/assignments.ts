@@ -8,11 +8,12 @@ import * as Schema from "effect/Schema";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import type { Procedure } from "../src/internal/physicalRpc.ts";
 import type { Worker } from "../src/internal/worker.ts";
+import { Storage } from "./sqlite.ts";
 
-export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id extends string>(
+export const makeQueue = Effect.fnUntraced(function* <R extends Procedure, Id extends string>(
   source: Worker<R, never, never, Id>,
 ) {
-  const host = yield* Layer.build(layerAssignments(source));
+  const host = yield* Layer.build(layerAssignments(source).pipe(Layer.provide(Storage)));
   let sequence = 0;
 
   // Each insert waits only for its own wave. All pipelines share the same worker slots and budgets.

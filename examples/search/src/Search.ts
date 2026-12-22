@@ -1,8 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
 
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/sdk";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
@@ -80,4 +82,8 @@ const demo = Effect.gen(function* () {
   }
 });
 
-await Effect.runPromise(demo.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Library))));
+const Live = LocalPipelineEngine.layerSql(Library).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+await Effect.runPromise(demo.pipe(Effect.provide(Live)));

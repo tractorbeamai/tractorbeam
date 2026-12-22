@@ -1,6 +1,8 @@
 import { LocalPipelineEngine, Pipeline, Query, Worker } from "@tractorbeam/sdk";
 import * as Engine from "@tractorbeam/sdk/PipelineEngine";
 import * as Layer from "effect/Layer";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import {
   AgentAnalytics,
@@ -11,12 +13,12 @@ import {
 } from "../../../examples/analytics/src/Analytics.ts";
 
 const worker: Worker.Worker<never, Model> = AnalyticsWorker;
-const Local = LocalPipelineEngine.layerMemory(worker);
+const Local = LocalPipelineEngine.layerSql(worker);
 
 AgentAnalytics.layer.pipe(Layer.provide(Local)) satisfies Layer.Layer<
   "Pipeline/AgentAnalytics",
-  Engine.EngineError,
-  Model
+  Engine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient | Model
 >;
 
 const query = FailedTraces.select((row) => row);

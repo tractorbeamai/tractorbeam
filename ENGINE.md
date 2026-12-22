@@ -24,7 +24,7 @@ const program = Effect.gen(function* () {
 });
 ```
 
-The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state, which failures it survives and which subscription positions it can resume. A committed input need not survive the loss of an in-memory engine.
+The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state, which failures it survives and which subscription positions it can resume. A committed input need not survive the loss of an in-memory database.
 
 A deployment is a concrete engine and its storage. The `Resource.make` name identifies one resource within that scope. All pipelines that require it compete for the same capacity. Two pipelines using the same model account share its request window even when they use different functions or workers. Sharing a resource grants no access to another pipeline's inputs, memoized answers or execution history. Reusing the same policy on two differently named resources creates independent budgets. An identical name in another deployment also has independent capacity.
 
@@ -84,7 +84,7 @@ Like Effect Workflow, the SDK distinguishes the backend service from the operati
 
 For example, a local engine can discover missing keys by scanning a snapshot. Tractorbeam can lower the same demand and outcome relations to incremental distinct, anti-join and join operators. Only the engine assigns meaning to those relations. The Rust circuit maintains their changes without calling a worker or making a scheduling decision.
 
-Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine` provides a layer over in-memory SQLite and one over a SQL client you supply. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
+Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine.layerSql` runs against the SQLite client you supply. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
 
 ## Where the contracts belong
 

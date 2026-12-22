@@ -100,12 +100,9 @@ const ModelLive = Layer.succeed(Model, {
   classify: (message) => Promise.resolve(message.includes("timed out") ? "timeout" : "other"),
 });
 
-const filename = process.argv[2];
-
-const Engine = filename
-  ? LocalPipelineEngine.layerSql(Analytics).pipe(Layer.provide(SqliteClient.layer({ filename })))
-  : LocalPipelineEngine.layerMemory(Analytics);
-
-const Live = Engine.pipe(Layer.provide(ModelLive));
+const Live = LocalPipelineEngine.layerSql(Analytics).pipe(
+  Layer.provide(SqliteClient.layer({ filename: process.argv[2] ?? ":memory:" })),
+  Layer.provide(ModelLive),
+);
 
 await Effect.runPromise(program.pipe(Effect.provide(Live)));
