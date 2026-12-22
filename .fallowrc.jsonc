@@ -32,7 +32,7 @@
         "maxCognitive": 34,
       },
       {
-        "files": ["packages/sdk/src/internal/sqlQuery.ts"],
+        "files": ["packages/sdk/src/internal/sqlite/query.ts"],
         "functions": ["relation"],
         "maxCognitive": 32,
       },
