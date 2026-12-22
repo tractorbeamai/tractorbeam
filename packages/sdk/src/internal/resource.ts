@@ -24,14 +24,12 @@ const Decision = Schema.Struct({
 export type Decision = typeof Decision.Type;
 const isDecision = Schema.is(Decision);
 
-type Plan = { readonly query: Query<Fields>; readonly shared: boolean };
 export type Demand = {
   readonly rows: readonly unknown[];
-  readonly plans: readonly Plan[];
+  readonly plans: readonly Query<Fields>[];
 };
 
-// A selector can try several batches against one snapshot. Only decisions
-// independent of both the candidate and the clock survive those changes.
+// A selector can try several batches against one snapshot.
 export function snapshot(
   tables: Tables,
   active: readonly unknown[],
@@ -44,19 +42,11 @@ export function snapshot(
     [tables.pending.id, pending],
   ]);
 
-  const cache = new Map<Query<Fields>, Decision>();
-
-  return (plans: readonly Plan[], candidate: readonly unknown[], now: number) => {
+  return (plans: readonly Query<Fields>[], candidate: readonly unknown[], now: number) => {
     sources.set(tables.candidate.id, candidate);
     sources.set(tables.clock.id, [{ now }]);
 
-    return plans.map(({ query, shared }) => {
-      const cached = cache.get(query);
-
-      if (cached) {
-        return cached;
-      }
-
+    return plans.map((query) => {
       const result = evaluate(query, sources, () => {
         throw new Error("Resource queries cannot invoke functions");
       });
@@ -65,10 +55,6 @@ export function snapshot(
 
       if (result.length !== 1 || !isDecision(decision)) {
         throw new Error("A resource policy must return exactly one valid decision");
-      }
-
-      if (shared) {
-        cache.set(query, decision);
       }
 
       return decision;
@@ -95,7 +81,7 @@ export function make<N extends string, F extends Fields = {}>(
 ) {
   type D = Schema.Struct<F>["Type"];
   type Id = `Resource/${N}`;
-  const service = named<{ tables: Tables; plans: readonly Plan[] }>()("Resource", name);
+  const service = named<{ tables: Tables; plans: readonly Query<Fields>[] }>()("Resource", name);
   const key = service.key;
   const schema = options?.demand ?? Schema.Struct({} as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
@@ -135,25 +121,20 @@ export function make<N extends string, F extends Fields = {}>(
   }
 
   function layer(...policies: readonly Policy<F>[]) {
-    const plans = policies
-      .flatMap((p) => p[Build](tables))
-      .map((query) => {
-        const sources = inputs(query);
-        const columns = Object.keys(query.schema.fields);
+    const plans = policies.flatMap((p) => p[Build](tables));
 
-        if (!columns.length || columns.some((c) => !Object.hasOwn(Decision.fields, c))) {
-          throw new Error(`Invalid decision columns for ${name}: ${columns.join(", ")}`);
-        }
+    for (const query of plans) {
+      const sources = inputs(query);
+      const columns = Object.keys(query.schema.fields);
 
-        if (calledFunctions(query).length || !sources.isSubsetOf(ids)) {
-          throw new Error(`Policies for ${name} can only read this resource's relations`);
-        }
+      if (!columns.length || columns.some((c) => !Object.hasOwn(Decision.fields, c))) {
+        throw new Error(`Invalid decision columns for ${name}: ${columns.join(", ")}`);
+      }
 
-        return {
-          query,
-          shared: !sources.has(tables.candidate.id) && !sources.has(tables.clock.id),
-        };
-      });
+      if (calledFunctions(query).length || !sources.isSubsetOf(ids)) {
+        throw new Error(`Policies for ${name} can only read this resource's relations`);
+      }
+    }
 
     return Layer.succeed(service, { tables, plans });
   }
