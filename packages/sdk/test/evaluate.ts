@@ -18,7 +18,16 @@ import {
 } from "../src/internal/query.ts";
 import { encode, hasPath, readPath } from "../src/internal/value.ts";
 
+// Why a call has no value: it may still answer, or it finished without one.
 export const pending = Symbol("pending");
+export const unavailable = Symbol("unavailable");
+const withheld = (value: unknown) => value === pending || value === unavailable;
+
+// An expression has no value while an operand has none. One operand that will
+// never have a value settles it, whatever the others are waiting for.
+function missing(values: readonly unknown[]) {
+  return values.includes(unavailable) ? unavailable : values.find(withheld);
+}
 
 // Whether this is the first value equal to it that the set has seen.
 function add(seen: MutableHashSet.MutableHashSet<unknown>, value: unknown) {
@@ -97,6 +106,40 @@ function finite(op: string, value: number) {
   return value;
 }
 
+type Order = readonly (number | bigint | string)[];
+
+// Every operator that ranks rows needs a total order, so replay and arrival
+// order can't change the result.
+function rank<T extends { readonly order: Order }>(
+  operator: string,
+  rows: readonly T[],
+  descending: readonly boolean[] = [],
+) {
+  const compare = (a: Order, b: Order) => {
+    for (const [i, left] of a.entries()) {
+      const right = b[i]!;
+
+      if (typeof left !== typeof right) {
+        throw new TypeError(`${operator} needs comparable values for each key`);
+      }
+
+      if (left !== right) {
+        return left < right === (descending[i] ?? false) ? 1 : -1;
+      }
+    }
+
+    return 0;
+  };
+
+  const ranked = rows.toSorted((a, b) => compare(a.order, b.order));
+
+  if (ranked.some((row, i) => i > 0 && compare(ranked[i - 1]!.order, row.order) === 0)) {
+    throw new Error(`${operator} needs a unique order`);
+  }
+
+  return ranked;
+}
+
 // Scale before multiplying so even extreme finite vectors have a usable norm.
 function scaleVector(vector: readonly number[]) {
   const scale = vector.reduce((max, n) => Math.max(max, Math.abs(n)), 0);
@@ -125,20 +168,6 @@ export function evaluate(
   }
 
   const windows = new Map<Node, Map<unknown, unknown>>();
-  // A similarity join compares each input vector with many other rows.
-  const vectors = new WeakMap<readonly number[], ReturnType<typeof scaleVector>>();
-
-  function scaled(vector: readonly number[]) {
-    const cached = vectors.get(vector);
-
-    if (cached) {
-      return cached;
-    }
-
-    const result = scaleVector(vector);
-    vectors.set(vector, result);
-    return result;
-  }
 
   function read(node: Node, row: unknown, original: unknown): unknown {
     if ("path" in node) {
@@ -155,24 +184,23 @@ export function evaluate(
       }
 
       const arg = read(node.argument, row, original);
-      return arg === pending ? pending : memoKey(node.memoKey, arg);
+      return withheld(arg) ? arg : memoKey(node.memoKey, arg);
     }
 
     if ("call" in node) {
       const arg = read(node.argument, row, original);
-      return arg === pending ? pending : lookup(node.call, arg);
+      return withheld(arg) ? arg : lookup(node.call, arg);
     }
 
     if ("window" in node) {
-      const results = windows.get(node)!;
-      return results.has(row) ? results.get(row) : pending;
+      return windows.get(node)!.get(row);
     }
 
     if (node.op === "when" || node.op === "coalesce") {
       const first = read(node.args[0]!, row, original);
 
-      if (first === pending) {
-        return pending;
+      if (withheld(first)) {
+        return first;
       }
 
       if (node.op === "coalesce") {
@@ -184,22 +212,29 @@ export function evaluate(
 
     if (node.op === "and" || node.op === "or") {
       const identity = node.op === "and";
+      let result: unknown = identity;
 
+      // Stop at a pending call, so a cheap check can still rule out a later
+      // expensive one. Once a call has no value, the other arguments decide.
       for (const arg of node.args) {
         const value = read(arg, row, original);
 
-        if (value !== identity) {
+        if (value === unavailable) {
+          result = unavailable;
+        } else if (value !== identity) {
           return value;
         }
       }
 
-      return identity;
+      return result;
     }
 
     const args = node.args.map((a) => read(a, row, original));
 
-    if (args.includes(pending)) {
-      return pending;
+    const reason = missing(args);
+
+    if (reason) {
+      return reason;
     }
 
     const [a, b] = args as [number, number];
@@ -226,8 +261,8 @@ export function evaluate(
       case "ceil":
         return Math.ceil(a);
       case "cosineSimilarity": {
-        const left = scaled(args[0] as number[]);
-        const right = scaled(args[1] as number[]);
+        const left = scaleVector(args[0] as number[]);
+        const right = scaleVector(args[1] as number[]);
 
         if (left.values.length !== right.values.length) {
           throw new RangeError("cosineSimilarity needs vectors of equal length");
@@ -263,47 +298,51 @@ export function evaluate(
       .filter(([, node]) => !("path" in node) || hasPath(row, node.path))
       .map(([name, node]) => [name, read(node, row, original)] as const);
 
+  // A condition needs every conjunct to be true, so nothing after the first
+  // one that isn't can matter. Don't request those calls.
+  function holds(node: Node, row: unknown, original: unknown): boolean {
+    return "op" in node && node.op === "and"
+      ? node.args.every((arg) => holds(arg, row, original))
+      : read(node, row, original) === true;
+  }
+
   let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
     for (const node of new Set(expressions(step).flatMap(windowsIn))) {
-      const ready = rows
-        .map(({ row, original }) => {
-          const [key, order, value] = windowParts(node).map((part) => read(part, row, original));
-          return { row, key, order, value };
-        })
-        .filter((e) => e.key !== pending && e.order !== pending && e.value !== pending)
-        .sort((a, b) => {
-          if (a.order === b.order) {
-            return 0;
-          }
-
-          return (a.order as number | bigint) < (b.order as number | bigint) ? -1 : 1;
-        });
-
       const results = new Map<unknown, unknown>();
-      const groups = MutableHashMap.empty<unknown, ReturnType<typeof accumulator>>();
-      const positions = MutableHashSet.empty<unknown>();
 
-      for (const event of ready) {
-        if (!add(positions, [event.key, event.order])) {
-          throw new Error("Window needs a unique order per partition");
+      const ready = rows.flatMap(({ row, original }) => {
+        const parts = windowParts(node).map((part) => read(part, row, original));
+        const reason = missing(parts);
+
+        if (reason) {
+          results.set(row, reason);
+          return [];
         }
 
-        const advance = getOrMake(groups, event.key, () => accumulator(node.window));
-        results.set(event.row, advance(event.value));
+        const [key, order, value] = parts;
+        return [{ row, key, order: [order] as Order, value }];
+      });
+
+      for (const partition of Map.groupBy(ready, ({ key }) => encode(key)).values()) {
+        const advance = accumulator(node.window);
+
+        for (const event of rank("over", partition)) {
+          results.set(event.row, advance(event.value));
+        }
       }
 
       windows.set(node, results);
     }
 
     if ("where" in step) {
-      rows = rows.filter(({ row, original }) => read(step.where, row, original) === true);
+      rows = rows.filter(({ row, original }) => holds(step.where, row, original));
     } else if ("unnest" in step) {
       rows = rows.flatMap((item) => {
         const values = read(step.unnest, item.row, item.original);
 
-        if (values === pending) {
+        if (withheld(values)) {
           return [];
         }
 
@@ -317,40 +356,13 @@ export function evaluate(
         }));
       });
     } else if ("limit" in step) {
-      const positions = MutableHashSet.empty<unknown>();
-      const ranked = [];
-
-      for (const item of rows) {
-        const keys = step.orderBy.map(({ node }) => read(node, item.row, item.original));
-
-        if (keys.includes(pending)) {
-          continue;
-        }
-
-        if (!add(positions, keys)) {
-          throw new Error("orderBy needs a unique order");
-        }
-
-        ranked.push({ item, keys: keys as (number | bigint | string)[] });
-      }
-
-      ranked.sort((a, b) => {
-        for (const [i, key] of step.orderBy.entries()) {
-          const left = a.keys[i]!;
-          const right = b.keys[i]!;
-
-          if (typeof left !== typeof right) {
-            throw new TypeError("orderBy needs comparable values for each key");
-          }
-
-          if (left !== right) {
-            return (left < right ? -1 : 1) * (key.direction === "asc" ? 1 : -1);
-          }
-        }
-
-        return 0;
+      const candidates = rows.flatMap((item) => {
+        const order = step.orderBy.map(({ node }) => read(node, item.row, item.original));
+        return missing(order) ? [] : [{ item, order: order as Order[number][] }];
       });
 
+      const descending = step.orderBy.map(({ direction }) => direction === "desc");
+      const ranked = rank("orderBy", candidates, descending);
       rows = ranked.slice(0, step.limit).map(({ item }) => item);
     } else if ("distinct" in step) {
       const seen = MutableHashSet.empty<unknown>();
@@ -366,7 +378,7 @@ export function evaluate(
         for (const other of right) {
           const row = { left: item.row, right: other };
 
-          if (read(step.on, row, row) === true) {
+          if (holds(step.on, row, row)) {
             // A left join's columns are nullable, not optional.
             const joined =
               step.join === "left"
@@ -403,7 +415,7 @@ export function evaluate(
 
         const values = aggregates.map(([, aggregate]) => read(aggregate.value, row, original));
 
-        if (Object.values(key).includes(pending) || values.includes(pending)) {
+        if (missing([...Object.values(key), ...values])) {
           continue;
         }
 
@@ -440,41 +452,23 @@ export function evaluate(
         return { row, original: row };
       });
     } else if ("latestBy" in step) {
-      type Latest = { order: number | bigint; item: (typeof rows)[number] };
-      const latest = MutableHashMap.empty<unknown, Latest>();
-      const seen = MutableHashSet.empty<unknown>();
-
-      for (const item of rows) {
+      const candidates = rows.flatMap((item) => {
         const key = read(step.latestBy, item.row, item.original);
         const order = read(step.orderBy, item.row, item.original);
+        return missing([key, order]) ? [] : [{ item, key, order: [order] as Order }];
+      });
 
-        if (key === pending || order === pending) {
-          continue;
-        }
-
-        if (typeof order !== "number" && typeof order !== "bigint") {
-          throw new TypeError("Invalid order");
-        }
-
-        if (!add(seen, [key, order])) {
-          throw new Error("latestBy needs a unique order");
-        }
-
-        const prior = MutableHashMap.get(latest, key);
-
-        if (Option.isNone(prior) || order > prior.value.order) {
-          MutableHashMap.set(latest, key, { order, item });
-        }
-      }
-
-      rows = Array.from(MutableHashMap.values(latest), ({ item }) => item);
+      rows = Array.from(
+        Map.groupBy(candidates, ({ key }) => encode(key)).values(),
+        (group) => rank("latestBy", group).at(-1)!.item,
+      );
     } else {
       const fields = "extend" in step ? step.extend : step.select;
 
       rows = rows.flatMap((item) => {
         const values = project(fields, item);
 
-        if (values.some(([, v]) => v === pending)) {
+        if (values.some(([, v]) => withheld(v))) {
           return [];
         }
 

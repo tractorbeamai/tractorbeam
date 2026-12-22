@@ -24,15 +24,20 @@ function guards({ op, args }: Extract<Node, { op: string }>, index: number): rea
     case "coalesce":
       return index ? [when({ op: "isNotNull", args: [first!] }, { literal: false }, always)] : [];
     case "and":
-      return args.slice(0, index);
     case "or":
-      return args
-        .slice(0, index)
-        .map((arg): Node => ({ op: "eq", args: [arg, { literal: false }] }));
+      // Gives the null only if no earlier argument decides the result or is pending.
+      return index
+        ? [{ op: "isNull", args: [{ op, args: [...args.slice(0, index), { literal: null }] }] }]
+        : [];
     default:
       return [];
   }
 }
+
+// The parts of a condition that must all be true. None after the first that
+// isn't can matter, even where `and` would go on to tell false from no value.
+const conjuncts = (node: Node): readonly Node[] =>
+  "op" in node && node.op === "and" ? node.args.flatMap(conjuncts) : [node];
 
 // Derives which calls a query needs as ordinary queries. Each reads only the
 // answers recorded so far, so a call appears once the calls before it have answers.
@@ -48,7 +53,7 @@ export function demand({ from, steps, select }: RelationPlan, first = 0): readon
     reach: readonly Node[],
     level: number,
   ): number {
-    const reached: Node = { op: "and", args: reach };
+    const reached = reach.reduceRight((rest, test) => when(test, rest, { literal: false }), always);
 
     if ("argument" in node) {
       level = visit(node.argument, before, reach, level);
@@ -102,7 +107,12 @@ export function demand({ from, steps, select }: RelationPlan, first = 0): readon
     const level = next();
 
     for (const node of expressions(step)) {
-      visit(node, before, [], level);
+      const parts = "where" in step || "join" in step ? conjuncts(node) : [node];
+      let ready = level;
+
+      for (const [index, part] of parts.entries()) {
+        ready = Math.max(ready, visit(part, before, parts.slice(0, index), ready));
+      }
     }
   }
 
