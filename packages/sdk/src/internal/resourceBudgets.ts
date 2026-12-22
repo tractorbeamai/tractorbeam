@@ -14,43 +14,38 @@ export type Demand = {
 type Budget = {
   tables: Resource.Requirement<never>["tables"];
   key: string;
-  charges: Effect.Effect<readonly Charge[], EngineError>;
 };
 
-// A selection sees a single revision, even when a custom selector suspends.
-function snapshot(
-  budgets: ReadonlyMap<Budget, readonly Charge[]>,
-  active: (row: Charge) => boolean,
-  pending: readonly Demand[],
-) {
-  const readers = new Map<Budget, ReturnType<typeof Resource.snapshot>>();
+// Weighs batches against the charges recorded so far. A selection that outlives a
+// change to them is discarded, so every decision that counts sees one revision.
+const weigh = (storage: EngineStorage, active: readonly string[], pending: readonly Demand[]) =>
+  Effect.fnUntraced(function* (items: Arr.NonEmptyReadonlyArray<Demand>, now: number) {
+    const decisions: Resource.Decision[] = [];
 
-  for (const [budget, admitted] of budgets) {
-    const queued = pending
-      .filter(({ demands }) => demands.has(budget))
-      .map(({ demands, index }) => ({ demand: demands.get(budget)!.rows[index] }));
+    for (const [budget, { plans, rows }] of items[0].demands) {
+      const observation = {
+        active,
+        now,
+        candidate: items.map(({ index }) => rows[index]),
+        pending: pending.flatMap(({ demands, index }) => {
+          const demand = demands.get(budget);
+          return demand ? [demand.rows[index]] : [];
+        }),
+      };
 
-    const occupied = admitted.filter(active);
-    readers.set(budget, Resource.snapshot(budget.tables, occupied, admitted, queued));
-  }
+      for (const plan of plans) {
+        const decision = yield* storage.decide(budget.key, budget.tables, plan, observation);
+        decisions.push(decision);
+      }
+    }
 
-  return (items: Arr.NonEmptyReadonlyArray<Demand>, now: number) =>
-    Resource.combine(
-      items[0].demands.entries().flatMap(([budget, { plans, rows }]) =>
-        readers.get(budget)!(
-          plans,
-          items.map(({ index }) => ({ demand: rows[index] })),
-          now,
-        ),
-      ),
-      now,
-    );
-}
+    return Resource.combine(decisions, now);
+  });
 
 export const make = Effect.fnUntraced(function* <Id extends string>(
   storage: EngineStorage,
   resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
-  active: Effect.Effect<(row: Charge) => boolean, EngineError>,
+  active: Effect.Effect<readonly string[], EngineError>,
 ) {
   let next = 0;
 
@@ -69,7 +64,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
       let budget = budgets.get(key);
 
       if (!budget) {
-        budget = { tables, key, charges: storage.charges(key) };
+        budget = { tables, key };
         budgets.set(key, budget);
       }
 
@@ -83,8 +78,8 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
     requirements.set(tag, checks);
   }
 
-  for (const budget of budgets.values()) {
-    const charges = yield* budget.charges;
+  for (const key of budgets.keys()) {
+    const charges = yield* storage.charges(key);
 
     for (const row of charges) {
       next = Math.max(next, row.grant + 1);
@@ -131,14 +126,7 @@ export const make = Effect.fnUntraced(function* <Id extends string>(
     charge,
     nextGrant: next,
     snapshot: Effect.fnUntraced(function* (pending: readonly Demand[]) {
-      const charges = new Map<Budget, readonly Charge[]>();
-
-      for (const budget of budgets.values()) {
-        const rows = yield* budget.charges;
-        charges.set(budget, rows);
-      }
-
-      return snapshot(charges, budgets.size ? yield* active : () => false, pending);
+      return weigh(storage, budgets.size ? yield* active : [], pending);
     }),
   };
 });

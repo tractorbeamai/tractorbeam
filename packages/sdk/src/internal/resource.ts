@@ -4,7 +4,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { calledFunctions, evaluate, inputs } from "./evaluate.ts";
+import { calledFunctions, inputs } from "./evaluate.ts";
 import type { Fields, Query } from "./query.ts";
 import { Build, type Policy, relations, type Tables } from "./resourcePolicy.ts";
 import { named } from "./service.ts";
@@ -29,37 +29,24 @@ export type Demand = {
   readonly plans: readonly Query<Fields>[];
 };
 
-// A selector can try several batches against one snapshot.
-export function snapshot(
-  tables: Tables,
-  active: readonly unknown[],
-  admitted: readonly unknown[],
-  pending: readonly unknown[],
-) {
-  const sources = new Map<string, readonly unknown[]>([
-    [tables.active.id, active],
-    [tables.admitted.id, admitted],
-    [tables.pending.id, pending],
-  ]);
+// What a policy reads besides the charges recorded against its resource.
+export type Observation = {
+  // The physical calls that hold a slot.
+  readonly active: readonly string[];
+  // Demands, one for each logical input.
+  readonly pending: readonly unknown[];
+  readonly candidate: readonly unknown[];
+  readonly now: number;
+};
 
-  return (plans: readonly Query<Fields>[], candidate: readonly unknown[], now: number) => {
-    sources.set(tables.candidate.id, candidate);
-    sources.set(tables.clock.id, [{ now }]);
+export function decision(rows: readonly unknown[]): Decision {
+  const [row] = rows;
 
-    return plans.map((query) => {
-      const result = evaluate(query, sources, () => {
-        throw new Error("Resource queries cannot invoke functions");
-      });
+  if (rows.length !== 1 || !isDecision(row)) {
+    throw new Error("A resource policy must return exactly one valid decision");
+  }
 
-      const decision = result[0];
-
-      if (result.length !== 1 || !isDecision(decision)) {
-        throw new Error("A resource policy must return exactly one valid decision");
-      }
-
-      return decision;
-    });
-  };
+  return row;
 }
 
 export type Requirement<I, Id = string> = {
