@@ -1,0 +1,7 @@
+{
+  "extends": [
+    "@tractorbeam/typescript-config/node-bundler",
+    "@tractorbeam/typescript-config/strictest"
+  ],
+  "include": ["alchemy.run.ts"]
+}

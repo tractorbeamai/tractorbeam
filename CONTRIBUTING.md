@@ -29,7 +29,16 @@ Release notes come from [conventional commits](https://www.conventionalcommits.o
 
 ### Set up npm once
 
-[npm requires an existing package](https://docs.npmjs.com/cli/v11/commands/npm-trust/) before it can trust a workflow. Create the `npm` environment in GitHub and restrict it to `main`. Use npm 11.15 or later with an account that has 2FA enabled and can create packages in `@tractorbeam`.
+The [GitHub stack](deploy/github/alchemy.run.ts) owns the `npm` environment. Only the `main` branch may deploy to it. From the repository root, use a GitHub account with permission to manage environments:
+
+```sh
+GITHUB_ACCESS_TOKEN="$(gh auth token)" pnpm -C deploy/github exec alchemy plan --stage main --detailed
+GITHUB_ACCESS_TOKEN="$(gh auth token)" pnpm -C deploy/github exec alchemy deploy --stage main
+```
+
+Review the plan before deploying. Alchemy keeps state in `deploy/github/.alchemy/` and retains the environment if you remove the stack. On a fresh checkout, check GitHub's existing branch policies before adopting the environment with `--adopt`. The stack replaces any other branch or tag patterns with `main`.
+
+[npm requires an existing package](https://docs.npmjs.com/cli/v11/commands/npm-trust/) before it can trust a workflow. Use npm 11.15 or later with an account that has 2FA enabled and can create packages in `@tractorbeam`.
 
 From a clean `main` checkout at version `0.0.0`, build and inspect the bootstrap package:
 
