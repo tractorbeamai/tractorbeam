@@ -443,10 +443,12 @@ it.effect("calls from separate inserts share a batch that continues the first in
     const insert = (key: string) =>
       Effect.gen(function* () {
         const { traceId } = yield* Effect.currentSpan;
+
         const evaluation = yield* service.evaluate(jobs.insert([{ key }]), {
           id: key,
           wait: false,
         });
+
         return { traceId, evaluation };
       }).pipe(Effect.withSpan(key));
 
