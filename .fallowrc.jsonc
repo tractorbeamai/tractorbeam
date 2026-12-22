@@ -16,6 +16,45 @@
     { "file": "packages/*/src/*.ts", "exports": ["*"] },
     { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
   ],
+  // The packages have no duplicated code, so any clone fails. Each example
+  // stands alone, so examples repeat their setup.
+  "duplicates": { "ignore": ["examples/**"], "threshold": 0.01 },
+  "health": {
+    // Simulations and reference evaluators are long by design.
+    "ignore": ["packages/*/test/**", "packages/engine-test/**"],
+    // The functions over the default limits (20 cyclomatic, 15 cognitive), held
+    // at their current complexity. Lower a ceiling, or remove it, as its
+    // function gets simpler.
+    "thresholdOverrides": [
+      {
+        "files": ["packages/sdk/src/internal/pipelineStorage.ts"],
+        "functions": ["advance"],
+        "maxCyclomatic": 22,
+        "maxCognitive": 34,
+      },
+      {
+        "files": ["packages/sdk/src/internal/sqlQuery.ts"],
+        "functions": ["relation"],
+        "maxCognitive": 32,
+      },
+      {
+        "files": ["packages/sdk/src/internal/query.ts"],
+        "functions": ["atPath"],
+        "maxCognitive": 28,
+      },
+      {
+        "files": ["packages/sdk/src/internal/database.ts"],
+        "functions": ["<anonymous>"],
+        "maxCognitive": 23,
+      },
+      {
+        "files": ["packages/sdk/src/internal/value.ts"],
+        "functions": ["pack"],
+        "maxCyclomatic": 21,
+        "maxCognitive": 20,
+      },
+    ],
+  },
   "overrides": [
     // Its imports of private modules must fail to resolve.
     {
@@ -51,6 +90,17 @@
     "unlisted-binaries": "error",
     "unused-catalog-entries": "error",
     "empty-catalog-groups": "error",
+    // Fallow only warns about these by default.
+    "unused-effect-layers": "error",
+    "unused-tagged-errors": "error",
+    "unproduced-catch-tags": "error",
+    "package-cycle": "error",
+    "test-only-dependencies": "error",
+    "stale-suppressions": "error",
+    "require-suppression-reason": "error",
+    // Without coverage data this score is a guess from which tests import a
+    // module, and it flags functions that tests reach through the engine.
+    "complexity-crap": "off",
     // Modules name their exports for what they are, such as each service's
     // `layer`, rather than uniquely across the workspace.
     "duplicate-exports": "off",

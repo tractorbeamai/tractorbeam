@@ -8,7 +8,7 @@
     "ci": "turbo run check check:fallow lint format test --concurrency=50%",
     "fuzz": "turbo run test:fuzz --continue",
     "check": "tsc --noEmit",
-    "check:fallow": "fallow dead-code",
+    "check:fallow": "fallow dead-code && fallow dupes && fallow health --complexity",
     "lint": "oxlint --type-aware --quiet oxfmt.config.ts oxlint.config.ts",
     "fmt": "oxfmt .",
     "format": "oxfmt --check ."
