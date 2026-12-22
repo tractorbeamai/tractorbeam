@@ -47,6 +47,7 @@ function queued(logicalCallId: string): LogicalCall.LogicalCall {
   };
 }
 
+const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const unreachable = EngineError.make({ cause: "unreachable" });
 const Budget = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 3 }));
 
@@ -69,7 +70,7 @@ it.effect.prop(
     Effect.gen(function* () {
       const db = yield* Database;
       yield* db.define(logicalCalls, physicalCalls);
-      const logicalCallId = "a";
+      const logicalCallId = uuid(0);
       let call = queued(logicalCallId);
       let budget = initial;
 
@@ -152,7 +153,7 @@ it.effect.prop(
             expect(attempt).toBeLessThanOrEqual(budget);
           }
 
-          const physicalCallId = `p${step}`;
+          const physicalCallId = uuid(step);
           const running = PhysicalCall.running(Job.id, physicalCallId, step, [next]);
           call = LogicalCall.start(call);
           expect(call.attempt).toBe(attempt);
@@ -224,7 +225,7 @@ it.effect.prop(
         }
 
         unsettled.calls.set(logicalCallId, call);
-        const latest = finishedCalls.find((item) => item.physicalCallId === `p${step}`);
+        const latest = finishedCalls.find((item) => item.physicalCallId === uuid(step));
 
         yield* db.transaction(
           Effect.gen(function* () {
@@ -238,7 +239,7 @@ it.effect.prop(
         );
 
         const stored = yield* db.get(logicalCalls, logicalCallId);
-        const batch = yield* db.get(physicalCalls, `p${step}`);
+        const batch = yield* db.get(physicalCalls, uuid(step));
         expect(stored).toEqual(call);
         expect(batch).toEqual(latest);
       }

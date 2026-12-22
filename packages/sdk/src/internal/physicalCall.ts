@@ -26,22 +26,10 @@ type Reply = Extract<Outcome, { _tag: "Replied" }>["replies"][number];
 export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
   Outcome.$is("Replied")(outcome) ? outcome.replies[index] : undefined;
 
-export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
-  return Schema.Struct({
-    functionId: Schema.String,
-    physicalCallId: Schema.String,
-    status: Schema.Literals(["running", "completed", "indeterminate"]),
-    authorizedAt: Schema.DateTimeUtc,
-    completedAt: Schema.Option(Schema.DateTimeUtc),
-    calls: Schema.NonEmptyArray(
-      Schema.Struct({
-        logicalCallId: Schema.String,
-        attempt: Schema.Int,
-        // A suspended call has no result yet.
-        result: Schema.Option(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
-      }),
-    ),
-  });
+// What queries see, and the function it called.
+export function PhysicalCall({ output, error }: Pick<Fn.Logical, "output" | "error">) {
+  const { schema } = Fn.physicalCalls("", Schema.toType(output), Schema.toType(error));
+  return Schema.Struct({ functionId: Schema.String, ...schema.fields });
 }
 
 export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];

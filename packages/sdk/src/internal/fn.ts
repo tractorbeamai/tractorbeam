@@ -239,7 +239,7 @@ export type Implementation<
   Id
 >;
 
-export interface ToLayer<
+interface ToLayer<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,

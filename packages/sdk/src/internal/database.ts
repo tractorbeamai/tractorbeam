@@ -127,7 +127,7 @@ export type Reads = {
 };
 
 // How far a finite query got: the uses it waits for, or its rows once there are none.
-export type Progress<A> = { readonly rows: readonly A[]; readonly needs: readonly Use[] };
+type Progress<A> = { readonly rows: readonly A[]; readonly needs: readonly Use[] };
 
 // Transaction reads include its own writes, as the database will return them. A row
 // its table can't encode is a SchemaError, so callers can tell bad data from an
@@ -177,10 +177,6 @@ export class Database extends Context.Service<
     ) => Stream.Stream<Frame<A>, DatabaseError | InvalidCursor>;
   }
 >()("@tractorbeam/sdk/internal/database") {}
-
-export function transaction<A, E>(body: Effect.Effect<A, E, Transaction>) {
-  return Effect.flatMap(Database, (db) => db.transaction(body));
-}
 
 const Cursor = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
 const decodeCursor = Schema.decodeUnknownEffect(Cursor);

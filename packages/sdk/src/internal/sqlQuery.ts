@@ -24,7 +24,7 @@ import { stringify } from "./value.ts";
 
 // What a compiled query reads. Relations have a `row` column. Answers have a
 // `key` and a `value` for each call that ended, with NULL if it gave no value.
-export type Names = {
+type Names = {
   readonly relation: (name: string) => string;
   readonly answers: (functionId: string) => string;
   readonly key: (functionId: string) => KeyParts;

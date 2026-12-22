@@ -40,7 +40,7 @@ export type Charge = ReturnType<typeof ledger>["schema"]["Type"];
 
 // What starting a physical call reserves: a lease for an outbound worker, and
 // charges by resource.
-export type Grant = {
+type Grant = {
   lease: Lease | undefined;
   charges: ReadonlyMap<string, readonly Charge[]>;
 };
