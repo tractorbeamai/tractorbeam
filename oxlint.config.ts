@@ -11,13 +11,21 @@ export default defineConfig({
     // Public modules re-export internal ones, so an internal import of a public
     // declaration would point back up.
     {
-      files: ["packages/sdk/src/internal/**"],
+      files: ["packages/sdk/src/**"],
       rules: {
         "eslint/no-restricted-imports": [
           "error",
           {
             patterns: [
-              { group: ["../Fn.ts", "../Outbox.ts"], message: "Import ./fn.ts or ./outbox.ts." },
+              {
+                group: ["../Fn.ts", "../Outbox.ts", "../../Fn.ts", "../../Outbox.ts"],
+                caseSensitive: true,
+                message: "Import the internal fn or outbox module.",
+              },
+              {
+                group: ["**/sqlite/query.ts"],
+                message: "Use Database. Only the SQLite implementation compiles queries to SQL.",
+              },
             ],
           },
         ],

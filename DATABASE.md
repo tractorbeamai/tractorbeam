@@ -233,7 +233,7 @@ With an explicit function `key`, several inputs can share one key. `missing` the
 
 `demand` returns one `uses` query per call and leaves the view's own query alone. Inside these queries a call means "the recorded answer for this key", and a row without one waits.
 
-A database that compiles queries also has to look up each remaining call in `answers`, as `analyzed` does above. [`compile`](packages/sdk/src/internal/sqlQuery.ts) does this for SQLite with a scalar subquery, where SQL null means the answer is missing and the text `null` is an ordinary null. TODO: write that step for Tractorbeam Database. The rules about unanswered rows apply to it.
+A database that compiles queries also has to look up each remaining call in `answers`, as `analyzed` does above. [`compile`](packages/sdk/src/internal/sqlite/query.ts) does this for SQLite with a scalar subquery, where SQL null means the answer is missing and the text `null` is an ordinary null. TODO: write that step for Tractorbeam Database. The rules about unanswered rows apply to it.
 
 #### One transaction handles one cause
 
@@ -278,7 +278,7 @@ LocalPipelineEngine checks this when a free slot looks for work, and again befor
 
 ### What LocalPipelineEngine implements
 
-[`Database`](packages/sdk/src/internal/database.ts) has one implementation. It [compiles each query to SQL](packages/sdk/src/internal/sqlQuery.ts) and installs views as SQLite views. The tests keep a [TypeScript evaluator](packages/sdk/test/evaluate.ts) that defines the right answer. A [property test](packages/sdk/test/SqlQuery.test.ts) checks that SQLite gives the same rows or fails for the same reason. The two can differ in the last digits of a sum and in how they order text outside the Basic Multilingual Plane.
+[`Database`](packages/sdk/src/internal/database.ts) has one implementation. It [compiles each query to SQL](packages/sdk/src/internal/sqlite/query.ts) and installs views as SQLite views. The tests keep a [TypeScript evaluator](packages/sdk/test/evaluate.ts) that defines the right answer. A [property test](packages/sdk/test/SqlQuery.test.ts) checks that SQLite gives the same rows or fails for the same reason. The two can differ in the last digits of a sum and in how they order text outside the Basic Multilingual Plane.
 
 | Part of the interface | LocalPipelineEngine |
 | --- | --- |

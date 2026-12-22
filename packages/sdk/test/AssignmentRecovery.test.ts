@@ -16,7 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Database } from "../src/internal/database.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { Rejected } from "../src/internal/physicalRpc.ts";
-import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { RpcId } from "../src/internal/worker.ts";
 import { Control, exitCodec, StaleAssignment } from "../src/internal/workerProtocol.ts";
 

@@ -28,7 +28,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { Database, table, Transaction } from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 

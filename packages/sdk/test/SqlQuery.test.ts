@@ -10,8 +10,8 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction, view } from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
-import { compile } from "../src/internal/sqlQuery.ts";
+import * as SqlDatabase from "../src/internal/sqlite/database.ts";
+import { compile } from "../src/internal/sqlite/query.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";

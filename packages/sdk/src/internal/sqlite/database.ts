@@ -25,10 +25,10 @@ import {
   usesOf,
   type View,
   ViewError,
-} from "./database.ts";
-import { type Fields, inputs, Plan, type Query } from "./query.ts";
-import { compile, failure, keyText, number } from "./sqlQuery.ts";
-import { parse, stringify } from "./value.ts";
+} from "../database.ts";
+import { type Fields, inputs, Plan, type Query } from "../query.ts";
+import { parse, stringify } from "../value.ts";
+import { compile, failure, keyText, number } from "./query.ts";
 
 const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
 const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;

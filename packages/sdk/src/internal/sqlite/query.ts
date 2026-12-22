@@ -1,6 +1,6 @@
 import * as Predicate from "effect/Predicate";
 
-import type { KeyParts } from "./fn.ts";
+import type { KeyParts } from "../fn.ts";
 import {
   expressions,
   windowParts,
@@ -9,8 +9,8 @@ import {
   type Node,
   type RelationPlan,
   type Step,
-} from "./query.ts";
-import { stringify } from "./value.ts";
+} from "../query.ts";
+import { stringify } from "../value.ts";
 
 // Compiles a query to one SQLite statement with a `row` column.
 //

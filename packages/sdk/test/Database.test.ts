@@ -14,7 +14,7 @@ import * as Stream from "effect/Stream";
 
 import * as Internal from "../src/internal/database.ts";
 import { Database, table, Transaction, type View } from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { encode } from "../src/internal/value.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.

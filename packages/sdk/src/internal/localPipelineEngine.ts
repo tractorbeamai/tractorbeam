@@ -32,7 +32,7 @@ import * as RegisteredPipeline from "./registeredPipeline.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
 import * as Revision from "./revision.ts";
 import * as Scheduler from "./scheduler.ts";
-import * as SqlDatabase from "./sqlDatabase.ts";
+import * as SqlDatabase from "./sqlite/database.ts";
 import { project } from "./value.ts";
 import * as Worker from "./worker.ts";
 import { Control, exitCodec, InvalidCompletion } from "./workerProtocol.ts";

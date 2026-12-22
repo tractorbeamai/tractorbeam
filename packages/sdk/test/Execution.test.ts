@@ -15,7 +15,7 @@ import * as Fn from "../src/internal/fn.ts";
 import * as LogicalCall from "../src/internal/logicalCall.ts";
 import * as PhysicalCall from "../src/internal/physicalCall.ts";
 import * as Replay from "../src/internal/replay.ts";
-import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import * as Worker from "../src/internal/worker.ts";
 
 const Job = Fn.make("Job", {
