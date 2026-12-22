@@ -72,8 +72,8 @@ export class Transaction extends Context.Service<
 export class Storage extends Context.Service<
   Storage,
   Reads & {
-    // Names the tables that queries can read.
-    readonly define: (...tables: readonly Table<any>[]) => void;
+    // Creates the tables. Fails if storage already holds one with other columns.
+    readonly define: (...tables: readonly Table<any>[]) => Effect.Effect<void, DatabaseError>;
     readonly transaction: <A, E>(
       body: Effect.Effect<A, E, Transaction>,
     ) => Effect.Effect<A, E | DatabaseError>;
@@ -97,8 +97,9 @@ const encodeCursor = (relation: string, revision: number) =>
 
 export type Version = { revision: number; payload: string };
 
-// What each store supplies.
+// What each store supplies. A payload is one row as JSON.
 export type Store = {
+  readonly create: (table: Table<unknown>) => Effect.Effect<void, DatabaseError>;
   readonly get: (relation: string, key: string) => Effect.Effect<string | undefined, DatabaseError>;
   readonly scan: (relation: string) => Effect.Effect<readonly string[], DatabaseError>;
   readonly put: (
@@ -198,11 +199,12 @@ export function make(
 
   return Storage.of({
     ...reads(store),
-    define: (...definitions) => {
+    define: Effect.fnUntraced(function* (...definitions) {
       for (const table of definitions) {
+        yield* store.create(table);
         tables.set(table.id, table);
       }
-    },
+    }),
     transaction: (body) => transact((tx) => Effect.provideService(body, Transaction, write(tx))),
     snapshot: (view) =>
       Effect.flatMap(load(store, view), (data) =>
@@ -264,6 +266,7 @@ function memoryStore(
   write: (name: string) => Relation,
 ): Store {
   return {
+    create: () => Effect.void,
     get: (name, key) => Effect.sync(() => read(name)?.rows.get(key)),
     scan: (name) => Effect.sync(() => [...(read(name)?.rows.values() ?? [])]),
     put: (name, key, payload) => Effect.sync(() => write(name).rows.set(key, payload)),

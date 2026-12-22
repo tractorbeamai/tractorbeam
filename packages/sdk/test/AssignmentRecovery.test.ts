@@ -120,8 +120,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON tb_rows
-        WHEN NEW.relation LIKE 'assignments/charges/%'
+      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`assignments/charges/${quota.key}`)}
         BEGIN SELECT RAISE(ABORT, 'start failed'); END`;
 
       const waiting = yield* client.Acquire().pipe(Effect.forkChild);
@@ -150,8 +149,7 @@ it.effect("a failed receipt commit leaves the grant live and the reply unpublish
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON tb_rows
-        WHEN NEW.relation = 'assignments/receipts'
+      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("assignments/receipts")}
         BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`;
 
       const attempt = yield* Effect.exit(client.Complete(completion));

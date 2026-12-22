@@ -220,7 +220,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       : Effect.die(`Missing implementation for function or outbox: ${tag}`);
   };
 
-  const leases = Leases.make(db);
+  const leases = yield* Leases.make(db).pipe(EngineError.refail);
 
   // A grant holds capacity while its call runs. Until its pipeline registers,
   // only the lease shows that.

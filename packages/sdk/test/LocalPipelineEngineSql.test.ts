@@ -1071,7 +1071,7 @@ it.effect(
 
     return Effect.gen(function* () {
       const db = yield* Storage;
-      db.define(rows);
+      yield* db.define(rows);
       fault = "lost reply";
       yield* db.transaction(put(a));
       const landed = yield* db.query(all);

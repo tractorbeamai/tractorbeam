@@ -67,7 +67,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
     }, Storage.transaction);
 
     const db = yield* Storage.Storage;
-    db.define(Eligible, Claims, Reservations);
+    yield* db.define(Eligible, Claims, Reservations);
 
     const allow = (callId: string, slotId: string) =>
       Effect.flatMap(Storage.Transaction, (tx) => tx.put(Eligible, { callId, slotId })).pipe(
