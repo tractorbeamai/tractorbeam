@@ -1,8 +1,9 @@
 import type * as Cause from "effect/Cause";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { EngineStorage } from "./engineStorage.ts";
 import type * as Fn from "./fn.ts";
@@ -11,12 +12,13 @@ import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import type { Rejection } from "./pipelineStorage.ts";
 import type { Fields, Query } from "./query.ts";
+import * as Revision from "./revision.ts";
 
 type Engine = {
   storage: EngineStorage;
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
-  wake: () => void;
+  wake: Effect.Effect<void>;
   stopped: Effect.Effect<never, PipelineEngine.EngineError>;
   retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
   schedule: (id: string, calls: readonly LogicalCall.Attempt[]) => Effect.Effect<void>;
@@ -40,13 +42,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
     work.pipe(engine.exclusive, PipelineEngine.EngineError.refail);
 
-  let changed = Deferred.makeUnsafe<void>();
+  const revision = yield* Revision.make;
+  const wake = Revision.advance(revision);
 
-  function wake() {
-    const previous = changed;
-    changed = Deferred.makeUnsafe();
-    Deferred.doneUnsafe(previous, Effect.void);
-  }
+  // The revision to wait past while work remains.
+  const waitIf = (remains: boolean) =>
+    Effect.map(SubscriptionRef.get(revision), (seen) =>
+      remains ? Option.some(seen) : Option.none(),
+    );
 
   const submit = Effect.fn(`${pipeline.name}.submit`, { captureStackTrace: false })(function* (
     query: Query<Fields>,
@@ -77,18 +80,19 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         }
       }
 
-      return { rows, waiting: needs.length ? changed : undefined };
+      const waitPast = yield* waitIf(needs.length > 0);
+      return { rows, waitPast };
     });
 
     const run = Effect.gen(function* () {
       for (;;) {
-        const { rows, waiting } = yield* withWriterLock(step);
+        const { rows, waitPast } = yield* withWriterLock(step);
 
-        if (!waiting) {
+        if (Option.isNone(waitPast)) {
           return rows;
         }
 
-        yield* Effect.raceFirst(Deferred.await(waiting), engine.stopped);
+        yield* Effect.raceFirst(Revision.changed(revision, waitPast.value), engine.stopped);
       }
     });
 
@@ -115,8 +119,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
     }
 
-    wake();
-    engine.wake();
+    yield* wake;
+    yield* engine.wake;
     yield* schedule;
   });
 
@@ -130,7 +134,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       engine.block(id, cause);
     }
 
-    wake();
+    yield* wake;
   });
 
   // What can start, by function or outbox, leaving out what is blocked.
@@ -191,18 +195,18 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       return yield* error(undeliverable);
     }
 
-    return ids.length ? changed : undefined;
+    return yield* waitIf(ids.length > 0);
   }, withWriterLock);
 
   const awaitThrough = Effect.fnUntraced(function* (position: number) {
     for (;;) {
-      const waiting = yield* unfinished(position);
+      const waitPast = yield* unfinished(position);
 
-      if (!waiting) {
+      if (Option.isNone(waitPast)) {
         return;
       }
 
-      yield* Deferred.await(waiting);
+      yield* Revision.changed(revision, waitPast.value);
     }
   });
 
