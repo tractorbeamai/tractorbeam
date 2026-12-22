@@ -60,7 +60,7 @@ export const layer = Layer.effect(
     }
 
     // `sql(name)` would split a name at its dots.
-    const named = (relation: string) => sql.literal(quoted(relation));
+    const named = (name: string) => sql.literal(quoted(name));
 
     // SQLite writes each number, so that equal values always have equal text.
     const canonical = Effect.fnUntraced(function* (payload: string) {
@@ -122,7 +122,7 @@ export const layer = Layer.effect(
           compile(query[Plan], {
             answers: unanswered,
             key: unanswered,
-            relation: (name) => {
+            source: (name) => {
               if (!tables.has(name)) {
                 throw new Error(`Unknown table: ${name}`);
               }
@@ -137,9 +137,9 @@ export const layer = Layer.effect(
     const compileView = Effect.fnUntraced(function* (
       view: View<any>,
     ): Effect.fn.Return<string, DatabaseError> {
-      const relations = new Map<string, string>();
+      const sources = new Map<string, string>();
 
-      const relation = Effect.fnUntraced(function* (source: Source) {
+      const compileSource = Effect.fnUntraced(function* (source: Source) {
         if (Plan in source) {
           return `(${yield* compileQuery(source)})`;
         }
@@ -161,11 +161,11 @@ export const layer = Layer.effect(
         const source = view.sources.get(name);
 
         if (!source) {
-          return yield* DatabaseError.make({ cause: `Unknown relation: ${name}` });
+          return yield* DatabaseError.make({ cause: `Unknown query source: ${name}` });
         }
 
-        const statement = yield* relation(source);
-        relations.set(name, statement);
+        const statement = yield* compileSource(source);
+        sources.set(name, statement);
       }
 
       const answers = new Map<string, string>();
@@ -184,7 +184,7 @@ export const layer = Layer.effect(
       return yield* Effect.try({
         try: () =>
           compile(view.query[Plan], {
-            relation: (name) => relations.get(name)!,
+            source: (name) => sources.get(name)!,
             answers: (name) => answers.get(name)!,
             key: (name) => view.answers.get(name)!.key,
           }),
@@ -335,7 +335,7 @@ export const layer = Layer.effect(
           yield* sql`CREATE TABLE IF NOT EXISTS ${named(id)}
             (key TEXT PRIMARY KEY, row TEXT NOT NULL)`;
 
-          // SQLite ignores case in table names, so another relation may already own this one.
+          // SQLite ignores case in table names, so another table may already own this one.
           const found =
             yield* sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${id}`;
 

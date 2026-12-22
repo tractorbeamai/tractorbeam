@@ -104,9 +104,7 @@ export const make = Effect.fnUntraced(function* (
   const name = (kind: string, ...id: readonly string[]) =>
     [pipeline.name, kind, ...id].map(escape).join("/");
 
-  // Every relation the engine stores, with the schema storage encodes it
-  // with. A function's calls and an outbox's deliveries get their own
-  // tables so each table has one row type.
+  // Each function and outbox gets its own tables so each table has one row type.
 
   // The latest input's position and the next sequence number.
   const clock = table(
@@ -135,7 +133,7 @@ export const make = Effect.fnUntraced(function* (
 
       // Queries see only the event's own fields.
       const event = Rec.map((schema as Schema.Struct<Fields>).fields, (field, key) =>
-        expression(events.id, field, { path: ["event", key] }),
+        expression(field, { path: ["event", key] }),
       );
 
       return [

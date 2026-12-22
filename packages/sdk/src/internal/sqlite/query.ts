@@ -7,7 +7,7 @@ import {
   windowsIn,
   type AggregateNode,
   type Node,
-  type RelationPlan,
+  type Plan,
   type Step,
 } from "../query.ts";
 import { stringify } from "../value.ts";
@@ -22,10 +22,10 @@ import { stringify } from "../value.ts";
 // needs a call's answer is `pending` while the call may still give one, and SQL
 // NULL once it never will.
 
-// What a compiled query reads. Relations have a `row` column. Answers have a
+// What a compiled query reads. Inputs have a `row` column. Answers have a
 // `key` and a `value` for each call that ended, with NULL if it gave no value.
 type Names = {
-  readonly relation: (name: string) => string;
+  readonly source: (name: string) => string;
   readonly answers: (functionId: string) => string;
   readonly key: (functionId: string) => KeyParts;
 };
@@ -138,7 +138,7 @@ export function keyText({ prefix, fields }: KeyParts, input: string) {
   return concat([text(head), ...parts.flatMap((part) => ["','", part]), "']'"]);
 }
 
-export function compile(root: RelationPlan, names: Names): string {
+export function compile(root: Plan, names: Names): string {
   const steps: string[] = [];
   let used = 0;
 
@@ -449,8 +449,8 @@ export function compile(root: RelationPlan, names: Names): string {
     return row;
   }
 
-  function relation({ from, steps, select }: RelationPlan): string {
-    let rows = add(`SELECT row, row AS original FROM ${names.relation(from)}`);
+  function query({ from, steps, select }: Plan): string {
+    let rows = add(`SELECT row, row AS original FROM ${names.source(from)}`);
 
     const each = (step: Step) => {
       const { source, windows } = withWindows(rows, step);
@@ -488,7 +488,7 @@ export function compile(root: RelationPlan, names: Names): string {
       } else if ("distinct" in step) {
         rows = add(`SELECT row, min(original) AS original FROM ${rows} GROUP BY row`);
       } else if ("join" in step) {
-        const right = relation(step.right);
+        const right = query(step.right);
 
         const pair = `('{"left":' || l.row || ',"right":' || r.row || '}')`;
 
@@ -616,6 +616,6 @@ export function compile(root: RelationPlan, names: Names): string {
     return rows;
   }
 
-  const result = relation(root);
+  const result = query(root);
   return `WITH ${steps.join(",\n")} SELECT row FROM ${result}`;
 }

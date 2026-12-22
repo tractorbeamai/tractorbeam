@@ -581,7 +581,7 @@ export function suite<E, SE>(
           const inserted = changes.filter((change) => Predicate.isTagged(change, "Insert"));
           const removed = changes.filter((change) => Predicate.isTagged(change, "Remove"));
 
-          // Insertions first: the relation doesn't promise delivery order.
+          // Insertions first: the view doesn't promise delivery order.
           const net = apply<{ id: number; vector: string }>([], [...inserted, ...removed]);
 
           check(

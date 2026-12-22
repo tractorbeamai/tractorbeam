@@ -447,8 +447,7 @@ describe("broken promises", () => {
     }),
   );
 
-  // packages/sdk/test/Query.types.ts: "A nested query cannot capture columns
-  // from another relation."
+  // packages/sdk/test/Query.types.ts checks the same rule at compile time.
   it("a join on a captured column is rejected", () => {
     const Orders = Inbox.make("Orders", { schema: Schema.Struct({ id: Schema.Int }) });
     const Refunds = Inbox.make("Refunds", { schema: Schema.Struct({ id: Schema.Int }) });

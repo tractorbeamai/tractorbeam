@@ -1,4 +1,4 @@
-import { expressions, windowParts, type Node, type RelationPlan, type Step } from "./query.ts";
+import { expressions, windowParts, type Node, type Plan, type Step } from "./query.ts";
 
 // One row per use of a function: the call's memo key and its input. A finite
 // query settles every call at one level before it reads the uses at the next,
@@ -6,7 +6,7 @@ import { expressions, windowParts, type Node, type RelationPlan, type Step } fro
 export type Demand = {
   readonly functionId: string;
   readonly level: number;
-  readonly uses: RelationPlan;
+  readonly uses: Plan;
 };
 
 const always: Node = { literal: true };
@@ -41,7 +41,7 @@ const conjuncts = (node: Node): readonly Node[] =>
 
 // Derives which calls a query needs as ordinary queries. Each reads only the
 // answers recorded so far, so a call appears once the calls before it have answers.
-export function demand({ from, steps, select }: RelationPlan, first = 0): readonly Demand[] {
+export function demand({ from, steps, select }: Plan, first = 0): readonly Demand[] {
   const found: Demand[] = [];
 
   // `before` yields the rows the expression is evaluated over, and `reach`

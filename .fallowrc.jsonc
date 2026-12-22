@@ -33,7 +33,7 @@
       },
       {
         "files": ["packages/sdk/src/internal/sqlite/query.ts"],
-        "functions": ["relation"],
+        "functions": ["query"],
         "maxCognitive": 32,
       },
       {

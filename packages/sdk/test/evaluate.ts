@@ -14,7 +14,6 @@ import {
   type Query,
   type AggregateNode,
   type Node,
-  type RelationPlan,
 } from "../src/internal/query.ts";
 import { encode, readPath } from "../src/internal/value.ts";
 
@@ -155,7 +154,7 @@ function scaleVector(vector: readonly number[]) {
 // Evaluate a snapshot. A missing outcome withholds the row, while a null field
 // remains ordinary data. Looking up a call never invokes the handler.
 export function evaluate(
-  source: Query<Fields> | RelationPlan,
+  source: Query<Fields> | Plan,
   sources: ReadonlyMap<string, readonly unknown[]>,
   lookup: (name: string, value: unknown) => unknown,
   memoKey?: (name: string, value: unknown) => string,

@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction, view } from "../src/internal/database.ts";
 import { Plan } from "../src/internal/query.ts";
-import { Build, relations, tokenBucket } from "../src/internal/resourcePolicy.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/resourcePolicy.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { compile } from "../src/internal/sqlite/query.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
@@ -73,7 +73,7 @@ it.prop(
       }
 
       const statement = compile(plan, {
-        relation: (name) => name,
+        source: (name) => name,
         answers: (name) => `(SELECT key, value FROM answers WHERE name = '${name}')`,
         key: (name) => ({ prefix: [name] }),
       });
@@ -137,7 +137,7 @@ function runInObject(query: Query.Query<any>, tables: Record<string, readonly un
     }
 
     const sql = compile(query[Plan], {
-      relation: (name) => `"${name}"`,
+      source: (name) => `"${name}"`,
       answers: (name) => name,
       key: (name) => ({ prefix: [name] }),
     });
@@ -154,7 +154,7 @@ function runInObject(query: Query.Query<any>, tables: Record<string, readonly un
 
 it("computes the token bucket refill under Durable Object SQL limits", () => {
   const demand = Schema.Struct({ tokens: Schema.Int });
-  const sources = relations("quota", demand);
+  const sources = policyTables("quota", demand);
 
   const bucket = tokenBucket<typeof demand.fields>({
     limit: 4,
