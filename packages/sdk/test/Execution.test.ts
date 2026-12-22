@@ -7,11 +7,11 @@ import * as Match from "effect/Match";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { layerMemory, Database, table, Transaction } from "../src/internal/database.ts";
 import * as Fn from "../src/internal/fn.ts";
 import * as LogicalCall from "../src/internal/logicalCall.ts";
 import * as PhysicalCall from "../src/internal/physicalCall.ts";
 import * as Replay from "../src/internal/replay.ts";
-import { layerMemory, Storage, table, Transaction } from "../src/internal/storage.ts";
 import * as Worker from "../src/internal/worker.ts";
 import { Suspended } from "../src/internal/workerProtocol.ts";
 
@@ -57,7 +57,7 @@ it.effect.prop(
   },
   ({ moves, budget }) =>
     Effect.gen(function* () {
-      const db = yield* Storage;
+      const db = yield* Database;
       const logicalCallId = "a";
       let call = queued(logicalCallId);
 

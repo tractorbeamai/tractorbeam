@@ -6,6 +6,18 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
+import {
+  type Answers,
+  type DatabaseError,
+  type Relation,
+  type Source,
+  table,
+  Transaction,
+  type Database,
+  type Table,
+  type View,
+  type ViewError,
+} from "./database.ts";
 import { demand as demandOf } from "./demand.ts";
 import { difference, inputs, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
@@ -18,18 +30,6 @@ import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import { eq, from, Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
-import {
-  type Answers,
-  type DatabaseError,
-  type Relation,
-  type Source,
-  table,
-  Transaction,
-  type Storage,
-  type Table,
-  type View,
-  type ViewError,
-} from "./storage.ts";
 import { encode } from "./value.ts";
 
 type History = LogicalCall.History & {
@@ -42,7 +42,7 @@ type History = LogicalCall.History & {
 // Calls that must not run again until a restart, and why.
 export type Rejection = { ids: readonly string[]; cause: Cause.Cause<EngineError> };
 
-type Reads = Pick<Storage["Service"], "get" | "query">;
+type Reads = Pick<Database["Service"], "get" | "query">;
 // Writes that land together with a call's own.
 type Alongside = Effect.Effect<void, DatabaseError | Schema.SchemaError, Transaction>;
 
@@ -101,7 +101,7 @@ const planId = ({ [Plan]: { from, steps, select } }: Query<Fields>) =>
  */
 export const make = Effect.fnUntraced(function* (
   pipeline: Pipeline.LogicalPlan,
-  db: Storage["Service"],
+  db: Database["Service"],
   retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>,
 ) {
   // TODO: Check plan compatibility and migrate retained state on upgrades.

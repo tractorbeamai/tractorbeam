@@ -20,6 +20,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { type Database, layerMemory as memory } from "./database.ts";
 import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
@@ -33,8 +34,7 @@ import * as RegisteredPipeline from "./registeredPipeline.ts";
 import * as Resource from "./resource.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
 import * as Scheduler from "./scheduler.ts";
-import * as SqlStorage from "./sqlStorage.ts";
-import { type Storage, layerMemory as memory } from "./storage.ts";
+import * as SqlDatabase from "./sqlDatabase.ts";
 import { project } from "./value.ts";
 import * as Worker from "./worker.ts";
 import {
@@ -63,10 +63,10 @@ type State = Data.TaggedEnum<{
   Blocked: { cause: Cause.Cause<EngineError> };
 }>;
 
-export const layerMemory = withStorage(memory);
-export const layerSql = withStorage(SqlStorage.layer);
+export const layerMemory = withDatabase(memory);
+export const layerSql = withDatabase(SqlDatabase.layer);
 
-function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
+function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
   function local<P extends Worker.Implemented, Id, Err, Services>(
     pipeline: P & {
       layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
@@ -116,8 +116,8 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
         return engine;
       }),
       // Layers build once per runtime, so without `fresh` two engines would
-      // share the first one's store.
-    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(storage)]));
+      // share the first one's database.
+    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(database)]));
 
     return Worker.Rpcs in source ? Engine : source.layer.pipe(Layer.provide(Engine));
   }
@@ -128,14 +128,14 @@ function withStorage<E, R>(storage: Layer.Layer<Storage, E, R>) {
 /** @internal */
 export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, R = never>(
   source: S,
-  storage: Layer.Layer<Storage, E, R> = memory,
+  database: Layer.Layer<Database, E, R> = memory,
 ) =>
   make(source).pipe(
     Effect.map(({ engine, layer }) =>
       Layer.merge(layer, Layer.succeed(PipelineEngine.PipelineEngine, engine)),
     ),
     Layer.unwrap,
-    Layer.provide(storage),
+    Layer.provide(database),
   );
 
 type Registered = Effect.Success<ReturnType<typeof RegisteredPipeline.make>>;

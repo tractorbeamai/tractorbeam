@@ -26,8 +26,8 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as SqlStorage from "../src/internal/sqlStorage.ts";
-import { Storage, table, Transaction } from "../src/internal/storage.ts";
+import { Database, table, Transaction } from "../src/internal/database.ts";
+import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
@@ -1070,7 +1070,7 @@ it.effect(
     ).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
-      const db = yield* Storage;
+      const db = yield* Database;
       yield* db.define(rows);
       fault = "lost reply";
       yield* db.transaction(put(a));
@@ -1084,6 +1084,6 @@ it.effect(
       yield* Effect.flip(db.transaction(put({ ...a, text: "changed" })));
       const kept = yield* db.query(all);
       expect(new Set(kept)).toEqual(new Set([a, b]));
-    }).pipe(Effect.provide(SqlStorage.layer.pipe(Layer.provide(Flaky))));
+    }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Flaky))));
   },
 );

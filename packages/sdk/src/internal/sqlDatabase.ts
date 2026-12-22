@@ -5,10 +5,10 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { DatabaseError, make, Storage, type Store, type Version } from "./storage.ts";
+import { DatabaseError, make, Database, type Backend, type Version } from "./database.ts";
 
 export const layer = Layer.effect(
-  Storage,
+  Database,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
 
@@ -22,7 +22,7 @@ export const layer = Layer.effect(
     // `sql(name)` would split a name at its dots.
     const named = (relation: string) => sql.literal(`"${relation.replaceAll('"', '""')}"`);
 
-    const store: Store = {
+    const backend: Backend = {
       create: Effect.fnUntraced(function* ({ id }) {
         yield* sql`CREATE TABLE IF NOT EXISTS ${named(id)}
       (key TEXT PRIMARY KEY, row TEXT NOT NULL)`;
@@ -81,10 +81,10 @@ export const layer = Layer.effect(
       );
 
     const transact = Effect.fnUntraced(function* <A, E>(
-      body: (store: Store) => Effect.Effect<A, E>,
+      body: (backend: Backend) => Effect.Effect<A, E>,
     ) {
       // An unknown outcome leaves callers unsure which rows are current, so
-      // nothing more may be written until the storage reopens.
+      // nothing more may be written until the database reopens.
       if (unknown) {
         return yield* unknown;
       }
@@ -92,7 +92,7 @@ export const layer = Layer.effect(
       const id = SecureRandom.uuidV4Unsafe();
       let written = Option.none<A>();
 
-      return yield* body(store).pipe(
+      return yield* body(backend).pipe(
         Effect.tap((value) =>
           Effect.gen(function* () {
             yield* sql`DELETE FROM tb_commit`;
@@ -117,6 +117,6 @@ export const layer = Layer.effect(
       );
     });
 
-    return make(store, transact);
+    return make(backend, transact);
   }),
 );

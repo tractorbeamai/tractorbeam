@@ -2,13 +2,13 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
+import { table, Transaction, Database } from "./database.ts";
 import { Lease, extend } from "./leases.ts";
 import type * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { EngineError } from "./pipelineEngine.ts";
 import * as PipelineStorage from "./pipelineStorage.ts";
 import { from } from "./query.ts";
-import { table, Transaction, Storage } from "./storage.ts";
 import { encode } from "./value.ts";
 import { StaleAssignment } from "./workerProtocol.ts";
 
@@ -61,7 +61,7 @@ const close = Effect.fnUntraced(function* ({ token }: Lease, exit?: Schema.Json)
 export const make = Effect.fnUntraced(function* (
   demands: ReadonlyMap<string, Schema.Schema<unknown>>,
 ) {
-  const db = yield* Storage;
+  const db = yield* Database;
 
   const ledgers = new Map(
     Array.from(demands, ([resource, demand]) => [resource, ledger(resource, demand)]),
@@ -118,24 +118,29 @@ export const make = Effect.fnUntraced(function* (
       plan: Pipeline.LogicalPlan,
       retry: Parameters<typeof PipelineStorage.make>[2],
     ) {
-      const store = yield* PipelineStorage.make(plan, db, retry);
+      const storage = yield* PipelineStorage.make(plan, db, retry);
 
       return {
-        ...store,
+        ...storage,
         // Settles what a restart interrupted: every running call without a lease.
         recover: Effect.flatMap(open, (held) =>
-          store.recover(
+          storage.recover(
             new Set(held.filter((l) => l.pipeline === plan.name).map((l) => l.physicalCallId)),
           ),
         ),
-        start: (call: PhysicalCall.Running, grant: Grant) => store.start(call, reserve(grant)),
+        start: (call: PhysicalCall.Running, grant: Grant) => storage.start(call, reserve(grant)),
         settle: (
           call: PhysicalCall.Running,
           outcome: PhysicalCall.Outcome,
           at: number,
           report?: { lease: Lease; exit: Schema.Json | undefined },
         ) =>
-          store.settle(call, outcome, at, report ? close(report.lease, report.exit) : Effect.void),
+          storage.settle(
+            call,
+            outcome,
+            at,
+            report ? close(report.lease, report.exit) : Effect.void,
+          ),
       };
     }, EngineError.refail),
   };

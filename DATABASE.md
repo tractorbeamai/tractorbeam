@@ -43,7 +43,7 @@ For each lowering, test both laws independently. Shift the recorded inputs toget
 
 ## Production deployments need additional guarantees
 
-These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. The memory layer makes no restart guarantee. LocalPipelineEngine with SQL storage supports single-writer recovery only.
+These requirements cover durable ingress, distributed execution and recovery across process and deployment boundaries. The memory layer makes no restart guarantee. LocalPipelineEngine with a SQL database supports single-writer recovery only.
 
 1. **Transactional commits.** Persist an accepted [webhook envelope](packages/sdk/src/Inbox.ts#L15) and its scoped deduplication identity before acknowledging receipt. For a pull, commit the page with the cursor that advances past it. Separately, commit the consumer checkpoint and corresponding [outbox deliveries](packages/sdk/src/Outbox.ts#L9) together. Otherwise a crash can lose an acknowledged input or advance past an undelivered change. No transaction spans a worker's network call.
 
@@ -131,7 +131,7 @@ The engine and the database meet at one small interface. The engine decides what
 The engine doesn't call this interface directly. A module between them, [engine storage](packages/sdk/src/internal/engineStorage.ts) in LocalPipelineEngine, offers operations in the engine's terms, such as starting a physical call with its lease and charges. It alone defines tables and opens transactions.
 
 ```ts
-interface Storage {
+interface Database {
   // Tables and views, once per registration. Each table names its primary key.
   define(...definitions: readonly (Table<any> | View<any>)[]): Effect<void, DatabaseError>;
   // Runs `body` as one transaction. Fails with Conflict if a concurrent write changed what it read.
@@ -161,8 +161,8 @@ interface Transaction {
 
 ### What each side can rely on
 
-- **A transaction reads its own writes.** Queries inside it see staged rows, encoded and decoded as storage will return them. The engine never needs to know how a row is stored.
-- **A transaction reports what happened.** If the connection drops during a commit, storage finds out whether the transaction landed. If it can't tell, it refuses further writes until it reopens.
+- **A transaction reads its own writes.** Queries inside it see staged rows, encoded and decoded as the database will return them. The engine never needs to know how a row is stored.
+- **A transaction reports what happened.** If the connection drops during a commit, the database finds out whether the transaction landed. If it can't tell, it refuses further writes until it reopens.
 - **Bad data and an unavailable database fail differently.** A row its table can't encode is a `SchemaError`. The engine can reject the answer that produced it. A `DatabaseError` says nothing about the answer.
 - **Reads name what they need.** The engine asks for unfinished calls, a call by its memo key or a lease by its token. It never loads a table to find a row. The database chooses the index.
 - **Rows have no order.** Where order matters, as it does for deliveries to one outbox, the row carries an explicit sequence number.
@@ -251,7 +251,7 @@ A handler that requests a child is not query demand. The engine records that req
 #### Build it in LocalPipelineEngine first
 
 1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
-2. Let storage own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. Storage evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
+2. Let the database own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. The database evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
 3. Create calls from `uses` with the four steps above. **Done.** Engine storage finds the missing calls and compares counts over the rows of `uses` itself, so `missing` and `demand` aren't separate views yet. A finite query reads inputs up to its position and holds no copy of them.
 
 Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.
@@ -264,7 +264,7 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 
 ### What LocalPipelineEngine implements
 
-[`Storage`](packages/sdk/src/internal/storage.ts) has a memory and a SQL implementation. Both evaluate queries in TypeScript.
+[`Database`](packages/sdk/src/internal/database.ts) has a memory and a SQL implementation. Both evaluate queries in TypeScript.
 
 | Part of the interface | LocalPipelineEngine |
 | --- | --- |
@@ -295,11 +295,11 @@ A #3355 engine should implement `PipelineEngine` directly, lower queries to oper
 
 Inside a private transaction, `tx.query` reads defined tables, including the transaction's own writes, and never dispatches workers.
 
-`Storage.transaction` supplies one `Transaction` for the eligibility check and both writes. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/sdk/test/AnalyticsPipeline.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
+`Database.transaction` supplies one `Transaction` for the eligibility check and both writes. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/sdk/test/AnalyticsPipeline.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
 
 ```ts
 const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
-  const tx = yield* Storage.Transaction;
+  const tx = yield* Database.Transaction;
   const [eligible] = yield* tx.query(
     Query.from(Eligible)
       .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
@@ -309,7 +309,7 @@ const claim = Effect.fn("claim")(function* (callId: string, slotId: string, atte
   yield* tx.put(Claims, { callId, attemptId });
   yield* tx.put(Reservations, { slotId, attemptId });
   return attemptId;
-}, Storage.transaction);
+}, Database.transaction);
 ```
 
 Start with the existing local Effect binding. `packages/database/src/database.ts:96–125,604–633` supplies `Transaction` inside `Connection.commit`. The adapter can query the guard and insert both rows there. The Node binding (`crates/database-node/src/database.rs:1460–1479`) runs a local callback; only trusted adapter code belongs in it. The binding exposes keyed row operations, so arbitrary signed Z-set writes still need a mapping. If a remote deployment needs one round trip, expose the same guarded mutation as one generic database request. Keep `eligible`, claims and reservations in the compiled Tractorbeam graph.

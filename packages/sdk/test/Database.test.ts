@@ -7,8 +7,8 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import * as SqlStorage from "../src/internal/sqlStorage.ts";
-import { layerMemory, Storage, table, Transaction, type View } from "../src/internal/storage.ts";
+import { layerMemory, Database, table, Transaction, type View } from "../src/internal/database.ts";
+import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
 const Text = Schema.Union([Schema.String, Schema.Literals(["", "a\0b", "\ud800", '"', "😀"])]);
@@ -89,7 +89,10 @@ describe.each([
   ["memory", layerMemory],
   [
     "sql",
-    SqlStorage.layer.pipe(Layer.provide(SqliteClient.layer({ filename: ":memory:" })), Layer.orDie),
+    SqlDatabase.layer.pipe(
+      Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+      Layer.orDie,
+    ),
   ],
 ] as const)("%s storage", (_, layer) => {
   it.effect.prop(
@@ -97,12 +100,12 @@ describe.each([
     { steps: Arbitrary.array(Arbitrary.schema(Step), { maxLength: 8 }) },
     ({ steps }) =>
       Effect.gen(function* () {
-        const db = yield* Storage;
+        const db = yield* Database;
         yield* db.define(jobs);
         let committed = new Map<string, Job>();
 
         const matches = Effect.fnUntraced(function* (
-          read: Pick<Storage["Service"], "get" | "query">,
+          read: Pick<Database["Service"], "get" | "query">,
           model: ReadonlyMap<string, Job>,
         ) {
           const expected = [...model.values()].sort(byId);
@@ -181,7 +184,7 @@ describe.each([
     { batches: Arbitrary.array(Arbitrary.schema(Batch), { maxLength: 8 }) },
     ({ batches }) =>
       Effect.gen(function* () {
-        const db = yield* Storage;
+        const db = yield* Database;
         yield* db.define(jobs, weights, weighed, total);
         type Model = { jobs: Map<string, Job>; weights: Map<number, number> };
         let committed: Model = { jobs: new Map(), weights: new Map() };
@@ -264,7 +267,7 @@ describe.each([
     { row: Arbitrary.schema(Odd) },
     ({ row }) =>
       Effect.gen(function* () {
-        const db = yield* Storage;
+        const db = yield* Database;
         yield* db.define(odd);
         const put = Effect.flatMap(Transaction, (tx) => tx.put(odd, row));
         const saved = yield* db.transaction(put);
@@ -281,7 +284,7 @@ describe.each([
 it.effect("SQL storage keeps readable rows and refuses names that differ only by case", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const db = yield* Storage;
+    const db = yield* Database;
     yield* db.define(jobs);
     const put = Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n: 2 }));
     yield* db.transaction(put);
@@ -292,7 +295,7 @@ it.effect("SQL storage keeps readable rows and refuses names that differ only by
     expect(String(error.cause)).toMatch(/only by case/);
   }).pipe(
     Effect.provide(
-      SqlStorage.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" }))),
+      SqlDatabase.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" }))),
     ),
   ),
 );

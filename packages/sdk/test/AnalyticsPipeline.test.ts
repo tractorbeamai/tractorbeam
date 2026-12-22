@@ -22,34 +22,34 @@ import {
   Investigations,
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
+import * as Database from "../src/internal/database.ts";
 import { RpcId } from "../src/internal/procedure.ts";
-import * as Storage from "../src/internal/storage.ts";
 import { Handlers, Rpcs } from "../src/internal/worker.ts";
 
 const row = { traceId: "42", category: "timeout", severity: 8 };
 
 it.effect("a claim requires a positive witness in the transaction that reserves its slot", () =>
   Effect.gen(function* () {
-    const Eligible = Storage.table(
+    const Eligible = Database.table(
       "Eligible",
       Schema.Struct({ callId: Schema.String, slotId: Schema.String }),
       { key: ({ callId, slotId }) => `${callId}/${slotId}` },
     );
 
-    const Claims = Storage.table(
+    const Claims = Database.table(
       "Claims",
       Schema.Struct({ callId: Schema.String, attemptId: Schema.String }),
       { key: (claim) => claim.callId },
     );
 
-    const Reservations = Storage.table(
+    const Reservations = Database.table(
       "Reservations",
       Schema.Struct({ slotId: Schema.String, attemptId: Schema.String }),
       { key: (reservation) => reservation.slotId },
     );
 
     const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
-      const tx = yield* Storage.Transaction;
+      const tx = yield* Database.Transaction;
 
       const [eligible] = yield* tx.query(
         Query.from(Eligible)
@@ -64,14 +64,14 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
       yield* tx.put(Claims, { callId, attemptId });
       yield* tx.put(Reservations, { slotId, attemptId });
       return attemptId;
-    }, Storage.transaction);
+    }, Database.transaction);
 
-    const db = yield* Storage.Storage;
+    const db = yield* Database.Database;
     yield* db.define(Eligible, Claims, Reservations);
 
     const allow = (callId: string, slotId: string) =>
-      Effect.flatMap(Storage.Transaction, (tx) => tx.put(Eligible, { callId, slotId })).pipe(
-        Storage.transaction,
+      Effect.flatMap(Database.Transaction, (tx) => tx.put(Eligible, { callId, slotId })).pipe(
+        Database.transaction,
       );
 
     const recorded = Effect.all(
@@ -97,7 +97,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
       claims: [{ callId: "a", attemptId: "try1" }],
       reservations: [{ slotId: "gpu", attemptId: "try1" }],
     });
-  }).pipe(Effect.provide(Storage.layerMemory)),
+  }).pipe(Effect.provide(Database.layerMemory)),
 );
 
 it.effect(
