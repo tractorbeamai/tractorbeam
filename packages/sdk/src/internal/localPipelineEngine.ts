@@ -19,6 +19,7 @@ import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { type Database, layerMemory as memory } from "./database.ts";
 import * as EngineStorage from "./engineStorage.ts";
@@ -33,6 +34,7 @@ import { Resources } from "./procedure.ts";
 import * as RegisteredPipeline from "./registeredPipeline.ts";
 import * as Resource from "./resource.ts";
 import * as ResourceBudgets from "./resourceBudgets.ts";
+import * as Revision from "./revision.ts";
 import * as Scheduler from "./scheduler.ts";
 import * as SqlDatabase from "./sqlDatabase.ts";
 import { project } from "./value.ts";
@@ -294,13 +296,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   let entryId = 0;
-  let changed = Deferred.makeUnsafe<void>();
-
-  const wake = () => {
-    const previous = changed;
-    changed = Deferred.makeUnsafe();
-    Deferred.doneUnsafe(previous, Effect.void);
-  };
+  const revision = yield* Revision.make;
+  const latest = SubscriptionRef.get(revision);
+  const wake = Revision.advance(revision);
 
   const enqueueBatch = Effect.fn("Scheduling.enqueue", { captureStackTrace: false })(function* (
     pipeline: string,
@@ -358,7 +356,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       }
     }
 
-    wake();
+    yield* wake;
   }, exclusive);
 
   const schedule = Effect.fnUntraced(function* (
@@ -392,7 +390,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             Effect.gen(function* () {
               const ids = fresh.map((call) => call.logicalCallId).filter((key) => states.has(key));
               yield* pipelines.get(pipeline)!.block(ids, cause);
-              wake();
+              yield* wake;
             }),
           ).pipe(EngineError.refail, Effect.catchCause(stop)),
       ),
@@ -400,11 +398,11 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     );
   });
 
-  const wait = Effect.fnUntraced(function* (revision: Deferred.Deferred<void>, deadline: number) {
+  const wait = Effect.fnUntraced(function* (seen: number, deadline: number) {
     const delay = deadline - (yield* Clock.currentTimeMillis);
 
     if (delay > 0) {
-      const signal = Deferred.await(revision);
+      const signal = Revision.changed(revision, seen);
       yield* Number.isFinite(delay) ? Effect.timeoutOption(signal, delay) : signal;
     }
   });
@@ -424,7 +422,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       }
 
       yield* storage.release(lease);
-      return wake();
+      return yield* wake;
     }
 
     yield* pipeline.settle(physicalCall, outcome, at, { lease, exit });
@@ -447,9 +445,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   yield* Effect.gen(function* () {
     while (true) {
-      const revision = changed;
+      const seen = yield* latest;
       const deadline = yield* exclusive(expire());
-      yield* wait(revision, deadline);
+      yield* wait(seen, deadline);
     }
   }).pipe(
     Effect.onErrorIf((cause) => !Cause.hasInterruptsOnly(cause), stop),
@@ -490,7 +488,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       Cause.fail(cause),
     );
 
-    wake();
+    yield* wake;
   });
 
   const acquire = Effect.fnUntraced(function* <A>(
@@ -506,7 +504,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     while (true) {
       const now = yield* Clock.currentTimeMillis;
       let deadline = Infinity;
-      const revision = changed;
+      const seen = yield* latest;
 
       const snapshot = yield* queueSnapshot();
 
@@ -523,7 +521,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           },
         });
 
-        if (revision !== changed) {
+        if (seen !== (yield* latest)) {
           continue;
         }
 
@@ -547,7 +545,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             Effect.gen(function* () {
               const at = yield* Clock.currentTimeMillis;
 
-              if (revision !== changed && (items[0].demands.size || !items.every(current))) {
+              if (seen !== (yield* latest) && (items[0].demands.size || !items.every(current))) {
                 return;
               }
 
@@ -565,7 +563,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
                   states.delete(call.logicalCallId);
                 }
 
-                wake();
+                yield* wake;
                 return;
               }
 
@@ -611,7 +609,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         }
       }
 
-      yield* wait(revision, deadline);
+      yield* wait(seen, deadline);
     }
   });
 
@@ -656,11 +654,11 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       const now = yield* Clock.currentTimeMillis;
 
       yield* storage.renew(token, now);
-      wake();
+      yield* wake;
     }, exclusive),
     Complete: Effect.fnUntraced(function* ({ token, exit }) {
       while (true) {
-        const revision = changed;
+        const seen = yield* latest;
         const receivedAt = yield* Clock.currentTimeMillis;
         const lease = yield* storage.report(token, exit, receivedAt);
 
@@ -674,7 +672,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           pipeline && (yield* pipeline.find(lease.physicalCallId).pipe(Effect.orDie));
 
         if (!physicalCall) {
-          yield* wait(revision, lease.expires);
+          yield* wait(seen, lease.expires);
           continue;
         }
 
@@ -779,7 +777,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       });
 
       pipelines.set(pipeline.name, registered);
-      wake();
+      yield* wake;
       return registered.operations;
     },
     exclusive,
