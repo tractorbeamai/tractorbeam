@@ -643,8 +643,6 @@ export function suite<E, SE>(
         sometimes(confirmed, "a resent batch returned its original evaluation");
         sometimes(resumed, "a cursor from an earlier life resumed");
       }).pipe(simulate(seed, strategy)),
-    // The rarest states above occur in about one run in ten, so 100 runs
-    // miss one with a chance of about 1 in 40,000.
-    { timeout: 60_000, arbitrary: { runs: 100 } },
+    60_000,
   );
 }

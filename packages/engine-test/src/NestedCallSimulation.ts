@@ -241,6 +241,6 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
           return undefined;
         }).pipe(Effect.provide(engine(pipeline)));
       }).pipe(simulate(seed, strategy)),
-    { timeout: 60_000, arbitrary: { runs: 100 } },
+    60_000,
   );
 }
