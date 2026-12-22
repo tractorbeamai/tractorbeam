@@ -1,3 +1,5 @@
+import * as MutableHashMap from "effect/MutableHashMap";
+import * as MutableHashSet from "effect/MutableHashSet";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Rec from "effect/Record";
@@ -57,25 +59,41 @@ export function inputs(source: Query<Fields> | RelationPlan): Set<string> {
   return names;
 }
 
+// Whether this is the first value equal to it that the set has seen.
+function add(seen: MutableHashSet.MutableHashSet<unknown>, value: unknown) {
+  if (MutableHashSet.has(seen, value)) {
+    return false;
+  }
+
+  MutableHashSet.add(seen, value);
+  return true;
+}
+
+// The value under a key, made on the key's first use.
+function getOrMake<V>(map: MutableHashMap.MutableHashMap<unknown, V>, key: unknown, make: () => V) {
+  const found = MutableHashMap.get(map, key);
+
+  if (Option.isSome(found)) {
+    return found.value;
+  }
+
+  const value = make();
+  MutableHashMap.set(map, key, value);
+  return value;
+}
+
 function accumulator(aggregate: AggregateNode) {
-  const seen = aggregate.distinct ? new Set<string>() : undefined;
+  const seen = aggregate.distinct ? MutableHashSet.empty<unknown>() : undefined;
 
   // Window prefixes follow the explicit window order. Each row keeps its own snapshot.
   if (aggregate.op === "arrayAgg") {
     let prefix: unknown[] = [];
 
     return (value: unknown) => {
-      if (seen) {
-        const key = encode(value);
-
-        if (seen.has(key)) {
-          return prefix;
-        }
-
-        seen.add(key);
+      if (!seen || add(seen, value)) {
+        prefix = [...prefix, value];
       }
 
-      prefix = [...prefix, value];
       return prefix;
     };
   }
@@ -84,13 +102,7 @@ function accumulator(aggregate: AggregateNode) {
   let total = 0;
 
   return (value: unknown) => {
-    const key = seen && encode(value);
-
-    if (value != null && !(key !== undefined && seen?.has(key))) {
-      if (key !== undefined) {
-        seen?.add(key);
-      }
-
+    if (value != null && (!seen || add(seen, value))) {
       const n = value as number;
 
       if (aggregate.op === "min") {
@@ -309,21 +321,15 @@ export function evaluate(
         });
 
       const results = new Map<unknown, unknown>();
-      const groups = new Map<string, ReturnType<typeof accumulator>>();
-      const positions = new Set<string>();
+      const groups = MutableHashMap.empty<unknown, ReturnType<typeof accumulator>>();
+      const positions = MutableHashSet.empty<unknown>();
 
       for (const event of ready) {
-        const id = encode([event.key, event.order]);
-
-        if (positions.has(id)) {
+        if (!add(positions, [event.key, event.order])) {
           throw new Error("Window needs a unique order per partition");
         }
 
-        positions.add(id);
-
-        const key = encode(event.key);
-        const advance = groups.get(key) ?? accumulator(node.window);
-        groups.set(key, advance);
+        const advance = getOrMake(groups, event.key, () => accumulator(node.window));
         results.set(event.row, advance(event.value));
       }
 
@@ -350,7 +356,7 @@ export function evaluate(
         }));
       });
     } else if ("limit" in step) {
-      const positions = new Set<string>();
+      const positions = MutableHashSet.empty<unknown>();
       const ranked = [];
 
       for (const item of rows) {
@@ -360,13 +366,10 @@ export function evaluate(
           continue;
         }
 
-        const position = encode(keys);
-
-        if (positions.has(position)) {
+        if (!add(positions, keys)) {
           throw new Error("orderBy needs a unique order");
         }
 
-        positions.add(position);
         ranked.push({ item, keys: keys as (number | bigint | string)[] });
       }
 
@@ -389,7 +392,8 @@ export function evaluate(
 
       rows = ranked.slice(0, step.limit).map(({ item }) => item);
     } else if ("distinct" in step) {
-      rows = [...new Map(rows.map((item) => [encode(item.row), item])).values()];
+      const seen = MutableHashSet.empty<unknown>();
+      rows = rows.filter(({ row }) => add(seen, row));
     } else if ("join" in step) {
       const right = evaluate(step.right, sources, lookup, memoKey);
 
@@ -425,11 +429,12 @@ export function evaluate(
       });
     } else if ("groupBy" in step) {
       const aggregates = Object.entries(step.aggregate);
-      const groups = new Map<string, { key: Record<string, unknown>; members: unknown[][] }>();
+      type Group = { key: Record<string, unknown>; members: unknown[][] };
+      const groups = MutableHashMap.empty<unknown, Group>();
 
       // The empty global group has an identity even when no input survived.
       if (!Object.keys(step.groupBy).length) {
-        groups.set(encode({}), { key: {}, members: [] });
+        MutableHashMap.set(groups, {}, { key: {}, members: [] });
       }
 
       for (const { row, original } of rows) {
@@ -441,13 +446,10 @@ export function evaluate(
           continue;
         }
 
-        const id = encode(key);
-        const group = groups.get(id) ?? { key, members: [] };
-        group.members.push(values);
-        groups.set(id, group);
+        getOrMake(groups, key, () => ({ key, members: [] })).members.push(values);
       }
 
-      rows = Array.from(groups.values(), ({ key, members }) => {
+      rows = Array.from(MutableHashMap.values(groups), ({ key, members }) => {
         const result = Object.fromEntries(
           aggregates.map(([name, aggregate], i) => {
             if (aggregate.op === "arrayAgg") {
@@ -477,8 +479,9 @@ export function evaluate(
         return { row, original: row };
       });
     } else if ("latestBy" in step) {
-      const latest = new Map<string, { order: number | bigint; item: (typeof rows)[number] }>();
-      const seen = new Set<string>();
+      type Latest = { order: number | bigint; item: (typeof rows)[number] };
+      const latest = MutableHashMap.empty<unknown, Latest>();
+      const seen = MutableHashSet.empty<unknown>();
 
       for (const item of rows) {
         const key = read(step.latestBy, item.row, item.original);
@@ -492,22 +495,18 @@ export function evaluate(
           throw new TypeError("Invalid order");
         }
 
-        const group = encode(key);
-        const position = encode([key, order]);
-
-        if (seen.has(position)) {
+        if (!add(seen, [key, order])) {
           throw new Error("latestBy needs a unique order");
         }
 
-        seen.add(position);
-        const prior = latest.get(group);
+        const prior = MutableHashMap.get(latest, key);
 
-        if (!prior || order > prior.order) {
-          latest.set(group, { order, item });
+        if (Option.isNone(prior) || order > prior.value.order) {
+          MutableHashMap.set(latest, key, { order, item });
         }
       }
 
-      rows = [...latest.values()].map(({ item }) => item);
+      rows = Array.from(MutableHashMap.values(latest), ({ item }) => item);
     } else {
       const fields = "extend" in step ? step.extend : step.select;
 
@@ -534,27 +533,24 @@ const RowChange = Change(Schema.Unknown);
 // Match occurrences by value, not object identity. Replacing one copy of a
 // duplicated row removes just that copy, even after a storage round trip.
 export function difference(next: readonly unknown[], previous: readonly unknown[]) {
-  const remaining = new Map<string, unknown[]>();
+  const remaining = MutableHashMap.empty<unknown, unknown[]>();
   const inserts: Change<unknown>[] = [];
 
   for (const row of previous) {
-    const key = encode(row);
-    const copies = remaining.get(key) ?? [];
-    copies.push(row);
-    remaining.set(key, copies);
+    getOrMake(remaining, row, (): unknown[] => []).push(row);
   }
 
   for (const row of next) {
-    const copies = remaining.get(encode(row));
+    const copies = MutableHashMap.get(remaining, row);
 
-    if (copies?.length) {
-      copies.pop();
+    if (Option.isSome(copies) && copies.value.length) {
+      copies.value.pop();
     } else {
       inserts.push(RowChange.cases.Insert.make({ row }));
     }
   }
 
-  const removes = [...remaining.values()].flatMap((copies) =>
+  const removes = [...MutableHashMap.values(remaining)].flatMap((copies) =>
     copies.map((row) => RowChange.cases.Remove.make({ row })),
   );
 
