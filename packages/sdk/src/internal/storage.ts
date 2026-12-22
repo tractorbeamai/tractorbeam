@@ -13,7 +13,9 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>(
   "@tractorbeam/sdk/internal/storage/DatabaseError",
 )("DatabaseError", { cause: Schema.Defect() }) {
   static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, DatabaseError, R> {
-    return Effect.mapError(effect, (cause) => DatabaseError.make({ cause }));
+    return Effect.mapError(effect, (cause) =>
+      Schema.is(DatabaseError)(cause) ? cause : DatabaseError.make({ cause }),
+    );
   }
 }
 
