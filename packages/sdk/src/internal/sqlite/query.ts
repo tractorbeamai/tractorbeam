@@ -37,7 +37,17 @@ const empty = `(${text("null")}, ${absent})`;
 const pending = text("pending");
 
 const ready = (...values: readonly string[]) =>
-  values.map((value) => `${value} <> ${pending}`).join(" AND ") || "1";
+  values.length ? `${pending} NOT IN (${values.join(", ")})` : "1";
+
+// A left-associated chain costs one level of SQLite expression depth per field.
+function concat(parts: readonly string[]): string {
+  if (parts.length === 1) {
+    return parts[0]!;
+  }
+
+  const middle = Math.floor(parts.length / 2);
+  return `(${concat(parts.slice(0, middle))} || ${concat(parts.slice(middle))})`;
+}
 
 // `body` once every value is ready. One NULL settles it, whatever the others wait for.
 const given = (values: readonly string[], body: string) =>
@@ -60,8 +70,8 @@ const isTrue = (test: string) => `CASE WHEN ${test} THEN 'true' ELSE 'false' END
 const real = (value: string) => `((${value} ->> '$') + 0.0)`;
 
 export const number = (value: string) =>
-  `(SELECT CASE WHEN v = CAST(v AS INTEGER) AND abs(v) <= 9007199254740991
-    THEN CAST(CAST(v AS INTEGER) AS TEXT) ELSE json_quote(v) END FROM (SELECT ${value} AS v))`;
+  `json_quote(CASE WHEN ${value} = CAST(${value} AS INTEGER) AND abs(${value}) <= 9007199254740991
+    THEN CAST(${value} AS INTEGER) ELSE ${value} END)`;
 
 const literal = (value: string | number | boolean | null) =>
   typeof value === "number" && !Number.isSafeInteger(value)
@@ -101,10 +111,10 @@ function object(fields: readonly (readonly [string, string])[]) {
     .toSorted(([a], [b]) => (a < b ? -1 : 1))
     .map(
       ([name, value]) =>
-        `(SELECT CASE WHEN v = ${absent} THEN '' ELSE ${text(`,${stringify(name)}:`)} || v END FROM (SELECT ${value} AS v))`,
+        `CASE WHEN ${value} = ${absent} THEN '' ELSE ${text(`,${stringify(name)}:`)} || ${value} END`,
     );
 
-  return `('{' || substr(${parts.join(" || ")}, 2) || '}')`;
+  return `('{' || substr(${concat(parts)}, 2) || '}')`;
 }
 
 // Where an expression finds its row. A window's result is a column by then.
@@ -125,7 +135,7 @@ const inRow = (alias: string, windows: ReadonlyMap<Node, string> = new Map()): S
 export function keyText({ prefix, fields }: KeyParts, input: string) {
   const head = stringify(prefix).slice(0, -1);
   const parts = fields ? fields.map((name) => field(input, [name])) : [input];
-  return `(${[text(head), ...parts.flatMap((part) => ["','", part])].join(" || ")} || ']')`;
+  return concat([text(head), ...parts.flatMap((part) => ["','", part]), "']'"]);
 }
 
 export function compile(root: RelationPlan, names: Names): string {
@@ -142,18 +152,8 @@ export function compile(root: RelationPlan, names: Names): string {
     return name;
   };
 
-  // Names a value that `body` uses more than once.
-  const bind = (value: string, body: (name: string) => string) => {
-    const name = fresh("v");
-    return `(WITH ${name}(v) AS MATERIALIZED (SELECT ${value}) SELECT ${body(`${name}.v`)} FROM ${name})`;
-  };
-
   const finite = (op: string, value: string) =>
-    bind(
-      value,
-      (v) =>
-        `CASE WHEN abs(${v}) = 9e999 THEN ${raise(`${op} must produce a finite number`)} ELSE ${number(v)} END`,
-    );
+    `(SELECT CASE WHEN abs(n) = 9e999 THEN ${raise(`${op} must produce a finite number`)} ELSE ${number("n")} END FROM (SELECT ${value} AS n))`;
 
   const keyOf = (id: string, input: string) => `json_quote(${keyText(names.key(id), input)})`;
 
@@ -167,78 +167,94 @@ export function compile(root: RelationPlan, names: Names): string {
         OR coalesce((SELECT max(abs(value)) FROM json_each(${b})), 0) = 0 THEN ${invalid}
       WHEN json_array_length(${a}) <> json_array_length(${b})
         THEN ${raise("cosineSimilarity needs vectors of equal length")}
-      ELSE ${number(`(SELECT sum(x.n * y.n) / sqrt(sum(x.n * x.n) * sum(y.n * y.n))
-        FROM (${scaled(a)}) AS x JOIN (${scaled(b)}) AS y ON x.key = y.key)`)} END`;
+      ELSE (SELECT ${number("similarity")} FROM (SELECT sum(x.n * y.n) / sqrt(sum(x.n * x.n) * sum(y.n * y.n)) AS similarity
+        FROM (${scaled(a)}) AS x JOIN (${scaled(b)}) AS y ON x.key = y.key)) END`;
   }
 
-  function expr(node: Node, scope: Scope): string {
-    if ("path" in node) {
-      return scope.path(node.path);
-    }
+  // SQLite charges nested scalar subqueries against the expression depth limit
+  // (100 in Durable Objects). Compute intermediate values as columns of one
+  // row instead. A branch's guard must follow every computation lifted out of it.
+  function expr(root: Node, scope: Scope): string {
+    const bindings: string[] = [];
+    let from = "";
 
-    if ("literal" in node) {
-      return literal(node.literal);
-    }
+    function column(value: string, guard?: string) {
+      const name = fresh("v");
+      const source = fresh("b");
+      const guarded = guard ? `CASE WHEN ${guard} THEN ${value} END` : value;
 
-    if ("memoKey" in node) {
-      return bind(expr(node.argument, scope), (v) => given([v], keyOf(node.memoKey, v)));
-    }
-
-    if ("call" in node) {
-      const key = bind(expr(node.argument, scope), (v) => given([v], keyOf(node.call, v)));
-
-      return bind(key, (k) =>
-        given(
-          [k],
-          `(SELECT CASE WHEN count(*) THEN max(value) ELSE ${pending} END
-            FROM ${names.answers(node.call)} WHERE key = ${k})`,
-        ),
+      bindings.push(
+        `${source} AS MATERIALIZED (SELECT ${from ? "*, " : ""}${guarded} AS ${name}${from})`,
       );
+
+      from = ` FROM ${source}`;
+      return name;
     }
 
-    if ("window" in node) {
-      return scope.window(node);
-    }
+    function read(node: Node, parent?: string, test?: string): string {
+      if ("path" in node) {
+        return scope.path(node.path);
+      }
 
-    const [first, second, third] = node.args as [Node, Node, Node];
+      if ("literal" in node) {
+        return literal(node.literal);
+      }
 
-    switch (node.op) {
-      case "when":
-        return bind(
-          expr(first, scope),
-          (v) =>
-            `CASE WHEN ${v} = 'true' THEN ${expr(second, scope)} WHEN ${ready(v)} THEN ${expr(third, scope)} ELSE ${v} END`,
+      if ("window" in node) {
+        return scope.window(node);
+      }
+
+      const guard = parent && test ? column(test, parent) : (parent ?? test);
+
+      if ("argument" in node) {
+        const v = read(node.argument, guard);
+        const key = given([v], keyOf("call" in node ? node.call : node.memoKey, v));
+
+        if ("memoKey" in node) {
+          return column(key, guard);
+        }
+
+        const k = column(key, guard);
+        return column(
+          given(
+            [k],
+            `(SELECT CASE WHEN count(*) THEN max(value) ELSE ${pending} END
+            FROM ${names.answers(node.call)} WHERE key = ${k})`,
+          ),
+          guard,
         );
-      case "coalesce":
-        return bind(
-          expr(first, scope),
-          (v) => `CASE WHEN ${v} IN ${empty} THEN ${expr(second, scope)} ELSE ${v} END`,
-        );
-      case "and":
-      case "or": {
+      }
+
+      if (node.op === "and" || node.op === "or") {
         const identity = text(String(node.op === "and"));
 
         // An argument that will never have a value lets the rest decide, but they
         // can't make the result the identity.
-        return node.args.reduceRight(
-          (rest, arg) =>
-            bind(
-              expr(arg, scope),
-              (v) =>
-                `CASE WHEN coalesce(${v}, ${identity}) = ${identity}
-                  THEN nullif(${rest}, CASE WHEN ${v} IS NULL THEN ${identity} END) ELSE ${v} END`,
-            ),
-          identity,
-        );
+        return node.args.reduce((prior, arg, i) => {
+          if (!i) {
+            return read(arg, guard);
+          }
+
+          const more = `coalesce(${prior}, ${identity}) = ${identity}`;
+          const next = read(arg, guard, more);
+          const result = `CASE WHEN ${more} THEN nullif(${next}, CASE WHEN ${prior} IS NULL THEN ${identity} END) ELSE ${prior} END`;
+          return column(result, guard);
+        }, identity);
       }
-      default:
+
+      return column(operation(node, guard), guard);
     }
 
-    return bind(expr(first, scope), (a) => {
+    function operation(node: Extract<Node, { op: string }>, guard?: string): string {
+      const [first, second, third] = node.args as [Node, Node, Node];
+      const branch = (test: string, child: Node) => read(child, guard, test);
+      const a = read(first, guard);
       const unary = (body: string) => given([a], body);
 
-      const binary = (body: (b: string) => string) =>
-        bind(expr(second, scope), (b) => given([a, b], body(b)));
+      const binary = (body: (b: string) => string) => {
+        const b = read(second, guard);
+        return given([a, b], body(b));
+      };
 
       const tagged = (tag: string) =>
         unary(
@@ -251,6 +267,15 @@ export function compile(root: RelationPlan, names: Names): string {
         binary((b) => finite(node.op, `${real(a)} ${op} ${real(b)}`));
 
       switch (node.op) {
+        case "when": {
+          const yes = `${a} = 'true'`;
+          const no = `${ready(a)} AND ${a} <> 'true'`;
+          return `CASE WHEN ${yes} THEN ${branch(yes, second)} WHEN ${ready(a)} THEN ${branch(no, third)} ELSE ${a} END`;
+        }
+        case "coalesce": {
+          const missing = `${a} IN ${empty}`;
+          return `CASE WHEN ${missing} THEN ${branch(missing, second)} ELSE ${a} END`;
+        }
         case "eq":
           return binary((b) => isTrue(`${a} = ${b}`));
         case "gt":
@@ -287,7 +312,10 @@ export function compile(root: RelationPlan, names: Names): string {
         default:
           return tagged("Failure");
       }
-    });
+    }
+
+    const result = read(root);
+    return from ? `(WITH ${bindings.join(", ")} SELECT ${result}${from})` : result;
   }
 
   // An aggregate over the text in `value`. `over` turns it into a window. Compute it
@@ -321,13 +349,14 @@ export function compile(root: RelationPlan, names: Names): string {
   }
 
   // Every operator that ranks rows needs a total order, so replay and arrival
-  // order can't change the result. `test` picks the rows that are ranked.
+  // order can't change the result.
   function ranked(
     operator: string,
     from: string,
     partition: readonly string[],
     keys: readonly string[],
     test = "1",
+    columns = "*",
   ) {
     const mixed = keys.map((key, i) => {
       const peers = [...partition, ...keys.slice(0, i)];
@@ -335,12 +364,12 @@ export function compile(root: RelationPlan, names: Names): string {
       return `min(${quoted(key)}) ${over} <> max(${quoted(key)}) ${over}`;
     });
 
-    const counted = add(`SELECT *, ${mixed.join(" OR ")} AS mixed,
+    const counted = add(`SELECT ${columns}, ${mixed.join(" OR ")} AS mixed,
       count(*) OVER (PARTITION BY ${[...partition, ...keys].join(", ")}) AS copies FROM ${from}`);
 
-    return add(`SELECT * FROM ${counted} WHERE CASE WHEN (${test}) IS NOT 1 THEN 1
+    return `${counted} WHERE CASE WHEN (${test}) IS NOT 1 THEN 1
       WHEN mixed THEN ${raise(`${operator} needs comparable values for each key`)}
-      WHEN copies > 1 THEN ${raise(`${operator} needs a unique order`)} ELSE 1 END`);
+      WHEN copies > 1 THEN ${raise(`${operator} needs a unique order`)} ELSE 1 END`;
   }
 
   // Computes a step's windows, as extra columns. SQLite expands a step again for
@@ -355,17 +384,28 @@ export function compile(root: RelationPlan, names: Names): string {
       const known = ready("p", "o", "v");
       const orderBy = order(`nullif(o, ${pending})`, "asc", "number");
 
-      const marked = add(`SELECT *,
-        ${node.window.distinct ? `row_number() OVER (PARTITION BY ${known}, p, v ORDER BY ${orderBy}) = 1` : "1"} AS novel
-        FROM ${inputs}`);
+      const marked = node.window.distinct
+        ? add(
+            `SELECT *, row_number() OVER (PARTITION BY ${known}, p, v ORDER BY ${orderBy}) = 1 AS novel FROM ${inputs}`,
+          )
+        : inputs;
 
-      const checked = ranked("over", marked, [known, "p"], ["o"], known);
-      const over = ` OVER (PARTITION BY p ORDER BY ${orderBy} ROWS UNBOUNDED PRECEDING)`;
+      const counted = node.window.distinct ? `${known} AND novel` : known;
       const kept = Array.from(windows.values(), (column) => `, ${column}`).join("");
       const name = fresh("w");
 
-      const totals = add(`SELECT row, original${kept}, p, o, v,
-        ${reduce(node.window, "v", `${known} AND novel`, over)} AS total FROM ${checked}`);
+      // Compute the running total alongside the order checks. SQLite adds the
+      // heights of enclosing SELECTs when it rewrites a window.
+      const over = ` OVER (PARTITION BY p ORDER BY ${orderBy} ROWS UNBOUNDED PRECEDING)`;
+
+      const totals = ranked(
+        "over",
+        marked,
+        [known, "p"],
+        ["o"],
+        known,
+        `*, ${reduce(node.window, "v", counted, over)} AS total`,
+      );
 
       source = add(`SELECT row, original${kept},
         ${given(["p", "o", "v"], reduced(node.window, "total"))} AS ${name} FROM ${totals}`);
@@ -376,6 +416,39 @@ export function compile(root: RelationPlan, names: Names): string {
     return { source, windows };
   }
 
+  // aggregate() ends with a projection of the row we just built.
+  function projectsGroup(step: Step, previous?: Step) {
+    if (!("select" in step) || !previous || !("groupBy" in previous)) {
+      return false;
+    }
+
+    const names = [...Object.keys(previous.groupBy), ...Object.keys(previous.aggregate)];
+    return (
+      names.length === Object.keys(step.select).length &&
+      names.every((name) => {
+        const node = step.select[name];
+        return node && "path" in node && node.path.length === 1 && node.path[0] === name;
+      })
+    );
+  }
+
+  // SQLite ignores NULL paths. Keep each json_set within workerd's 32
+  // arguments without duplicating the previous row for every field.
+  function extend(fields: readonly (readonly [string, string])[]) {
+    const updates = fields.map(
+      ([name, value]) =>
+        `CASE WHEN ${value} <> ${absent} THEN ${pathText([name])} END, json(nullif(${value}, ${absent}))`,
+    );
+
+    let row = "row";
+
+    for (let i = 0; i < updates.length; i += 15) {
+      row = `json_set(${row}, ${updates.slice(i, i + 15).join(", ")})`;
+    }
+
+    return row;
+  }
+
   function relation({ from, steps, select }: RelationPlan): string {
     let rows = add(`SELECT row, row AS original FROM ${names.relation(from)}`);
 
@@ -384,7 +457,7 @@ export function compile(root: RelationPlan, names: Names): string {
       return { source: `${source} AS t`, scope: inRow("t", windows) };
     };
 
-    for (const step of [...steps, { select }]) {
+    for (const [index, step] of [...steps, { select }].entries()) {
       if ("where" in step) {
         const { source, scope } = each(step);
         rows = add(`SELECT row, original FROM ${source} WHERE ${expr(step.where, scope)} = 'true'`);
@@ -417,10 +490,7 @@ export function compile(root: RelationPlan, names: Names): string {
       } else if ("join" in step) {
         const right = relation(step.right);
 
-        const pair = object([
-          ["left", "l.row"],
-          ["right", "r.row"],
-        ]);
+        const pair = `('{"left":' || l.row || ',"right":' || r.row || '}')`;
 
         const scope: Scope = {
           path: ([side, ...path]) =>
@@ -521,7 +591,7 @@ export function compile(root: RelationPlan, names: Names): string {
           FROM ${checked}`);
 
         rows = add(`SELECT row, original FROM ${placed} WHERE place = 1`);
-      } else {
+      } else if (!projectsGroup(step, steps[index - 1])) {
         const fields = Object.entries("extend" in step ? step.extend : step.select);
         const names = fields.map((_, i) => `f${i}`);
         const { source, scope } = each(step);
@@ -530,20 +600,13 @@ export function compile(root: RelationPlan, names: Names): string {
           `SELECT ${["row", "original", ...fields.map(([, node], i) => `${expr(node, scope)} AS f${i}`)].join(", ")} FROM ${source}`,
         );
 
-        const known = add(`SELECT * FROM ${valued} WHERE ${ready(...names)}`);
+        const known = `${valued} WHERE ${ready(...names)}`;
+        const columns = fields.map(([name], i) => [name, `f${i}`] as const);
 
         if ("extend" in step) {
-          const extended = fields.reduce(
-            (row, [name], i) =>
-              `CASE WHEN f${i} = ${absent} THEN ${row} ELSE json_set(${row}, ${pathText([name])}, json(f${i})) END`,
-            "row",
-          );
-
-          rows = add(`SELECT ${extended} AS row, original FROM ${known}`);
+          rows = add(`SELECT ${extend(columns)} AS row, original FROM ${known}`);
         } else {
-          const selected = add(
-            `SELECT ${object(fields.map(([name], i) => [name, `f${i}`]))} AS row FROM ${known}`,
-          );
+          const selected = add(`SELECT ${object(columns)} AS row FROM ${known}`);
 
           rows = add(`SELECT row, row AS original FROM ${selected}`);
         }
