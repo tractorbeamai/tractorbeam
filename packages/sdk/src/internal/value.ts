@@ -89,17 +89,34 @@ function pack(value: unknown): unknown {
     return value;
   }
 
+  if (value instanceof Date) {
+    return ["date", pack(value.getTime())];
+  }
+
+  // An instance of a schema class is the fields its class declares. An error's
+  // stack, for example, isn't part of the value.
+  if (typeof value === "object" && isSchemaClass(value.constructor)) {
+    const { identifier, fields } = value.constructor;
+    return ["c", identifier, entries(value, Object.keys(fields))];
+  }
+
   if (typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) {
     throw new TypeError("Unsupported local value");
   }
 
-  return [
-    "o",
-    Object.keys(value)
-      .sort()
-      .map((k) => [k, pack(Reflect.get(value, k))]),
-  ];
+  return ["o", entries(value, Object.keys(value))];
 }
+
+const entries = (value: object, keys: readonly string[]) =>
+  keys
+    .filter((key) => key in value)
+    .toSorted()
+    .map((key) => [key, pack(Reflect.get(value, key))]);
+
+const isSchemaClass = (
+  constructor: unknown,
+): constructor is { readonly identifier: string; readonly fields: Fields } =>
+  Schema.isSchema(constructor) && "identifier" in constructor && "fields" in constructor;
 
 const json = Schema.fromJsonString(Schema.Unknown);
 const encodeJson = Schema.encodeResult(json);
