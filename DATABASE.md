@@ -145,12 +145,15 @@ interface Database {
   snapshot<F>(view: View<F>): Effect<Snapshot<F>, DatabaseError>;
   // One view's current rows. The view need not be installed.
   rows<F>(view: View<F>): Effect<readonly Row<F>[], DatabaseError | ViewError>;
+  // Every use of a function by a view's query, as far as recorded answers show.
+  uses(view: View<any>): Effect<readonly Use[], DatabaseError | ViewError>;
+  // Starts a finite query. Each run of the inner effect returns its rows, or the uses it waits for.
+  read<F>(
+    view: View<F>,
+    fixed: ReadonlyMap<string, Query<any>>,
+  ): Effect<Effect<Progress<F>, DatabaseError | ViewError>>;
   // The key that a query uses to look up a call with this input.
-  memoKey(
-    answers: Answers,
-    input: unknown,
-    schema: Schema,
-  ): Effect<string, DatabaseError | SchemaError>;
+  memoKey(answers: Answers, input: unknown): Effect<string, DatabaseError | SchemaError>;
   subscribe<F>(view: View<F>, after: string): Stream<Frame<F>, DatabaseError | InvalidCursor>;
 }
 
@@ -162,6 +165,10 @@ interface Transaction {
   delete<A>(table: Table<A>, key: string): Effect<void, DatabaseError>;
   // One view's rows, including the effect of this transaction's writes.
   rows<F>(view: View<F>): Effect<readonly Row<F>[], DatabaseError | ViewError>;
+  uses(view: View<any>): Effect<readonly Use[], DatabaseError | ViewError>;
+  // How an installed view's rows differ from before the transaction, and the uses it gained.
+  changes<F>(view: View<F>): Effect<readonly Change<F>[], DatabaseError | ViewError>;
+  newUses(view: View<any>): Effect<readonly Use[], DatabaseError | ViewError>;
 }
 ```
 
@@ -180,7 +187,7 @@ Choosing a batch, talking to workers and interpreting a reply are decisions, so 
 
 ### Demand is a relation
 
-Evaluating a view also discovers which functions to call. A callback from the evaluator could report them, but then no database could maintain the view. Instead the SDK rewrites each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query. LocalPipelineEngine installs each as a view and creates calls only from their rows.
+Evaluating a view also discovers which functions to call. A callback from the evaluator could report them, but then no database could maintain the view. Instead the SDK rewrites each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query. `define` installs each as a view, and LocalPipelineEngine creates calls only from their rows.
 
 Take `Query.from(Traces).select((t) => ({ id: t.id, category: Analyze.call(t.messages) }))`. It becomes:
 
@@ -233,11 +240,12 @@ A database that compiles queries also has to look up each remaining call in `ans
 The engine does this for each accepted input or worker reply:
 
 1. Write the fact: the input rows, or the outcome of each call in the reply.
-2. Read `missing` and write one queued call per key. Repeat until it is empty, because a query over call history can demand more. Registration already rejects cycles, so this ends.
-3. Compare each installed query's `demand` with its value before step 1. Where the count for an unfinished call grew, move that call to this cause's input position if that is earlier. This is how a wait for an earlier insert covers work that a later insert requested first.
-4. Write one delivery for each outbox whose query changed.
+2. For each installed query, in dependency order, read the uses it gained. Write a queued call for each key that has none. Where an unfinished call exists, move it to this cause's input position if that is earlier. This is how a wait for an earlier insert covers work that a later insert requested first.
+3. If the query belongs to an outbox and its rows changed, write one delivery.
 
-A batch reply can answer calls from several input positions. Repeat the steps for each position, in order, inside the same transaction. If an answer at one position makes that position need another call in the same reply, record that call's outcome there too. Otherwise a wait for the earlier insert ends before its work does.
+A query over call history comes after the queries that make those calls, so one pass is enough. Registration rejects cycles.
+
+A batch reply can answer calls from several input positions. Everything that follows counts toward the earliest of them. That can make a wait for an earlier insert cover work that a later one unlocked, but no wait ends before its own work does. Each step moves work further along an acyclic pipeline, so this can't keep a wait open forever.
 
 A finite query uses the same rewrite over input rows up to the position where it started. `demand` gives each call a level, and a finite query settles one level before it reads the next, so it never sees a partial aggregate, join or window. Within a level, a row moves on to its next nested call without waiting for other rows. Calls have no input position, so it still copies any execution history it reads when it starts.
 
@@ -247,7 +255,7 @@ A handler that requests a child is not query demand. The engine records that req
 
 | Requirement | Status |
 | --- | --- |
-| A transaction reads views that include its own writes. `missing` and `demand` must never lag. | #3355's `Transaction.query` documents this. TODO: confirm it for installed views, and never make these two eventual. |
+| A transaction reads views that include its own writes. `uses` must never lag. | #3355's `Transaction.query` documents this. TODO: confirm it for installed views, and never make it eventual. |
 | `memoKey` gives one input the same key every time. | The database computes every key, including those for calls a handler requests, so the SDK never has to match its bytes. Changing how a database writes a key would run paid calls again. |
 | Two writers can't create the same call. | Key calls by memo key, as LocalPipelineEngine does. The second writer gets `Conflict`. |
 | A write that makes a view fail, such as by an overflow, fails differently from an unavailable database. | `transaction` fails with `ViewError` and commits nothing. The engine rejects the answer on this and stops on a `DatabaseError`. TODO: confirm #3355 can tell them apart. |
@@ -257,8 +265,8 @@ A handler that requests a child is not query demand. The engine records that req
 #### Build it in LocalPipelineEngine first
 
 1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
-2. Let the database own views. **Done.** `define` installs a view with its query, a query over stored tables for each relation it reads, and one for each function's recorded answers. The database evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because engine storage compares an outbox's rows before and after its writes.
-3. Create calls from `uses` with the four steps above. **Done.** Engine storage finds the missing calls and compares counts over the rows of `uses` itself, so `missing` and `demand` aren't separate views yet. A finite query reads inputs up to its position and holds no copy of them.
+2. Let the database own views. **Done.** `define` installs a view with its query, a query over stored tables for each relation it reads, and one for each function's recorded answers. The database evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `changes` tells engine storage what a transaction did to an outbox's rows.
+3. Create calls from `uses` with the steps above. **Done.** `newUses` compares the rows of `uses` before and after, so `missing` and `demand` aren't separate views. A finite query reads inputs up to its position and holds no copy of them.
 
 Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.
 

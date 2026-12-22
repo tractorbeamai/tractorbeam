@@ -10,6 +10,7 @@ import * as SqlError from "effect/sql/SqlError";
 
 import {
   type Answers,
+  changesOf,
   codec,
   DatabaseError,
   Database,
@@ -365,6 +366,7 @@ export const layer = Layer.effect(
 
           const tx = Transaction.of({
             ...reads(stale),
+            ...changesOf(rowsOf(stale), load),
             put: Effect.fnUntraced(function* (table, row) {
               const encoded = yield* Schema.encodeEffect(codec(table.schema))(row);
               const payload = yield* canonical(encoded).pipe(DatabaseError.refail);

@@ -131,6 +131,12 @@ export class Transaction extends Context.Service<
       row: A,
     ) => Effect.Effect<A, DatabaseError | Schema.SchemaError>;
     readonly delete: <A>(table: Table<A>, key: string) => Effect.Effect<void, DatabaseError>;
+    // How an installed view's rows differ from before the transaction.
+    readonly changes: <A>(
+      view: View<A>,
+    ) => Effect.Effect<readonly Change<A>[], DatabaseError | ViewError>;
+    // The uses that an installed view's query gained in the transaction.
+    readonly newUses: (view: View<any>) => Effect.Effect<readonly Use[], DatabaseError | ViewError>;
   }
 >()("@tractorbeam/sdk/internal/database/Transaction") {}
 
@@ -192,6 +198,38 @@ export const usesOf =
       ),
       (found) => found.flat(),
     );
+
+// A transaction stores new versions only when it ends, so until then a view's latest
+// version holds its rows from before.
+export function changesOf(
+  rows: Reads["rows"],
+  load: Load,
+): Pick<Transaction["Service"], "changes" | "newUses"> {
+  const changes = <A>(view: View<A>) =>
+    Effect.zipWith(
+      rows(view),
+      load(view),
+      (next, last) => difference(next, last.rows) as readonly Change<A>[],
+    );
+
+  return {
+    changes,
+    newUses: ({ uses }) =>
+      Effect.map(
+        Effect.forEach(
+          uses,
+          ({ functionId, view }) =>
+            Effect.map(changes(view), (found) =>
+              found
+                .filter(({ _tag }) => _tag === "Insert")
+                .map(({ row }): Use => ({ functionId, ...row })),
+            ),
+          { concurrency: 1 },
+        ),
+        (found) => found.flat(),
+      ),
+  };
+}
 
 // The views that `define` installs for the given ones.
 export const installs = (definitions: readonly (Table<any> | View<any>)[]) =>
@@ -462,8 +500,11 @@ const makeMemory = Effect.gen(function* () {
       }
     };
 
+    const read = reads(to, stale);
+
     return Transaction.of({
-      ...reads(to, stale),
+      ...read,
+      ...changesOf(read.rows, (view, revision) => load(to, view, revision)),
       put: Effect.fnUntraced(function* (table, row) {
         const payload = yield* Schema.encodeEffect(codec(table.schema))(row);
         // JSON has no undefined, so where a schema also allows null, an

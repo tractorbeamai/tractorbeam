@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as Internal from "../src/internal/database.ts";
 import { layerMemory, Database, table, Transaction, type View } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
+import { encode } from "../src/internal/value.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
 const Text = Schema.Union([Schema.String, Schema.Literals(["", "a\0b", "\ud800", '"', "😀"])]);
@@ -232,13 +233,46 @@ describe.each([
                 const uses = yield* tx.uses(weighed);
                 const demanded = [...staged.jobs.values()].map(({ n }) => n);
 
+                for (const { n } of committed.jobs.values()) {
+                  const index = demanded.indexOf(n);
+
+                  if (index >= 0) {
+                    demanded.splice(index, 1);
+                  }
+                }
+
+                const gained = yield* tx.newUses(weighed);
+                expect(gained.map(({ input }) => input).toSorted()).toEqual(demanded.toSorted());
+
                 if (changes.length) {
-                  expect(uses.map(({ input }) => input).toSorted()).toEqual(demanded.toSorted());
+                  expect(uses.map(({ input }) => input).toSorted()).toEqual(
+                    [...staged.jobs.values()].map(({ n }) => n).toSorted(),
+                  );
                 }
 
                 if (changes.length && rows.every((row) => Number.isFinite(row.scaled))) {
                   const seen = yield* tx.rows(total);
                   expect(seen).toEqual([totals(rows)]);
+
+                  // Applying the changes to the committed rows gives the new ones.
+                  const counts = new Map<string, number>();
+
+                  const count = (row: unknown, by: number) =>
+                    counts.set(encode(row), (counts.get(encode(row)) ?? 0) + by);
+
+                  for (const { _tag, row } of yield* tx.changes(weighed)) {
+                    count(row, _tag === "Insert" ? 1 : -1);
+                  }
+
+                  for (const row of expected(committed)) {
+                    count(row, 1);
+                  }
+
+                  for (const row of rows) {
+                    count(row, -1);
+                  }
+
+                  expect([...counts.values()].filter((n) => n !== 0)).toEqual([]);
                 }
 
                 if (abort) {

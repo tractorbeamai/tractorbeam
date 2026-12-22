@@ -20,7 +20,7 @@ import {
   view,
   type ViewError,
 } from "./database.ts";
-import { difference, inputs, calledFunctions } from "./evaluate.ts";
+import { inputs, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
 import { Status } from "./logicalCall.ts";
@@ -48,21 +48,6 @@ const Receipt = Schema.Struct({
   id: Schema.String,
   since: Schema.Int,
 });
-
-// The uses that `next` has beyond the copies of the same key in `last`.
-function added(next: readonly Use[], last: readonly Use[]) {
-  const copies = new Map<string, number>();
-
-  for (const { key } of last) {
-    copies.set(key, (copies.get(key) ?? 0) + 1);
-  }
-
-  return next.filter(({ key }) => {
-    const left = copies.get(key) ?? 0;
-    copies.set(key, left - 1);
-    return left <= 0;
-  });
-}
 
 // Bad data fails with EngineError, and an unavailable database with DatabaseError.
 const dataErrors = Effect.mapError(
@@ -390,37 +375,15 @@ export const make = Effect.fnUntraced(function* (
 
   type Write = { outbox: string; delivery: Delivery };
 
-  // What each query used and each outbox held before a transition. Read it
-  // before the transaction writes, since a view shows the writes made so far.
-  const previous = Effect.gen(function* () {
-    const tx = yield* Transaction;
-    const used = new Map<string, readonly Use[]>();
-    const rows = new Map<string, readonly unknown[]>();
-
-    for (const { view, outbox } of queries) {
-      const found = yield* tx.uses(view);
-      used.set(view.id, found);
-
-      if (outbox !== undefined) {
-        const current = yield* tx.rows(view);
-        rows.set(outbox, current);
-      }
-    }
-
-    return { used, rows };
-  });
-
   // Applies one transition with everything that follows from it: new calls
   // and deliveries.
   const advance = Effect.fnUntraced(function* ({
-    before,
     updates = [],
     suspended,
     writes = [],
     input,
     requests = [],
   }: {
-    before: Effect.Success<typeof previous>;
     updates?: readonly LogicalCall.LogicalCall[];
     // The replies that a physical call's members may be waiting on.
     suspended?: { physicalCallId: string; replies: ReadonlyMap<string, LogicalCall.Reply> };
@@ -436,14 +399,13 @@ export const make = Effect.fnUntraced(function* (
     const save = (call: LogicalCall.LogicalCall) =>
       tx.put(recorded.get(call.functionId)!.table, call);
 
-    // A worker can return calls from several input positions together.
-    // Attribute each new use to the step that unlocked it, while
-    // recording the entire physical call reply and its consequences once.
-    const unapplied = new Map(updates.map((call) => [call.memoKey, call]));
+    const causes: { since: number | undefined }[] = [
+      ...updates,
+      ...writes.map(({ delivery }) => delivery),
+    ];
 
     // Creates the call for a key on its first use. A later use from an earlier
     // input position moves unfinished work there, so that input waits for it.
-    // If this transition also updates the call, the update moves with it.
     const need = Effect.fnUntraced(function* (
       { functionId, key, input }: Use,
       since: number | undefined,
@@ -467,13 +429,6 @@ export const make = Effect.fnUntraced(function* (
         return call;
       }
 
-      const update = unapplied.get(key);
-
-      if (update) {
-        unapplied.set(key, { ...update, since });
-        positions.add(since);
-      }
-
       return yield* save({ ...call, since });
     });
 
@@ -493,119 +448,94 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    const deliveries = Map.groupBy(writes, ({ delivery }) => delivery.since);
-    const positions = new Set([...updates.map(({ since }) => since), ...deliveries.keys()]);
-
-    if (input) {
-      positions.add(input.receipt.since);
+    for (const { outbox, delivery } of writes) {
+      yield* tx.put(destinations.get(outbox)!.table, delivery);
     }
 
-    if (requests.length) {
-      positions.add(undefined);
-    }
+    const saved = yield* Effect.forEach(updates, save, { concurrency: 1 });
 
-    while (positions.size) {
-      const [at] = [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity));
-      positions.delete(at);
+    for (const parent of saved) {
+      if (suspended && Status.guards.Suspended(parent.status)) {
+        const { requests } = yield* unsettled(tx);
 
-      for (const { outbox, delivery } of deliveries.get(at) ?? []) {
-        yield* tx.put(destinations.get(outbox)!.table, delivery);
-      }
-
-      const group = [...unapplied.values()].filter(({ since }) => since === at);
-
-      for (const call of group) {
-        unapplied.delete(call.memoKey);
-      }
-
-      const saved = yield* Effect.forEach(group, save, { concurrency: 1 });
-
-      for (const parent of saved) {
-        if (suspended && Status.guards.Suspended(parent.status)) {
-          const { requests } = yield* unsettled(tx);
-
-          const edges = yield* Replay.bind(
-            parent,
-            suspended.physicalCallId,
-            suspended.replies.get(parent.logicalCallId),
-            functions,
-            requests,
-            Effect.fnUntraced(function* (functionId, input) {
-              const key = yield* tx.memoKey(answers.get(functionId)!, input);
-              return yield* need({ functionId, key, input }, at);
-            }),
-          );
-
-          for (const edge of edges) {
-            yield* tx.put(recorded.get(parent.functionId)!.edges, edge);
-          }
-        }
-      }
-
-      // An indeterminate child settles its parents. A dispatch error only
-      // blocks them until restart, preserving their suspended attempts.
-      for (;;) {
-        const { calls, requests } = yield* unsettled(tx);
-        const lost = new Set<string>();
-
-        for (const { indeterminate } of recorded.values()) {
-          for (const { id } of yield* tx.query(indeterminate)) {
-            lost.add(id);
-          }
-        }
-
-        const parents = [...calls.values()].filter(
-          ({ logicalCallId, status }) =>
-            (Status.guards.Suspended(status) || Status.guards.Queued(status)) &&
-            requests.get(logicalCallId)?.some((edge) => lost.has(edge.childLogicalCallId)),
+        const edges = yield* Replay.bind(
+          parent,
+          suspended.physicalCallId,
+          suspended.replies.get(parent.logicalCallId),
+          functions,
+          requests,
+          Effect.fnUntraced(function* (functionId, input) {
+            const key = yield* tx.memoKey(answers.get(functionId)!, input);
+            return yield* need({ functionId, key, input }, parent.since);
+          }),
         );
 
-        if (!parents.length) {
-          break;
+        for (const edge of edges) {
+          yield* tx.put(recorded.get(parent.functionId)!.edges, edge);
         }
+      }
+    }
 
-        for (const parent of parents) {
-          yield* save(LogicalCall.abandon(parent));
+    // An indeterminate child settles its parents. A dispatch error only
+    // blocks them until restart, preserving their suspended attempts.
+    for (;;) {
+      const { calls, requests } = yield* unsettled(tx);
+      const lost = new Set<string>();
+
+      for (const { indeterminate } of recorded.values()) {
+        for (const { id } of yield* tx.query(indeterminate)) {
+          lost.add(id);
         }
       }
 
-      if (at === undefined) {
-        for (const use of requests) {
-          yield* need(use, at);
-        }
+      const parents = [...calls.values()].filter(
+        ({ logicalCallId, status }) =>
+          (Status.guards.Suspended(status) || Status.guards.Queued(status)) &&
+          requests.get(logicalCallId)?.some((edge) => lost.has(edge.childLogicalCallId)),
+      );
+
+      if (!parents.length) {
+        break;
       }
 
-      // Registration orders each query after the calls whose history it reads.
-      for (const { view, outbox } of queries) {
-        const used = yield* tx.uses(view);
+      for (const parent of parents) {
+        causes.push(parent);
+        yield* save(LogicalCall.abandon(parent));
+      }
+    }
 
-        for (const use of added(used, before.used.get(view.id)!)) {
-          yield* need(use, at);
-        }
+    // A worker can answer calls from several inputs together. Everything that
+    // follows counts toward the earliest, so no wait ends before its work does.
+    const earliest = Math.min(...causes.map(({ since }) => since ?? Infinity));
+    const at = input?.receipt.since ?? (Number.isFinite(earliest) ? earliest : undefined);
 
-        before.used.set(view.id, used);
+    for (const use of requests) {
+      yield* need(use, undefined);
+    }
 
-        if (outbox === undefined) {
-          continue;
-        }
+    // Registration orders each query after the calls whose history it reads.
+    for (const { view, outbox } of queries) {
+      for (const use of yield* tx.newUses(view)) {
+        yield* need(use, at);
+      }
 
-        const rows = yield* tx.rows(view);
-        const last = before.rows.get(outbox)!;
-        before.rows.set(outbox, rows);
-        const changes = difference(rows, last);
+      if (outbox === undefined) {
+        continue;
+      }
 
-        if (changes.length) {
-          const delivery: Delivery = {
-            deliveryId: SecureRandom.uuidV4Unsafe(),
-            sequence: sequence++,
-            attempt: 0,
-            since: at,
-            changes,
-            status: DeliveryStatus.cases.Queued.make({}),
-          };
+      const changes = yield* tx.changes(view);
 
-          yield* tx.put(destinations.get(outbox)!.table, delivery);
-        }
+      if (changes.length) {
+        const delivery: Delivery = {
+          deliveryId: SecureRandom.uuidV4Unsafe(),
+          sequence: sequence++,
+          attempt: 0,
+          since: at,
+          changes,
+          status: DeliveryStatus.cases.Queued.make({}),
+        };
+
+        yield* tx.put(destinations.get(outbox)!.table, delivery);
       }
     }
 
@@ -758,7 +688,7 @@ export const make = Effect.fnUntraced(function* (
       const missing = needs.filter((_, index) => !calls[index]);
 
       if (missing.length) {
-        yield* commit(Effect.flatMap(previous, (before) => advance({ before, requests: missing })));
+        yield* commit(advance({ requests: missing }));
       }
 
       const waiting = yield* Effect.forEach(needs, find, { concurrency: 1 });
@@ -790,9 +720,7 @@ export const make = Effect.fnUntraced(function* (
     const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
     const receipt = { inbox, batch: id, id: SecureRandom.uuidV4Unsafe(), since: position + 1 };
 
-    yield* commit(
-      Effect.flatMap(previous, (before) => advance({ before, input: { receipt, events } })),
-    );
+    yield* commit(advance({ input: { receipt, events } }));
 
     return { receipt, created: true };
   }, EngineError.refail);
@@ -834,14 +762,13 @@ export const make = Effect.fnUntraced(function* (
     yield* commit(
       Effect.gen(function* () {
         const tx = yield* Transaction;
-        const before = yield* previous;
 
         for (const call of interrupted) {
           const { table } = physicalTables.get(call.functionId)!;
           yield* tx.put(table, { ...call, status: "indeterminate" });
         }
 
-        return yield* advance({ before, updates, writes });
+        return yield* advance({ updates, writes });
       }),
     );
   }, EngineError.refail);
@@ -856,7 +783,6 @@ export const make = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         yield* alongside;
         const tx = yield* Transaction;
-        const before = yield* previous;
         const id = running.functionId;
         const budget = retry(id).maxAttempts;
         const rejected = PhysicalCall.Outcome.$is("Rejected")(outcome);
@@ -878,7 +804,7 @@ export const make = Effect.fnUntraced(function* (
             ? LogicalCall.reject(row)
             : LogicalCall.settle(row, reply, budget);
 
-          return yield* advance({ before, writes: [{ outbox: id, delivery }] });
+          return yield* advance({ writes: [{ outbox: id, delivery }] });
         }
 
         const { calls } = yield* unsettled(tx);
@@ -896,7 +822,7 @@ export const make = Effect.fnUntraced(function* (
         });
 
         const { physicalCallId } = running;
-        return yield* advance({ before, suspended: { physicalCallId, replies }, updates });
+        return yield* advance({ suspended: { physicalCallId, replies }, updates });
       }),
     );
 
@@ -925,7 +851,6 @@ export const make = Effect.fnUntraced(function* (
         Effect.gen(function* () {
           yield* alongside;
           const tx = yield* Transaction;
-          const before = yield* previous;
           const id = physicalCall.functionId;
           yield* tx.put(physicalTables.get(id)!.table, physicalCall);
           const outbox = destinations.get(id);
@@ -933,7 +858,7 @@ export const make = Effect.fnUntraced(function* (
           if (outbox) {
             const row = yield* tx.get(outbox.table, physicalCall.calls[0].logicalCallId);
             const delivery = LogicalCall.start(row!);
-            return yield* advance({ before, writes: [{ outbox: id, delivery }] });
+            return yield* advance({ writes: [{ outbox: id, delivery }] });
           }
 
           const { calls } = yield* unsettled(tx);
@@ -942,7 +867,7 @@ export const make = Effect.fnUntraced(function* (
             LogicalCall.start(calls.get(logicalCallId)!),
           );
 
-          return yield* advance({ before, updates });
+          return yield* advance({ updates });
         }),
       ).pipe(EngineError.refail),
     // Returns the calls it rejected, if any. An answer can make a view fail,
