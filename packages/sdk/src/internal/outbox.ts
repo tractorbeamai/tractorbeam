@@ -27,6 +27,11 @@ export type Delivery = {
   readonly status: Status;
 };
 
+// A stored delivery as queries see it.
+export function row({ deliveryId, changes, attempt, status }: Delivery) {
+  return { deliveryId, changes, attempt, status };
+}
+
 export function unacknowledged(row: Delivery) {
   return !Status.guards.Succeeded(row.status);
 }

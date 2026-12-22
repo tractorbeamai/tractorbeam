@@ -133,7 +133,10 @@ interface Storage {
   // Tables and views, once per registration. Each table names its primary key.
   define(...definitions: readonly (Table<any> | View<any>)[]): Effect<void, DatabaseError>;
   // Runs `body` as one transaction. Fails with Conflict if a concurrent write changed what it read.
-  transaction<A, E>(body: Effect<A, E, Transaction>): Effect<A, E | DatabaseError | Conflict>;
+  // Fails with ViewError if an installed view can't be computed from the new rows.
+  transaction<A, E>(
+    body: Effect<A, E, Transaction>,
+  ): Effect<A, E | DatabaseError | Conflict | ViewError>;
   get<A>(table: Table<A>, key: string): Effect<A | undefined, DatabaseError>;
   query<F>(query: Query<F>): Effect<readonly Row<F>[], DatabaseError>;
   // One view's rows with a cursor, then its net changes after that cursor.
@@ -147,6 +150,8 @@ interface Transaction {
   // Writes one row under its primary key and returns it as a later read will.
   put<A>(table: Table<A>, row: A): Effect<A, DatabaseError | SchemaError>;
   delete<A>(table: Table<A>, key: string): Effect<void, DatabaseError>;
+  // One view's rows, including the effect of this transaction's writes.
+  rows<F>(view: View<F>): Effect<readonly Row<F>[], DatabaseError | ViewError>;
 }
 ```
 
@@ -235,21 +240,23 @@ A handler that requests a child is not query demand. The engine records that req
 | A transaction reads views that include its own writes. `missing` and `demand` must never lag. | #3355's `Transaction.query` documents this. TODO: confirm it for installed views, and never make these two eventual. |
 | `memoKey` gives the same bytes in the database as in the [SDK](packages/sdk/src/internal/value.ts). | TODO: add the function and test both against shared examples. A mismatch would run paid calls again. |
 | Two writers can't create the same call. | Key calls by memo key. The second writer gets `Conflict`. LocalPipelineEngine keys them by logical call ID today. |
-| A write that makes a view fail, such as by an overflow, fails differently from an unavailable database. | TODO: add an error for this to `transaction`. The engine rejects the answer on one and stops on the other. |
+| A write that makes a view fail, such as by an overflow, fails differently from an unavailable database. | `transaction` fails with `ViewError` and commits nothing. The engine rejects the answer on this and stops on a `DatabaseError`. TODO: confirm #3355 can tell them apart. |
 
 #3355 can also find calls through `CallAction` and `due_calls`. Don't build on them: they put functions, versions and service users inside the database. `missing` gives the engine the same list through an ordinary view.
 
 #### Build it in LocalPipelineEngine first
 
 1. Derive `uses` with a function from query to queries. **Done.** A [property test](packages/sdk/test/Demand.test.ts) generates queries, inputs and answers, then checks that it finds each call the evaluator's callback receives, the same number of times.
-2. Let storage own views. It evaluates each installed query again at the end of a transaction and keeps the version. The `rows` and `publish` operations go away.
+2. Let storage own views. **Done.** `define` installs a view with its query, the tables behind each relation it reads and where to find recorded answers. Storage evaluates it again at the end of a transaction and keeps the version. `publish` is gone. `rows` stays, because the engine compares an outbox's rows before and after its writes.
 3. Switch the engine to the four steps above. Delete the callback, the second evaluation that compares demand, and the copies of inputs that finite queries hold.
 
 Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.
 
-#### Open decision: does a queued call run once nothing needs it?
+#### A queued call runs only while something needs it
 
-Today it does. If someone deletes a trace before `Analyze` starts, the engine still pays for the analysis. With demand as a relation, the engine could skip a queued call that no installed query, running finite query or waiting parent needs. That saves money, but the call would stay queued in the history until something needs it again. Keep today's behavior until this is decided.
+If someone deletes a trace before `Analyze` starts, the engine shouldn't pay for the analysis. A queued call can start only while an installed query, a running finite query or a waiting parent needs it. Otherwise it stays `Queued` in the history, and a wait for an insert doesn't wait for it. If something needs the same key again, the call runs then.
+
+**Not implemented yet.** Today the engine runs every queued call. It needs `demand` from the steps above to tell which ones to skip.
 
 ### What LocalPipelineEngine implements
 
@@ -262,7 +269,7 @@ Today it does. If someone deletes a trace before `Analyze` starts, the engine st
 | Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
-| Installed views | Not yet. The engine evaluates every view on every step, which reads every input and recorded answer. It stores the result through two extra operations, `rows` and `publish`, that go away once the database maintains views. |
+| Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. The engine still evaluates them too, to find demand. |
 | Change notifications | `subscribe` polls. The engine wakes its own waiters. |
 
 ### Tractorbeam's database already has these operations

@@ -434,7 +434,10 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             ? { ids, cause: outcome.cause }
             : undefined,
         })),
-        Effect.catchTag("SchemaError", (cause) => Effect.fail(EngineError.make({ cause }))),
+        Effect.catchTags({
+          SchemaError: (cause) => Effect.fail(EngineError.make({ cause })),
+          ViewError: ({ cause }) => Effect.fail(EngineError.make({ cause })),
+        }),
       );
 
     const { history, rejection } = yield* record(outcome).pipe(
@@ -705,9 +708,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     Renew: Effect.fnUntraced(function* ({ token }) {
       const now = yield* Clock.currentTimeMillis;
 
-      yield* db
-        .transaction(Leases.renew(token, now))
-        .pipe(Effect.catchTags({ DatabaseError: Effect.die, SchemaError: Effect.die }));
+      yield* db.transaction(Leases.renew(token, now)).pipe(
+        Effect.catchTags({
+          DatabaseError: Effect.die,
+          SchemaError: Effect.die,
+          ViewError: Effect.die,
+        }),
+      );
 
       wake();
     }, exclusive),
