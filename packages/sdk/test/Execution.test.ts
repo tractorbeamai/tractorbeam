@@ -9,10 +9,10 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction } from "../src/internal/database.ts";
+import { EngineError } from "../src/internal/engineError.ts";
 import * as Fn from "../src/internal/fn.ts";
 import * as LogicalCall from "../src/internal/logicalCall.ts";
 import * as PhysicalCall from "../src/internal/physicalCall.ts";
-import { EngineError } from "../src/internal/pipelineEngine.ts";
 import * as Replay from "../src/internal/replay.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import * as Worker from "../src/internal/worker.ts";

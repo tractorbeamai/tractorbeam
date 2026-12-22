@@ -1,8 +1,8 @@
 import * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 
+import type { EngineError } from "./engineError.ts";
 import type { Charge, EngineStorage } from "./engineStorage.ts";
-import type { EngineError } from "./pipelineEngine.ts";
 import * as Resource from "./resource.ts";
 
 export type Demand = {

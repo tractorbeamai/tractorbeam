@@ -4,20 +4,11 @@ import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import type * as Fn from "./fn.ts";
-import type { Ended, replyAt } from "./physicalCall.ts";
-import type { EngineError } from "./pipelineEngine.ts";
+import type { EngineError } from "./engineError.ts";
+import type { Attempt, Ended, replyAt } from "./physicalCall.ts";
 import { from } from "./query.ts";
-import { Call, ParentSpan, type Results } from "./workerProtocol.ts";
-
-export type Attempt = {
-  logicalCallId: string;
-  input: unknown;
-  attempt: number;
-  readyAt: number;
-  trace: typeof ParentSpan.Type | undefined;
-  results?: typeof Results.Type;
-};
+import type { Retry } from "./retry.ts";
+import { Call, ParentSpan } from "./workerProtocol.ts";
 
 // Covers both histories. A table's schema keeps only the fields its history shows:
 // a delivery's shows why it is retrying, and a function's shows its answer.
@@ -77,8 +68,6 @@ const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
 export function settled({ status }: LogicalCall) {
   return terminal(status);
 }
-
-type Retry = NonNullable<Fn.ExecutionOptions["retry"]>;
 
 // The delay after this many attempts. Growth can overflow a number, so cap it.
 const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: number) =>

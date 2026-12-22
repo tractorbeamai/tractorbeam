@@ -3,10 +3,10 @@ import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
 import { type Source, table, Transaction, Database, view } from "./database.ts";
+import { EngineError } from "./engineError.ts";
 import { Lease, extend } from "./leases.ts";
 import type * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
-import { EngineError } from "./pipelineEngine.ts";
 import * as PipelineStorage from "./pipelineStorage.ts";
 import { eq, type Fields, from, type Query } from "./query.ts";
 import * as Resource from "./resource.ts";

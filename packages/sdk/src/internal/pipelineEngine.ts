@@ -4,19 +4,9 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import type { Insert } from "../Inbox.ts";
+import { EngineError } from "./engineError.ts";
 import type * as Pipeline from "./pipeline.ts";
 import { Change, type Fields, type Query } from "./query.ts";
-
-export class EngineError extends Schema.TaggedError<EngineError>(
-  "@tractorbeam/sdk/PipelineEngine/EngineError",
-)("EngineError", { cause: Schema.Defect() }) {
-  // Wraps every other failure, so a nested EngineError is never wrapped twice.
-  static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, EngineError, R> {
-    return Effect.mapError(effect, (cause) =>
-      Schema.is(EngineError)(cause) ? cause : EngineError.make({ cause }),
-    );
-  }
-}
 
 // The engine cannot resume from this snapshot position.
 export class InvalidCursor extends Schema.TaggedError<InvalidCursor>(

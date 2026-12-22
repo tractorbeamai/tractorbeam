@@ -4,11 +4,11 @@ import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { EngineError } from "./engineError.ts";
 import type { EngineStorage } from "./engineStorage.ts";
-import type * as Fn from "./fn.ts";
 import type * as Pipeline from "./pipeline.ts";
-import * as PipelineEngine from "./pipelineEngine.ts";
 import type { Fields, Query } from "./query.ts";
+import type { Retry } from "./retry.ts";
 import * as Revision from "./revision.ts";
 
 type Engine = {
@@ -16,8 +16,8 @@ type Engine = {
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   wake: Effect.Effect<void>;
-  stopped: Effect.Effect<never, PipelineEngine.EngineError>;
-  retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
+  stopped: Effect.Effect<never, EngineError>;
+  retry: (id: string) => Retry;
 };
 
 export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan, engine: Engine) {
@@ -30,7 +30,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const awaited = () => new Set([...reads].flatMap((waiting) => [...waiting]));
 
   const withWriterLock = <A, E>(work: Effect.Effect<A, E>) =>
-    work.pipe(engine.exclusive, PipelineEngine.EngineError.refail);
+    work.pipe(engine.exclusive, EngineError.refail);
 
   const revision = yield* Revision.make;
   const wake = Revision.advance(revision);

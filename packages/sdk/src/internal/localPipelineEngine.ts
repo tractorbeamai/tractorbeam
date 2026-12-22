@@ -20,13 +20,12 @@ import * as Semaphore from "effect/Semaphore";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { Database } from "./database.ts";
+import { EngineError } from "./engineError.ts";
 import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
-import * as LogicalCall from "./logicalCall.ts";
 import * as PhysicalCall from "./physicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
-import { EngineError } from "./pipelineEngine.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import { Resources } from "./procedure.ts";
 import * as RegisteredPipeline from "./registeredPipeline.ts";
@@ -46,7 +45,7 @@ import {
 } from "./workerProtocol.ts";
 
 // An attempt that can start now.
-type Item = ResourceBudgets.Demand & { rpc: Procedure; call: LogicalCall.Attempt };
+type Item = ResourceBudgets.Demand & { rpc: Procedure; call: PhysicalCall.Attempt };
 
 export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/sdk/internal/assignments/Unschedulable",
@@ -58,26 +57,18 @@ export const layerSql = withDatabase(SqlDatabase.layer);
 function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
   function local<P extends Worker.Implemented, Id, Err, Services>(
     pipeline: P & {
-      layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
+      layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
     },
     protocol: Layer.Layer<RpcClient.Protocol, Err, Services>,
-  ): Layer.Layer<
-    Id,
-    E | PipelineEngine.EngineError | Err,
-    R | Services | Worker.From<P>["resources"]
-  >;
+  ): Layer.Layer<Id, E | EngineError | Err, R | Services | Worker.From<P>["resources"]>;
   function local<P extends Worker.Implemented, Id>(
     pipeline: P & {
-      layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
+      layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
     },
-  ): Layer.Layer<Id, E | PipelineEngine.EngineError, R | Worker.LocalRequirements<P>>;
+  ): Layer.Layer<Id, E | EngineError, R | Worker.LocalRequirements<P>>;
   function local<Err, Services, ResourceId extends string>(
     worker: Worker.AnyWorker<Err, Services, Procedure, ResourceId>,
-  ): Layer.Layer<
-    PipelineEngine.PipelineEngine,
-    E | Err | PipelineEngine.EngineError,
-    R | Services | ResourceId
-  >;
+  ): Layer.Layer<PipelineEngine.PipelineEngine, E | Err | EngineError, R | Services | ResourceId>;
 
   function local<S extends Worker.Source<Procedure>, Id, Err, Services>(
     source: S & (Worker.AnyWorker<Err, Services> | { layer: Layer.Layer<Id, Err, Services> }),
@@ -130,7 +121,7 @@ export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, 
 
 type Registered = Effect.Success<ReturnType<typeof RegisteredPipeline.make>>;
 
-function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<LogicalCall.Attempt>) {
+function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<PhysicalCall.Attempt>) {
   const results = calls.find((call) => call.results !== undefined)?.results;
 
   if (results && calls.length !== 1) {
