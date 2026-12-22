@@ -26,7 +26,9 @@ export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id e
     inputs: readonly I["Type"][],
   ) =>
     Effect.gen(function* () {
-      const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ input: fn.input }) });
+      const jobs = Inbox.make("Jobs", {
+        schema: Schema.Struct({ input: fn.input as Schema.Schema<I["Type"]> }),
+      });
 
       const results = View.make("Results", {
         query: Query.from(jobs).select((row) => ({ value: fn.call(row.input) })),

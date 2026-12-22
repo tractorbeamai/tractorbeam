@@ -97,7 +97,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
   // Storage writes JSON, which has no undefined. Reading a row back must never look like a change.
   it.effect.prop(
-    `${name}: missing and null columns settle after one delivery and one call`,
+    `${name}: missing and null fields settle after one delivery and one call`,
     {
       kind: Arbitrary.schema(Schema.Literals(["optional", "optionalKey", "nullish"])),
       nullable: Arbitrary.schema(Schema.Boolean),
@@ -116,7 +116,10 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         nullish: Schema.NullishOr(value),
       }[kind] as Schema.Schema<number | null | undefined>;
 
-      const events = Inbox.make("Events", { schema: Schema.Struct({ id: Schema.Int, field }) });
+      const events = Inbox.make("Events", {
+        schema: Schema.Struct({ id: Schema.Int, data: Schema.Struct({ field }) }),
+      });
+
       type Event = typeof events.schema.Type;
 
       const cells = {
@@ -127,10 +130,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
       };
 
       const rows = values
-        .map((cell, id) => ({ id, ...cells[cell] }) as Event)
+        .map((cell, id) => ({ id, data: cells[cell] }) as Event)
         .filter(Schema.is(events.schema));
 
-      const source = Query.from(events);
+      const fields = Query.from(events).select((r) => ({ id: r.id, field: r.data.field }));
+      const source = Query.from(fields);
 
       const query = {
         select: () => source.select((r) => ({ id: r.id, out: r.field })),
@@ -139,7 +143,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         groupBy: () => source.groupBy((r) => ({ id: r.id, out: r.field })).aggregate(() => ({})),
         leftJoin: () =>
           source
-            .leftJoin(events, (l, r) => Query.eq(l.id, r.id))
+            .leftJoin(fields, (l, r) => Query.eq(l.id, r.id))
             .select((r) => ({ id: r.left.id, out: r.right.field })),
       }[shape]();
 
@@ -151,12 +155,12 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         run: (event) =>
           Effect.sync(() => {
             calls.push(event.id);
-            return event.field;
+            return event.data.field;
           }),
       });
 
       const Visits = View.make("Visits", {
-        query: source.select((r) => ({ id: r.id, visited: visit.call(r) })),
+        query: Query.from(events).select((r) => ({ id: r.id, visited: visit.call(r) })),
       });
 
       const Rows = View.make("Rows", { query });
@@ -182,7 +186,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         const snapshot = yield* service.snapshot(Rows);
 
         expect(multiset(snapshot.rows.map((r) => ({ id: r.id, out: r.out ?? null })))).toEqual(
-          multiset(rows.map((r) => ({ id: r.id, out: r.field ?? null }))),
+          multiset(rows.map((r) => ({ id: r.id, out: r.data.field ?? null }))),
         );
 
         expect(deliveries).toBe(rows.length ? 1 : 0);

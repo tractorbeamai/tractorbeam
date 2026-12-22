@@ -2,6 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import * as Stream from "effect/Stream";
 
 import { named } from "./internal/service.ts";
@@ -74,6 +75,24 @@ export interface Any extends Context.Key<`Inbox/${string}`, unknown> {
   readonly schema: Schema.Top;
 }
 
+// Queries have one way to say a value is missing, `null`. An absent column would
+// be neither null nor not null.
+type Required<F extends Fields> = {
+  readonly [K in keyof F]: F[K] extends { readonly "~type.optionality": "optional" }
+    ? "Use Schema.NullOr instead of an optional column"
+    : unknown;
+};
+
+function requireColumns(name: string, fields: Fields) {
+  for (const [key, field] of Object.entries(fields)) {
+    if (SchemaAST.isOptional(field.ast)) {
+      throw new TypeError(
+        `Inbox ${name}: column ${key} is optional. Use Schema.NullOr and insert null when there is no value.`,
+      );
+    }
+  }
+}
+
 // Layers bind the transport. For pulls, emit triggers and model the read as a Fn.
 // TODO: Commit cursors with raw pages, preserve CDC transaction boundaries and
 // handle snapshot-to-log handoff and missing before-images.
@@ -105,19 +124,23 @@ function declare<N extends string, F extends Fields>(
 export function make<N extends string, F extends Fields, E, R>(
   name: N,
   options: {
-    schema: Schema.Struct<F>;
+    schema: Schema.Struct<F> & { readonly fields: Required<NoInfer<F>> };
     from: Stream.Stream<Schema.Struct.Type<NoInfer<F>>, E, R>;
   },
 ): Inbox<N, F> & { readonly Live: Layer.Layer<`Inbox/${N}`, never, R> };
 export function make<N extends string, F extends Fields>(
   name: N,
-  options: { schema: Schema.Struct<F>; from?: never },
+  options: {
+    schema: Schema.Struct<F> & { readonly fields: Required<NoInfer<F>> };
+    from?: never;
+  },
 ): Inbox<N, F>;
 
 export function make<N extends string, F extends Fields, E, R>(
   name: N,
   options: { schema: Schema.Struct<F>; from?: Stream.Stream<Schema.Struct.Type<F>, E, R> },
 ) {
+  requireColumns(name, options.schema.fields);
   const inbox = declare(name, options.schema);
   return options.from ? Object.assign(inbox, { Live: inbox.layer(options.from) }) : inbox;
 }

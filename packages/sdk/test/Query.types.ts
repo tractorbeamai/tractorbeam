@@ -3,6 +3,7 @@ import {
   eq,
   Fn,
   gt,
+  Inbox,
   isNotNull,
   isNull,
   or,
@@ -218,6 +219,7 @@ logicalCalls.select((c) => ({ error: c.status.error }));
 const unknown = logicalCalls.where((c) => eq(c.status._tag, "Indeterminate"));
 // @ts-expect-error An indeterminate logical call has no typed failure.
 unknown.select((c) => ({ error: c.status.error }));
+
 const failures = logicalCalls.where((c) => eq(c.status._tag, "Failed"));
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
@@ -324,6 +326,11 @@ FailedTraces.where((t) => {
   // @ts-expect-error A nested query cannot capture columns from another relation.
   Query.from(Embeddings).select(() => ({ id: t.id }));
   return eq(t.status, "failed");
+});
+
+Inbox.make("Notes", {
+  // @ts-expect-error An optional column has no null to test for.
+  schema: Schema.Struct({ id: Schema.Int, note: Schema.optionalKey(Schema.String) }),
 });
 
 // @ts-expect-error An outbox cannot feed another query.
