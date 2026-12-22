@@ -462,8 +462,14 @@ export const make = Effect.fnUntraced(function* (
     const save = (call: LogicalCall.LogicalCall) =>
       tx.put(recorded.get(call.functionId)!.table, call);
 
+    // A worker can return calls from several input positions together.
+    // Attribute each new use to the step that unlocked it, while
+    // recording the entire physical call reply and its consequences once.
+    const unapplied = new Map(updates.map((call) => [call.memoKey, call]));
+
     // Creates the call for a key on its first use. A later use from an earlier
     // input position moves unfinished work there, so that input waits for it.
+    // If this transition also updates the call, the update moves with it.
     const need = Effect.fnUntraced(function* (
       { functionId, key, input }: Use,
       since: number | undefined,
@@ -483,9 +489,18 @@ export const make = Effect.fnUntraced(function* (
         });
       }
 
-      return LogicalCall.settled(call) || (call.since ?? Infinity) <= (since ?? Infinity)
-        ? call
-        : yield* save({ ...call, since });
+      if (LogicalCall.settled(call) || (call.since ?? Infinity) <= (since ?? Infinity)) {
+        return call;
+      }
+
+      const update = unapplied.get(key);
+
+      if (update) {
+        unapplied.set(key, { ...update, since });
+        positions.add(since);
+      }
+
+      return yield* save({ ...call, since });
     });
 
     if (input) {
@@ -504,12 +519,8 @@ export const make = Effect.fnUntraced(function* (
       }
     }
 
-    // A worker can return calls from several input positions together.
-    // Attribute each new use to the step that unlocked it, while
-    // recording the entire physical call reply and its consequences once.
-    const groups = Map.groupBy(updates, (call) => call.since);
     const deliveries = Map.groupBy(writes, ({ delivery }) => delivery.since);
-    const positions = new Set([...groups.keys(), ...deliveries.keys()]);
+    const positions = new Set([...updates.map(({ since }) => since), ...deliveries.keys()]);
 
     if (input) {
       positions.add(input.receipt.since);
@@ -519,14 +530,23 @@ export const make = Effect.fnUntraced(function* (
       positions.add(undefined);
     }
 
-    for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
+    while (positions.size) {
+      const [at] = [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity));
+      positions.delete(at);
+
       for (const { outbox, delivery } of deliveries.get(at) ?? []) {
         yield* tx.put(destinations.get(outbox)!.table, delivery);
       }
 
-      const group = yield* Effect.forEach(groups.get(at) ?? [], save, { concurrency: 1 });
+      const group = [...unapplied.values()].filter(({ since }) => since === at);
 
-      for (const parent of group) {
+      for (const call of group) {
+        unapplied.delete(call.memoKey);
+      }
+
+      const saved = yield* Effect.forEach(group, save, { concurrency: 1 });
+
+      for (const parent of saved) {
         if (suspended && Status.guards.Suspended(parent.status)) {
           const { requests } = yield* unsettled(tx);
 
