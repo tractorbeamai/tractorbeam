@@ -365,7 +365,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     pipeline: string,
     rpc: Procedure,
     calls: readonly LogicalCall.Attempt[],
-    prepare?: (call: LogicalCall.Attempt) => Effect.Effect<LogicalCall.Attempt, Schema.SchemaError>,
   ) {
     const fresh = calls.filter(({ logicalCallId }) => !states.has(logicalCallId));
 
@@ -377,21 +376,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       states.set(logicalCallId, State.Preparing());
     }
 
-    const inputs = prepare
-      ? Effect.forEach(fresh, prepare, { concurrency: 1 })
-      : Effect.succeed(fresh);
-
-    yield* inputs.pipe(
-      Effect.flatMap((attempts) =>
-        Effect.forEach(
-          Map.groupBy(attempts, (call) => call.delay),
-          ([ms, batch]) => {
-            const work = enqueueBatch(pipeline, rpc, batch);
-            return ms > 0 ? Effect.delay(work, ms) : work;
-          },
-          { concurrency: 16, discard: true },
-        ),
-      ),
+    yield* Effect.forEach(
+      Map.groupBy(fresh, (call) => call.delay),
+      ([ms, batch]) => {
+        const work = enqueueBatch(pipeline, rpc, batch);
+        return ms > 0 ? Effect.delay(work, ms) : work;
+      },
+      { concurrency: 16, discard: true },
+    ).pipe(
       EngineError.refail,
       Effect.onErrorIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
@@ -770,6 +762,12 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         wake,
         stopped: Deferred.await(stopped),
         retry: (id) => Context.get(procedures.get(id)!.annotations, Requirements).retry,
+        blocked: () =>
+          new Map(
+            [...states].flatMap(([id, state]) =>
+              State.$is("Blocked")(state) ? [[id, state.cause] as const] : [],
+            ),
+          ),
         failure(id) {
           const state = states.get(id);
           return State.$is("Blocked")(state) ? state.cause : undefined;
@@ -777,8 +775,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         block(id, cause) {
           states.set(id, State.Blocked({ cause }));
         },
-        schedule: (id, calls, prepare) =>
-          schedule(pipeline.name, procedures.get(id)!, calls, prepare),
+        schedule: (id, calls) => schedule(pipeline.name, procedures.get(id)!, calls),
       });
 
       pipelines.set(pipeline.name, registered);

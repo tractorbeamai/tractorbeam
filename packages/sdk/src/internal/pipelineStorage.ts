@@ -5,7 +5,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { Status as DeliveryStatus } from "../Outbox.ts";
+import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
 import { demand as demandOf } from "./demand.ts";
 import { difference, inputs, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
@@ -32,7 +32,7 @@ import {
 } from "./storage.ts";
 import { encode } from "./value.ts";
 
-export type History = LogicalCall.History & {
+type History = LogicalCall.History & {
   deliveries: Map<string, readonly Delivery[]>;
   // The latest input's position and the next sequence number.
   position: number;
@@ -97,13 +97,12 @@ const planId = ({ [Plan]: { from, steps, select } }: Query<Fields>) =>
 
 /**
  * Everything one pipeline has recorded, in the engine's terms. Each write lands
- * whole, with the calls, view versions and deliveries that follow from it, and
- * returns the history after it.
+ * whole, with the calls, view versions and deliveries that follow from it.
  */
 export const make = Effect.fnUntraced(function* (
   pipeline: Pipeline.LogicalPlan,
   db: Storage["Service"],
-  maxAttempts: (id: string) => number,
+  retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>,
 ) {
   // TODO: Check plan compatibility and migrate retained state on upgrades.
   // Deployment revisions must not reset receipts or pending deliveries.
@@ -406,7 +405,7 @@ export const make = Effect.fnUntraced(function* (
   });
 
   // Applies one transition with everything that follows from it: new calls
-  // and deliveries. Returns the history for `follow`.
+  // and deliveries. Returns the history after it.
   const advance = Effect.fnUntraced(function* ({
     before,
     updates = [],
@@ -616,22 +615,123 @@ export const make = Effect.fnUntraced(function* (
     return calls.filter(isRunning);
   }).pipe(EngineError.refail);
 
-  // The keys of the calls that installed queries need.
-  const needed = Effect.gen(function* () {
-    const keys = new Set<string>();
+  // The queued calls that nothing needs. They don't start, and no insert waits
+  // for them. `awaited` names the calls that running finite queries wait for.
+  const idle = Effect.fnUntraced(function* (history: History, awaited: ReadonlySet<string>) {
+    const queued = new Map<string, string>();
 
-    for (const { view } of [...demands.values()].flat()) {
-      for (const { key } of yield* db.rows(view)) {
-        keys.add(key);
+    for (const { logicalCallId, memoKey, status } of history.logicalCalls.values()) {
+      if (Status.guards.Queued(status) && !awaited.has(logicalCallId)) {
+        queued.set(memoKey, logicalCallId);
       }
     }
 
-    return keys;
-  }).pipe(EngineError.refail);
+    if (queued.size) {
+      for (const { view } of [...demands.values()].flat()) {
+        for (const { key } of yield* db.rows(view)) {
+          queued.delete(key);
+        }
+      }
+    }
+
+    const ids = new Set(queued.values());
+
+    for (const [parent, requests] of history.dependencies) {
+      if (!LogicalCall.settled(history.logicalCalls.get(parent)!)) {
+        for (const { childLogicalCallId } of requests) {
+          ids.delete(childLogicalCallId);
+        }
+      }
+    }
+
+    return ids;
+  });
+
+  // The attempts that can start now or after their delay, by function or
+  // outbox. An outbox has at most one, since it delivers in order.
+  const ready = Effect.fnUntraced(function* (awaited: ReadonlySet<string>) {
+    const history = yield* load(db);
+    const skipped = yield* idle(history, awaited);
+    const attempts = new Map<string, LogicalCall.Attempt[]>();
+
+    for (const call of history.logicalCalls.values()) {
+      const { functionId, logicalCallId } = call;
+      const next = LogicalCall.next(call, retry(functionId), history);
+
+      if (next && !skipped.has(logicalCallId)) {
+        const attempt = yield* Replay.prepare(next, functions, history);
+        attempts.set(functionId, [...(attempts.get(functionId) ?? []), attempt]);
+      }
+    }
+
+    for (const [outbox, rows] of history.deliveries) {
+      const head = rows.find(Outbox.unacknowledged);
+      const attempt = head && LogicalCall.next(head, retry(outbox), history);
+
+      if (attempt) {
+        attempts.set(outbox, [attempt]);
+      }
+    }
+
+    return attempts;
+  }, EngineError.refail);
+
+  // The calls and deliveries that the inputs through `position` still wait for,
+  // and the exhausted delivery that will never let them finish, if there is one.
+  const unfinished = Effect.fnUntraced(function* (position: number, awaited: ReadonlySet<string>) {
+    const history = yield* load(db);
+    const skipped = yield* idle(history, awaited);
+    const within = ({ since }: { since: number | undefined }) => (since ?? Infinity) <= position;
+
+    const calls = [...history.logicalCalls.values()].filter(
+      (call) => within(call) && !LogicalCall.settled(call) && !skipped.has(call.logicalCallId),
+    );
+
+    // An outbox delivers in order, so a later delivery waits for the first.
+    const heads = [...history.deliveries].flatMap(([outbox, rows]) => {
+      const left = rows.filter(Outbox.unacknowledged);
+      return left.some(within) ? [{ outbox, ...left[0]! }] : [];
+    });
+
+    const failed = heads.find(({ status }) => DeliveryStatus.guards.Failed(status));
+
+    return {
+      ids: [
+        ...calls.map(({ logicalCallId }) => logicalCallId),
+        ...heads.map(({ deliveryId }) => deliveryId),
+      ],
+      undeliverable:
+        failed &&
+        Undeliverable.make({
+          outbox: failed.outbox,
+          deliveryId: failed.deliveryId,
+          attempts: failed.attempt,
+        }),
+    };
+  }, EngineError.refail);
+
+  // The unfinished calls that wait for these, directly or through others.
+  const dependents = Effect.fnUntraced(function* (ids: readonly string[]) {
+    const { logicalCalls, dependencies } = yield* load(db);
+    const reached = new Set(ids);
+
+    for (const id of reached) {
+      for (const [parent, requests] of dependencies) {
+        if (
+          !LogicalCall.settled(logicalCalls.get(parent)!) &&
+          requests.some((edge) => edge.childLogicalCallId === id)
+        ) {
+          reached.add(parent);
+        }
+      }
+    }
+
+    return [...reached.difference(new Set(ids))];
+  }, EngineError.refail);
 
   // Starts reading a query over the inputs accepted so far. Each run of
   // `resume` goes as far as recorded answers allow. It returns the rows,
-  // or the calls it needs first.
+  // or the calls it needs first and whether it created any of them.
   const read = Effect.fnUntraced(function* (query: Query<Fields>) {
     const unknown = calledFunctions(query).find((id) => !functions.has(id));
 
@@ -723,12 +823,12 @@ export const make = Effect.fnUntraced(function* (
             .filter((call) => waiting.has(call.memoKey))
             .map((call) => call.logicalCallId);
 
-          return { history: latest, rows: [], needs, created };
+          return { rows: [], needs, created };
         }
 
         if (steps.length === 1) {
           const rows = yield* db.rows(viewOf(step));
-          return { history, rows, needs: [], created: false };
+          return { rows, needs: [], created: false };
         }
 
         steps.shift();
@@ -747,7 +847,7 @@ export const make = Effect.fnUntraced(function* (
     const accepted = yield* db.get(receipts, encode([inbox, id]));
 
     if (accepted) {
-      return { receipt: accepted, history: undefined };
+      return { receipt: accepted, created: false };
     }
 
     // A receipt fences an input prefix. Descendants inherit the position of
@@ -755,11 +855,11 @@ export const make = Effect.fnUntraced(function* (
     const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
     const receipt = { inbox, batch: id, id: SecureRandom.uuidV4Unsafe(), since: position + 1 };
 
-    const history = yield* commit(
+    yield* commit(
       Effect.flatMap(previous, (before) => advance({ before, input: { receipt, events } })),
     );
 
-    return { receipt, history };
+    return { receipt, created: true };
   }, EngineError.refail);
 
   const recover = Effect.fnUntraced(function* (leased: ReadonlySet<string>) {
@@ -780,23 +880,23 @@ export const make = Effect.fnUntraced(function* (
 
     const updates = [...reopened.logicalCalls.values()]
       .filter((call) => !LogicalCall.settled(call) && !waiting.has(call.logicalCallId))
-      .map((call) => LogicalCall.recover(call, maxAttempts(call.functionId)));
+      .map((call) => LogicalCall.recover(call, retry(call.functionId).maxAttempts));
 
     const writes = [...reopened.deliveries].flatMap(([outbox, rows]) =>
       rows.flatMap((row): Write[] => {
         const delivery = waiting.has(row.deliveryId)
           ? row
-          : LogicalCall.recover(row, maxAttempts(outbox));
+          : LogicalCall.recover(row, retry(outbox).maxAttempts);
 
         return delivery === row ? [] : [{ outbox, delivery }];
       }),
     );
 
     if (!updates.length && !writes.length) {
-      return reopened;
+      return;
     }
 
-    return yield* commit(
+    yield* commit(
       Effect.gen(function* () {
         const tx = yield* Transaction;
         const before = yield* previous;
@@ -823,7 +923,7 @@ export const make = Effect.fnUntraced(function* (
         const tx = yield* Transaction;
         const before = yield* previous;
         const id = running.functionId;
-        const budget = maxAttempts(id);
+        const budget = retry(id).maxAttempts;
         const rejected = PhysicalCall.Outcome.$is("Rejected")(outcome);
         const outbox = destinations.get(id);
 
@@ -862,8 +962,9 @@ export const make = Effect.fnUntraced(function* (
     );
 
   return {
-    history: load(db).pipe(EngineError.refail),
-    needed,
+    ready,
+    unfinished,
+    dependents,
     running,
     read,
     accept,
@@ -908,7 +1009,8 @@ export const make = Effect.fnUntraced(function* (
           return yield* advance({ before, physicalCall, updates });
         }),
       ).pipe(EngineError.refail),
-    // An answer can make a view fail, such as by an overflow. Record the call as
+    // Returns the calls it rejected, if any. An answer can make a view fail,
+    // such as by an overflow. Record the call as
     // rejected then, as for a malformed reply. An unavailable database says
     // nothing about the answer.
     settle: Effect.fnUntraced(function* (
@@ -920,12 +1022,10 @@ export const make = Effect.fnUntraced(function* (
       const ids = running.calls.map((call) => call.logicalCallId);
 
       const record = (outcome: PhysicalCall.Outcome) =>
-        Effect.map(finish(running, outcome, at, alongside), (history) => ({
-          history,
-          rejection: PhysicalCall.Outcome.$is("Rejected")(outcome)
-            ? { ids, cause: outcome.cause }
-            : undefined,
-        }));
+        Effect.as(
+          finish(running, outcome, at, alongside),
+          PhysicalCall.Outcome.$is("Rejected")(outcome) ? { ids, cause: outcome.cause } : undefined,
+        );
 
       return yield* record(outcome).pipe(
         Effect.catchTag("EngineError", (error) =>
