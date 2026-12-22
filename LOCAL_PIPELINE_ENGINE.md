@@ -13,7 +13,7 @@ Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors acce
 
 With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
-Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Registration fails if a table is stored with other columns. Both stores accept plain data, byte arrays and bigints. They retain every version of a view and poll for net differences.
+Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version of a view and poll for net differences.
 
 Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. A logical call that exhausts its attempts without a reply stays `Indeterminate` with no typed outcome.
 
@@ -26,11 +26,11 @@ The engine keeps no copy of stored state. Each step runs as one transaction that
 In SQLite, each inbox, function and outbox has its own tables, named `<pipeline>/<kind>/<id>`. Open the file with any SQLite client to read them:
 
 ```sql
-SELECT "event.traceId", "event.message" FROM "Analytics/inbox/Failures";
-SELECT "input", "status" FROM "Analytics/calls/Classify";
+SELECT row ->> '$.event.traceId', row ->> '$.event.message' FROM "Analytics/inbox/Failures";
+SELECT row ->> '$.input', row ->> '$.status._tag' FROM "Analytics/calls/Classify";
 ```
 
-Each field has a column. Strings and numbers use SQLite's own values, and the fields of a nested struct get their own columns, such as `event.id`. Anything deeper is JSON text. Views have no tables yet: `tb_versions` holds every version of each view's rows.
+Each table has a `key` and a `row`, which holds the row as JSON. SQLite's `->>` operator reads any field of it. Views have no tables yet: `tb_versions` holds every version of each view's rows.
 
 A connection can fail after the database commits. [SQL storage](packages/sdk/src/internal/sqlStorage.ts) resolves this below the engine: each transaction records its ID, and after a lost reply storage looks the ID up and reports whether the transaction landed. If the lookup fails too, storage refuses further writes until it reopens.
 

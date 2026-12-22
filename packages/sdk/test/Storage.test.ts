@@ -10,40 +10,19 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlStorage from "../src/internal/sqlStorage.ts";
 import { layerMemory, Storage, table, Transaction, type View } from "../src/internal/storage.ts";
 
-// Values a column could change: null beside absent, a string that isn't valid
-// Unicode, numbers SQLite reads differently as integers, and names that differ by case.
-const Text = Schema.Union([
-  Schema.String,
-  Schema.Literals(["", "null", "1", "a\0b", "\ud800", '"', "😀"]),
-]);
+// Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
+const Text = Schema.Union([Schema.String, Schema.Literals(["", "a\0b", "\ud800", '"', "😀"])]);
+const Size = Schema.Literals([0, 5e-324, 2 ** 60, Number.MAX_VALUE, 1.5]);
 
-// JSON has no negative zero, so leave it out.
-const Size = Schema.Literals([0, 5e-324, 2 ** 60, 1.7976931348623157e308, 1.5]);
+const Odd = Schema.Struct({
+  id: Text,
+  at: Schema.UndefinedOr(Size),
+  note: Text.pipe(Schema.NullOr, Schema.optionalKey),
+  big: Schema.BigInt,
+  event: Schema.Struct({ "a.b": Schema.optionalKey(Text), tags: Schema.Array(Text) }),
+});
 
-const shape = <S extends Schema.Schema<string>, N extends Schema.Schema<number>>(
-  text: S,
-  size: N,
-) =>
-  Schema.Struct({
-    id: text,
-    at: Schema.UndefinedOr(size),
-    size,
-    note: text.pipe(Schema.NullOr, Schema.optionalKey),
-    kind: Schema.Literals(["a", "b"]),
-    flag: Schema.Boolean,
-    big: Schema.BigInt,
-    answer: Schema.Union([text, size]),
-    event: Schema.Struct({
-      user_id: Schema.NullOr(text),
-      "a.b": Schema.optionalKey(text),
-      tags: Schema.Array(text),
-    }),
-    cased: Schema.Struct({ id: text, ID: text }),
-    maybe: Schema.optionalKey(Schema.Struct({ n: size })),
-  });
-
-// Rows are drawn from the odd values but stored under plain types, which get their own columns.
-const odd = table('Odd/"rows"', shape(Schema.String, Schema.Finite), { key: (row) => row.id });
+const odd = table('Odd/"rows".v1', Odd, { key: (row) => row.id });
 
 const State = Schema.Literals(["queued", "running", "done"]);
 
@@ -282,7 +261,7 @@ describe.each([
 
   it.effect.prop(
     "a row reads back as put returned it, whatever its fields hold",
-    { row: Arbitrary.schema(shape(Text, Size)) },
+    { row: Arbitrary.schema(Odd) },
     ({ row }) =>
       Effect.gen(function* () {
         const db = yield* Storage;
@@ -299,23 +278,18 @@ describe.each([
   );
 });
 
-it.effect("SQL storage gives fields columns and refuses a table stored with others", () =>
+it.effect("SQL storage keeps readable rows and refuses names that differ only by case", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const db = yield* Storage;
     yield* db.define(jobs);
     const put = Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n: 2 }));
     yield* db.transaction(put);
-    const rows = yield* sql`SELECT id, state, n FROM jobs WHERE n > 1`;
-    expect(rows).toMatchObject([{ id: "a", state: "done", n: 2 }]);
-
-    const changed = table("jobs", Schema.Struct({ id: Schema.String }), { key: (job) => job.id });
+    const rows = yield* sql`SELECT row ->> '$.state' AS state FROM jobs WHERE row ->> '$.n' > 1`;
+    expect(rows).toMatchObject([{ state: "done" }]);
     const cased = table("Jobs", Job, { key: (job) => job.id });
-
-    for (const other of [changed, cased]) {
-      const error = yield* Effect.flip(db.define(other));
-      expect(String(error.cause)).toMatch(/stored with other columns/);
-    }
+    const error = yield* Effect.flip(db.define(cased));
+    expect(String(error.cause)).toMatch(/only by case/);
   }).pipe(
     Effect.provide(
       SqlStorage.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" }))),
