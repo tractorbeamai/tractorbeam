@@ -493,7 +493,7 @@ function filtered(schema: Schema.Struct<Fields>, where: Node): Schema.Struct<Fie
 }
 
 type Projection = Readonly<Record<string, Node>>;
-type Step =
+export type Step =
   | { readonly where: Node }
   | { readonly select: Projection }
   | { readonly distinct: true }
@@ -538,16 +538,63 @@ type Input<R extends string, F extends Fields> =
   | Query<F>;
 type Nullable<F extends Fields> = { [K in keyof F]: Schema.NullOr<F[K]> };
 
-function hasWindow(node: Node): boolean {
+// The expressions a step evaluates for each row.
+export function expressions(step: Step): readonly Node[] {
+  if ("join" in step) {
+    return [step.on];
+  }
+
+  if ("where" in step) {
+    return [step.where];
+  }
+
+  if ("unnest" in step) {
+    return [step.unnest];
+  }
+
+  if ("limit" in step) {
+    return step.orderBy.map(({ node }) => node);
+  }
+
+  if ("latestBy" in step) {
+    return [step.latestBy, step.orderBy];
+  }
+
+  if ("groupBy" in step) {
+    return [
+      ...Object.values(step.groupBy),
+      ...Object.values(step.aggregate).map(({ value }) => value),
+    ];
+  }
+
+  if ("distinct" in step) {
+    return [];
+  }
+
+  return Object.values("extend" in step ? step.extend : step.select);
+}
+
+type Window = Extract<Node, { window: AggregateNode }>;
+
+export const windowParts = ({ partitionBy, orderBy, window }: Window): [Node, Node, Node] => [
+  partitionBy ?? { literal: null },
+  orderBy,
+  window.value,
+];
+
+// Every window in an expression, each after the windows inside it. A step
+// computes them all before its expressions read a row, whichever branches the
+// rows take.
+export function windowsIn(node: Node): readonly Window[] {
+  if ("window" in node) {
+    return [...windowParts(node).flatMap(windowsIn), node];
+  }
+
   if ("args" in node) {
-    return node.args.some(hasWindow);
+    return node.args.flatMap(windowsIn);
   }
 
-  if ("argument" in node) {
-    return hasWindow(node.argument);
-  }
-
-  return "window" in node;
+  return "argument" in node ? windowsIn(node.argument) : [];
 }
 
 type Join = "inner" | "left" | "cross" | "semi" | "anti";
@@ -658,7 +705,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       ExpressionTypeId
     ].node ?? { literal: true };
 
-    if (hasWindow(on)) {
+    if (windowsIn(on).length) {
       throw new TypeError(
         "Compute the window in select before using its result in a join predicate",
       );

@@ -706,6 +706,17 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const failed = yield* Effect.flip(service.evaluate(debt));
       expect(failed._tag).toBe("EngineError");
+
+      // The tie fails even where no row takes the branch that reads the window.
+      const unread = Query.from(usage).select((u) => ({
+        spent: Query.when(
+          gt(u.at, 100),
+          Query.count().over({ partitionBy: u.id, orderBy: u.at }),
+        ).otherwise(0),
+      }));
+
+      const untaken = yield* Effect.flip(service.evaluate(unread));
+      expect(untaken._tag).toBe("EngineError");
     }).pipe(Effect.provide(layer(pipeline)));
   });
 

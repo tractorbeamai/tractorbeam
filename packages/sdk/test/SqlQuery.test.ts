@@ -175,16 +175,16 @@ const queries: Record<string, Query.Query<any>> = {
     id: r.id,
     ids: Query.arrayAgg(r.id).over({ orderBy: r.big }),
   })),
-  "a window with ties, if reached": q().select((r) => ({
+  "a window with ties, on any branch": q().select((r) => ({
     v: Query.when(Query.gt(r.id, 1), Query.count().over({ orderBy: r.x })).otherwise(0),
   })),
-  "a window that overflows, if reached": q().select((r) => ({
+  "a window that overflows, on any branch": q().select((r) => ({
     v: Query.when(
       r.flag,
       Query.coalesce(Query.sum(Query.mul(r.x, 10)).over({ orderBy: r.id }), 0),
     ).otherwise(0),
   })),
-  "a window inside a window, if reached": q().select((r) => ({
+  "a window inside a window, on any branch": q().select((r) => ({
     v: Query.when(
       Query.isNull(r.n),
       Query.count(Query.count().over({ orderBy: r.y })).over({ orderBy: r.id }),

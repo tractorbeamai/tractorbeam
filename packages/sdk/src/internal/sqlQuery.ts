@@ -1,8 +1,15 @@
 import * as Predicate from "effect/Predicate";
 
-import { guards } from "./demand.ts";
 import type { KeyParts } from "./fn.ts";
-import type { AggregateNode, Node, RelationPlan } from "./query.ts";
+import {
+  expressions,
+  windowParts,
+  windowsIn,
+  type AggregateNode,
+  type Node,
+  type RelationPlan,
+  type Step,
+} from "./query.ts";
 import { stringify } from "./value.ts";
 
 // Compiles a query to one SQLite statement with a `row` column.
@@ -112,24 +119,6 @@ export function keyText({ prefix, fields }: KeyParts, input: string) {
   const head = stringify(prefix).slice(0, -1);
   const parts = fields ? fields.map((name) => field(input, [name])) : [input];
   return `(${[text(head), ...parts.flatMap((part) => ["','", part])].join(" || ")} || ']')`;
-}
-
-type Window = Extract<Node, { window: AggregateNode }>;
-
-// Every use of a window outside other windows, with what must hold for a row to reach it.
-function windowsIn(
-  node: Node,
-  reach: readonly Node[] = [],
-): readonly { readonly node: Window; readonly reach: readonly Node[] }[] {
-  if ("window" in node) {
-    return [{ node, reach }];
-  }
-
-  if ("args" in node) {
-    return node.args.flatMap((arg, index) => windowsIn(arg, [...reach, ...guards(node, index)]));
-  }
-
-  return "argument" in node ? windowsIn(node.argument, reach) : [];
 }
 
 export function compile(root: RelationPlan, names: Names): string {
@@ -317,49 +306,15 @@ export function compile(root: RelationPlan, names: Names): string {
 
   const unique = (message: string) => `CASE WHEN copies > 1 THEN ${raise(message)} ELSE 1 END`;
 
-  // Computes the windows that a step's expressions read, as extra columns. One row
-  // that reaches a window makes it read every row. If none does, it must not fail.
-  // SQLite expands a step again for each read of it, so read each one only once.
-  function withWindows(
-    from: string,
-    nodes: readonly Node[],
-    windows = new Map<Node, string>(),
-    // For each window around this one, the column that says whether a row reaches it.
-    outer: readonly string[] = [],
-  ) {
+  // Computes a step's windows, as extra columns. SQLite expands a step again for
+  // each read of it, so read each one only once.
+  function withWindows(from: string, step: Step) {
+    const windows = new Map<Node, string>();
     let source = from;
 
-    const uses = Map.groupBy(
-      nodes.flatMap((node) => windowsIn(node)),
-      ({ node }) => node,
-    );
-
-    for (const [node, found] of uses) {
-      const name = fresh("w");
-
-      const tests = found.map(({ reach }) =>
-        // A guard can read a window that comes later. Count that use as reached.
-        reach.flatMap((guard) => windowsIn(guard)).every((inner) => windows.has(inner.node))
-          ? `${expr({ op: "and", args: reach }, inRow("t", windows))} = 'true'`
-          : "1",
-      );
-
-      const reached = fresh("r");
-      const within = outer.map((column) => `${column} AND `).join("");
-
-      source = add(
-        `SELECT t.*, ${within}max(${tests.join(" OR ")}) OVER () AS ${reached} FROM ${source} AS t`,
-      );
-
-      // A window can use another inside its own expressions.
-      const parts = [node.partitionBy ?? { literal: null }, node.orderBy, node.window.value];
-      const inner = withWindows(source, parts, windows, [...outer, reached]).source;
-
-      const [p, o, v] = parts.map(
-        (part) => `CASE WHEN ${reached} THEN ${expr(part, inRow("t", windows))} END`,
-      );
-
-      const inputs = add(`SELECT t.*, ${p} AS p, ${o} AS o, ${v} AS v FROM ${inner} AS t`);
+    for (const node of new Set(expressions(step).flatMap(windowsIn))) {
+      const [p, o, v] = windowParts(node).map((part) => expr(part, inRow("t", windows)));
+      const inputs = add(`SELECT t.*, ${p} AS p, ${o} AS o, ${v} AS v FROM ${source} AS t`);
       const ready = "(p IS NOT NULL AND o IS NOT NULL AND v IS NOT NULL)";
 
       const checked = add(`SELECT *, ${ready} AS ready,
@@ -369,8 +324,8 @@ export function compile(root: RelationPlan, names: Names): string {
 
       const over = ` OVER (PARTITION BY p ORDER BY ${position("o", "asc")} ROWS UNBOUNDED PRECEDING)`;
       const message = "Window needs a unique order per partition";
-      const columns = [...windows.values(), ...outer];
-      const kept = columns.map((column) => `, ${column}`).join("");
+      const kept = Array.from(windows.values(), (column) => `, ${column}`).join("");
+      const name = fresh("w");
 
       const totals = add(`SELECT row, original${kept}, ready,
         ${reduce(node.window, "v", "ready AND novel", over)} AS total
@@ -391,17 +346,17 @@ export function compile(root: RelationPlan, names: Names): string {
   function relation({ from, steps, select }: RelationPlan): string {
     let rows = add(`SELECT row, row AS original FROM ${names.relation(from)}`);
 
-    const each = (nodes: readonly Node[]) => {
-      const { source, windows } = withWindows(rows, nodes);
+    const each = (step: Step) => {
+      const { source, windows } = withWindows(rows, step);
       return { source: `${source} AS t`, scope: inRow("t", windows) };
     };
 
     for (const step of [...steps, { select }]) {
       if ("where" in step) {
-        const { source, scope } = each([step.where]);
+        const { source, scope } = each(step);
         rows = add(`SELECT row, original FROM ${source} WHERE ${expr(step.where, scope)} = 'true'`);
       } else if ("unnest" in step) {
-        const { source, scope } = each([step.unnest]);
+        const { source, scope } = each(step);
 
         const items = add(
           `SELECT row, original, ${expr(step.unnest, scope)} AS items FROM ${source}`,
@@ -411,7 +366,7 @@ export function compile(root: RelationPlan, names: Names): string {
           add(`SELECT json_set(row, ${pathText([step.as])}, json(items -> key)) AS row, original
           FROM (SELECT row, original, items, e.key AS key FROM ${items}, json_each(items) AS e)`);
       } else if ("limit" in step) {
-        const { source, scope } = each(step.orderBy.map(({ node }) => node));
+        const { source, scope } = each(step);
         const keys = step.orderBy.map((_, index) => `k${index}`);
 
         const keyed = add(
@@ -493,10 +448,7 @@ export function compile(root: RelationPlan, names: Names): string {
           column: `m${i}`,
         }));
 
-        const { source, scope } = each([
-          ...keys.map(({ node }) => node),
-          ...values.map(({ node }) => node.value),
-        ]);
+        const { source, scope } = each(step);
 
         const columns = [
           ...keys.map(({ node, column }) => `${expr(node, scope)} AS ${column}`),
@@ -528,7 +480,7 @@ export function compile(root: RelationPlan, names: Names): string {
 
         rows = add(`SELECT row, row AS original FROM ${built}`);
       } else if ("latestBy" in step) {
-        const { source, scope } = each([step.latestBy, step.orderBy]);
+        const { source, scope } = each(step);
 
         const keyed = add(
           `SELECT row, original, ${expr(step.latestBy, scope)} AS k, ${expr(step.orderBy, scope)} AS o FROM ${source}`,
@@ -545,7 +497,7 @@ export function compile(root: RelationPlan, names: Names): string {
         rows = add(`SELECT row, original FROM ${checked} WHERE rank = 1`);
       } else if ("extend" in step) {
         const fields = Object.entries(step.extend);
-        const { source, scope } = each(fields.map(([, node]) => node));
+        const { source, scope } = each(step);
 
         const valued = add(
           `SELECT row, original, ${fields.map(([, node], i) => `${expr(node, scope)} AS f${i}`).join(", ")} FROM ${source}`,
@@ -561,7 +513,7 @@ export function compile(root: RelationPlan, names: Names): string {
           `SELECT ${extended} AS row, original FROM ${valued} WHERE ${fields.map((_, i) => `f${i} IS NOT NULL`).join(" AND ") || "1"}`,
         );
       } else {
-        const { source, scope } = each(Object.values(step.select));
+        const { source, scope } = each(step);
         const selected = add(`SELECT ${project(step.select, scope)} AS row FROM ${source}`);
         rows = add(`SELECT row, row AS original FROM ${selected} WHERE row IS NOT NULL`);
       }
