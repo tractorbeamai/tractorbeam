@@ -152,7 +152,7 @@ export function suite<E, SE>(
       },
       ({ seed, docs, revisions, cuts, script, lives, swarm }) =>
         run({ seed, docs, revisions, cuts, script, lives, swarm }).pipe(simulate(seed, strategy)),
-      { timeout: 60_000, arbitrary: { runs: 25 } },
+      60_000,
     );
 
     type Input = {

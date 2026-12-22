@@ -4,13 +4,12 @@
 import * as Arbitrary from "effect/Arbitrary";
 import { vi } from "vitest";
 
-// Each `pnpm run ci` still tries a few new inputs per property. The nightly
+import { maxSize, withRegressions } from "./internal/regressions.ts";
+
+// Outside simulations, CI tries a few new inputs per property. The nightly
 // fuzz job searches far more of them. Runs grow from size 0 to `size`, which
 // also caps generated collections: at Effect's default of 10, an array
 // declared up to 16 long never exceeds 10.
-Arbitrary.configureGlobal({ check: { runs: 20, size: 30 } });
+Arbitrary.configureGlobal({ check: { runs: 20, size: maxSize } });
 
-vi.mock("@effect/vitest", async (importOriginal) => {
-  const { withRegressions } = await import("./internal/regressions.ts");
-  return withRegressions(await importOriginal());
-});
+vi.mock("@effect/vitest", async (importOriginal) => withRegressions(await importOriginal()));
