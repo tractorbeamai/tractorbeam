@@ -263,7 +263,9 @@ const running = Query.from(Orders).select((o) => ({
 
 If one customer spends 30 and then 20, the two orders have `spent` values of 30 and 50 respectively. The window orders the calculation, not the output.
 
-Call `.over` on any aggregate to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. A windowed `arrayAgg` follows this explicit order. With `distinct`, it keeps the first occurrence of each value.
+Call `.over` on any aggregate to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. If two rows in a partition tie, evaluation fails. A windowed `arrayAgg` follows this explicit order. With `distinct`, it keeps the first occurrence of each value.
+
+A window reads every row, even inside a `when` branch that no row takes. Its ties still fail evaluation, and any function you call inside `.over(...)` or the aggregate still runs and costs money. To leave rows out of a window, remove them with `where` first.
 
 If you want to match orders using a running total, compute `spent` before the join. Otherwise, an order that matches several rows could count toward the total several times. Start the join with `Query.from(running)` and refer to `spent` like any other column. Tractorbeam rejects `.over(...)` inside a join condition when you build the query.
 

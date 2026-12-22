@@ -6,7 +6,10 @@ import * as Schema from "effect/Schema";
 
 import {
   Change,
+  expressions,
   Plan,
+  windowParts,
+  windowsIn,
   type Fields,
   type Query,
   type AggregateNode,
@@ -188,52 +191,7 @@ export function evaluate(
     }
 
     if ("window" in node) {
-      let results = windows.get(node);
-
-      if (!results) {
-        results = new Map();
-
-        const ordered = rows.map((item) => ({
-          row: item.row,
-          key: node.partitionBy ? read(node.partitionBy, item.row, item.original) : null,
-          order: read(node.orderBy, item.row, item.original),
-          value: read(node.window.value, item.row, item.original),
-        }));
-
-        const groups = new Map<string, ReturnType<typeof accumulator>>();
-
-        const positions = new Set<string>();
-
-        const ready = ordered.filter(
-          (e) => e.key !== pending && e.order !== pending && e.value !== pending,
-        );
-
-        ready.sort((a, b) => {
-          if (a.order === b.order) {
-            return 0;
-          }
-
-          return (a.order as number | bigint) < (b.order as number | bigint) ? -1 : 1;
-        });
-
-        for (const event of ready) {
-          const id = encode([event.key, event.order]);
-
-          if (positions.has(id)) {
-            throw new Error("Window needs a unique order per partition");
-          }
-
-          positions.add(id);
-
-          const key = encode(event.key);
-          const advance = groups.get(key) ?? accumulator(node.window);
-          groups.set(key, advance);
-          results.set(event.row, advance(event.value));
-        }
-
-        windows.set(node, results);
-      }
-
+      const results = windows.get(node)!;
       return results.has(row) ? results.get(row) : pending;
     }
 
@@ -335,7 +293,42 @@ export function evaluate(
   let rows = input.map((row) => ({ row, original: row }));
 
   for (const step of [...query.steps, { select: query.select }]) {
-    windows.clear();
+    for (const node of new Set(expressions(step).flatMap(windowsIn))) {
+      const ready = rows
+        .map(({ row, original }) => {
+          const [key, order, value] = windowParts(node).map((part) => read(part, row, original));
+          return { row, key, order, value };
+        })
+        .filter((e) => e.key !== pending && e.order !== pending && e.value !== pending)
+        .sort((a, b) => {
+          if (a.order === b.order) {
+            return 0;
+          }
+
+          return (a.order as number | bigint) < (b.order as number | bigint) ? -1 : 1;
+        });
+
+      const results = new Map<unknown, unknown>();
+      const groups = new Map<string, ReturnType<typeof accumulator>>();
+      const positions = new Set<string>();
+
+      for (const event of ready) {
+        const id = encode([event.key, event.order]);
+
+        if (positions.has(id)) {
+          throw new Error("Window needs a unique order per partition");
+        }
+
+        positions.add(id);
+
+        const key = encode(event.key);
+        const advance = groups.get(key) ?? accumulator(node.window);
+        groups.set(key, advance);
+        results.set(event.row, advance(event.value));
+      }
+
+      windows.set(node, results);
+    }
 
     if ("where" in step) {
       rows = rows.filter(({ row, original }) => read(step.where, row, original) === true);

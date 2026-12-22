@@ -1,6 +1,4 @@
-import type { Node, RelationPlan } from "./query.ts";
-
-type Step = RelationPlan["steps"][number];
+import { expressions, windowParts, type Node, type RelationPlan, type Step } from "./query.ts";
 
 // One row per use of a function: the call's memo key and its input. A finite
 // query settles every call at one level before it reads the uses at the next,
@@ -17,10 +15,7 @@ const path = (name: string): Node => ({ path: [name] });
 const when = (test: Node, yes: Node, no: Node): Node => ({ op: "when", args: [test, yes, no] });
 
 // What must hold before the evaluator reads an operator's nth argument.
-export function guards(
-  { op, args }: Extract<Node, { op: string }>,
-  index: number,
-): readonly Node[] {
+function guards({ op, args }: Extract<Node, { op: string }>, index: number): readonly Node[] {
   const [first] = args;
 
   switch (op) {
@@ -73,34 +68,17 @@ export function demand({ from, steps, select }: RelationPlan, first = 0): readon
         },
       });
     } else if ("window" in node) {
-      // One row that reaches a window makes it read every row.
-      const some: RelationPlan = {
-        from,
-        steps: [...before, { select: { reached } }, { where: path("reached") }],
-        select: {},
-      };
-
-      const inside: readonly Step[] = reach.length
-        ? [...before, { join: "semi", right: some, on: always }]
-        : before;
-
+      // A window reads every row before any row takes a branch around it.
       const outside = found.length;
-      let ready = level;
-
-      for (const part of [node.partitionBy, node.orderBy, node.window.value]) {
-        if (part) {
-          ready = Math.max(ready, visit(part, inside, [], level));
-        }
-      }
-
+      const ready = Math.max(...windowParts(node).map((part) => visit(part, before, [], level)));
       return found.length > outside ? ready + 1 : ready;
     } else if ("op" in node) {
       let ready = level;
 
       for (const [index, arg] of node.args.entries()) {
         const guarded = guards(node, index);
-        const start = guarded.length ? ready : level;
-        ready = Math.max(ready, visit(arg, before, [...reach, ...guarded], start));
+        const from = guarded.length ? ready : level;
+        ready = Math.max(ready, visit(arg, before, [...reach, ...guarded], from));
       }
 
       return ready;
@@ -114,35 +92,16 @@ export function demand({ from, steps, select }: RelationPlan, first = 0): readon
 
   for (const [index, step] of [...steps, { select }].entries()) {
     let before = steps.slice(0, index);
-    let nodes: readonly Node[];
 
     if ("join" in step) {
       found.push(...demand(step.right, next()));
       // The predicate is evaluated for every pair, whatever the kind of join.
       before = [...before, { join: "cross", right: step.right, on: always }];
-      nodes = [step.on];
-    } else if ("where" in step) {
-      nodes = [step.where];
-    } else if ("unnest" in step) {
-      nodes = [step.unnest];
-    } else if ("limit" in step) {
-      nodes = step.orderBy.map(({ node }) => node);
-    } else if ("latestBy" in step) {
-      nodes = [step.latestBy, step.orderBy];
-    } else if ("groupBy" in step) {
-      nodes = [
-        ...Object.values(step.groupBy),
-        ...Object.values(step.aggregate).map(({ value }) => value),
-      ];
-    } else if ("distinct" in step) {
-      nodes = [];
-    } else {
-      nodes = Object.values("extend" in step ? step.extend : step.select);
     }
 
     const level = next();
 
-    for (const node of nodes) {
+    for (const node of expressions(step)) {
       visit(node, before, [], level);
     }
   }

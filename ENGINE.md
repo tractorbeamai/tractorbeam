@@ -128,7 +128,7 @@ Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a
 
 `Query.from(outbox.deliveries)` exposes the current state of each delivery. `Query.from(outbox.physicalCalls)` exposes individual write attempts keyed back to the delivery by `logicalCallId = deliveryId`. A worker executes a write without suspension. The engine retries in commit order under the outbox's policy. An exhausted delivery remains at the head of that outbox and blocks later writes to it.
 
-`over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition. The window orders the calculation, not the output rows. Join predicates can reference window results projected by either input but cannot define windows.
+`over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition; a tie fails evaluation. The window orders the calculation, not the output rows. A step computes every window it mentions, over every row, before any row takes a branch. A tie, an overflow or a function call inside a window therefore counts even if no row reads the window's result. Join predicates can reference window results projected by either input but cannot define windows.
 
 `join`, `leftJoin` and `crossJoin` expose `{ left, right }` to preserve both schemas. A left join makes each right column nullable. `semiJoin` and `antiJoin` keep only the left columns and never multiply a left row by its number of matches.
 
@@ -136,7 +136,7 @@ Group keys become output columns alongside the metrics. With no input, grouped q
 
 `arrayAgg` preserves nulls and multiplicity. Grouped and global collections use canonical value order so equal multisets yield identical arrays and function keys. Window collections follow the window order. `distinct` keeps one copy of each value, including null, at its first position.
 
-Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `div` and overflowing totals in `sum` or `avg` fail evaluation at the operation. `when` evaluates only the selected branch. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
+Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `div` and overflowing totals in `sum` or `avg` fail evaluation at the operation. `when` evaluates only the selected branch, apart from windows. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
 
 ## Fn maps values to values and preserves multiplicity
 
@@ -238,4 +238,4 @@ Register additional checks for the guarantees or comparisons you need:
 | [NestedCallSimulation.suite](packages/engine-test/src/NestedCallSimulation.ts) | Run generated graphs of nested calls under seeded fiber orders while leaves fail, time out and retry. Every call must reach the outcome its graph determines. |
 | [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against an independent SQLite evaluator. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 
-The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) compare both storage options with SQLite because `LocalPipelineEngine` evaluates plans in TypeScript. The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.
+The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) compare both storage options with SQL written separately from the engine's own compiler. The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.

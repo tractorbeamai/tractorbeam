@@ -217,7 +217,7 @@ With an explicit function `key`, several inputs can share one key. `missing` the
 
 #### The rewrite must keep what the evaluator does
 
-- **An untaken branch demands nothing.** `uses` for a call inside `when`, `coalesce`, `and` or `or` keeps only the rows that reach it. A row waits only for the calls it reaches.
+- **An untaken branch demands nothing.** `uses` for a call inside `when`, `coalesce`, `and` or `or` keeps only the rows that reach it. A row waits only for the calls it reaches. A window is the exception: it reads every row before any row takes a branch, so a call inside one is always demanded.
 - **Sibling calls start together.** Compute every call's `uses` before joining any sibling's answers. Otherwise the second call waits for the first.
 - **Nested calls start in order.** In `Analyze.call(Render.call(row))`, `uses` for `Analyze` reads the join with `Render`'s answers.
 - **An unanswered row stays until the step ends.** Left-join the answers and drop unanswered rows last. A window must still count a row whose other column is waiting, and must skip a row whose own input is waiting.
