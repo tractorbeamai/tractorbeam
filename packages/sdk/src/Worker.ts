@@ -1,5 +1,5 @@
+import type { Procedure } from "./internal/physicalRpc.ts";
 import type { AnyWorker } from "./internal/worker.ts";
-import type { Procedure } from "./internal/workerProtocol.ts";
 
 export { make, from, run, type Client, type LocalRequirements } from "./internal/worker.ts";
 

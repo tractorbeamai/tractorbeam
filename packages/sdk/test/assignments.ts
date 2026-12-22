@@ -6,8 +6,8 @@ import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
+import type { Procedure } from "../src/internal/physicalRpc.ts";
 import type { Worker } from "../src/internal/worker.ts";
-import type { Procedure } from "../src/internal/workerProtocol.ts";
 
 export const makeMemory = Effect.fnUntraced(function* <R extends Procedure, Id extends string>(
   source: Worker<R, never, never, Id>,

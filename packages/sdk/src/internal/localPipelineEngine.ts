@@ -25,6 +25,7 @@ import * as EngineStorage from "./engineStorage.ts";
 import { Requirements } from "./fn.ts";
 import * as Leases from "./leases.ts";
 import * as PhysicalCall from "./physicalCall.ts";
+import { type PhysicalRpc, Rejected, type Procedure } from "./physicalRpc.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import * as RegisteredPipeline from "./registeredPipeline.ts";
@@ -34,14 +35,7 @@ import * as Scheduler from "./scheduler.ts";
 import * as SqlDatabase from "./sqlDatabase.ts";
 import { project } from "./value.ts";
 import * as Worker from "./worker.ts";
-import {
-  type PhysicalRpc,
-  Rejected,
-  Control,
-  exitCodec,
-  InvalidCompletion,
-  type Procedure,
-} from "./workerProtocol.ts";
+import { Control, exitCodec, InvalidCompletion } from "./workerProtocol.ts";
 
 // An attempt that can start now.
 type Item = ResourceBudgets.Demand & { rpc: Procedure; call: PhysicalCall.Attempt };

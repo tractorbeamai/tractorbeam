@@ -7,7 +7,8 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcTest from "effect/rpc/RpcTest";
 import type * as Scope from "effect/Scope";
 
-import type { Execution } from "../Execution.ts";
+import type { Execution } from "./execution.ts";
+import type { Procedure, Rejected } from "./physicalRpc.ts";
 import type { Requirement } from "./resource.ts";
 import * as WorkerProtocol from "./workerProtocol.ts";
 
@@ -43,9 +44,7 @@ export function handlerLayer<D, P extends Rpc.Any, R, Id extends string = never>
   definition: D,
   rpc: P,
   resources: readonly Requirement<never, Id>[],
-  execute: (
-    assignment: Rpc.Payload<P>,
-  ) => Effect.Effect<Rpc.Success<P>, WorkerProtocol.Rejected, R>,
+  execute: (assignment: Rpc.Payload<P>) => Effect.Effect<Rpc.Success<P>, Rejected, R>,
 ) {
   // Specialize RpcGroup's union lookup to this single, non-streaming procedure.
   const group = RpcGroup.make(rpc) as RpcGroup.RpcGroup<typeof rpc> & {
@@ -73,12 +72,12 @@ export type Implementation<R extends Rpc.Any = Rpc.Any> =
   | { readonly Live: AnyImplementation<unknown, R> };
 type Live<T> = T extends { readonly Live: infer L } ? L : T;
 
-export type Implemented<R extends Rpc.Any = WorkerProtocol.Procedure> = {
+export type Implemented<R extends Rpc.Any = Procedure> = {
   readonly functions: readonly Implementation<R>[];
   readonly outboxes: readonly Implementation<R>[];
 };
 
-export type AnyWorker<E, Services, R extends Rpc.Any = WorkerProtocol.Procedure, Id = string> = {
+export type AnyWorker<E, Services, R extends Rpc.Any = Procedure, Id = string> = {
   readonly [Rpcs]: RpcGroup.Any & { readonly requests: ReadonlyMap<string, R> };
   readonly [Handlers]: Layer.Layer<never, E, Services>;
   readonly [Resources]: Worker<R, E, Services, Id>[typeof Resources];
@@ -137,7 +136,7 @@ export class Client extends Context.Service<Client>()("@tractorbeam/sdk/internal
   static readonly layer = Layer.effect(this)(this.make);
 }
 
-export const slot = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure>(
+export const slot = Effect.fnUntraced(function* <R extends Procedure>(
   engine: WorkerProtocol.Client,
   group: RpcGroup.RpcGroup<R>,
 ) {
@@ -152,7 +151,7 @@ export const slot = Effect.fnUntraced(function* <R extends WorkerProtocol.Proced
 });
 
 // One outbound slot. Keep both clients and the handler layer alive across takes.
-const runWorker = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedure, E, Services>(
+const runWorker = Effect.fnUntraced(function* <R extends Procedure, E, Services>(
   worker: Worker<R, E, Services>,
 ) {
   const engine = yield* Client;
@@ -161,7 +160,7 @@ const runWorker = Effect.fnUntraced(function* <R extends WorkerProtocol.Procedur
   return yield* run;
 }, Effect.scoped);
 
-export function run<S extends Source<WorkerProtocol.Procedure>>(source: S) {
+export function run<S extends Source<Procedure>>(source: S) {
   return runWorker(from(source));
 }
 

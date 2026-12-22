@@ -1,10 +1,8 @@
-import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as Predicate from "effect/Predicate";
-import type * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
@@ -13,25 +11,8 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-const CallId = Schema.String.check(Schema.isUUID(4));
-export const executionFields = {
-  physicalCallId: CallId,
-  attempts: Schema.NonEmptyArray(
-    Schema.Struct({
-      logicalCallId: CallId,
-      attempt: Schema.Int.check(Schema.isGreaterThan(0)),
-    }),
-  ),
-};
-
-// The contract between an engine and the workers it dispatches to. Engines
-// implement the control group; workers expose one physical procedure per Fn
-// and outbox.
-
-// The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
-export class Rejected extends Schema.TaggedError<Rejected>(
-  "@tractorbeam/sdk/WorkerProtocol/Rejected",
-)("Rejected", { reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]) }) {}
+import { ParentSpan } from "./execution.ts";
+import type { PhysicalRpc, Procedure } from "./physicalRpc.ts";
 
 export class StaleAssignment extends Schema.TaggedError<StaleAssignment>(
   "@tractorbeam/sdk/WorkerProtocol/StaleAssignment",
@@ -45,68 +26,7 @@ export class UnknownProcedure extends Schema.TaggedError<UnknownProcedure>(
   "@tractorbeam/sdk/WorkerProtocol/UnknownProcedure",
 )("UnknownProcedure", { tag: Schema.String }) {}
 
-export const Call = Schema.Struct({ functionId: Schema.String, input: Schema.Json });
-export const Results = Schema.Array(
-  Schema.Struct({
-    ...Call.fields,
-    result: Schema.Result(Schema.Json, Schema.Json),
-  }),
-);
-export const Suspended = Schema.TaggedStruct("Suspended", {
-  calls: Schema.NonEmptyArray(Call),
-});
-
-// One RPC represents one physical call. The engine retains the ordered
-// mapping to logical calls, even if a retry splits the batch across workers.
-// The engine sends domain values, so the payload and replies use type schemas:
-// input transformations (e.g. parsing an inbox envelope) must not run again
-// when the transport decodes the request.
-export type PhysicalRpc<
-  N extends string = string,
-  I extends Schema.Top = Schema.Top,
-  O = unknown,
-  E = unknown,
-> = Rpc.Rpc<
-  N,
-  Schema.Codec<
-    Schema.Struct.Type<typeof executionFields> & {
-      readonly results?: typeof Results.Type | undefined;
-      readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
-    }
-  >,
-  Schema.Codec<readonly (Result.Result<O, E> | typeof Suspended.Type)[]>,
-  typeof Rejected
->;
-
-export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
-  name: N,
-  fn: {
-    input: I;
-    output: Schema.Schema<O>;
-    error: Schema.Schema<E>;
-  },
-) {
-  return Rpc.make(name, {
-    payload: {
-      ...executionFields,
-      results: Schema.optionalKey(Schema.Never),
-      inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
-    },
-    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
-    error: Rejected,
-  });
-}
-
-// RPC tags are invariant. A deployment may contain any mix of literal tags.
-export type Procedure = PhysicalRpc<any>;
-
 const Token = Schema.NonEmptyString;
-
-export const ParentSpan = Schema.Struct({
-  traceId: Schema.String,
-  spanId: Schema.String,
-  sampled: Schema.Boolean,
-});
 
 // Keep only the RpcMessage.Request fields that survive a queue. Each RPC hop
 // creates its own request ID and headers. An assignment always needs a reply.

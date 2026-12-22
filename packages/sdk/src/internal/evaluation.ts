@@ -11,7 +11,16 @@ import * as Scope from "effect/Scope";
 import * as Workflow from "effect/workflow/Workflow";
 import * as WorkflowEngine from "effect/workflow/WorkflowEngine";
 
-import { type Call, type Results, Suspended } from "./workerProtocol.ts";
+export const Call = Schema.Struct({ functionId: Schema.String, input: Schema.Json });
+export const Results = Schema.Array(
+  Schema.Struct({
+    ...Call.fields,
+    result: Schema.Result(Schema.Json, Schema.Json),
+  }),
+);
+export const Suspended = Schema.TaggedStruct("Suspended", {
+  calls: Schema.NonEmptyArray(Call),
+});
 
 const { WorkflowInstance } = WorkflowEngine;
 

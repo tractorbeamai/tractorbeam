@@ -6,15 +6,15 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution } from "../Execution.ts";
-import { type Evaluation, invoke, run as evaluate } from "./evaluation.ts";
+import { type Evaluation, invoke, run as evaluate, Results, Suspended } from "./evaluation.ts";
+import { Execution } from "./execution.ts";
 import { logicalCallId, physicalCallId, physicalCalls } from "./physicalCall.ts";
+import { batchRpc, type PhysicalRpc, Rejected } from "./physicalRpc.ts";
 import { ExpressionTypeId, expression, type Expression } from "./query.ts";
 import type { Requirement } from "./resource.ts";
 import { type Retry, validateRetry } from "./retry.ts";
 import { project } from "./value.ts";
 import * as Worker from "./worker.ts";
-import { batchRpc, type PhysicalRpc, Rejected, Results, Suspended } from "./workerProtocol.ts";
 
 export { all } from "./evaluation.ts";
 

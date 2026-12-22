@@ -5,10 +5,11 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type { EngineError } from "./engineError.ts";
+import { Call } from "./evaluation.ts";
+import { ParentSpan } from "./execution.ts";
 import type { Attempt, Ended, replyAt } from "./physicalCall.ts";
 import { from } from "./query.ts";
 import type { Retry } from "./retry.ts";
-import { Call, ParentSpan } from "./workerProtocol.ts";
 
 // Covers both histories. A table's schema keeps only the fields its history shows:
 // a delivery's shows why it is retrying, and a function's shows its answer.

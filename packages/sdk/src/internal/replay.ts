@@ -5,6 +5,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { EngineError } from "./engineError.ts";
+import type { Call, Results } from "./evaluation.ts";
 import type * as Fn from "./fn.ts";
 import {
   type Dependency,
@@ -14,7 +15,6 @@ import {
   type Unsettled,
 } from "./logicalCall.ts";
 import type { Attempt } from "./physicalCall.ts";
-import type { Call, Results } from "./workerProtocol.ts";
 
 // Preserve request order even when different inputs share a logical child.
 // Returns the new dependencies.

@@ -6,8 +6,9 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type { EngineError } from "./engineError.ts";
+import type { Results, Suspended } from "./evaluation.ts";
+import type { ParentSpan } from "./execution.ts";
 import { from } from "./query.ts";
-import type { ParentSpan, Results, Suspended } from "./workerProtocol.ts";
 
 export const logicalCallId = Schema.String.check(Schema.isUUID(4));
 export const physicalCallId = Schema.String.check(Schema.isUUID(4));
