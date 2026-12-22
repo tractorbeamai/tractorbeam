@@ -13,10 +13,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import { Database } from "../src/internal/database.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { RpcId } from "../src/internal/procedure.ts";
-import * as SqlStorage from "../src/internal/sqlStorage.ts";
-import { Storage } from "../src/internal/storage.ts";
+import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { Control, exitCodec, Rejected, StaleAssignment } from "../src/internal/workerProtocol.ts";
 
 const quota = Resource.make("Quota");
@@ -46,10 +46,10 @@ const encode = Schema.encodeEffect(exitCodec(echo.Live[RpcId]));
 const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 
-const connect = (storage: typeof SqlStorage.layer) =>
+const connect = (database: typeof SqlDatabase.layer) =>
   Effect.gen(function* () {
     const Engine = pipeline.layer.pipe(
-      Layer.provideMerge(layerAssignments(Worker.make(echo), storage)),
+      Layer.provideMerge(layerAssignments(Worker.make(echo), database)),
     );
 
     const services = yield* Layer.build(Engine);
@@ -60,7 +60,7 @@ const connect = (storage: typeof SqlStorage.layer) =>
     return { service, client };
   }).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(1, 80_000))));
 
-const open = connect(SqlStorage.layer);
+const open = connect(SqlDatabase.layer);
 
 it.effect("interrupting an inbox waiter leaves the worker free to renew and publish", () =>
   Effect.gen(function* () {
@@ -103,7 +103,7 @@ it.effect("a changed demand schema cannot silently reset stored charges", () =>
       run: ({ tokens }) => Effect.succeed(tokens),
     });
 
-    const error = yield* layerAssignments(Worker.make(consume), SqlStorage.layer).pipe(
+    const error = yield* layerAssignments(Worker.make(consume), SqlDatabase.layer).pipe(
       Layer.build,
       Effect.provide(changed.layer(Resource.maxConcurrency(1))),
       Effect.flip,
@@ -178,7 +178,7 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
       outboxes: [],
     });
 
-    const host = yield* layerAssignments(Worker.make(echo), SqlStorage.layer).pipe(
+    const host = yield* layerAssignments(Worker.make(echo), SqlDatabase.layer).pipe(
       Layer.build,
       Effect.provide(quota.layer(Resource.maxConcurrency(1))),
     );
@@ -262,9 +262,9 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     const writing = yield* Deferred.make<void>();
 
     const Paused = Layer.effect(
-      Storage,
-      Effect.map(Storage, (db) =>
-        Storage.of({
+      Database,
+      Effect.map(Database, (db) =>
+        Database.of({
           ...db,
           transaction: (body) =>
             Deferred.succeed(writing, undefined).pipe(
@@ -273,7 +273,7 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
             ),
         }),
       ),
-    ).pipe(Layer.provide(SqlStorage.layer));
+    ).pipe(Layer.provide(SqlDatabase.layer));
 
     const { service, client } = yield* connect(Paused);
     yield* TestClock.adjust(19_999);
