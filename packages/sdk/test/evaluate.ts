@@ -16,7 +16,7 @@ import {
   type Node,
   type RelationPlan,
 } from "../src/internal/query.ts";
-import { encode, hasPath, readPath } from "../src/internal/value.ts";
+import { encode, readPath } from "../src/internal/value.ts";
 
 // Why a call has no value: it may still answer, or it finished without one.
 export const pending = Symbol("pending");
@@ -481,4 +481,9 @@ export function evaluate(
   }
 
   return rows.map(({ row }) => row);
+}
+
+function hasPath(input: unknown, path: readonly string[]) {
+  const field = path.at(-1);
+  return field === undefined || Reflect.has(readPath(input, path.slice(0, -1)) as object, field);
 }
