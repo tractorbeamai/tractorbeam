@@ -16,10 +16,10 @@ import {
   Transaction,
   type Database,
   type Table,
-  type View,
+  type Use,
+  view,
   type ViewError,
 } from "./database.ts";
-import { demand as demandOf } from "./demand.ts";
 import { difference, inputs, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
@@ -48,9 +48,6 @@ const Receipt = Schema.Struct({
   id: Schema.String,
   since: Schema.Int,
 });
-
-// One use of a function by a query.
-type Use = { readonly functionId: string; readonly key: string; readonly input: unknown };
 
 // The uses that `next` has beyond the copies of the same key in `last`.
 function added(next: readonly Use[], last: readonly Use[]) {
@@ -82,9 +79,6 @@ const inOrder = (a: { sequence: number }, b: { sequence: number }) => a.sequence
 
 // Keeps a "/" inside a name from reading as a separator.
 const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2F");
-
-const planId = ({ [Plan]: { from, steps, select } }: Query<Fields>) =>
-  encode([from, steps, select]);
 
 /**
  * Everything one pipeline has recorded, in the engine's terms. Each write lands
@@ -193,6 +187,15 @@ export const make = Effect.fnUntraced(function* (
           requests: from(edges)
             .semiJoin(unsettled, (edge, call) => eq(edge.parentLogicalCallId, call.logicalCallId))
             .select((edge) => edge),
+          settled: from(calls)
+            .where(({ status }) =>
+              or(
+                eq(status._tag, "Succeeded"),
+                eq(status._tag, "Failed"),
+                eq(status._tag, "Indeterminate"),
+              ),
+            )
+            .select((call) => ({ key: call.memoKey })),
           indeterminate: from(calls)
             .where((call) => eq(call.status._tag, "Indeterminate"))
             .select((call) => ({ id: call.logicalCallId })),
@@ -238,9 +241,6 @@ export const make = Effect.fnUntraced(function* (
     ),
   ]);
 
-  // Plan once per registration, including views with no downstream consumer.
-  const plans = [...pipeline.views, ...pipeline.outboxes];
-
   // What each name in a query refers to in storage.
   const sources = new Map<string, Source>();
 
@@ -269,6 +269,8 @@ export const make = Effect.fnUntraced(function* (
       fn.id,
       {
         key: Fn.keyParts(fn),
+        input: Schema.toType(fn.input),
+        settled: recorded.get(fn.id)!.settled,
         recorded: from(recorded.get(fn.id)!.table)
           .where((call) => eq(call.status._tag, "Succeeded"))
           .select((call) => ({ key: call.memoKey, value: call.status.value })),
@@ -276,46 +278,22 @@ export const make = Effect.fnUntraced(function* (
     ]),
   );
 
-  // Equal queries share one stored result.
-  const installed = new Map<string, View<unknown>>();
-
-  const results = new Map(
-    plans.map(({ query }) => {
-      const id = name("query", planId(query));
-      const schema = Schema.toType(query.schema);
-      const view = installed.get(id) ?? { id, schema, query, sources, answers };
-      installed.set(id, view);
-      return [query, view];
-    }),
-  );
-
-  for (const { id, query } of pipeline.views) {
-    sources.set(id, results.get(query)!);
-  }
+  // A name covers the query too, so a cursor can't resume a different one.
+  const install = (kind: string, { id, query }: { id: string; query: Query<Fields> }) =>
+    view(name(kind, id, encode(query[Plan])), query, { sources, answers });
 
   const functions = new Map(pipeline.functions.map((f) => [f.id, f]));
+  const views = new Map(pipeline.views.map((item) => [item.id, install("view", item)]));
 
-  // One view for each call in a query, with a row for each use of it.
-  const usesOf = (query: Query<Fields>, sources: ReadonlyMap<string, Source>) =>
-    demandOf(query[Plan]).map(({ functionId, level, uses }) => {
-      const { input } = functions.get(functionId)!;
-      const schema = Schema.Struct({ key: Schema.String, input: Schema.toType(input) });
-      const plan = { schema, [Plan]: uses };
-      const id = name("demand", planId(plan));
-      const view: View<Omit<Use, "functionId">> = { id, schema, query: plan, sources, answers };
-      return { functionId, level, view };
-    });
+  for (const [id, view] of views) {
+    sources.set(id, view);
+  }
 
-  const demands = new Map(
-    plans.map(({ query }) => [
-      query,
-      usesOf(query, sources).map(({ functionId, view }) => {
-        const shared = (installed.get(view.id) as typeof view | undefined) ?? view;
-        installed.set(view.id, shared);
-        return { functionId, view: shared };
-      }),
-    ]),
-  );
+  // Every query to keep current, including views with no downstream consumer.
+  const plans = [
+    ...Array.from(views.values(), (view) => ({ view, outbox: undefined })),
+    ...pipeline.outboxes.map((outbox) => ({ view: install("outbox", outbox), outbox: outbox.id })),
+  ];
 
   // The views and outboxes that each name in a query depends on. A function's
   // history depends on everything that calls the function.
@@ -323,24 +301,30 @@ export const make = Effect.fnUntraced(function* (
     pipeline.inboxes.map(({ id }) => [id, []]),
   );
 
-  for (const view of pipeline.views) {
-    producers.set(view.id, [view]);
+  for (const [id, view] of views) {
+    producers.set(
+      id,
+      plans.filter((plan) => plan.view === view),
+    );
   }
 
-  for (const outbox of pipeline.outboxes) {
-    producers.set(outbox.deliveries.id, [outbox]);
-    producers.set(outbox.physicalCalls.id, [outbox]);
+  for (const { id, deliveries, physicalCalls } of pipeline.outboxes) {
+    const writer = plans.filter((plan) => plan.outbox === id);
+    producers.set(deliveries.id, writer);
+    producers.set(physicalCalls.id, writer);
   }
 
   for (const fn of pipeline.functions) {
-    const callers = plans.filter(({ query }) => calledFunctions(query).includes(fn.id));
+    const callers = plans.filter(({ view }) => calledFunctions(view.query).includes(fn.id));
 
     for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
       producers.set(id, callers);
     }
   }
 
-  const missing = plans.flatMap(({ query }) => [...inputs(query)]).find((id) => !producers.has(id));
+  const missing = plans
+    .flatMap(({ view }) => [...inputs(view.query)])
+    .find((id) => !producers.has(id));
 
   if (missing !== undefined) {
     return yield* error(`Unknown input: ${missing}`);
@@ -350,7 +334,7 @@ export const make = Effect.fnUntraced(function* (
     const nodes = new Map(plans.map((plan) => [plan, Graph.addNode(graph, plan)]));
 
     for (const [plan, node] of nodes) {
-      for (const id of inputs(plan.query)) {
+      for (const id of inputs(plan.view.query)) {
         for (const producer of producers.get(id)!) {
           Graph.addEdge(graph, nodes.get(producer)!, node, undefined);
         }
@@ -372,11 +356,8 @@ export const make = Effect.fnUntraced(function* (
     ...[received, recorded, destinations, physicalTables].flatMap((tables) =>
       Array.from<{ table: Table<any> }, Table<any>>(tables.values(), ({ table }) => table),
     ),
-    ...installed.values(),
+    ...plans.map(({ view }) => view),
   );
-
-  // A view and an outbox can share stored rows. Only the view names a readable result.
-  const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
   // The calls without an outcome, and what they have requested. A request's child
   // can belong to another function, so callers match the two here.
@@ -409,35 +390,21 @@ export const make = Effect.fnUntraced(function* (
 
   type Write = { outbox: string; delivery: Delivery };
 
-  // A query's uses, including the writes of the current transaction.
-  const uses = Effect.fnUntraced(function* (query: Query<Fields>) {
-    const tx = yield* Transaction;
-    const found: Use[] = [];
-
-    for (const { functionId, view } of demands.get(query)!) {
-      for (const use of yield* tx.rows(view)) {
-        found.push({ functionId, ...use });
-      }
-    }
-
-    return found;
-  });
-
   // What each query used and each outbox held before a transition. Read it
   // before the transaction writes, since a view shows the writes made so far.
   const previous = Effect.gen(function* () {
     const tx = yield* Transaction;
-    const used = new Map<Query<Fields>, readonly Use[]>();
+    const used = new Map<string, readonly Use[]>();
     const rows = new Map<string, readonly unknown[]>();
 
-    for (const { query } of queries) {
-      const found = yield* uses(query);
-      used.set(query, found);
-    }
+    for (const { view, outbox } of queries) {
+      const found = yield* tx.uses(view);
+      used.set(view.id, found);
 
-    for (const { id, query } of destinations.values()) {
-      const current = yield* tx.rows(results.get(query)!);
-      rows.set(id, current);
+      if (outbox !== undefined) {
+        const current = yield* tx.rows(view);
+        rows.set(outbox, current);
+      }
     }
 
     return { used, rows };
@@ -564,8 +531,7 @@ export const make = Effect.fnUntraced(function* (
             functions,
             requests,
             Effect.fnUntraced(function* (functionId, input) {
-              const schema = Schema.toType(functions.get(functionId)!.input);
-              const key = yield* tx.memoKey(answers.get(functionId)!, input, schema);
+              const key = yield* tx.memoKey(answers.get(functionId)!, input);
               return yield* need({ functionId, key, input }, at);
             }),
           );
@@ -610,23 +576,22 @@ export const make = Effect.fnUntraced(function* (
       }
 
       // Registration orders each query after the calls whose history it reads.
-      for (const { id, query } of queries) {
-        const used = yield* uses(query);
+      for (const { view, outbox } of queries) {
+        const used = yield* tx.uses(view);
 
-        for (const use of added(used, before.used.get(query)!)) {
+        for (const use of added(used, before.used.get(view.id)!)) {
           yield* need(use, at);
         }
 
-        before.used.set(query, used);
-        const outbox = destinations.get(id);
+        before.used.set(view.id, used);
 
-        if (!outbox) {
+        if (outbox === undefined) {
           continue;
         }
 
-        const rows = yield* tx.rows(results.get(query)!);
-        const last = before.rows.get(id)!;
-        before.rows.set(id, rows);
+        const rows = yield* tx.rows(view);
+        const last = before.rows.get(outbox)!;
+        before.rows.set(outbox, rows);
         const changes = difference(rows, last);
 
         if (changes.length) {
@@ -639,7 +604,7 @@ export const make = Effect.fnUntraced(function* (
             status: DeliveryStatus.cases.Queued.make({}),
           };
 
-          yield* tx.put(outbox.table, delivery);
+          yield* tx.put(destinations.get(outbox)!.table, delivery);
         }
       }
     }
@@ -674,8 +639,8 @@ export const make = Effect.fnUntraced(function* (
       ids.add(childLogicalCallId);
     }
 
-    for (const { view } of [...demands.values()].flat()) {
-      for (const { key } of yield* db.rows(view)) {
+    for (const { view } of plans) {
+      for (const { key } of yield* db.uses(view)) {
         keys.add(key);
       }
     }
@@ -776,105 +741,33 @@ export const make = Effect.fnUntraced(function* (
       return yield* error(`Unknown function: ${unknown}`);
     }
 
+    const missing = [...inputs(query)].find((id) => !sources.has(id));
+
+    if (missing !== undefined) {
+      return yield* error(`Unknown input: ${missing}`);
+    }
+
     const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
-    const frozen = new Map<string, Source>();
-    const needed = inputs(query);
-    const steps = [query];
-
-    const viewOf = (query: Query<Fields>): View<unknown> => ({
-      id: name("query", planId(query)),
-      schema: Schema.toType(query.schema),
-      query,
-      sources: frozen,
-      answers,
-    });
-
-    for (const item of queries.toReversed()) {
-      if (pipeline.views.includes(item) && needed.has(item.id)) {
-        steps.unshift(item.query);
-        frozen.set(item.id, viewOf(item.query));
-
-        for (const source of inputs(item.query)) {
-          needed.add(source);
-        }
-      }
-    }
-
-    for (const id of needed) {
-      const source = sources.get(id);
-
-      if (!source) {
-        return yield* error(`Unknown input: ${id}`);
-      }
-
-      const inbox = received.get(id);
-
-      if (inbox) {
-        frozen.set(id, inbox.through(position));
-      }
-    }
+    const accepted = new Map(Array.from(received, ([id, inbox]) => [id, inbox.through(position)]));
+    const progress = yield* db.read(install("finite", { id: "", query }), accepted);
 
     const resume = Effect.gen(function* () {
-      for (;;) {
-        const [step] = steps as [Query<Fields>, ...Query<Fields>[]];
+      const { rows, needs } = yield* progress;
+      const find = ({ functionId, key }: Use) => db.get(recorded.get(functionId)!.table, key);
+      const calls = yield* Effect.forEach(needs, find, { concurrency: 1 });
+      const missing = needs.filter((_, index) => !calls[index]);
 
-        // Calls have no input position, so copy the history this step reads.
-        for (const id of inputs(step)) {
-          if (!frozen.has(id)) {
-            const history = sources.get(id) as Query<Fields>;
-            const copied = yield* db.query(history);
-            frozen.set(id, { schema: Schema.toType(history.schema), copied });
-          }
-        }
-
-        const waiting = new Map<string, Use>();
-        const missing: Use[] = [];
-        const levels = Map.groupBy(usesOf(step, frozen), ({ level }) => level);
-
-        for (const [, level] of [...levels].sort(([a], [b]) => a - b)) {
-          for (const { functionId, view } of level) {
-            for (const use of yield* db.rows(view)) {
-              const call = yield* db.get(recorded.get(functionId)!.table, use.key);
-
-              if (!call) {
-                missing.push({ functionId, ...use });
-              }
-
-              if (!call || !LogicalCall.settled(call)) {
-                waiting.set(use.key, { functionId, ...use });
-              }
-            }
-          }
-
-          if (waiting.size) {
-            break;
-          }
-        }
-
-        if (waiting.size) {
-          if (missing.length) {
-            yield* commit(
-              Effect.flatMap(previous, (before) => advance({ before, requests: missing })),
-            );
-          }
-
-          const needs: string[] = [];
-
-          for (const { functionId, key } of waiting.values()) {
-            const call = yield* db.get(recorded.get(functionId)!.table, key);
-            needs.push(call!.logicalCallId);
-          }
-
-          return { rows: [], needs, created: missing.length > 0 };
-        }
-
-        if (steps.length === 1) {
-          const rows = yield* db.rows(viewOf(step));
-          return { rows, needs: [], created: false };
-        }
-
-        steps.shift();
+      if (missing.length) {
+        yield* commit(Effect.flatMap(previous, (before) => advance({ before, requests: missing })));
       }
+
+      const waiting = yield* Effect.forEach(needs, find, { concurrency: 1 });
+
+      return {
+        rows,
+        needs: waiting.map((call) => call!.logicalCallId),
+        created: missing.length > 0,
+      };
     }).pipe(dataErrors, EngineError.refail);
 
     return { resume };

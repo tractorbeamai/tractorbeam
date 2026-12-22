@@ -10,7 +10,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Database, layerMemory, table, Transaction, type View } from "../src/internal/database.ts";
+import { Database, layerMemory, table, Transaction, view } from "../src/internal/database.ts";
 import { evaluate, pending } from "../src/internal/evaluate.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
 import { compile } from "../src/internal/sqlQuery.ts";
@@ -228,16 +228,13 @@ describe("both databases give the same rows, or fail for the same reason", () =>
         vectors: Arbitrary.array(Arbitrary.schema(vectors), { maxLength: 3 }),
       },
       ({ rows, vectors }) => {
-        const view: View<unknown> = {
-          id: "view",
-          schema: Schema.toType(query.schema),
-          query,
+        const target = view("view", query, {
           sources: new Map<string, Query.Query<any>>([
             ["items", q().select((r) => r)],
             ["points", Query.from(points).select((r) => r)],
           ]),
           answers: new Map(),
-        };
+        });
 
         const run = Effect.gen(function* () {
           const db = yield* Database;
@@ -257,7 +254,7 @@ describe("both databases give the same rows, or fail for the same reason", () =>
             }),
           );
 
-          const found = yield* db.rows(view);
+          const found = yield* db.rows(target);
           return found.map((row) => encode(rounded(row as object))).toSorted();
         }).pipe(
           Effect.catchTag("ViewError", ({ cause }) =>
