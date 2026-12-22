@@ -27,6 +27,7 @@ export default LocalPipelineEngine.run(
   {
     storage: SqliteClient.layer({ filename: "context.db" }),
     providers: Layer.mergeAll(Model, Reducto),
+    queries: { directory, lookup },
   },
   Effect.gen(function* () {
     const library = yield* Library;

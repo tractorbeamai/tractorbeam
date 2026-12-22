@@ -11,7 +11,7 @@ import type { Requirement } from "./resource.ts";
 import { preview } from "./sqlite/database.ts";
 import * as Worker from "./worker.ts";
 
-type Definition = { readonly id: string } & Required<Omit<Pipeline.Members, "queries">>;
+type Definition = { readonly id: string } & Required<Pipeline.Members>;
 
 const distinctInputs = Effect.fnUntraced(function* (
   db: Effect.Success<ReturnType<typeof preview>>,

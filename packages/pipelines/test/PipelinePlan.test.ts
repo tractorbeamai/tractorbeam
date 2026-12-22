@@ -36,7 +36,7 @@ it.effect(
         }),
       });
 
-      const lookup = Query.parameterized({ name: Schema.String }, ({ name }) =>
+      const lookup = Query.makeParametric({ name: Schema.String }, ({ name }) =>
         Query.from(pages)
           .where((p) => eq(p.text, name))
           .select((p) => ({ answer: extract.call(p) })),
@@ -45,7 +45,6 @@ it.effect(
       const library = Pipeline.make("Library", {
         inboxes: [pages],
         functions: [extract],
-        queries: { lookup },
       });
 
       const Live = LocalPipelineEngine.layerSql(library).pipe(Layer.provide(model.layer()));
@@ -59,7 +58,7 @@ it.effect(
         });
       }).pipe(Effect.provide(Live));
 
-      const query = library.queries.lookup({ name: row.text });
+      const query = lookup({ name: row.text });
 
       const catalog = View.make("Catalog", {
         query: Query.from(pages).select((p) => ({ result: extract.call(p) })),

@@ -149,6 +149,8 @@ LocalPipelineEngine.run(AgentAnalytics, { storage: Storage, providers: ModelLive
 
 const Numbers = Inbox.make("Numbers", { schema: Schema.Struct({ value: Schema.Int }) });
 const numbers = Query.from(Numbers).select((n) => n);
+// @ts-expect-error Query names belong to the runner, not the registered pipeline.
+Pipeline.make("Numbers", { inboxes: [Numbers], queries: { numbers } });
 const Copy = View.make("Copy", { query: numbers });
 const Send = Outbox.make("Send", { query: numbers, to: () => Effect.asVoid(Model) });
 const Declared = Outbox.make("Declared", { query: numbers });

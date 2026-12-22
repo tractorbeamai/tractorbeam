@@ -22,8 +22,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Runtime from "effect/Runtime";
 
-import { Entry } from "./localPipelineEngine.ts";
-import type { Queries } from "./pipeline.ts";
+import { Entry, type Queries } from "./localPipelineEngine.ts";
 import { onEvent, withReport } from "./pipelineReport.ts";
 import type * as Preview from "./preview.ts";
 import type { Fields, Query } from "./query.ts";

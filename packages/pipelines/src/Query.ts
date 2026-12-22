@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import type { Fields, Query as Definition } from "./internal/query.ts";
 
 /** Keep the input schema beside a query builder so the CLI can decode its flags. */
-export function parameterized<
+export function makeParametric<
   P extends Record<string, Schema.Codec<unknown, string>>,
   F extends Fields,
 >(fields: P, build: (input: Schema.Struct.Type<P>) => Definition<F>) {

@@ -61,7 +61,7 @@ A failed function call doesn't fail the program, because the pipeline [records i
 
 ### Plan a change and run one query
 
-The [context starter](../../starters/context/src/Library.ts) lists `queries: { directory, lookup }` in `Pipeline.make`. A view keeps its result current. A named query only asks for work when you evaluate it. You can still evaluate a query without giving it a name.
+The [context starter](../../starters/context/tractorbeam.run.ts) passes `queries: { directory, lookup }` to `LocalPipelineEngine.run`. The names and flag schemas stay in the CLI. The database receives only the query you choose to evaluate. Adding a name creates no continuous work and requires no change to `Pipeline.make`.
 
 ```sh
 npx tractorbeam query
@@ -71,7 +71,7 @@ npx tractorbeam query lookup --name "Solar Turbines"
 npx tractorbeam inspect
 ```
 
-`query` lists names. `query lookup` evaluates the same query as `library.evaluate(lookup({ name: "Solar Turbines" }))`. `Query.parameterized` takes a record of Effect schemas and a function that builds the query. Each field becomes a required string flag. Use `Schema.NumberFromString` to decode a numeric flag.
+`query` lists names without opening storage. `query lookup` evaluates the same query as `library.evaluate(lookup({ name: "Solar Turbines" }))`. `Query.makeParametric` takes a record of Effect schemas and a function that builds the query. Each field becomes a required string flag. Use `Schema.NumberFromString` to decode a numeric flag.
 
 `plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. `inspect` shows stored outcomes and physical call counts across runs.
 

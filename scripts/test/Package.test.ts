@@ -233,6 +233,10 @@ it("plans and inspects without credentials and runs just the named query", () =>
   forget();
   const noKeys = { OPENAI_API_KEY: undefined, REDUCTO_API_KEY: undefined };
   const args = ["lookup", "--name", "Solar Turbines"];
+  const listed = command(["query"], noKeys);
+  expect(listed).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+  expect(listed.stdout).toContain("directory, lookup");
+  expect(fs.existsSync(path.join(app, "context.db"))).toBe(false);
   const empty = command(["plan"], noKeys);
   expect(empty).toMatchObject({ status: 0, parses: 0, extractions: 0 });
   expect(empty.stdout).toContain("No functions executed");

@@ -105,6 +105,17 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
 
 export const Entry = Symbol.for("@tractorbeam/pipelines/LocalPipelineEngine/Entry");
 
+export type Queries = Readonly<
+  Record<
+    string,
+    | Query<Fields>
+    | {
+        readonly parameters: readonly string[];
+        readonly decode: (values: unknown) => Effect.Effect<Query<Fields>, Schema.SchemaError>;
+      }
+  >
+>;
+
 /**
  * Runs a program against one pipeline with everything it needs: `storage` holds
  * the pipeline's state, and `providers` supplies the services that its functions,
@@ -123,6 +134,7 @@ export function run<P extends Worker.Implemented, Id, StorageError, ProvidersErr
     },
   options: {
     readonly storage: Layer.Layer<SqlClient.SqlClient, StorageError>;
+    readonly queries?: Queries;
     // Inferring from the pipeline and program alone reports a missing service here.
     readonly providers: Layer.Layer<
       NoInfer<Worker.LocalRequirements<P> | Exclude<R, Id>>,
@@ -145,7 +157,7 @@ export function run<P extends Worker.Implemented, Id, StorageError, ProvidersErr
   // Each CLI command runs only its own effect. Planning never provides the live engine.
   return Object.assign(application, {
     [Entry]: {
-      queries: pipeline.queries,
+      queries: options.queries ?? {},
       plan: (query?: Query<Fields>) =>
         Effect.provide(Preview.plan(pipeline, query), options.storage),
       inspect: Effect.provide(Preview.inspect(pipeline), options.storage),
