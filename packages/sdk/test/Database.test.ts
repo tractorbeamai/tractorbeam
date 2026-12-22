@@ -264,6 +264,26 @@ describe.each([
       }).pipe(Effect.provide(Layer.fresh(layer))),
   );
 
+  it.effect("concurrent transactions don't lose each other's writes", () =>
+    Effect.gen(function* () {
+      const db = yield* Database;
+      yield* db.define(jobs);
+
+      const increment = db.transaction(
+        Effect.gen(function* () {
+          const tx = yield* Transaction;
+          const job = yield* tx.get(jobs, "a");
+          yield* Effect.yieldNow;
+          yield* tx.put(jobs, { id: "a", state: "done", n: (job?.n ?? 0) + 1 });
+        }),
+      );
+
+      yield* Effect.all(Effect.replicate(increment, 5), { concurrency: 5 });
+      const job = yield* db.get(jobs, "a");
+      expect(job?.n).toBe(5);
+    }).pipe(Effect.provide(Layer.fresh(layer))),
+  );
+
   it.effect("a subscriber sees each commit without waiting for the clock", () =>
     Effect.gen(function* () {
       const db = yield* Database;
