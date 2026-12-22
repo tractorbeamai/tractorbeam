@@ -120,6 +120,7 @@ it.effect.prop(
   ({ keys, maxSize, choices }) => {
     let turn = 0;
     const choose = (n: number) => choices[turn++ % choices.length]! % n;
+    const inputs = keys.map((text, id) => ({ text, id: String(id) }));
     const planned: string[][] = [];
     const started: string[][] = [];
     const physical = new Set<string>();
@@ -128,18 +129,24 @@ it.effect.prop(
     const Scattered = Layer.succeed(Scheduler.Scheduler, {
       select: ({ pending }) =>
         Effect.sync(() => {
+          // IDs are queue positions, and the queue holds the inputs not yet planned, in order.
+          const waiting = inputs.filter(({ id }) => !planned.flat().includes(id));
           const first = pending[choose(pending.length)]!;
           const size = 1 + choose(first.maxSize);
           const peers = choose(2) ? pending.toReversed() : pending;
           const calls: [number, ...number[]] = [first.id];
 
           for (const { id } of peers) {
-            if (calls.length < size && id !== first.id && keys[id] === keys[first.id]) {
+            if (
+              calls.length < size &&
+              id !== first.id &&
+              waiting[id]!.text === waiting[first.id]!.text
+            ) {
               calls.push(id);
             }
           }
 
-          planned.push(calls.map(String));
+          planned.push(calls.map((id) => waiting[id]!.id));
           return { calls };
         }),
     });
@@ -168,7 +175,6 @@ it.effect.prop(
       outboxes: [],
     });
 
-    const inputs = keys.map((text, id) => ({ text, id: String(id) }));
     const query = Query.from(Requests).select((r) => ({ label: Label.call(r) }));
     return Effect.gen(function* () {
       const service = yield* pipeline;

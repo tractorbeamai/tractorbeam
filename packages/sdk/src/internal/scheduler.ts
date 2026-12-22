@@ -6,8 +6,8 @@ import * as Order from "effect/Order";
 
 import type * as Resource from "./resource.ts";
 
-// IDs name inputs in this snapshot. The engine includes the compatible
-// input group and the function's projected fields in each batch key.
+// IDs name inputs in this snapshot. Each batch key holds the pipeline, the
+// function and the input's projected fields.
 export type Computation = {
   readonly id: number;
   readonly maxSize: number;

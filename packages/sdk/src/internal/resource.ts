@@ -24,7 +24,7 @@ export type Decision = typeof Decision.Type;
 const isDecision = Schema.is(Decision);
 
 export type Demand = {
-  readonly rows: readonly unknown[];
+  readonly row: unknown;
   readonly plans: readonly Query<Fields>[];
 };
 
@@ -54,7 +54,7 @@ export type Requirement<I, Id = string> = {
   readonly fields: Readonly<Record<string, string>>;
   readonly tables: Tables;
   readonly prepare: Effect.Effect<
-    (inputs: readonly unknown[]) => Effect.Effect<Demand, Schema.SchemaError>,
+    (input: unknown) => Effect.Effect<Demand, Schema.SchemaError>,
     never,
     Id
   >;
@@ -75,7 +75,7 @@ export function make<N extends string, F extends Fields = {}>(
   const ids = new Set<string>(Object.values(tables).map((table) => table.id));
   const demand = Schema.toType(schema);
   const stored = demand.annotate({ parseOptions: { onExcessProperty: "error" } });
-  const decode = Schema.decodeUnknownEffect(Schema.Array(demand));
+  const decode = Schema.decodeUnknownEffect(demand);
 
   function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
     return {
@@ -100,8 +100,7 @@ export function make<N extends string, F extends Fields = {}>(
             ]),
           );
 
-        return (inputs: readonly unknown[]) =>
-          Effect.map(decode(inputs.map(project)), (rows) => ({ rows, plans }));
+        return (input: unknown) => Effect.map(decode(project(input)), (row) => ({ row, plans }));
       }),
     };
   }

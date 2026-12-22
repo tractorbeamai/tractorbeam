@@ -10,13 +10,14 @@ import type { Delivery } from "./outbox.ts";
 import type { Ended, replyAt } from "./physicalCall.ts";
 import type { EngineError } from "./pipelineEngine.ts";
 import { from } from "./query.ts";
-import { Call, type Results } from "./workerProtocol.ts";
+import { Call, ParentSpan, type Results } from "./workerProtocol.ts";
 
 export type Attempt = {
   logicalCallId: string;
   input: unknown;
   attempt: number;
-  delay: number;
+  readyAt: number;
+  trace: typeof ParentSpan.Type | undefined;
   results?: typeof Results.Type;
 };
 
@@ -30,6 +31,10 @@ export function LogicalCall(fn: Fn.Logical) {
     since: Schema.UndefinedOr(Schema.Int),
     logicalCallId: Schema.String,
     attempt: Schema.Int,
+    // When its next attempt can start, in milliseconds. Orders the queue.
+    readyAt: Schema.Finite,
+    // The span that first needed it. A worker's own spans continue it.
+    trace: Schema.UndefinedOr(ParentSpan),
     status: Fn.status(Schema.toType(fn.output), Schema.toType(fn.error)),
   });
 }
@@ -62,13 +67,14 @@ export function settled({ status }: LogicalCall) {
 
 type Retry = NonNullable<Fn.ExecutionOptions["retry"]>;
 
-const delay = (policy: Retry, attempt: number) =>
-  attempt > 1
-    ? Math.min(
-        Duration.toMillis(policy.maxDelay ?? Duration.infinity),
-        Duration.toMillis(policy.initialDelay ?? 0) * (policy.multiplier ?? 2) ** (attempt - 2),
-      )
-    : 0;
+// The delay after this many attempts. Growth can overflow a number, so cap it.
+const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: number) =>
+  Math.min(
+    Duration.toMillis(maxDelay ?? Duration.infinity),
+    Duration.toMillis(initialDelay) *
+      Math.min(multiplier ** (attempts - 1), Number.MAX_SAFE_INTEGER),
+    Number.MAX_SAFE_INTEGER,
+  );
 
 type Work = LogicalCall | Delivery;
 
@@ -120,7 +126,7 @@ export function waitingOn(ids: Iterable<string>, { calls, requests }: Unsettled)
   return found;
 }
 
-export function next(call: Work, retry: Retry, unsettled: Unsettled): Attempt | undefined {
+export function next(call: Work, unsettled: Unsettled): Attempt | undefined {
   const attempt = ordinal(call);
 
   if (attempt === undefined) {
@@ -135,13 +141,14 @@ export function next(call: Work, retry: Retry, unsettled: Unsettled): Attempt | 
         }
       : call;
 
-  if (Status.guards.Suspended(call.status)) {
-    return awaited(logicalCallId, unsettled.requests).some((id) => !unsettled.calls.has(id))
-      ? { logicalCallId, input, attempt, delay: 0 }
-      : undefined;
+  if (
+    Status.guards.Suspended(call.status) &&
+    awaited(logicalCallId, unsettled.requests).every((id) => unsettled.calls.has(id))
+  ) {
+    return;
   }
 
-  return { logicalCallId, input, attempt, delay: delay(retry, attempt) };
+  return { logicalCallId, input, attempt, readyAt: call.readyAt, trace: call.trace };
 }
 
 export function start<W extends Work>(call: W): W {
@@ -158,7 +165,7 @@ export type Reply = ReturnType<typeof replyAt>;
 
 // Decides what follows from how the last physical call ended, if there was one.
 // Nothing else compares attempts with the budget.
-function close<W extends Work>(call: W, last: Ended | undefined, budget: number): W {
+function close<W extends Work>(call: W, last: Ended | undefined, retry: Retry, at: number): W {
   if (!last) {
     return { ...call, status: queued };
   }
@@ -171,7 +178,7 @@ function close<W extends Work>(call: W, last: Ended | undefined, budget: number)
 
   const failure = Predicate.isTagged(reply, "Failure") ? reply : undefined;
 
-  if (call.attempt < budget) {
+  if (call.attempt < retry.maxAttempts) {
     const status =
       "deliveryId" in call
         ? DeliveryStatus.cases.Retrying.make({
@@ -179,7 +186,7 @@ function close<W extends Work>(call: W, last: Ended | undefined, budget: number)
           })
         : Status.cases.Retrying.make({});
 
-    return { ...call, status };
+    return { ...call, status, readyAt: at + delay(retry, call.attempt) };
   }
 
   const status = failure
@@ -189,7 +196,12 @@ function close<W extends Work>(call: W, last: Ended | undefined, budget: number)
   return { ...call, status };
 }
 
-export function settle<W extends Work>(call: W, reply: Ended["reply"], budget: number): W {
+export function settle<W extends Work>(
+  call: W,
+  reply: Ended["reply"],
+  retry: Retry,
+  at: number,
+): W {
   if (!Status.guards.Running(call.status)) {
     throw new Error(`Cannot settle ${call.status._tag}`);
   }
@@ -203,7 +215,7 @@ export function settle<W extends Work>(call: W, reply: Ended["reply"], budget: n
     return { ...call, status };
   }
 
-  return close(call, { reply }, budget);
+  return close(call, { reply }, retry, at);
 }
 
 /** Holds unfinished work until the pipeline is reopened. */
@@ -216,12 +228,17 @@ export function stop<W extends Work>(call: W, { cause }: EngineError): W {
   return { ...call, status: Status.cases.Stopped.make({ reason }) };
 }
 
-/** Applies the current budget to work that the previous process left behind. */
-export function recover<W extends Work>(call: W, last: Ended | undefined, budget: number): W {
+/** Applies the current retry policy to work that the previous process left behind. */
+export function recover<W extends Work>(
+  call: W,
+  last: Ended | undefined,
+  retry: Retry,
+  at: number,
+): W {
   const { Running, Retrying, Stopped } = Status.guards;
 
   return Running(call.status) || Retrying(call.status) || Stopped(call.status)
-    ? close(call, last, budget)
+    ? close(call, last, retry, at)
     : call;
 }
 

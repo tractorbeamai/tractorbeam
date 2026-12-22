@@ -23,7 +23,7 @@ The engine and its storage are separate modules. The engine schedules work, runs
 
 Each of those operations lands as one transaction. [Pipeline storage](packages/sdk/src/internal/pipelineStorage.ts) writes the triggering fact (receipt and inputs or execution progress), call history and outbox changes. The [database](packages/sdk/src/internal/database.ts) then recomputes every view of that pipeline and commits a new version of each with those writes. Calls without an outcome tell the engine what to resume.
 
-The engine keeps no copy of stored state, and only reopening a pipeline loads the whole call history, to find how each unfinished call's last attempt ended. Storage finds a call by its memo key and asks the database for the rest: the calls without an outcome, what those calls requested, and the deliveries without an acknowledgement. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. Each operation reads the current rows, applies the change with everything that follows from it, and writes the rows that changed. Each read decodes whole tables and evaluates the query over them, with no index or cache. This is a reference engine: it favors one obvious way to get the right answer over speed. Once an operation lands, the engine wakes waiters and schedules whatever became ready. Only state that a restart should discard stays in the process: queued work, retry timers and the live error behind each stopped call. Stored rows have no order, so calls and deliveries carry a sequence number.
+The engine keeps no copy of stored state, and only reopening a pipeline loads the whole call history, to find how each unfinished call's last attempt ended. Storage finds a call by its memo key and asks the database for the rest: the calls without an outcome, what those calls requested, and the deliveries without an acknowledgement. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. Each operation reads the current rows, applies the change with everything that follows from it, and writes the rows that changed. Each read decodes whole tables and evaluates the query over them, with no index or cache. This is a reference engine: it favors one obvious way to get the right answer over speed. Once an operation lands, the engine wakes waiters and free slots. Each free slot asks storage again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
 
 Each inbox, function and outbox has its own tables, named `<pipeline>/<kind>/<id>`. Open the file with any SQLite client to read them:
 
@@ -63,7 +63,7 @@ In both HTTP examples, [LocalPipelineEngine](packages/sdk/src/internal/localPipe
 
 ## Placement stays in the engine
 
-The [scheduler](packages/sdk/src/internal/scheduler.ts) proposes a batch from [pending logical calls](packages/sdk/src/internal/localPipelineEngine.ts). The engine rechecks eligibility and [resource budgets](packages/sdk/src/internal/resourceBudgets.ts) under the writer lock. It reserves capacity and records the ordered mapping to logical calls before dispatch. A transport retry keeps the physical call ID. A new physical call gets a fresh ID. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
+The [scheduler](packages/sdk/src/internal/scheduler.ts) proposes a batch from [the calls and deliveries that can start](packages/sdk/src/internal/localPipelineEngine.ts), longest ready first. Calls to one function in one pipeline can share a batch even when different inserts needed them. The engine rechecks eligibility and [resource budgets](packages/sdk/src/internal/resourceBudgets.ts) under the writer lock. It reserves capacity and records the ordered mapping to logical calls before dispatch. A transport retry keeps the physical call ID. A new physical call gets a fresh ID. A worker needs the inputs and its own dependencies. It never needs the pending relation, the query plan or the optimization policy.
 
 ### A worker can only acquire work that fits the shared budget
 
@@ -75,7 +75,7 @@ Pipelines registered with the same engine share its [resource limits](packages/s
 
 Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same demand schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
 
-The engine projects and validates demand for a group of inputs before making them available to the scheduler. It checks capacity again at admission and charges only the inputs it dispatches.
+The engine projects and validates the demand of each input when a free slot looks for work, and stops a call whose demand is invalid. It checks capacity again at admission and charges only the inputs it dispatches.
 
 ### Policies query the engine's accounting rows
 
@@ -96,7 +96,7 @@ The [built-in policies](packages/sdk/src/internal/resourcePolicy.ts) use the sam
 
 `Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ calls })`, an Effect that combines the resource decisions for a candidate. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs refer to one selection snapshot. Combine only distinct entries with equal batch keys, up to `maxSize`. The [HTTP test](packages/sdk/test/Assignments.test.ts) exercises the same contract as an in-process slot.
 
-Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. A single input above a permanent ceiling fails the submission with `Unschedulable`. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
+Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. When a free slot finds a single input above a permanent ceiling, the engine stops that call with `Unschedulable`, and every wait that needs it fails. The other inputs still run. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
 
 Only the engine can admit work. Selection and encoding can suspend, so the writer rechecks membership, attempt, replay readiness and resource constraints before committing the start. A custom selector cannot override a capacity or eligibility veto.
 

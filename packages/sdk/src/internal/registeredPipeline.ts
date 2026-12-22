@@ -6,7 +6,6 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import type { EngineStorage } from "./engineStorage.ts";
 import type * as Fn from "./fn.ts";
-import type * as LogicalCall from "./logicalCall.ts";
 import type * as Pipeline from "./pipeline.ts";
 import * as PipelineEngine from "./pipelineEngine.ts";
 import type { Fields, Query } from "./query.ts";
@@ -19,7 +18,6 @@ type Engine = {
   wake: Effect.Effect<void>;
   stopped: Effect.Effect<never, PipelineEngine.EngineError>;
   retry: (id: string) => NonNullable<Fn.ExecutionOptions["retry"]>;
-  schedule: (id: string, calls: readonly LogicalCall.Attempt[]) => Effect.Effect<void>;
 };
 
 export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan, engine: Engine) {
@@ -61,7 +59,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         yield* follow;
       } else if (needs.length) {
         // One of these may have been idle until now.
-        yield* schedule;
+        yield* engine.wake;
       }
 
       if (failure) {
@@ -87,27 +85,22 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     reads.add(waiting);
 
     return yield* run.pipe(
-      Effect.ensuring(Effect.sync(() => reads.delete(waiting))),
+      // Nothing may need these calls any more.
+      Effect.ensuring(
+        Effect.andThen(
+          Effect.sync(() => reads.delete(waiting)),
+          engine.wake,
+        ),
+      ),
       Effect.forkIn(engine.scope),
     );
   });
 
-  // Starts whatever a change made ready.
-  const follow = Effect.gen(function* () {
-    yield* wake;
-    yield* engine.wake;
-    yield* schedule;
-  });
-
-  const ready = Effect.suspend(() => storage.ready(awaited()));
-
-  const schedule = Effect.gen(function* () {
-    for (const [id, calls] of yield* ready) {
-      yield* engine.schedule(id, calls);
-    }
-  });
+  // Lets waiters and free slots see a change.
+  const follow = Effect.andThen(wake, engine.wake);
 
   const registration = {
+    ready: Effect.suspend(() => storage.ready(awaited())),
     running: storage.running,
     find: storage.find,
     start: (...args: Parameters<typeof storage.start>) =>
@@ -116,18 +109,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       Effect.andThen(storage.stop(...args), follow),
     settle: (...args: Parameters<typeof storage.settle>) =>
       Effect.andThen(storage.settle(...args), follow),
-    // The IDs of the given attempts that can still start.
-    eligible: Effect.fnUntraced(function* (id: string, calls: readonly LogicalCall.Attempt[]) {
-      const groups = yield* ready;
-      const current = groups.get(id) ?? [];
-      const attempts = new Map(current.map((call) => [call.logicalCallId, call.attempt]));
-
-      return new Set(
-        calls
-          .filter((call) => attempts.get(call.logicalCallId) === call.attempt)
-          .map((call) => call.logicalCallId),
-      );
-    }),
   };
 
   yield* storage.recover;
