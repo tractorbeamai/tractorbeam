@@ -5,7 +5,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { difference, evaluate, inputs } from "./evaluate.ts";
+import { calledFunctions, difference, evaluate, inputs, pending } from "./evaluate.ts";
 import { type Frame, InvalidCursor, type Snapshot } from "./pipelineEngine.ts";
 import type { Change, Fields, Query } from "./query.ts";
 
@@ -16,6 +16,12 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>(
     return Effect.mapError(effect, (cause) => DatabaseError.make({ cause }));
   }
 }
+
+// A view's query can't be computed from the stored rows, such as after an
+// overflow. The database itself still works.
+export class ViewError extends Schema.TaggedError<ViewError>(
+  "@tractorbeam/sdk/internal/storage/ViewError",
+)("ViewError", { view: Schema.String, cause: Schema.Defect() }) {}
 
 // Storage keeps the encoded side of each schema, so transformations round-trip
 // on read. The key names a row. Rows have no order.
@@ -33,11 +39,26 @@ export function table<const N extends string, F extends Fields>(
   return { kind: "table" as const, id, schema, ...options };
 }
 
-// The rows the engine computed for a query. Storage keeps every version so that
-// a cursor can name one.
+// A relation as queries see it: a table with each stored row reshaped.
+export type Relation = { readonly table: Table<any>; readonly row: (stored: any) => unknown };
+
+// Where a query finds the recorded answers to one function's calls.
+export type Answers = {
+  readonly table: Table<any>;
+  readonly key: (input: unknown) => string;
+  // The answer a stored row holds, if it has one yet.
+  readonly answer: (stored: any) => { readonly key: string; readonly value: unknown } | undefined;
+};
+
+// A query that storage keeps current. Every transaction that writes to a table
+// defined together with the view adds a version, so that a cursor can name one.
+// The view has no rows before the first.
 export interface View<A> {
   readonly id: string;
   readonly schema: Schema.Schema<A>;
+  readonly query: Query<Fields>;
+  readonly sources: ReadonlyMap<string, Relation | View<any>>;
+  readonly answers: ReadonlyMap<string, Answers>;
 }
 
 type Reads = {
@@ -60,23 +81,23 @@ export class Transaction extends Context.Service<
       row: A,
     ) => Effect.Effect<A, DatabaseError | Schema.SchemaError>;
     readonly delete: <A>(table: Table<A>, key: string) => Effect.Effect<void, DatabaseError>;
-    // TODO: Remove both once the database maintains views itself.
-    readonly rows: <A>(view: View<A>) => Effect.Effect<readonly A[], DatabaseError>;
-    readonly publish: <A>(
-      view: View<A>,
-      rows: readonly A[],
-    ) => Effect.Effect<readonly A[], DatabaseError | Schema.SchemaError>;
+    // A view's rows, including the effect of this transaction's writes.
+    readonly rows: <A>(view: View<A>) => Effect.Effect<readonly A[], DatabaseError | ViewError>;
   }
 >()("@tractorbeam/sdk/internal/storage/Transaction") {}
 
 export class Storage extends Context.Service<
   Storage,
   Reads & {
-    // Creates the tables. Fails if storage already holds one with other columns.
-    readonly define: (...tables: readonly Table<any>[]) => Effect.Effect<void, DatabaseError>;
+    // Creates the tables and installs the views over them. Fails if storage
+    // already holds a table with other columns.
+    readonly define: (
+      ...definitions: readonly (Table<any> | View<any>)[]
+    ) => Effect.Effect<void, DatabaseError>;
+    // Commits the writes together with the views they change.
     readonly transaction: <A, E>(
       body: Effect.Effect<A, E, Transaction>,
-    ) => Effect.Effect<A, E | DatabaseError>;
+    ) => Effect.Effect<A, E | DatabaseError | ViewError>;
     readonly snapshot: <A>(view: View<A>) => Effect.Effect<Snapshot<A>, DatabaseError>;
     readonly subscribe: <A>(
       view: View<A>,
@@ -126,6 +147,8 @@ export function make(
   ) => Effect.Effect<A, E | DatabaseError>,
 ) {
   const tables = new Map<string, Table<unknown>>();
+  // The views defined together with each table.
+  const installed = new Map<string, readonly View<unknown>[]>();
 
   const decode = <A>(schema: Schema.Schema<A>, payload: string) =>
     Schema.decodeEffect(codec(schema))(payload).pipe(DatabaseError.refail);
@@ -137,6 +160,74 @@ export function make(
       revision: record?.revision ?? 0,
       rows: record ? yield* decode(Schema.Array(view.schema), record.payload) : [],
     };
+  });
+
+  const scan = Effect.fnUntraced(function* <A>(from: Store, table: Table<A>) {
+    const payloads = yield* from.scan(table.id);
+    const decodeRow = Schema.decodeEffect(codec(table.schema));
+
+    return yield* Effect.forEach(payloads, (payload) => decodeRow(payload), {
+      concurrency: 1,
+    }).pipe(DatabaseError.refail);
+  });
+
+  const compute = Effect.fnUntraced(function* (
+    from: Store,
+    view: View<unknown>,
+  ): Effect.fn.Return<readonly unknown[], DatabaseError | ViewError> {
+    const sources = new Map<string, readonly unknown[]>();
+
+    for (const id of inputs(view.query)) {
+      const source = view.sources.get(id);
+
+      if (!source) {
+        return yield* DatabaseError.make({ cause: `Unknown relation: ${id}` });
+      }
+
+      const rows = yield* "query" in source
+        ? compute(from, source)
+        : Effect.map(scan(from, source.table), (stored) => stored.map(source.row));
+
+      sources.set(id, rows);
+    }
+
+    const answers = new Map<string, ReadonlyMap<string, unknown>>();
+
+    for (const name of calledFunctions(view.query)) {
+      const { table, answer } = view.answers.get(name)!;
+      const rows = yield* scan(from, table);
+
+      answers.set(
+        name,
+        new Map(
+          rows.flatMap((row) => {
+            const found = answer(row);
+            return found ? [[found.key, found.value] as const] : [];
+          }),
+        ),
+      );
+    }
+
+    const key = (name: string, input: unknown) => view.answers.get(name)!.key(input);
+
+    const lookup = (name: string, input: unknown) => {
+      const recorded = answers.get(name)!;
+      const id = key(name, input);
+      return recorded.has(id) ? recorded.get(id) : pending;
+    };
+
+    const rows = yield* Effect.try({
+      try: () => evaluate(view.query, sources, lookup, key),
+      catch: (cause) => ViewError.make({ view: view.id, cause }),
+    });
+
+    // Another view must read these rows as storage will return them.
+    const stored = view.schema.pipe(Schema.Array, codec);
+
+    return yield* Schema.encodeEffect(stored)(rows).pipe(
+      Effect.flatMap(Schema.decodeEffect(stored)),
+      Effect.mapError((cause) => ViewError.make({ view: view.id, cause })),
+    );
   });
 
   const reads = (from: Store): Reads => ({
@@ -155,13 +246,7 @@ export function make(
           return yield* DatabaseError.make({ cause: `Unknown table: ${id}` });
         }
 
-        const payloads = yield* from.scan(id);
-        const decodeRow = Schema.decodeEffect(codec(table.schema));
-
-        const rows = yield* Effect.forEach(payloads, (payload) => decodeRow(payload), {
-          concurrency: 1,
-        }).pipe(DatabaseError.refail);
-
+        const rows = yield* scan(from, table);
         sources.set(id, rows);
       }
 
@@ -175,8 +260,14 @@ export function make(
     }),
   });
 
-  const write = (to: Store) =>
-    Transaction.of({
+  const write = (to: Store, stale: Set<View<unknown>>) => {
+    const touch = (table: string) => {
+      for (const view of installed.get(table) ?? []) {
+        stale.add(view);
+      }
+    };
+
+    return Transaction.of({
       ...reads(to),
       put: Effect.fnUntraced(function* (table, row) {
         const payload = yield* Schema.encodeEffect(codec(table.schema))(row);
@@ -184,28 +275,54 @@ export function make(
         // undefined value reads back as null.
         const saved = yield* Schema.decodeEffect(codec(table.schema))(payload);
         yield* to.put(table.id, table.key(saved), payload);
+        touch(table.id);
         return saved;
       }),
-      delete: (table, key) => to.delete(table.id, key),
-      rows: (view) => Effect.map(load(to, view), ({ rows }) => rows),
-      publish: Effect.fnUntraced(function* (view, rows) {
-        const versions = view.schema.pipe(Schema.Array, codec);
-        const payload = yield* Schema.encodeEffect(versions)(rows);
-        const saved = yield* Schema.decodeEffect(versions)(payload);
-        yield* to.publish(view.id, payload);
-        return saved;
-      }),
+      delete: (table, key) => {
+        touch(table.id);
+        return to.delete(table.id, key);
+      },
+      rows: <A>(view: View<A>) =>
+        stale.has(view)
+          ? (compute(to, view) as Effect.Effect<readonly A[], DatabaseError | ViewError>)
+          : Effect.map(load(to, view), ({ rows }) => rows),
     });
+  };
+
+  const refresh = Effect.fnUntraced(function* (to: Store, stale: ReadonlySet<View<unknown>>) {
+    for (const view of stale) {
+      const rows = yield* compute(to, view);
+
+      const payload = yield* Schema.encodeEffect(view.schema.pipe(Schema.Array, codec))(rows).pipe(
+        DatabaseError.refail,
+      );
+
+      yield* to.publish(view.id, payload);
+    }
+  });
 
   return Storage.of({
     ...reads(store),
     define: Effect.fnUntraced(function* (...definitions) {
-      for (const table of definitions) {
-        yield* store.create(table);
-        tables.set(table.id, table);
+      const views = definitions.filter((definition) => "query" in definition);
+
+      for (const definition of definitions) {
+        if (!("query" in definition)) {
+          yield* store.create(definition);
+          tables.set(definition.id, definition);
+          installed.set(definition.id, views);
+        }
       }
     }),
-    transaction: (body) => transact((tx) => Effect.provideService(body, Transaction, write(tx))),
+    transaction: <A, E>(body: Effect.Effect<A, E, Transaction>) =>
+      transact((tx) => {
+        const stale = new Set<View<unknown>>();
+
+        return body.pipe(
+          Effect.provideService(Transaction, write(tx, stale)),
+          Effect.tap(() => refresh(tx, stale)),
+        );
+      }),
     snapshot: (view) =>
       Effect.flatMap(load(store, view), (data) =>
         Effect.map(encodeCursor(view.id, data.revision), (cursor) => ({
@@ -256,14 +373,14 @@ export function make(
   });
 }
 
-type Relation = {
+type Stored = {
   rows: Map<string, string>;
   versions: Version[];
 };
 
 function memoryStore(
-  read: (name: string) => Relation | undefined,
-  write: (name: string) => Relation,
+  read: (name: string) => Stored | undefined,
+  write: (name: string) => Stored,
 ): Store {
   return {
     create: () => Effect.void,
@@ -285,7 +402,7 @@ function memoryStore(
 }
 
 export const layerMemory = Layer.sync(Storage, () => {
-  const relations = new Map<string, Relation>();
+  const relations = new Map<string, Stored>();
 
   const store = memoryStore(
     (name) => relations.get(name),
@@ -297,7 +414,7 @@ export const layerMemory = Layer.sync(Storage, () => {
   // A transaction writes to its own copies, which replace the originals at the end.
   return make(store, (body) =>
     Effect.suspend(() => {
-      const written = new Map<string, Relation>();
+      const written = new Map<string, Stored>();
       const read = (name: string) => written.get(name) ?? relations.get(name);
 
       const draft = memoryStore(read, (name) => {

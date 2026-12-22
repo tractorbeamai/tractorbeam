@@ -84,29 +84,24 @@ export function finish(physicalCall: Running, outcome: Outcome, at: number): Phy
   });
 }
 
+// A stored call as queries see it.
+export function row(call: PhysicalCall) {
+  return {
+    physicalCallId: call.physicalCallId,
+    status: call.status,
+    authorizedAt: DateTime.makeUnsafe(call.authorizedAt),
+    completedAt:
+      call.completedAt === undefined
+        ? Option.none()
+        : Option.some(DateTime.makeUnsafe(call.completedAt)),
+    calls: call.calls.map(({ logicalCallId, attempt, reply }) => ({
+      logicalCallId,
+      attempt,
+      result: Result.isResult(reply) ? Option.some(reply) : Option.none(),
+    })),
+  };
+}
+
 export function rows(id: string, history: History) {
-  const physicalCalls = [];
-
-  for (const call of history.physicalCalls.values()) {
-    if (call.functionId !== id) {
-      continue;
-    }
-
-    physicalCalls.push({
-      physicalCallId: call.physicalCallId,
-      status: call.status,
-      authorizedAt: DateTime.makeUnsafe(call.authorizedAt),
-      completedAt:
-        call.completedAt === undefined
-          ? Option.none()
-          : Option.some(DateTime.makeUnsafe(call.completedAt)),
-      calls: call.calls.map(({ logicalCallId, attempt, reply }) => ({
-        logicalCallId,
-        attempt,
-        result: Result.isResult(reply) ? Option.some(reply) : Option.none(),
-      })),
-    });
-  }
-
-  return physicalCalls;
+  return [...history.physicalCalls.values()].filter((call) => call.functionId === id).map(row);
 }

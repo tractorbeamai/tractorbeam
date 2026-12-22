@@ -21,7 +21,9 @@ import * as PipelineEngine from "./pipelineEngine.ts";
 import { eq, from, Plan, type Fields, type Query } from "./query.ts";
 import * as Replay from "./replay.ts";
 import {
+  type Answers,
   type DatabaseError,
+  type Relation,
   table,
   Transaction,
   type Storage,
@@ -98,11 +100,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     key: ({ inbox, batch }) => encode([inbox, batch]),
   });
 
-  const published = (query: Query<Fields>): View<unknown> => ({
-    id: name("query", planId(query)),
-    schema: Schema.toType(query.schema),
-  });
-
   const received = new Map(
     pipeline.inboxes.map(({ id, schema }) => {
       const row = Schema.Struct({
@@ -144,14 +141,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         {
           table: calls,
           all: from(calls).select((call) => call),
+          // The requests this function's calls made.
+          edges: table(name("dependencies", fn.id), LogicalCall.Dependency, {
+            key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
+          }),
         },
       ];
     }),
   );
-
-  const edges = table(name("dependencies"), LogicalCall.Dependency, {
-    key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
-  });
 
   const destinations = new Map(
     pipeline.outboxes.map((outbox) => {
@@ -177,15 +174,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     ),
   ]);
 
-  yield* db.define(
-    clock,
-    receipts,
-    edges,
-    ...[received, recorded, destinations, physicalTables].flatMap((tables) =>
-      Array.from<{ table: Table<any> }, Table<any>>(tables.values(), ({ table }) => table),
-    ),
-  );
-
   const deliveryTables = new Map(
     pipeline.outboxes.flatMap((outbox) =>
       [outbox.deliveries, outbox.physicalCalls].map((table) => [table.id, outbox] as const),
@@ -194,7 +182,62 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   // Plan once per registration, including views with no downstream consumer.
   const plans = [...pipeline.views, ...pipeline.outboxes];
-  const results = new Map(plans.map(({ query }) => [query, published(query)]));
+
+  // What each name in a query refers to in storage.
+  const sources = new Map<string, Relation | View<unknown>>();
+
+  for (const [id, { table }] of received) {
+    sources.set(id, { table, row: ({ event }) => event });
+  }
+
+  for (const fn of pipeline.functions) {
+    const { table, edges } = recorded.get(fn.id)!;
+    sources.set(fn.logicalCalls.id, { table, row: LogicalCall.row });
+    sources.set(fn.dependencies.id, { table: edges, row: LogicalCall.dependencyRow });
+
+    sources.set(fn.physicalCalls.id, {
+      table: physicalTables.get(fn.id)!.table,
+      row: PhysicalCall.row,
+    });
+  }
+
+  for (const outbox of destinations.values()) {
+    sources.set(outbox.deliveries.id, { table: outbox.table, row: Outbox.row });
+
+    sources.set(outbox.physicalCalls.id, {
+      table: physicalTables.get(outbox.id)!.table,
+      row: PhysicalCall.row,
+    });
+  }
+
+  const answers = new Map(
+    pipeline.functions.map((fn): [string, Answers] => [
+      fn.id,
+      {
+        table: recorded.get(fn.id)!.table,
+        key: (input) => Fn.memoKey(fn, input),
+        answer: ({ memoKey, status }: LogicalCall.LogicalCall) =>
+          Status.guards.Succeeded(status) ? { key: memoKey, value: status.value } : undefined,
+      },
+    ]),
+  );
+
+  // Equal queries share one stored result.
+  const installed = new Map<string, View<unknown>>();
+
+  const results = new Map(
+    plans.map(({ query }) => {
+      const id = name("query", planId(query));
+      const schema = Schema.toType(query.schema);
+      const view = installed.get(id) ?? { id, schema, query, sources, answers };
+      installed.set(id, view);
+      return [query, view];
+    }),
+  );
+
+  for (const { id, query } of pipeline.views) {
+    sources.set(id, results.get(query)!);
+  }
 
   const dependencies = new Map(plans.map((item) => [item.query, calledFunctions(item.query)]));
 
@@ -238,6 +281,16 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     remaining.delete(ready);
   }
 
+  yield* db.define(
+    clock,
+    receipts,
+    ...Array.from(recorded.values(), ({ edges }) => edges),
+    ...[received, recorded, destinations, physicalTables].flatMap((tables) =>
+      Array.from<{ table: Table<any> }, Table<any>>(tables.values(), ({ table }) => table),
+    ),
+    ...installed.values(),
+  );
+
   // A view and an outbox can share stored rows. Only the view names a readable result.
   const views = new Map(pipeline.views.map(({ id, query }) => [id, results.get(query)!]));
 
@@ -266,7 +319,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const load = Effect.fnUntraced(function* (read: Reads) {
     const { position, sequence } = (yield* read.get(clock, "")) ?? { position: 0, sequence: 0 };
-    const requests = yield* read.query(from(edges).select((edge) => edge));
+    const requests: LogicalCall.Dependency[] = [];
+
+    for (const { edges } of recorded.values()) {
+      requests.push(...(yield* read.query(from(edges).select((edge) => edge))));
+    }
 
     const history: History = {
       logicalCalls: new Map(),
@@ -448,14 +505,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
             id,
             id === outbox.physicalCalls.id
               ? PhysicalCall.rows(outbox.id, history)
-              : history.deliveries
-                  .get(outbox.id)!
-                  .map(({ deliveryId, changes, attempt, status }) => ({
-                    deliveryId,
-                    changes,
-                    attempt,
-                    status,
-                  })),
+              : history.deliveries.get(outbox.id)!.map(Outbox.row),
           );
         }
       }
@@ -531,7 +581,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       const fresh = [...pass.queued.values()].filter((call) => !known.has(call.logicalCallId));
 
       if (fresh.length) {
-        yield* publish(advance({ updates: fresh }));
+        yield* publish(Effect.flatMap(previous, (before) => advance({ before, updates: fresh })));
       }
 
       for (const id of pass.queued.keys()) {
@@ -564,14 +614,30 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   type Write = { outbox: string; delivery: Delivery };
 
-  // Applies one transition with everything that follows from it: new demand,
-  // view rows and deliveries. Returns the history for `follow`.
+  // What each outbox last compared its changes with. Read it before the
+  // transaction writes, since a view shows the writes made so far.
+  const previous = Effect.gen(function* () {
+    const tx = yield* Transaction;
+    const rows = new Map<string, readonly unknown[]>();
+
+    for (const { id, query } of destinations.values()) {
+      const current = yield* tx.rows(results.get(query)!);
+      rows.set(id, current);
+    }
+
+    return rows;
+  });
+
+  // Applies one transition with everything that follows from it: new demand
+  // and deliveries. Returns the history for `follow`.
   const advance = Effect.fnUntraced(function* ({
+    before,
     updates = [],
     physicalCall,
     writes = [],
     input,
   }: {
+    before: Map<string, readonly unknown[]>;
     updates?: readonly LogicalCall.LogicalCall[];
     physicalCall?: PhysicalCall.PhysicalCall;
     writes?: readonly Write[];
@@ -620,13 +686,38 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       positions.add(input.receipt.since);
     }
 
-    // A view can share an outbox's relation, so read these before any write.
-    const published = new Map<string, readonly unknown[]>();
+    // Writes what this step has changed so far, so views can show it.
+    const flush = Effect.gen(function* () {
+      for (const [id, call] of history.logicalCalls) {
+        if (stored.logicalCalls.get(id) !== call) {
+          yield* tx.put(recorded.get(call.functionId)!.table, call);
+          stored.logicalCalls.set(id, call);
+        }
+      }
 
-    for (const outbox of destinations.values()) {
-      const rows = yield* tx.rows(results.get(outbox.query)!);
-      published.set(outbox.id, rows);
-    }
+      for (const { id, table } of destinations.values()) {
+        const rows = history.deliveries.get(id)!;
+        const unchanged = new Set(stored.deliveries.get(id));
+
+        for (const delivery of rows) {
+          if (!unchanged.has(delivery)) {
+            yield* tx.put(table, delivery);
+          }
+        }
+
+        stored.deliveries.set(id, rows);
+      }
+
+      for (const [parent, requests] of history.dependencies) {
+        const { edges } = recorded.get(history.logicalCalls.get(parent)!.functionId)!;
+
+        for (const edge of requests.slice(stored.dependencies.get(parent)?.length ?? 0)) {
+          yield* tx.put(edges, edge);
+        }
+
+        stored.dependencies.set(parent, requests);
+      }
+    });
 
     for (const at of [...positions].sort((a, b) => (a ?? Infinity) - (b ?? Infinity))) {
       // When a later input got here first, compare demand on both sides
@@ -662,20 +753,21 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
           }
         }
 
-        const relation = results.get(item.query)!;
-        const resolved = yield* pass.resolve(item.query, current, existing);
-        const rows = yield* tx.publish(relation, resolved);
+        // Finds the calls the query needs. Storage computes its rows.
+        yield* pass.resolve(item.query, current, existing);
+        yield* flush;
+        const rows = yield* tx.rows(results.get(item.query)!);
 
         if (pipeline.views.includes(item)) {
           current.set(item.id, rows);
           continue;
         }
 
-        const before = published.get(item.id)!;
-        published.set(item.id, rows);
+        const last = before.get(item.id)!;
+        before.set(item.id, rows);
 
         const changes = yield* Effect.try({
-          try: () => difference(rows, before),
+          try: () => difference(rows, last),
           catch: error,
         });
 
@@ -695,27 +787,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
     }
 
-    for (const [id, call] of history.logicalCalls) {
-      if (stored.logicalCalls.get(id) !== call) {
-        yield* tx.put(recorded.get(call.functionId)!.table, call);
-      }
-    }
-
-    for (const { id, table } of destinations.values()) {
-      const unchanged = new Set(stored.deliveries.get(id));
-
-      for (const delivery of history.deliveries.get(id)!) {
-        if (!unchanged.has(delivery)) {
-          yield* tx.put(table, delivery);
-        }
-      }
-    }
-
-    for (const [parent, requests] of history.dependencies) {
-      for (const edge of requests.slice(stored.dependencies.get(parent)?.length ?? 0)) {
-        yield* tx.put(edges, edge);
-      }
-    }
+    yield* flush;
 
     const { position, sequence } = history;
 
@@ -833,6 +905,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     }),
     start: Effect.fnUntraced(function* (physicalCall: PhysicalCall.Running) {
       const tx = yield* Transaction;
+      const before = yield* previous;
       const id = physicalCall.functionId;
       yield* tx.put(physicalTables.get(id)!.table, physicalCall);
       const outbox = destinations.get(id);
@@ -840,7 +913,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       if (outbox) {
         const row = yield* tx.get(outbox.table, physicalCall.calls[0].logicalCallId);
         const delivery = LogicalCall.start(row!);
-        return yield* advance({ physicalCall, writes: [{ outbox: id, delivery }] });
+        return yield* advance({ before, physicalCall, writes: [{ outbox: id, delivery }] });
       }
 
       const { table } = recorded.get(id)!;
@@ -852,7 +925,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         { concurrency: 1 },
       );
 
-      return yield* advance({ physicalCall, updates });
+      return yield* advance({ before, physicalCall, updates });
     }),
     settle: Effect.fnUntraced(function* (
       running: PhysicalCall.Running,
@@ -860,6 +933,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       at: number,
     ) {
       const tx = yield* Transaction;
+      const before = yield* previous;
       const id = running.functionId;
       const budget = retry(id).maxAttempts;
       const rejected = PhysicalCall.Outcome.$is("Rejected")(outcome);
@@ -881,7 +955,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
           ? LogicalCall.reject(row)
           : LogicalCall.settle(row, reply, budget);
 
-        return yield* advance({ physicalCall, writes: [{ outbox: id, delivery }] });
+        return yield* advance({ before, physicalCall, writes: [{ outbox: id, delivery }] });
       }
 
       const { table } = recorded.get(id)!;
@@ -895,7 +969,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         { concurrency: 1 },
       );
 
-      return yield* advance({ physicalCall, updates });
+      return yield* advance({ before, physicalCall, updates });
     }),
     follow,
     block: (ids: readonly string[], cause: Cause.Cause<PipelineEngine.EngineError>) =>
@@ -956,13 +1030,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     yield* publish(
       Effect.gen(function* () {
         const tx = yield* Transaction;
+        const before = yield* previous;
 
         for (const call of interrupted) {
           const { table } = physicalTables.get(call.functionId)!;
           yield* tx.put(table, { ...call, status: "indeterminate" });
         }
 
-        return yield* advance({ updates, writes });
+        return yield* advance({ before, updates, writes });
       }),
     );
   } else {
@@ -1040,7 +1115,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
 
       const receipt = { inbox, batch: id, id: SecureRandom.uuidV4Unsafe(), since: position + 1 };
-      yield* publish(advance({ input: { receipt, events } }));
+
+      yield* publish(
+        Effect.flatMap(previous, (before) => advance({ before, input: { receipt, events } })),
+      );
+
       accepted = receipt;
     }
 

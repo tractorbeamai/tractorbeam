@@ -228,6 +228,21 @@ export function recover(call: LogicalCall | Delivery, budget: number): LogicalCa
   return { ...call, status: retry ? queued : indeterminate };
 }
 
+// Stored rows as queries see them.
+export function row({ logicalCallId, input, memoKey, status }: LogicalCall) {
+  return { logicalCallId, input, memoKey, status };
+}
+
+export function dependencyRow(edge: Dependency) {
+  const { parentLogicalCallId, physicalCallId, childLogicalCallId, request } = edge;
+  return {
+    parentLogicalCallId,
+    physicalCallId,
+    childLogicalCallId,
+    functionId: request.functionId,
+  };
+}
+
 export function inspect(
   fn: Fn.Logical,
   history: History,
@@ -236,22 +251,13 @@ export function inspect(
   const logicalCalls = [];
   const edges = [];
 
-  for (const {
-    functionId,
-    logicalCallId,
-    input,
-    memoKey,
-    status,
-  } of history.logicalCalls.values()) {
-    if (functionId !== fn.id) {
+  for (const call of history.logicalCalls.values()) {
+    if (call.functionId !== fn.id) {
       continue;
     }
 
-    logicalCalls.push({ logicalCallId, input, memoKey, status });
-
-    for (const { request, sequence: _, ...edge } of history.dependencies.get(logicalCallId) ?? []) {
-      edges.push({ ...edge, functionId: request.functionId });
-    }
+    logicalCalls.push(row(call));
+    edges.push(...(history.dependencies.get(call.logicalCallId) ?? []).map(dependencyRow));
   }
 
   sources.set(fn.logicalCalls.id, logicalCalls);
