@@ -16,9 +16,11 @@ const Failures = Inbox.make("Failures", {
 
 `schema` is an Effect `Schema.Struct`. Pass the typed values to `Failures.insert(rows)`. For example, if a field uses `Schema.NumberFromString`, pass a number. Decode text from a source before inserting it.
 
-Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engine also recognizes Effect `Option`, `Result` and UTC `DateTime` values. A `NaN` or JavaScript `Date` fails the append with `EngineError`.
+Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` and `Uint8Array`. The local engine also accepts valid `Date` values, Effect `Option`, `Result` and UTC `DateTime` values, and instances of `Schema.Class` and `Schema.TaggedError`. A `NaN` or an instance of any other class fails the append with `EngineError`.
 
-An optional field you leave out stays absent when a query selects it. If a field accepts both `undefined` and `null`, the engine stores `undefined` as `null`, so queries and functions see `null`.
+Every column needs a value in every row. `Inbox.make` rejects `Schema.optional` and `Schema.optionalKey` columns. Declare the column with `Schema.NullOr` and insert `null` when there's nothing to record, so `isNull` and `isNotNull` can find it.
+
+Fields inside an object column can be optional. One you leave out stays absent when a query selects it. If a field accepts both `undefined` and `null`, the engine stores `undefined` as `null`, so queries and functions see `null`.
 
 ## Choose a batch ID
 

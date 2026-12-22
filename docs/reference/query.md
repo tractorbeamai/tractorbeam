@@ -61,7 +61,7 @@ const large = Query.from(Orders)
   .select((o) => ({ id: o.id, amount: o.amount }));
 ```
 
-The `o` in each callback represents the columns of an order, not a particular order. `gt(o.amount, 100)` builds a comparison for the engine to evaluate later. A struct column also exposes its fields as expressions, as in `t.analysis.category`.
+The `o` in each callback represents the columns of an order, not a particular order. Use only the columns a callback receives: one saved from another query, or from before a join or aggregation, throws when you build the query. `gt(o.amount, 100)` builds a comparison for the engine to evaluate later. A struct column also exposes its fields as expressions, as in `t.analysis.category`.
 
 Read the inferred type of one result row from the finished query's Effect schema. Only the selected columns appear:
 
@@ -246,7 +246,7 @@ const lastOrder = Query.from(Orders)
   .select((o) => ({ customerId: o.customerId, at: o.at }));
 ```
 
-Use a string, number or boolean as the group key. The order must be a number or `bigint`, unique within each group. If two orders from one customer can have the same timestamp, use a unique sequence number instead. Even a tie below the maximum fails evaluation.
+Use a string, number or boolean as the group key. The order must be a number or `bigint`, unique within each group. Don't mix the two: `1` and `1n` can't be ranked, so evaluation fails. If two orders from one customer can have the same timestamp, use a unique sequence number instead. Even a tie below the maximum fails evaluation.
 
 Filter after `latestBy` when the latest event can be a deletion. Filtering first would bring back an earlier version. See [Changing results](../changes.md) for a cancellation that removes a booking from a review queue.
 
@@ -305,6 +305,10 @@ Import these from `@tractorbeam/sdk`. This is the complete set.
 | `cosineSimilarity(a, b)`            | Cosine of the angle between two numeric vectors.       |
 | `coalesce(a, fallback)`             | A nullable number, with a numeric fallback for `null`. |
 | `when(test, yes).otherwise(no)`     | Chooses between two numbers. `no` can also be `null`.  |
+
+`and` and `or` check their arguments from left to right and wait for a function call to answer before requesting a later one. Put the cheap check first: in `and(Cheap.call(r.id), Expensive.call(r.id))`, a row that fails the cheap check never pays for the expensive one.
+
+A call that finishes without a value, because it is `Failed` or `Indeterminate`, is neither true nor false. `or` still keeps the row if another argument is true. A `where` or join condition using `and` drops the row without requesting later arguments.
 
 The second argument of a comparison or arithmetic operator can be a literal or an expression. A [Fn](fn.md) call is also an expression.
 
