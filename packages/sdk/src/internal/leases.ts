@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
+import { from } from "./query.ts";
 import { table, Transaction, type Storage } from "./storage.ts";
 import { StaleAssignment } from "./workerProtocol.ts";
 
@@ -17,11 +18,13 @@ const leases = table(
     expires: Schema.Finite,
     limit: Schema.NullOr(Schema.Finite),
   }),
+  { key: (lease) => lease.token },
 );
 
-const receiptTable = table(
+const receipts = table(
   "assignments/receipts",
   Schema.Struct({ token: Schema.String, exit: Schema.Json }),
+  { key: (receipt) => receipt.token },
 );
 
 export type Lease = typeof leases.schema.Type;
@@ -53,66 +56,58 @@ export function issue(
   };
 }
 
-type Read = Storage["Service"]["rows"];
+type Get = Transaction["Service"]["get"];
 
-const lookup = Effect.fnUntraced(function* (read: Read, token: string, now: number) {
-  const receipts = yield* read(receiptTable);
-  const receipt = receipts.find((row) => row.token === token);
+const lookup = Effect.fnUntraced(function* (get: Get, token: string, now: number) {
+  const receipt = yield* get(receipts, token);
 
   if (receipt) {
     return Authority.Accepted({ exit: receipt.exit });
   }
 
-  const open = yield* read(leases);
-  const lease = open.find((row) => row.token === token);
+  const lease = yield* get(leases, token);
   return lease && now < lease.expires ? Authority.Live({ lease }) : Authority.Stale();
 });
 
-export const grant = (lease: Lease) => leases.insert(lease);
+export const grant = (lease: Lease) => Effect.flatMap(Transaction, (tx) => tx.put(leases, lease));
 
 export const renew = Effect.fnUntraced(function* (token: string, now: number) {
   const tx = yield* Transaction;
-  const authority = yield* lookup(tx.rows, token, now);
+  const authority = yield* lookup(tx.get, token, now);
 
   if (!Authority.$is("Live")(authority)) {
     return yield* StaleAssignment.make();
   }
 
   const { lease } = authority;
-  const renewed = { ...lease, expires: Math.min(now + lifetime, lease.limit ?? Infinity) };
-  const open = yield* tx.rows(leases);
-
-  yield* tx.replace(
-    leases,
-    open.map((row) => (row.token === token ? renewed : row)),
-  );
+  const expires = Math.min(now + lifetime, lease.limit ?? Infinity);
+  yield* tx.put(leases, { ...lease, expires });
 });
 
 export const close = Effect.fnUntraced(function* ({ token }: Lease, exit?: Schema.Json) {
   const tx = yield* Transaction;
-  const open = yield* tx.rows(leases);
-
-  yield* tx.replace(
-    leases,
-    open.filter((row) => row.token !== token),
-  );
+  yield* tx.delete(leases, token);
 
   if (exit !== undefined) {
-    yield* receiptTable.insert({ token, exit });
+    yield* tx.put(receipts, { token, exit });
   }
 });
 
-export const make = (db: Storage["Service"]) => ({
-  open: db.rows(leases),
-  // The lease a report may still settle, or undefined if it already did.
-  report: Effect.fnUntraced(function* (token: string, exit: Schema.Json, now: number) {
-    const authority = yield* lookup(db.rows, token, now).pipe(Effect.orDie);
+export const make = (db: Storage["Service"]) => {
+  db.define(leases, receipts);
 
-    return yield* Authority.$match(authority, {
-      Accepted: (receipt) =>
-        Equal.equals(receipt.exit, exit) ? Effect.undefined : Effect.fail(StaleAssignment.make()),
-      Stale: () => Effect.fail(StaleAssignment.make()),
-      Live: ({ lease }) => Effect.succeed(lease),
-    });
-  }),
-});
+  return {
+    open: db.query(from(leases).select((lease) => lease)),
+    // The lease a report may still settle, or undefined if it already did.
+    report: Effect.fnUntraced(function* (token: string, exit: Schema.Json, now: number) {
+      const authority = yield* lookup(db.get, token, now).pipe(Effect.orDie);
+
+      return yield* Authority.$match(authority, {
+        Accepted: (receipt) =>
+          Equal.equals(receipt.exit, exit) ? Effect.undefined : Effect.fail(StaleAssignment.make()),
+        Stale: () => Effect.fail(StaleAssignment.make()),
+        Live: ({ lease }) => Effect.succeed(lease),
+      });
+    }),
+  };
+};

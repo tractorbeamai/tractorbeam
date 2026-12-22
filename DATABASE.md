@@ -174,10 +174,10 @@ Evaluating a view also discovers which functions to call. In TypeScript, the eva
 | Part of the interface | LocalPipelineEngine |
 | --- | --- |
 | Transactions, lost replies, separate errors | Implemented. |
-| Writes and reads by key, queries for lookups | Not yet. It reads and replaces whole tables. |
+| Writes and reads by key, queries for lookups | Implemented. A step writes only the rows it changed. A query reads whole tables, with no index. |
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
-| Installed views | Not yet. The engine evaluates every view on every step and replaces its rows. |
+| Installed views | Not yet. The engine evaluates every view on every step, which reads every input and recorded answer. It stores the result through two extra operations, `rows` and `publish`, that go away once the database maintains views. |
 | Change notifications | `subscribe` polls. The engine wakes its own waiters. |
 
 ### Tractorbeam's database already has these operations
@@ -197,22 +197,21 @@ A #3355 engine should implement `PipelineEngine` directly, lower queries to oper
 
 ### Conditional commits can use the existing transaction model
 
-Inside a private transaction, `tx.collect` and `tx.first` read the tables they are given, including staged writes, and never dispatch workers.
+Inside a private transaction, `tx.query` reads defined tables, including the transaction's own writes, and never dispatches workers.
 
-`Storage.transaction` supplies one `Transaction` for the eligibility check and both inserts. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/sdk/test/AnalyticsPipeline.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
+`Storage.transaction` supplies one `Transaction` for the eligibility check and both writes. `Eligible` combines live demand, unclaimed identity and available capacity. The [claim example](packages/sdk/test/AnalyticsPipeline.test.ts) checks the exact pair: separate matches for the call and slot cannot authorize a claim.
 
 ```ts
 const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
   const tx = yield* Storage.Transaction;
-  const eligible = yield* tx.first(
+  const [eligible] = yield* tx.query(
     Query.from(Eligible)
       .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
       .select((e) => ({ callId: e.callId })),
-    [Eligible],
   );
-  if (Option.isNone(eligible)) return yield* Effect.fail({ _tag: "Ineligible" as const });
-  yield* Claims.insert({ callId, attemptId });
-  yield* Reservations.insert({ slotId, attemptId });
+  if (!eligible) return yield* Effect.fail({ _tag: "Ineligible" as const });
+  yield* tx.put(Claims, { callId, attemptId });
+  yield* tx.put(Reservations, { slotId, attemptId });
   return attemptId;
 }, Storage.transaction);
 ```

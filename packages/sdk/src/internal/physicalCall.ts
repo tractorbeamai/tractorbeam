@@ -26,37 +26,25 @@ export function PhysicalCall(fn: Pick<Fn.Logical, "output" | "error">) {
     Suspended,
   ]);
 
-  const fields = {
+  return Schema.Struct({
     functionId: Schema.String,
     physicalCallId: Schema.String,
     authorizedAt: Schema.Finite,
-  };
-
-  const members = <S extends Schema.Top>(reply: S) =>
-    Schema.NonEmptyArray(
-      Schema.Struct({ logicalCallId: Schema.String, attempt: Schema.Int, reply }),
-    );
-
-  const unfinished = {
-    ...fields,
-    completedAt: Schema.Undefined,
-    calls: members(Schema.Undefined),
-  };
-
-  return Schema.Union([
-    Schema.Struct({ ...unfinished, status: Schema.Literal("running") }),
-    Schema.Struct({ ...unfinished, status: Schema.Literal("indeterminate") }),
-    Schema.Struct({
-      ...fields,
-      status: Schema.Literal("completed"),
-      completedAt: Schema.Finite,
-      calls: members(reply),
-    }),
-  ]);
+    completedAt: Schema.UndefinedOr(Schema.Finite),
+    status: Schema.Literals(["running", "indeterminate", "completed"]),
+    calls: Schema.NonEmptyArray(
+      Schema.Struct({
+        logicalCallId: Schema.String,
+        attempt: Schema.Int,
+        // Present once the call completes.
+        reply: Schema.UndefinedOr(reply),
+      }),
+    ),
+  });
 }
 
 export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
-export type Running = Extract<PhysicalCall, { status: "running" }>;
+export type Running = PhysicalCall & { readonly status: "running" };
 
 export function running(
   functionId: string,

@@ -7,13 +7,13 @@
 | Layer | Evaluation | Lifetime and costs |
 | --- | --- | --- |
 | `LocalPipelineEngine.layerMemory(pipeline)` | Full snapshots, in-process worker | Tests and examples. No SQL client. Closing the layer loses all state, including receipts. |
-| `LocalPipelineEngine.layerSql(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores full versions and polls for changes. One writer. |
+| `LocalPipelineEngine.layerSql(pipeline)` | Same evaluator with Effect SQL | A file-backed SQLite client can reopen a named pipeline. Stores rows by key and every version of each view. Polls for changes. One writer. |
 
 Import `{ LocalPipelineEngine }` from `@tractorbeam/sdk`. Both constructors accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerMemory(worker)))`. `LocalPipelineEngine.layerSql` additionally requires `SqlClient`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
-Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version and poll for net differences.
+Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Both stores accept plain data, byte arrays and bigints. They retain every version of a view and poll for net differences.
 
 Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. A logical call that exhausts its attempts without a reply stays `Indeterminate` with no typed outcome.
 
@@ -21,7 +21,7 @@ The [query evaluator](packages/sdk/src/internal/evaluate.ts) records demand when
 
 Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), call history, view rows and outbox changes. Unfinished calls in that history tell the engine what to resume.
 
-The engine keeps no copy of stored state. Each step runs as one transaction that reads the current rows, applies the change with everything that follows from it, and writes the result. A transaction reads back its own writes exactly as storage will return them. Once it lands, the engine wakes waiters and schedules whatever became ready. Only state that a restart should discard stays in the process: queued work, retry timers and calls blocked by an error. Storage remembers each row's encoding, so a step encodes only the rows it changed.
+The engine keeps no copy of stored state. Each step runs as one transaction that reads the current rows, applies the change with everything that follows from it, and writes the rows that changed. Each read decodes whole tables and evaluates the query over them, with no index or cache. This is a reference engine: it favors one obvious way to get the right answer over speed. A transaction reads back its own writes exactly as storage will return them. Once it lands, the engine wakes waiters and schedules whatever became ready. Only state that a restart should discard stays in the process: queued work, retry timers and calls blocked by an error. Stored rows have no order, so calls and deliveries carry a sequence number.
 
 A connection can fail after the database commits. [SQL storage](packages/sdk/src/internal/sqlStorage.ts) resolves this below the engine: each transaction records its ID, and after a lost reply storage looks the ID up and reports whether the transaction landed. If the lookup fails too, storage refuses further writes until it reopens.
 

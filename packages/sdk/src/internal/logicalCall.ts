@@ -20,6 +20,8 @@ export type Attempt = {
 export function LogicalCall(fn: Fn.Logical) {
   return Schema.Struct({
     functionId: Schema.String,
+    // The order in which the pipeline first demanded its calls.
+    sequence: Schema.Int,
     input: Schema.toType(fn.input),
     memoKey: Schema.String,
     since: Schema.UndefinedOr(Schema.Int),
@@ -33,6 +35,8 @@ export type LogicalCall = ReturnType<typeof LogicalCall>["Type"];
 
 export const Dependency = Schema.Struct({
   parentLogicalCallId: Schema.String,
+  // The request's position among its parent's.
+  sequence: Schema.Int,
   physicalCallId: Schema.String,
   childLogicalCallId: Schema.String,
   request: Call,
@@ -245,7 +249,7 @@ export function inspect(
 
     logicalCalls.push({ logicalCallId, input, memoKey, status });
 
-    for (const { request, ...edge } of history.dependencies.get(logicalCallId) ?? []) {
+    for (const { request, sequence: _, ...edge } of history.dependencies.get(logicalCallId) ?? []) {
       edges.push({ ...edge, functionId: request.functionId });
     }
   }

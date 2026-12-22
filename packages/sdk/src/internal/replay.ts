@@ -57,6 +57,7 @@ export const bind = Effect.fnUntraced(function* (
 
     edges.push({
       parentLogicalCallId: parent.logicalCallId,
+      sequence: edges.length,
       physicalCallId,
       childLogicalCallId: child.logicalCallId,
       request,

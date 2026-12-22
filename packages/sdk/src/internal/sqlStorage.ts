@@ -5,12 +5,16 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 
-import { DatabaseError, make, Storage, type Transaction, type Version } from "./storage.ts";
+import { DatabaseError, make, Storage, type Store, type Version } from "./storage.ts";
 
 export const layer = Layer.effect(
   Storage,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+
+    yield* sql`CREATE TABLE IF NOT EXISTS tb_rows (
+    relation TEXT NOT NULL, row_key TEXT NOT NULL, row_data TEXT NOT NULL,
+    PRIMARY KEY (relation, row_key))`;
 
     yield* sql`CREATE TABLE IF NOT EXISTS tb_versions (
     relation TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL,
@@ -19,24 +23,41 @@ export const layer = Layer.effect(
     // The latest transaction, so a commit whose reply was lost can be looked up.
     yield* sql`CREATE TABLE IF NOT EXISTS tb_commit (id TEXT NOT NULL)`;
 
-    const db = make(
-      (name, revision) =>
+    const store: Store = {
+      get: (relation, key) =>
+        sql<{ payload: string }>`SELECT row_data AS payload FROM tb_rows
+      WHERE relation = ${relation} AND row_key = ${key}`.pipe(
+          Effect.map(([row]) => row?.payload),
+          DatabaseError.refail,
+        ),
+      scan: (relation) =>
+        sql<{ payload: string }>`SELECT row_data AS payload FROM tb_rows
+      WHERE relation = ${relation}`.pipe(
+          Effect.map((rows) => rows.map(({ payload }) => payload)),
+          DatabaseError.refail,
+        ),
+      put: (relation, key, payload) =>
+        sql`INSERT INTO tb_rows (relation, row_key, row_data)
+      VALUES (${relation}, ${key}, ${payload})
+      ON CONFLICT (relation, row_key) DO UPDATE SET row_data = excluded.row_data`.pipe(
+          DatabaseError.refail,
+        ),
+      delete: (relation, key) =>
+        sql`DELETE FROM tb_rows WHERE relation = ${relation} AND row_key = ${key}`.pipe(
+          DatabaseError.refail,
+        ),
+      version: (relation, revision) =>
         sql<Version>`SELECT revision, row_data AS payload FROM tb_versions
-      WHERE relation = ${name} ${revision === undefined ? sql`` : sql`AND revision = ${revision}`}
+      WHERE relation = ${relation} ${revision === undefined ? sql`` : sql`AND revision = ${revision}`}
       ORDER BY revision DESC LIMIT 1`.pipe(
           Effect.map(([record]) => record),
           DatabaseError.refail,
         ),
-      (writes) =>
-        Effect.forEach(
-          writes,
-          ([name, payload]) =>
-            sql`INSERT INTO tb_versions (relation,revision,row_data)
-          SELECT ${name}, COALESCE(MAX(revision), 0) + 1, ${payload}
-          FROM tb_versions WHERE relation = ${name}`.pipe(DatabaseError.refail),
-          { discard: true, concurrency: 1 },
-        ),
-    );
+      publish: (relation, payload) =>
+        sql`INSERT INTO tb_versions (relation,revision,row_data)
+      SELECT ${relation}, COALESCE(MAX(revision), 0) + 1, ${payload}
+      FROM tb_versions WHERE relation = ${relation}`.pipe(DatabaseError.refail),
+    };
 
     let unknown: DatabaseError | undefined;
 
@@ -53,7 +74,9 @@ export const layer = Layer.effect(
         }),
       );
 
-    const commit = Effect.fnUntraced(function* <A, E>(body: Effect.Effect<A, E, Transaction>) {
+    const transact = Effect.fnUntraced(function* <A, E>(
+      body: (store: Store) => Effect.Effect<A, E>,
+    ) {
       // An unknown outcome leaves callers unsure which rows are current, so
       // nothing more may be written until the storage reopens.
       if (unknown) {
@@ -63,7 +86,7 @@ export const layer = Layer.effect(
       const id = SecureRandom.uuidV4Unsafe();
       let written = Option.none<A>();
 
-      return yield* db.commit(body).pipe(
+      return yield* body(store).pipe(
         Effect.tap((value) =>
           Effect.gen(function* () {
             yield* sql`DELETE FROM tb_commit`;
@@ -88,6 +111,6 @@ export const layer = Layer.effect(
       );
     });
 
-    return Storage.of({ ...db, commit });
+    return make(store, transact);
   }),
 );
