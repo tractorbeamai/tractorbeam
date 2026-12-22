@@ -66,7 +66,9 @@ export const make = Effect.fnUntraced(function* (
 
   yield* db.define(leases, receipts, ...ledgers.values());
 
-  const open = db.query(from(leases).select((lease) => lease)).pipe(EngineError.refail);
+  const open: Effect.Effect<readonly Lease[], EngineError> = db
+    .query(from(leases).select((lease) => lease))
+    .pipe(EngineError.refail);
 
   const live = Effect.fnUntraced(function* (
     read: Pick<Database["Service"], "get">,
@@ -112,7 +114,7 @@ export const make = Effect.fnUntraced(function* (
     release: (lease: Lease) =>
       db.transaction(PipelineStorage.land(close(lease))).pipe(EngineError.refail),
     // Every charge recorded against a resource. Fails if its demand schema changed.
-    charges: (resource: string) =>
+    charges: (resource: string): Effect.Effect<readonly Charge[], EngineError> =>
       db.query(from(ledgers.get(resource)!).select((charge) => charge)).pipe(EngineError.refail),
     // One policy's decision about a candidate, over the charges recorded so far.
     decide: Effect.fnUntraced(function* (

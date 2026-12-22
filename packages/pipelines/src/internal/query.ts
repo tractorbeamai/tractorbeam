@@ -888,7 +888,9 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     );
   }
 
-  select<const P extends Selection<R>>(build: (row: C) => P) {
+  select<const P extends Selection<R>>(
+    build: (row: C) => P,
+  ): Query<Selected<P>> & { readonly distinct: () => Query<Selected<P>> } {
     const fields = build(this.#row);
 
     const schemas = schemasOf(fields);
@@ -904,7 +906,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     return {
       schema,
       [Plan]: plan,
-      distinct: (): Query<Selected<P>> => ({
+      distinct: () => ({
         schema,
         [Plan]: {
           from: this.#from,

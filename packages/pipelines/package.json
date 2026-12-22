@@ -1,8 +1,31 @@
 {
   "name": "@tractorbeam/pipelines",
   "version": "0.0.0",
-  "private": true,
-  "description": "Tractorbeam's pipeline SDK: queries, functions, inboxes, outboxes, views, and workers.",
+  "description": "Continuous computation over unstructured data: SQL-shaped queries, durable function calls and shared model answers in TypeScript.",
+  "keywords": [
+    "ai",
+    "effect",
+    "incremental",
+    "llm",
+    "pipeline",
+    "typescript"
+  ],
+  "homepage": "https://github.com/tractorbeamai/tractorbeam#readme",
+  "bugs": {
+    "url": "https://github.com/tractorbeamai/tractorbeam/issues"
+  },
+  "license": "Apache-2.0",
+  "author": "Tractorbeam AI, Inc.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tractorbeamai/tractorbeam.git",
+    "directory": "packages/pipelines"
+  },
+  "files": [
+    "lib",
+    "src",
+    "NOTICE"
+  ],
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -13,7 +36,25 @@
     "./index": null,
     "./*/index": null
   },
+  "publishConfig": {
+    "exports": {
+      "./package.json": "./package.json",
+      ".": {
+        "types": "./lib/index.d.ts",
+        "default": "./lib/index.js"
+      },
+      "./*": {
+        "types": "./lib/*.d.ts",
+        "default": "./lib/*.js"
+      },
+      "./internal/*": null,
+      "./index": null,
+      "./*/index": null
+    },
+    "access": "public"
+  },
   "scripts": {
+    "build": "node -e \"fs.rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet .",
     "test": "vitest run",
@@ -23,15 +64,21 @@
     "test:fuzz": "FUZZ=1 vitest run --testTimeout=0 -t '^fuzz: '"
   },
   "dependencies": {
-    "@effect/sql-sqlite-node": "catalog:",
-    "effect": "catalog:"
+    "@effect/sql-sqlite-node": "catalog:"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
     "@effect/vitest": "catalog:",
     "@tractorbeam/testing": "workspace:*",
     "@types/node": "catalog:",
+    "effect": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.1"
+  },
+  "engines": {
+    "node": ">=24"
   }
 }

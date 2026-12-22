@@ -594,9 +594,6 @@ importers:
       '@effect/sql-sqlite-node':
         specifier: 'catalog:'
         version: 4.2.1(effect@4.2.1)
-      effect:
-        specifier: 'catalog:'
-        version: 4.2.1
     devDependencies:
       '@effect/platform-node':
         specifier: 'catalog:'
@@ -610,6 +607,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.12
+      effect:
+        specifier: 'catalog:'
+        version: 4.2.1
       typescript:
         specifier: 'catalog:'
         version: 7.0.2
