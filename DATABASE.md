@@ -170,7 +170,7 @@ Choosing a batch, talking to workers and interpreting a reply are decisions, so 
 
 ### Demand is a relation
 
-Evaluating a view also discovers which functions to call. Today the TypeScript evaluator does that through a callback into the engine, so no database can maintain the view. The SDK will rewrite each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. **The engine doesn't use this yet.** [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query, and nothing calls it outside its tests.
+Evaluating a view also discovers which functions to call. Today the TypeScript evaluator does that through a callback into the engine, so no database can maintain the view. The SDK will rewrite each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator. [`demand`](packages/sdk/src/internal/demand.ts) derives `uses` for every call in a query. LocalPipelineEngine uses it to skip queued calls that nothing needs. **It still creates calls through the callback.**
 
 Take `Query.from(Traces).select((t) => ({ id: t.id, category: Analyze.call(t.messages) }))`. It becomes:
 
@@ -256,7 +256,7 @@ Recompute everything in the local engine. Its job is to define the right answer 
 
 If someone deletes a trace before `Analyze` starts, the engine shouldn't pay for the analysis. A queued call can start only while an installed query, a running finite query or a waiting parent needs it. Otherwise it stays `Queued` in the history, and a wait for an insert doesn't wait for it. If something needs the same key again, the call runs then.
 
-**Not implemented yet.** Today the engine runs every queued call. It needs `demand` from the steps above to tell which ones to skip.
+LocalPipelineEngine checks this when it schedules a call and again just before starting it. It reads `demand` for every installed query and adds the calls that running queries and unfinished parents wait for. A call that has started keeps running, and a call between attempts still retries.
 
 ### What LocalPipelineEngine implements
 

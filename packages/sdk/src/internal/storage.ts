@@ -69,6 +69,8 @@ type Reads = {
   readonly query: <F extends Fields>(
     query: Query<F>,
   ) => Effect.Effect<readonly Schema.Struct.Type<F>[], DatabaseError>;
+  // A view's current rows, including this transaction's writes. The view need not be installed.
+  readonly rows: <A>(view: View<A>) => Effect.Effect<readonly A[], DatabaseError | ViewError>;
 };
 
 // Transaction reads include its own writes, as storage will return them. A row
@@ -83,8 +85,6 @@ export class Transaction extends Context.Service<
       row: A,
     ) => Effect.Effect<A, DatabaseError | Schema.SchemaError>;
     readonly delete: <A>(table: Table<A>, key: string) => Effect.Effect<void, DatabaseError>;
-    // A view's rows, including the effect of this transaction's writes.
-    readonly rows: <A>(view: View<A>) => Effect.Effect<readonly A[], DatabaseError | ViewError>;
   }
 >()("@tractorbeam/sdk/internal/storage/Transaction") {}
 
@@ -151,6 +151,7 @@ export function make(
   const tables = new Map<string, Table<unknown>>();
   // The views defined together with each table.
   const installed = new Map<string, readonly View<unknown>[]>();
+  const current = new Set<View<unknown>>();
 
   const decode = <A>(schema: Schema.Schema<A>, payload: string) =>
     Schema.decodeEffect(codec(schema))(payload).pipe(DatabaseError.refail);
@@ -232,7 +233,11 @@ export function make(
     );
   });
 
-  const reads = (from: Store): Reads => ({
+  const reads = (from: Store, stale: ReadonlySet<View<unknown>> = new Set()): Reads => ({
+    rows: <A>(view: View<A>) =>
+      current.has(view) && !stale.has(view)
+        ? Effect.map(load(from, view), ({ rows }) => rows)
+        : (compute(from, view) as Effect.Effect<readonly A[], DatabaseError | ViewError>),
     get: Effect.fnUntraced(function* (table, key) {
       const payload = yield* from.get(table.id, key);
 
@@ -270,7 +275,7 @@ export function make(
     };
 
     return Transaction.of({
-      ...reads(to),
+      ...reads(to, stale),
       put: Effect.fnUntraced(function* (table, row) {
         const payload = yield* Schema.encodeEffect(codec(table.schema))(row);
         // JSON has no undefined, so where a schema also allows null, an
@@ -284,10 +289,6 @@ export function make(
         touch(table.id);
         return to.delete(table.id, key);
       },
-      rows: <A>(view: View<A>) =>
-        stale.has(view)
-          ? (compute(to, view) as Effect.Effect<readonly A[], DatabaseError | ViewError>)
-          : Effect.map(load(to, view), ({ rows }) => rows),
     });
   };
 
@@ -307,6 +308,10 @@ export function make(
     ...reads(store),
     define: Effect.fnUntraced(function* (...definitions) {
       const views = definitions.filter((definition) => "query" in definition);
+
+      for (const view of views) {
+        current.add(view);
+      }
 
       for (const definition of definitions) {
         if (!("query" in definition)) {

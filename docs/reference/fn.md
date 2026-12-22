@@ -175,7 +175,7 @@ You can query history without running the function again. Start with `logicalCal
 
 The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
 
-- `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished.
+- `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished. A call can stay `Queued` because the rows that needed it are gone. It runs if a row needs it again.
 - `Succeeded` carries the function's output in `status.value`, even when that value is `null`.
 - `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
 - `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.

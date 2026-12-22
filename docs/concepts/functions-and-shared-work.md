@@ -20,7 +20,7 @@ Sometimes a handler needs additional information to do its work. For example, it
 
 Imagine two documents arrive while the translator is still working on a paragraph they have in common. Both documents can wait for the same call. When it finishes, each gets a copy of the translation in the right place.
 
-If someone deletes both documents, the translated paragraphs disappear from the current result. The pipeline still has a record of the call. A third document that arrives next week can reuse the translation as long as you keep [that pipeline's history](../reference/engines.md#storage-and-recovery).
+If someone deletes both documents, the translated paragraphs disappear from the current result. A translation that hasn't started yet won't run, so you don't pay for an answer nobody needs. One that's already running will finish. The pipeline still has a record of the call. A third document that arrives next week can reuse the translation as long as you keep [that pipeline's history](../reference/engines.md#storage-and-recovery).
 
 That also applies to a recorded failure. Repeating the query doesn't give a failed call another attempt. Set the [retry policy](../reference/fn.md#implementation-options) according to how the service fails.
 

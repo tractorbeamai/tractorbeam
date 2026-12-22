@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import { Choices } from "./internal/generatedQueries.ts";
@@ -199,7 +200,22 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
 
           const { Indeterminate, Succeeded } = Parent.logicalCalls.schema.fields.status.cases;
 
+          // Only parents that ended without an answer asked for this one.
+          const abandoned = (parent: number) =>
+            !requests.includes(parent) &&
+            calls.every(
+              (caller) =>
+                !graph[caller.parent]!.flat().some(
+                  (child) => target(caller.parent, child).parent === parent,
+                ) || parentValue(caller.parent) === undefined,
+            );
+
           for (const { parent, status } of calls) {
+            if (Predicate.isTagged(status, "Queued")) {
+              expect(abandoned(parent), report(`Parent ${parent} never ran`)).toBe(true);
+              continue;
+            }
+
             const value = parentValue(parent);
 
             expect(status, report(`Parent ${parent}`)).toEqual(
@@ -219,6 +235,11 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
           sometimes(
             [...passes.values()].some((n) => n > 2),
             "a parent replayed more than once",
+          );
+
+          sometimes(
+            calls.some(({ status }) => Predicate.isTagged(status, "Queued")),
+            "a queued call was skipped once nothing needed it",
           );
 
           sometimes(calls.length > new Set(requests).size, "only another parent requested a call");

@@ -38,7 +38,7 @@ Each query describes its operations through `from`, `steps` and `select`. `query
 
 `Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation`, an Effect that waits for that execution each time you yield it. Only inserts require an `id` option and expose an evaluation ID.
 
-For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range.
+For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including downstream calls and deliveries it unlocks. Later inserts cannot extend the wait's input range. A queued call that nothing needs any more is not outstanding.
 
 Derive completion from committed calls and deliveries in that input prefix. A retryable delivery failure keeps the wait open. Exhaustion fails every wait covering that delivery with `EngineError` caused by `Outbox.Undeliverable`. Waits for earlier batches are unaffected.
 
@@ -184,6 +184,8 @@ WHERE o.status = 'success';
 ### Demand controls output multiplicity, not observation identity
 
 At weight 3 → 2, retract one output copy. At zero, the join removes all output. If demand returns for the same key, it joins the in-flight call or reuses its recorded outcome, including a typed failure. Otherwise, combining a deletion and reinsertion into one update could change which answer a query sees. A fresh observation needs a distinct key in the input data.
+
+A queued call starts only while an installed query, a running finite query or an unfinished parent needs it. If all of its demand goes away first, it stays `Queued` and costs nothing. If demand returns, the same logical call runs. A call that has started keeps running, and a call between attempts still retries.
 
 `batch` groups independent computations for transport. A handler that ranks an item against its batch peers changes the question when a retry regroups the batch. Model a meaningful cohort as one explicit input. Output length alone cannot establish independence.
 

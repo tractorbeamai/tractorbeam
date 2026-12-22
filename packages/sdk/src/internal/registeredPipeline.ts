@@ -9,6 +9,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { Status as DeliveryStatus, Undeliverable } from "../Outbox.ts";
+import { demand as demandOf } from "./demand.ts";
 import { difference, evaluate, inputs, pending, calledFunctions } from "./evaluate.ts";
 import * as Fn from "./fn.ts";
 import * as LogicalCall from "./logicalCall.ts";
@@ -239,6 +240,18 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     sources.set(id, results.get(query)!);
   }
 
+  // The key of each call the installed queries need.
+  const needs = plans.flatMap(({ query }) =>
+    demandOf(query[Plan]).map(({ uses }): View<{ readonly key: string }> => {
+      const schema = Schema.Struct({ key: Schema.String });
+      const plan = { ...uses, select: { key: uses.select["key"]! } };
+      return { id: name("demand"), schema, query: { schema, [Plan]: plan }, sources, answers };
+    }),
+  );
+
+  // The calls each running finite query waits for.
+  const awaited = new Set<ReadonlySet<string>>();
+
   const dependencies = new Map(plans.map((item) => [item.query, calledFunctions(item.query)]));
 
   const remaining = new Set(plans);
@@ -365,6 +378,43 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       .toSorted((a, b) => a.since - b.since || a.index - b.index)
       .map(({ event }) => event);
   });
+
+  // The queued calls that nothing needs. They don't start, and no insert waits for them.
+  const idle = Effect.fnUntraced(function* (history: History) {
+    const queued = new Map<string, string>();
+
+    for (const { logicalCallId, memoKey, status } of history.logicalCalls.values()) {
+      if (Status.guards.Queued(status)) {
+        queued.set(memoKey, logicalCallId);
+      }
+    }
+
+    if (queued.size) {
+      for (const view of needs) {
+        for (const { key } of yield* db.rows(view)) {
+          queued.delete(key);
+        }
+      }
+    }
+
+    const ids = new Set(queued.values());
+
+    for (const waiting of awaited) {
+      for (const id of waiting) {
+        ids.delete(id);
+      }
+    }
+
+    for (const [parent, requests] of history.dependencies) {
+      if (!LogicalCall.settled(history.logicalCalls.get(parent)!)) {
+        for (const { childLogicalCallId } of requests) {
+          ids.delete(childLogicalCallId);
+        }
+      }
+    }
+
+    return ids;
+  }, PipelineEngine.EngineError.refail);
 
   const copyHistory = (source: History): History => ({
     ...source,
@@ -572,16 +622,27 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
     const steps = [...ancestors.map((item) => item.query), query];
 
+    const waiting = new Set<string>();
+
     const evaluateStep = Effect.fnUntraced(function* (target: Query<Fields>) {
       const history = yield* load(db);
       const known = new Set(history.logicalCalls.keys());
       const pass = yield* evaluation(false, undefined, history);
       const rows = yield* pass.resolve(target, sources);
 
+      waiting.clear();
+
+      for (const id of pass.queued.keys()) {
+        waiting.add(id);
+      }
+
       const fresh = [...pass.queued.values()].filter((call) => !known.has(call.logicalCallId));
 
       if (fresh.length) {
         yield* publish(Effect.flatMap(previous, (before) => advance({ before, updates: fresh })));
+      } else if (waiting.size) {
+        // One of these may have been idle until now.
+        yield* schedule(history);
       }
 
       for (const id of pass.queued.keys()) {
@@ -609,7 +670,12 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
     });
 
-    return yield* Effect.forkIn(run, engine.scope);
+    awaited.add(waiting);
+
+    return yield* run.pipe(
+      Effect.ensuring(Effect.sync(() => awaited.delete(waiting))),
+      Effect.forkIn(engine.scope),
+    );
   });
 
   type Write = { outbox: string; delivery: Delivery };
@@ -896,9 +962,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     // The IDs of the given attempts that can still start.
     eligible: Effect.fnUntraced(function* (id: string, calls: readonly LogicalCall.Attempt[]) {
       const history = yield* load(db);
+      const skipped = yield* idle(history);
 
       return new Set(
         calls
+          .filter((call) => !skipped.has(call.logicalCallId))
           .filter((call) => next(id, call.logicalCallId, history)?.attempt === call.attempt)
           .map((call) => call.logicalCallId),
       );
@@ -977,7 +1045,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   };
 
   const schedule = Effect.fnUntraced(function* (history: History) {
-    const fresh = history.logicalCalls.values().filter((call) => !LogicalCall.settled(call));
+    const skipped = yield* idle(history);
+
+    const fresh = history.logicalCalls
+      .values()
+      .filter((call) => !LogicalCall.settled(call) && !skipped.has(call.logicalCallId));
 
     for (const [id, rows] of Map.groupBy(fresh, (call) => call.functionId)) {
       const group = rows.flatMap((call) => next(id, call.logicalCallId, history) ?? []);
@@ -1048,10 +1120,16 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   // The writer lock keeps a step from landing between these reads.
   const unfinished = Effect.fnUntraced(function* (position: number) {
     const history = yield* load(db);
+    const skipped = yield* idle(history);
     let pending = false;
 
     for (const call of history.logicalCalls.values()) {
-      if (call.since === undefined || call.since > position || LogicalCall.settled(call)) {
+      if (
+        call.since === undefined ||
+        call.since > position ||
+        LogicalCall.settled(call) ||
+        skipped.has(call.logicalCallId)
+      ) {
         continue;
       }
 
