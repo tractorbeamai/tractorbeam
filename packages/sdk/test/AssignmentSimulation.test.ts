@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { Fn, type Pipeline, Resource, Worker } from "@tractorbeam/sdk";
+import { sometimes } from "@tractorbeam/testing/Sometimes";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -119,6 +120,16 @@ it.effect.prop(
       const latest = new Map<number, Payload["attempts"][number]>();
       let nextId = 0;
 
+      // States the invariants are about. Each must occur in some run.
+      const reached = {
+        batched: false,
+        retried: false,
+        refused: false,
+        stale: false,
+        acknowledged: false,
+        unschedulable: false,
+      };
+
       const settle = Effect.gen(function* () {
         for (let i = 0; i < 20; i++) {
           yield* Effect.yieldNow;
@@ -189,6 +200,8 @@ it.effect.prop(
         }
 
         grants.push(grant);
+        reached.batched ||= inputs.length > 1;
+        reached.retried ||= attempts.some((item) => item.attempt > 1);
 
         if (balance(at) < -1e-9) {
           fail(`Grant ${grant.token} overdraws the token bucket to ${balance(at)}`);
@@ -307,6 +320,9 @@ it.effect.prop(
             fail(`Complete at ${at} returned ${tag}, expected ${expected.join(" or ")}`);
           }
 
+          reached.stale ||= tag === "StaleAssignment";
+          reached.acknowledged ||= tag === "ok" && grant.settled !== undefined;
+
           if (tag === "ok" && grant.settled === undefined) {
             grant.settled = exit;
 
@@ -380,6 +396,8 @@ it.effect.prop(
               if (ok) {
                 grant.expires = at + lifetime;
               }
+
+              reached.refused ||= !ok;
             } else if (kind === 3) {
               const short = yield* reply(grant.payload.inputs.slice(1).map(() => 0));
               yield* complete(grant, short, false);
@@ -452,6 +470,7 @@ it.effect.prop(
             fail(String(error));
           } else if (wave.inputs.some((input) => input.tokens > capacity)) {
             expect(error.cause, log.join("\n")).toBeInstanceOf(Unschedulable);
+            reached.unschedulable = true;
           } else {
             expect(error.cause, log.join("\n")).toBeInstanceOf(Rejected);
           }
@@ -463,6 +482,15 @@ it.effect.prop(
           yield* Fiber.interrupt(slot.fiber);
         }
       }
+
+      sometimes(reached.batched, "a grant batched several inputs");
+      sometimes(reached.retried, "an input was granted a second attempt");
+      sometimes(reached.refused, "a renewal was refused");
+      sometimes(reached.stale, "a late or conflicting completion was rejected as stale");
+      sometimes(reached.acknowledged, "a repeated identical completion was acknowledged");
+      sometimes(reached.unschedulable, "an input too large for capacity failed its wave");
     }),
-  { timeout: 20_000 },
+  // Refused renewals and retries each occur in about one run in eight, so
+  // the property needs 200 runs.
+  { timeout: 60_000, arbitrary: { runs: 200 } },
 );

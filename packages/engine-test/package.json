@@ -20,14 +20,15 @@
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
+    "@anomaly/tear": "catalog:",
     "@effect/vitest": "catalog:",
     "@tractorbeam/sdk": "workspace:*",
+    "@tractorbeam/testing": "workspace:*",
     "effect": "catalog:",
     "vitest": "catalog:"
   },
   "devDependencies": {
     "@effect/sql-sqlite-node": "catalog:",
-    "@tractorbeam/testing": "workspace:*",
     "@types/node": "catalog:",
     "typescript": "catalog:"
   }

@@ -15,6 +15,7 @@ export default defineConfig({
         "packages/engine-test/src/PipelineEngineTest.ts",
         "packages/engine-test/src/LocalPipelineEngineTest.ts",
         "packages/engine-test/src/SqliteComparison.ts",
+        "packages/engine-test/src/CrashSimulation.ts",
         "packages/engine-test/src/internal/properties.ts",
       ],
       rules: { "effecttsgo/strict-effect-provide": "off" },
