@@ -163,9 +163,87 @@ interface Transaction {
 
 Choosing a batch, talking to workers and interpreting a reply are decisions, so they stay above this interface. So do calls blocked by an error: reopening a pipeline is meant to clear them. Resource limits cross it. The database computes usage from recorded grants, and the engine decides whether to admit more work.
 
-### View maintenance needs demand as a relation
+### Demand is a relation
 
-Evaluating a view also discovers which functions to call. In TypeScript, the evaluator does this through a callback into the engine, so the database can't run it. Before views can move, each call in a query must become two relations: the inputs the query demands, and a join against recorded answers. The engine reads new demand like any other query and writes one row per new call. The view and its changes then follow from ordinary incremental maintenance.
+Evaluating a view also discovers which functions to call. Today the TypeScript evaluator does that through a callback into the engine, so no database can maintain the view. **Not implemented yet:** the SDK will rewrite each call in a query into ordinary queries. Nothing changes for applications, and the database needs no new operator.
+
+Take `Query.from(Traces).select((t) => ({ id: t.id, category: Analyze.call(t.messages) }))`. It becomes:
+
+```ts
+// One row per use of the function, before any answer is known.
+const uses = Query.from(Traces).select((t) => ({
+  id: t.id,
+  input: t.messages,
+  key: Analyze.memoKey(t.messages),
+}));
+
+// How many rows need each call.
+const demand = Query.from(uses)
+  .groupBy((u) => ({ key: u.key }))
+  .aggregate(() => ({ rows: Query.count() }));
+
+// The calls nobody has recorded. The engine creates one per key.
+const missing = Query.from(uses)
+  .antiJoin(Analyze.logicalCalls, (u, call) => eq(u.key, call.memoKey))
+  .select((u) => ({ key: u.key, input: u.input }))
+  .distinct();
+
+const answers = Query.from(Analyze.logicalCalls)
+  .where((call) => eq(call.status._tag, "Succeeded"))
+  .select((call) => ({ key: call.memoKey, value: call.status.value }));
+
+// The view itself. A row without an answer waits, and duplicates survive.
+const analyzed = Query.from(uses)
+  .join(answers, (u, answer) => eq(u.key, answer.key))
+  .select(({ left, right }) => ({ id: left.id, category: right.value }));
+```
+
+With an explicit function `key`, several inputs can share one key. `missing` then returns one row for each input, and the engine picks any of them.
+
+#### The rewrite must keep what the evaluator does
+
+- **An untaken branch demands nothing.** `uses` for a call inside `when`, `coalesce`, `and` or `or` keeps only the rows that reach it. A row waits only for the calls it reaches.
+- **Sibling calls start together.** Compute every call's `uses` before joining any sibling's answers. Otherwise the second call waits for the first.
+- **Nested calls start in order.** In `Analyze.call(Render.call(row))`, `uses` for `Analyze` reads the join with `Render`'s answers.
+- **An unanswered row stays until the step ends.** Left-join the answers and drop unanswered rows last. A window must still count a row whose other column is waiting, and must skip a row whose own input is waiting.
+
+#### One transaction handles one cause
+
+The engine does this for each accepted input or worker reply:
+
+1. Write the fact: the input rows, or the outcome of each call in the reply.
+2. Read `missing` and write one queued call per key. Repeat until it is empty, because a query over call history can demand more. Registration already rejects cycles, so this ends.
+3. Compare each installed query's `demand` with its value before step 1. Where the count for an unfinished call grew, move that call to this cause's input position if that is earlier. This is how a wait for an earlier insert covers work that a later insert requested first.
+4. Write one delivery for each outbox whose query changed.
+
+A batch reply can answer calls from several input positions. Repeat the steps for each position, in order, inside the same transaction.
+
+A finite query uses the same rewrite over input rows up to the position where it started. It finishes one level of calls before reading the next, so it never sees a partial aggregate. Calls have no input position, so it still copies any execution history it reads when it starts.
+
+A handler that requests a child is not query demand. The engine records that request and creates the child itself.
+
+#### What the database must provide
+
+| Requirement | Status |
+| --- | --- |
+| A transaction reads views that include its own writes. `missing` and `demand` must never lag. | #3355's `Transaction.query` documents this. TODO: confirm it for installed views, and never make these two eventual. |
+| `memoKey` gives the same bytes in the database as in the [SDK](packages/sdk/src/internal/value.ts). | TODO: add the function and test both against shared examples. A mismatch would run paid calls again. |
+| Two writers can't create the same call. | Key calls by memo key. The second writer gets `Conflict`. LocalPipelineEngine keys them by logical call ID today. |
+| A write that makes a view fail, such as by a division by zero, fails differently from an unavailable database. | TODO: add an error for this to `transaction`. The engine rejects the answer on one and stops on the other. |
+
+#3355 can also find calls through `CallAction` and `due_calls`. Don't build on them: they put functions, versions and service users inside the database. `missing` gives the engine the same list through an ordinary view.
+
+#### Build it in LocalPipelineEngine first
+
+1. Write the rewrite as a function from query to queries. Generate queries, inputs and answers, then compare its rows and demand with the evaluator's callback.
+2. Let storage own views. It evaluates each installed query again at the end of a transaction and keeps the version. The `rows` and `publish` operations go away.
+3. Switch the engine to the four steps above. Delete the callback, the second evaluation that compares demand, and the copies of inputs that finite queries hold.
+
+Recompute everything in the local engine. Its job is to define the right answer that an incremental engine must match.
+
+#### Open decision: does a queued call run once nothing needs it?
+
+Today it does. If someone deletes a trace before `Analyze` starts, the engine still pays for the analysis. With demand as a relation, the engine could skip a queued call that no installed query, running finite query or waiting parent needs. That saves money, but the call would stay queued in the history until something needs it again. Keep today's behavior until this is decided.
 
 ### What LocalPipelineEngine implements
 
