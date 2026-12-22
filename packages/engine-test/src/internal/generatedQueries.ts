@@ -609,7 +609,12 @@ export function normalize(rows: readonly Record<string, unknown>[], columns: Gen
       return value === true || value === 1;
     }
 
-    return typeof value === "number" ? Number(value.toPrecision(12)) + 0 : value;
+    if (typeof value !== "number") {
+      return value;
+    }
+
+    // Floating-point sums that cancel leave a residue that depends on how each engine adds.
+    return Math.abs(value) < 1e-12 ? 0 : Number(value.toPrecision(12));
   };
 
   return rows

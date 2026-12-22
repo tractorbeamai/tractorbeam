@@ -21,6 +21,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -1058,4 +1060,59 @@ it.effect("transaction queries see staged inserts and rollback discards every wr
     const state = yield* db.snapshot(rows);
     expect(state.rows).toEqual([]);
   }).pipe(Effect.provide(SqlStorage.layer.pipe(Layer.provide(Sql)))),
+);
+
+it.effect(
+  "storage reports a commit whose reply was lost and refuses writes when it can't tell",
+  () => {
+    const rows = table("jobs", Requests.schema);
+    let fault: "none" | "lost reply" | "disconnect" = "none";
+    let offline = false;
+
+    const lost = Effect.fail(
+      SqlError.SqlError.make({
+        reason: SqlError.ConnectionError.make({ cause: undefined, message: "Connection lost" }),
+      }),
+    );
+
+    const Flaky = Layer.effect(
+      SqlClient.SqlClient,
+      Effect.map(
+        SqlClient.SqlClient,
+        (sql) =>
+          new Proxy(sql, {
+            apply: (target, self, args) =>
+              offline ? lost : Reflect.apply(target as never, self, args),
+            get: (target, key, receiver) =>
+              key === "withTransaction"
+                ? <A, E, R>(body: Effect.Effect<A, E, R>) =>
+                    target.withTransaction(body).pipe(
+                      Effect.tap(() =>
+                        Effect.suspend(() => {
+                          offline = fault === "disconnect";
+                          return fault === "none" ? Effect.void : lost;
+                        }),
+                      ),
+                    )
+                : Reflect.get(target, key, receiver),
+          }),
+      ),
+    ).pipe(Layer.provide(Sql));
+
+    return Effect.gen(function* () {
+      const db = yield* Storage;
+      fault = "lost reply";
+      yield* db.commit(rows.insert(a));
+      const landed = yield* db.snapshot(rows);
+      expect(landed.rows).toEqual([a]);
+
+      fault = "disconnect";
+      yield* Effect.flip(db.commit(rows.insert(b)));
+      fault = "none";
+      offline = false;
+      yield* Effect.flip(db.commit(Effect.flatMap(Transaction, (tx) => tx.replace(rows, [a]))));
+      const kept = yield* db.snapshot(rows);
+      expect(kept.rows).toEqual([a, b]);
+    }).pipe(Effect.provide(SqlStorage.layer.pipe(Layer.provide(Flaky))));
+  },
 );

@@ -141,6 +141,8 @@ export const layerAssignments = <S extends Worker.Source<Procedure>, E = never, 
     Layer.provide(storage),
   );
 
+type Registered = Effect.Success<ReturnType<typeof RegisteredPipeline.make>>;
+
 const recheckAt = (evaluation: Resource.Evaluation) =>
   evaluation.status === "waiting" ? (evaluation.recheckAt ?? Infinity) : Infinity;
 
@@ -213,7 +215,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const db = yield* Storage;
   const scope = yield* Effect.scope;
   const scheduler = yield* Scheduler.Scheduler;
-  const pipelines = new Map<string, Effect.Success<ReturnType<typeof RegisteredPipeline.make>>>();
+  const pipelines = new Map<string, Registered>();
 
   const lookup = (tag: string): Effect.Effect<Procedure> => {
     const rpc = group.requests.get(tag);
@@ -416,6 +418,26 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     wake();
   });
 
+  // A reply can make a view fail, such as by a division by zero. Stop the calls
+  // that gave it, as for a malformed reply, and keep the other pipelines running.
+  const settle = (
+    pipeline: Registered,
+    physicalCall: PhysicalCall.Running,
+    outcome: PhysicalCall.Outcome,
+    at: number,
+  ) =>
+    pipeline
+      .settle(physicalCall, outcome, at)
+      .pipe(
+        Effect.catch((error) =>
+          pipeline.settle(
+            physicalCall,
+            PhysicalCall.Outcome.Rejected({ cause: Cause.fail(error) }),
+            at,
+          ),
+        ),
+      );
+
   const settleLeased = Effect.fnUntraced(function* (
     lease: Leases.Lease,
     outcome: PhysicalCall.Outcome,
@@ -434,7 +456,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       return yield* commit(close);
     }
 
-    const change = yield* pipeline.settle(physicalCall, outcome, at);
+    const change = yield* settle(pipeline, physicalCall, outcome, at);
     yield* commit(close, change);
   });
 
@@ -733,7 +755,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           Effect.gen(function* () {
             const physicalCall = registered.running(physicalCallId)!;
             const now = yield* Clock.currentTimeMillis;
-            const change = yield* registered.settle(physicalCall, outcome, now);
+            const change = yield* settle(registered, physicalCall, outcome, now);
 
             yield* commit(change);
           }),
@@ -743,6 +765,15 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const register = Effect.fnUntraced(
     function* (pipeline: Pipeline.LogicalPlan) {
+      const existing = pipelines.get(pipeline.name);
+
+      // Two copies would each overwrite the other's stored state.
+      if (existing) {
+        return existing.plan === pipeline
+          ? existing.operations
+          : yield* Effect.die(`Conflicting pipeline declarations: ${pipeline.name}`);
+      }
+
       const procedures = new Map<string, Procedure>();
 
       for (const procedure of [...pipeline.functions, ...pipeline.outboxes]) {

@@ -20,6 +20,8 @@ import {
 import type { EngineError, Frame, PipelineEngine } from "@tractorbeam/sdk/PipelineEngine";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -912,6 +914,168 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(westRows).toEqual([{ id: "b" }]);
     }).pipe(Effect.provide(Live));
   });
+
+  it.effect(`${name}: building one pipeline twice on an engine shares its state`, () => {
+    const delivered: string[] = [];
+    const query = Query.from(Requests).select((r) => ({ id: r.id }));
+    const Ids = View.make("Ids", { query });
+
+    const Out = Outbox.make("Out", {
+      query,
+      to: ({ changes }) =>
+        Effect.sync(() => {
+          delivered.push(...changes.map((change) => change.row.id));
+        }),
+    });
+
+    const members = { inboxes: [Requests], functions: [], views: [Ids], outboxes: [Out] };
+    const pipeline = Pipeline.make("Shared", members);
+    const conflicting = Pipeline.make("Shared", { ...members, views: [] });
+
+    return Effect.gen(function* () {
+      const build = Layer.build(pipeline.layer).pipe(Effect.map(Context.get(pipeline)));
+      const first = yield* build;
+      const second = yield* build;
+      yield* first.evaluate(Requests.insert([a]), { id: "one" });
+      yield* second.evaluate(Requests.insert([b]), { id: "two" });
+      yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]), { id: "three" });
+      const snapshot = yield* second.snapshot(Ids);
+      expectRows(snapshot.rows, [{ id: "a" }, { id: "b" }, { id: "c" }]);
+      expect(delivered).toEqual(["a", "b", "c"]);
+
+      const exit = yield* conflicting.layer.pipe(Layer.build, Effect.exit);
+      expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(engine(Worker.from(pipeline))));
+  });
+
+  it.effect(`${name}: an answer that fails a view leaves other pipelines running`, () => {
+    const units = Fn.make("Units", {
+      input: Schema.String,
+      output: Schema.Finite,
+      run: (text) => Effect.succeed(text.length),
+    });
+
+    const Prices = View.make("Prices", {
+      query: Query.from(Requests).select((r) => ({
+        price: Query.div(units.call(r.text), units.call(r.id)),
+      })),
+    });
+
+    const Sizes = View.make("Sizes", {
+      query: Query.from(Requests).select((r) => ({ size: units.call(r.text) })),
+    });
+
+    const members = { inboxes: [Requests], functions: [units], outboxes: [] };
+    const Failing = Pipeline.make("Failing", { ...members, views: [Prices] });
+    const Healthy = Pipeline.make("Healthy", { ...members, views: [Sizes] });
+
+    const Live = Layer.merge(Failing.layer, Healthy.layer).pipe(
+      Layer.provide(engine(Worker.make(units))),
+    );
+
+    return Effect.gen(function* () {
+      const failing = yield* Failing;
+      const healthy = yield* Healthy;
+
+      const failure = yield* Effect.flip(
+        failing.evaluate(Requests.insert([{ id: "", text: "hello" }]), { id: "zero" }),
+      );
+
+      expect(String(failure.cause)).toMatch(/division by zero/i);
+      yield* healthy.evaluate(Requests.insert([a]), { id: "one" });
+      const snapshot = yield* healthy.snapshot(Sizes);
+      expect(snapshot.rows).toEqual([{ size: 5 }]);
+    }).pipe(Effect.provide(Live));
+  });
+
+  it.effect(
+    `${name}: a parent can request a child that is replaying past a lost grandchild`,
+    () => {
+      const losing = Deferred.makeUnsafe<void>();
+      const replaying = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+
+      const read = Fn.make("Read", {
+        input: Schema.String,
+        output: Schema.String,
+        timeout: "5 seconds",
+        run: (text) =>
+          text === "lost"
+            ? Effect.andThen(Deferred.succeed(losing, undefined), Effect.never)
+            : Effect.succeed(text),
+      });
+
+      let passes = 0;
+
+      // The second pass has the first answer. It is still running when the other read times out.
+      const child = Fn.make("Child", {
+        input: Schema.String,
+        output: Schema.String,
+        run: Effect.fn("Child")(function* (text: string) {
+          if (++passes === 2) {
+            yield* Deferred.succeed(replaying, undefined);
+            yield* Deferred.await(release);
+          }
+
+          const lines = yield* Fn.all([read(text), read("lost")]);
+          return lines.join();
+        }),
+      });
+
+      const parent = Fn.make("Parent", {
+        input: Schema.String,
+        output: Schema.String,
+        run: Effect.fn("Parent")(function* (text: string) {
+          return yield* child(text);
+        }),
+      });
+
+      const Children = View.make("Children", {
+        query: Query.from(Requests)
+          .where((r) => eq(r.id, "a"))
+          .select((r) => ({ text: child.call(r.text) })),
+      });
+
+      const Parents = View.make("Parents", {
+        query: Query.from(Requests)
+          .where((r) => eq(r.id, "b"))
+          .select((r) => ({ text: parent.call(r.text) })),
+      });
+
+      const pipeline = Pipeline.make("Replaying", {
+        inboxes: [Requests],
+        functions: [read, child, parent],
+        views: [Children, Parents],
+        outboxes: [],
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+
+        const until = (fn: typeof read | typeof child | typeof parent, status: string) =>
+          service
+            .evaluate(Query.from(fn.logicalCalls).select((r) => ({ status: r.status })))
+            .pipe(Effect.repeat({ until: (rows) => rows.some((r) => r.status._tag === status) }));
+
+        const first = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
+        yield* Deferred.await(replaying);
+        yield* Deferred.await(losing);
+        yield* TestClock.adjust("5 seconds");
+        yield* until(read, "Indeterminate");
+
+        const second = yield* service.evaluate(Requests.insert([b]), { id: "two", wait: false });
+        yield* until(parent, "Suspended");
+        const running = yield* until(child, "Running");
+        expect(running).toHaveLength(1);
+
+        yield* Deferred.succeed(release, undefined);
+        yield* first;
+        yield* second;
+        yield* until(child, "Indeterminate");
+        yield* until(parent, "Indeterminate");
+      }).pipe(Effect.provide(layer(pipeline)));
+    },
+  );
 
   it.effect(`${name}: pipelines share a resource budget but never each other's answers`, () => {
     const account = Resource.make("ModelAccount");

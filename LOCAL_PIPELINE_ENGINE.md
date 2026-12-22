@@ -21,6 +21,8 @@ The [query evaluator](packages/sdk/src/internal/evaluate.ts) records demand when
 
 Memory and SQLite recompute installed queries on each input and local execution transition. One transaction publishes the triggering fact (receipt and inputs or execution progress), call history, view rows and outbox changes. Unfinished calls in that history tell the engine what to resume.
 
+A connection can fail after the database commits. [SQL storage](packages/sdk/src/internal/sqlStorage.ts) resolves this below the engine: each transaction records its ID, and after a lost reply storage looks the ID up and reports whether the transaction landed. If the lookup fails too, storage refuses further writes until it reopens.
+
 Logical function calls and outbox deliveries share a [lifecycle](packages/sdk/src/internal/logicalCall.ts). Their current status and retry budget belong to the logical work. Each [physical call](packages/sdk/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
@@ -103,7 +105,7 @@ In-process and outbound workers use `RpcTest.makeClient` to connect to their han
 
 A successful RPC exit carries one `Result` per input in order. A single-input function can instead report `Suspended` with its child requests. A batch handler or outbox writer cannot suspend, even with one input. A declared failure of the whole handler produces a failure for each input. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
 
-`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and inserts with an engine error. The engine stops dispatching the affected calls for the rest of its lifetime. It preserves unfinished calls and suspended parents without recording a declared function failure.
+`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and inserts with an engine error. The engine stops dispatching the affected calls for the rest of its lifetime. It preserves unfinished calls and suspended parents without recording a declared function failure. The engine rejects a well-formed answer the same way when an installed query cannot be evaluated with it, such as after a division by zero.
 
 Reopening the pipeline resumes unfinished work under the retry policy of the registered implementation. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left and no usable reply becomes `Indeterminate`.
 

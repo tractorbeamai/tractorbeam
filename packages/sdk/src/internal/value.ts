@@ -40,6 +40,11 @@ export function readPath(input: unknown, path: readonly string[]) {
   return path.reduce<unknown>((value, field) => Reflect.get(value as object, field), input);
 }
 
+export function hasPath(input: unknown, path: readonly string[]) {
+  const field = path.at(-1);
+  return field === undefined || Reflect.has(readPath(input, path.slice(0, -1)) as object, field);
+}
+
 // Canonical equality keys for the interpreter's data domain: memo keys,
 // distinct rows, groups and diffs. Storage encodes rows with each table's
 // schema instead. Tag containers too so a user's JSON can never impersonate a
