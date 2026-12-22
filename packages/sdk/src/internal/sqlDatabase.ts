@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -33,6 +34,7 @@ export const layer = Layer.effect(
   Database,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const reactivity = yield* Reactivity.make;
     const tables = new Set<string>();
     // The views defined together with each table, and each view's name in SQLite.
     const installed = new Map<string, readonly View<unknown>[]>();
@@ -311,7 +313,7 @@ export const layer = Layer.effect(
 
     return Database.of({
       ...reads(),
-      ...feeds(load),
+      ...feeds(reactivity, load),
       define: Effect.fnUntraced(function* (...definitions) {
         const views = definitions.filter((definition) => "query" in definition);
 
@@ -394,6 +396,11 @@ export const layer = Layer.effect(
             body.pipe(
               Effect.provideService(Transaction, tx),
               Effect.tap(() => refresh),
+            ),
+          ).pipe(
+            // Even a transaction that failed may have landed, and subscribers check.
+            Effect.ensuring(
+              Effect.suspend(() => reactivity.invalidate(Array.from(stale, ({ id }) => id))),
             ),
           );
         }),

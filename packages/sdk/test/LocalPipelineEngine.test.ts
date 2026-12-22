@@ -177,7 +177,9 @@ it.effect.prop(
 
       const rows = yield* service.evaluate(query);
       expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
-      expect(started).toEqual(planned);
+      // Slots run concurrently, so calls can start in another order than the scheduler chose.
+      const inAnyOrder = (groups: string[][]) => groups.map((ids) => ids.join()).toSorted();
+      expect(inAnyOrder(started)).toEqual(inAnyOrder(planned));
       expect(physical.size).toBe(planned.length);
       expect(logical.size).toBe(inputs.length);
     }).pipe(

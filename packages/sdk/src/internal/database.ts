@@ -1,7 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
+import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -142,8 +142,12 @@ type Load = <A>(
   revision?: number,
 ) => Effect.Effect<{ readonly revision: number; readonly rows: readonly A[] }, DatabaseError>;
 
-// Reads a view's stored versions, which every database keeps.
-export function feeds(load: Load): Pick<Database["Service"], "snapshot" | "subscribe"> {
+// Reads a view's stored versions, which every database keeps. A transaction
+// invalidates the views it may have changed by ID.
+export function feeds(
+  reactivity: Reactivity.Reactivity,
+  load: Load,
+): Pick<Database["Service"], "snapshot" | "subscribe"> {
   return {
     snapshot: (view) =>
       Effect.flatMap(load(view), (data) =>
@@ -169,26 +173,23 @@ export function feeds(load: Load): Pick<Database["Service"], "snapshot" | "subsc
             return yield* InvalidCursor.make();
           }
 
-          // TODO: Explore Reactivity.stream keyed by relation instead of polling.
-          // SqlClient already defers invalidations until commit. Polling stays
-          // necessary only while another process can write the same database.
-          return Stream.unfold(start, (previous) =>
-            Effect.gen(function* () {
-              const current = yield* load(view).pipe(
-                Effect.repeat({
-                  schedule: Schedule.spaced("25 millis"),
-                  until: (latest) => latest.revision !== previous.revision,
-                }),
-              );
+          // Load a version only when the subscriber asks for more, so a slow one
+          // skips to the latest instead of queueing every version.
+          return reactivity.stream([view.id], Effect.void).pipe(
+            Stream.mapAccumEffect(
+              () => start,
+              Effect.fnUntraced(function* (previous) {
+                const current = yield* load(view);
 
-              return [
-                {
-                  cursor: yield* encodeCursor(view.id, current.revision),
-                  changes: difference(current.rows, previous.rows) as Change<A>[],
-                },
-                current,
-              ] as const;
-            }),
+                if (current.revision === previous.revision) {
+                  return [previous, []] as const;
+                }
+
+                const cursor = yield* encodeCursor(view.id, current.revision);
+                const changes = difference(current.rows, previous.rows) as Change<A>[];
+                return [current, [{ cursor, changes }]] as const;
+              }),
+            ),
           );
         }),
       ),
@@ -203,7 +204,8 @@ type Stored = {
 
 type State = Map<string, Stored>;
 
-export const layerMemory = Layer.sync(Database, () => {
+const makeMemory = Effect.gen(function* () {
+  const reactivity = yield* Reactivity.make;
   let committed: State = new Map();
   const tables = new Map<string, Table<unknown>>();
   // The views defined together with each table.
@@ -369,7 +371,7 @@ export const layerMemory = Layer.sync(Database, () => {
     query: (statement) => Effect.suspend(() => reads(committed).query(statement)),
     rows: (view) => Effect.suspend(() => reads(committed).rows(view)),
     memoKey: reads(committed).memoKey,
-    ...feeds((view, revision) => Effect.suspend(() => load(committed, view, revision))),
+    ...feeds(reactivity, (view, revision) => Effect.suspend(() => load(committed, view, revision))),
     define: (...definitions) =>
       Effect.sync(() => {
         const views = definitions.filter((definition) => "query" in definition);
@@ -407,7 +409,12 @@ export const layerMemory = Layer.sync(Database, () => {
               committed = draft;
             }),
           ),
+          Effect.ensuring(
+            Effect.suspend(() => reactivity.invalidate(Array.from(stale, ({ id }) => id))),
+          ),
         );
       }),
   });
 });
+
+export const layerMemory = Layer.effect(Database, makeMemory);

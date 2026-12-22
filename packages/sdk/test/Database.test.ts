@@ -4,8 +4,10 @@ import { eq, Fn, Query } from "@tractorbeam/sdk";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 
 import { layerMemory, Database, table, Transaction, type View } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlDatabase.ts";
@@ -260,6 +262,38 @@ describe.each([
           expect(stored.toSorted(byId)).toEqual([...committed.jobs.values()].sort(byId));
         }
       }).pipe(Effect.provide(Layer.fresh(layer))),
+  );
+
+  it.effect("a subscriber sees each commit without waiting for the clock", () =>
+    Effect.gen(function* () {
+      const db = yield* Database;
+      const jobsView = view("jobsView", all, new Map([["jobs", all]]));
+      yield* db.define(jobs, weights, jobsView);
+
+      const put = (n: number) =>
+        db.transaction(
+          Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n })),
+        );
+
+      yield* put(1);
+      const { cursor } = yield* db.snapshot(jobsView);
+      const frames = yield* Queue.unbounded<unknown>();
+
+      yield* db.subscribe(jobsView, cursor).pipe(
+        Stream.runForEach(({ changes }) => Queue.offer(frames, changes)),
+        Effect.forkScoped,
+      );
+
+      for (const n of [2, 3]) {
+        yield* put(n);
+        const changes = yield* Queue.take(frames);
+
+        expect(changes).toMatchObject([
+          { _tag: "Remove", row: { n: n - 1 } },
+          { _tag: "Insert", row: { n } },
+        ]);
+      }
+    }).pipe(Effect.provide(Layer.fresh(layer))),
   );
 
   it.effect.prop(

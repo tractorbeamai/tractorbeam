@@ -280,7 +280,7 @@ LocalPipelineEngine checks this when it schedules a call and again just before s
 | Conflict detection | Not yet. One engine writes to a store, and an in-process lock orders its steps. |
 | Retry times as stored rows | Not yet. Timers live in the process, so reopening restarts a delay. |
 | Installed views | Implemented by recomputing. A transaction that writes to a pipeline's tables evaluates all its views again, which reads every input and recorded answer. The views include the `uses` of every call. |
-| Change notifications | `subscribe` polls. The engine wakes its own waiters. |
+| Change notifications | A transaction notifies subscribers in the same process through Effect's `Reactivity`. Writes from another process go unnoticed. The engine wakes its own waiters. |
 
 ### Tractorbeam's database already has these operations
 
