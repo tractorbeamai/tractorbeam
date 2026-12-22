@@ -9,7 +9,8 @@ import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 
 import { directory, Extract, Library, lookup } from "./Library.ts";
-import { Pages, ReadPage, ReductoKey } from "./Pages.ts";
+import { Pages, ReadPage } from "./Pages.ts";
+import { Reducto } from "./Providers.ts";
 
 const documents = [
   { url: "https://s7d2.scene7.com/is/content/Caterpillar/CM20250506-c118a-5d3cb", pages: [9, 61] },
@@ -42,7 +43,12 @@ const demo = Effect.gen(function* () {
   const incomplete = downloads.filter((c) => !Predicate.isTagged(c.status, "Succeeded"));
 
   if (incomplete.length || extractions.some((c) => c.status !== "Succeeded")) {
-    yield* Console.error("Incomplete downloads:", incomplete, "Extraction results:", extractions);
+    yield* Console.error(
+      "Incomplete downloads:",
+      incomplete.map((c) => c.status),
+      "Extraction results:",
+      extractions,
+    );
 
     yield* Console.error(
       "Incomplete index. Check the PDF URLs and both API keys, move context.db aside and run again.",
@@ -71,11 +77,7 @@ const Model = OpenAiLanguageModel.layer({ model: "gpt-4o-mini", config: { store:
 );
 
 const Live = LocalPipelineEngine.layerSql(Library).pipe(
-  Layer.provide([
-    Model,
-    Layer.effect(ReductoKey, Config.Redacted("REDUCTO_API_KEY")),
-    SqliteClient.layer({ filename: "context.db" }),
-  ]),
+  Layer.provide([Model, Reducto, SqliteClient.layer({ filename: "context.db" })]),
   Layer.provide(FetchHttpClient.layer),
 );
 
