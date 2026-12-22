@@ -8,6 +8,58 @@ export default defineConfig({
     // Effect-style exports use a wildcard with explicit null exclusions for
     // internal paths and indexes. Landmines only checks the wildcard target.
     { files: ["packages/**"], rules: { "landmines/package-exports": "off" } },
+    // Public modules re-export internal ones, so an internal import of a public
+    // declaration would point back up.
+    {
+      files: ["packages/sdk/src/internal/**"],
+      rules: {
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              { group: ["../Fn.ts", "../Outbox.ts"], message: "Import ./fn.ts or ./outbox.ts." },
+            ],
+          },
+        ],
+      },
+    },
+    // Functions and outboxes both build on these modules. An import of either
+    // one, even of a type, would tie the two together. The list includes
+    // everything these modules import, so the rule also holds transitively.
+    {
+      files: [
+        "engineError",
+        "logicalCall",
+        "physicalCall",
+        "query",
+        "retry",
+        "value",
+        "workerProtocol",
+      ].map((name) => `packages/sdk/src/internal/${name}.ts`),
+      rules: {
+        "eslint/no-restricted-imports": [
+          "error",
+          {
+            patterns: [
+              {
+                group: [
+                  "./*",
+                  "../*",
+                  "!./engineError.ts",
+                  "!./logicalCall.ts",
+                  "!./physicalCall.ts",
+                  "!./query.ts",
+                  "!./retry.ts",
+                  "!./value.ts",
+                  "!./workerProtocol.ts",
+                ],
+                message: "Shared execution modules can import only each other.",
+              },
+            ],
+          },
+        ],
+      },
+    },
     // Each it.effect is a runtime entry point that provides the layers under test.
     {
       files: [
