@@ -13,7 +13,7 @@ pnpm install
 pnpm --filter @tractorbeam/example-trace-mining dev
 ```
 
-The [demo](../examples/trace-mining/src/TraceDemo.ts) sends 20 synthetic transcripts to the in-memory engine, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
+The [demo](../examples/trace-mining/src/TraceDemo.ts) sends 20 synthetic transcripts to the local engine with SQLite in memory, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:
 
 | Model | Category             | Tool  | Findings | Traces |
 | ----- | -------------------- | ----- | -------: | -----: |

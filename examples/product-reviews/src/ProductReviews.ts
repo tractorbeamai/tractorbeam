@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 
 export const Reviews = Inbox.make("Reviews", {
   schema: Schema.Struct({ id: Schema.String, product: Schema.String, text: Schema.String }),
+  key: (review) => review.id,
 });
 
 export const Opinion = Schema.Struct({

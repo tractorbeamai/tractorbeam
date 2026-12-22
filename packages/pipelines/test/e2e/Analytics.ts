@@ -59,7 +59,7 @@ export const run = Effect.gen(function* () {
   const next = [yield* trace("c", 3n, "Request timed out", 2000)];
 
   for (const page of [first, first, next]) {
-    yield* pipeline.evaluate(Deliveries.insert(page), { id: page[0]!.id });
+    yield* pipeline.evaluate(Deliveries.insert(page));
   }
 
   const { rows } = yield* pipeline.snapshot(Analyses);

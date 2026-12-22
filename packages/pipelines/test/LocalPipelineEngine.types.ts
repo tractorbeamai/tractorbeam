@@ -26,7 +26,7 @@ import {
 } from "../../../examples/analytics/src/Analytics.ts";
 
 // @ts-expect-error EmbedTrace is declared but has no local implementation.
-LocalPipelineEngine.layerMemory(AgentAnalytics);
+LocalPipelineEngine.layerSql(AgentAnalytics);
 
 const analytics = Pipeline.make("Local", {
   inboxes: AgentAnalytics.inboxes,
@@ -34,12 +34,27 @@ const analytics = Pipeline.make("Local", {
   outboxes: AgentAnalytics.outboxes,
 });
 
-const Local = LocalPipelineEngine.layerMemory(analytics);
-Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError, Model>;
+const Local = LocalPipelineEngine.layerSql(analytics);
+
+Local satisfies Layer.Layer<
+  "Pipeline/Local",
+  PipelineEngine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient | Model
+>;
+
 // @ts-expect-error Pipelines with the same operations have distinct service keys.
-Local satisfies Layer.Layer<"Pipeline/Other", PipelineEngine.EngineError, Model>;
+Local satisfies Layer.Layer<
+  "Pipeline/Other",
+  PipelineEngine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient | Model
+>;
+
 // @ts-expect-error Deriving the worker must preserve AnalyzeTrace's model dependency.
-Local satisfies Layer.Layer<"Pipeline/Local", PipelineEngine.EngineError>;
+Local satisfies Layer.Layer<
+  "Pipeline/Local",
+  PipelineEngine.EngineError | SqlError.SqlError,
+  SqlClient.SqlClient
+>;
 
 const GPU = Resource.make("GPU");
 
@@ -51,11 +66,15 @@ const render = Fn.make("Render", {
 });
 
 const pipeline = Pipeline.make("Rendering", { inboxes: [], functions: [render], outboxes: [] });
-const Memory = LocalPipelineEngine.layerMemory(pipeline);
+const Rendering = LocalPipelineEngine.layerSql(pipeline);
 const worker = Worker.make(render);
 const Sql = LocalPipelineEngine.layerSql(worker);
 const outbound = Worker.run(worker);
-true satisfies Types.Equals<Layer.Services<typeof Memory>, Model | "Resource/GPU">;
+
+true satisfies Types.Equals<
+  Layer.Services<typeof Rendering>,
+  SqlClient.SqlClient | Model | "Resource/GPU"
+>;
 
 true satisfies Types.Equals<
   Layer.Services<typeof Sql>,
@@ -156,30 +175,30 @@ const Send = Outbox.make("Send", { query: numbers, to: () => Effect.asVoid(Model
 const Declared = Outbox.make("Declared", { query: numbers });
 
 const implicit = Pipeline.make("Rendering", { functions: [render] });
-const Implicit = LocalPipelineEngine.layerMemory(implicit);
-true satisfies Types.Equals<typeof Implicit, typeof Memory>;
+const Implicit = LocalPipelineEngine.layerSql(implicit);
+true satisfies Types.Equals<typeof Implicit, typeof Rendering>;
 true satisfies Types.Equals<typeof implicit.functions, readonly [typeof render]>;
 true satisfies Types.Equals<typeof implicit.inboxes, readonly []>;
 true satisfies Types.Equals<typeof implicit.views, readonly []>;
 true satisfies Types.Equals<typeof implicit.outboxes, readonly []>;
 
-const Passive = LocalPipelineEngine.layerMemory(
+const Passive = LocalPipelineEngine.layerSql(
   Pipeline.make("Passive", { inboxes: [Numbers], views: [Copy] }),
 );
 
-true satisfies Types.Equals<Layer.Services<typeof Passive>, never>;
-const Empty = LocalPipelineEngine.layerMemory(Pipeline.make("Empty", {}));
-true satisfies Types.Equals<Layer.Services<typeof Empty>, never>;
+true satisfies Types.Equals<Layer.Services<typeof Passive>, SqlClient.SqlClient>;
+const Empty = LocalPipelineEngine.layerSql(Pipeline.make("Empty", {}));
+true satisfies Types.Equals<Layer.Services<typeof Empty>, SqlClient.SqlClient>;
 
-const Sending = LocalPipelineEngine.layerMemory(
+const Sending = LocalPipelineEngine.layerSql(
   Pipeline.make("Sending", { inboxes: [Numbers], outboxes: [Send] }),
 );
 
-true satisfies Types.Equals<Layer.Services<typeof Sending>, Model>;
+true satisfies Types.Equals<Layer.Services<typeof Sending>, SqlClient.SqlClient | Model>;
 
 const declared = Pipeline.make("Declared", { inboxes: [Numbers], outboxes: [Declared] });
 // @ts-expect-error Omitting functions does not hide an outbox without an implementation.
-LocalPipelineEngine.layerMemory(declared);
+LocalPipelineEngine.layerSql(declared);
 // @ts-expect-error A misspelled list must not look like an omitted one.
 Pipeline.make("Misspelled", { inboxes: [Numbers], function: [render] });
 // @ts-expect-error A misspelled list is rejected even when it is the only one.

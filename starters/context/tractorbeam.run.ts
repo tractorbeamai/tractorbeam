@@ -34,9 +34,7 @@ export default LocalPipelineEngine.run(
     const name = process.argv[2] ?? "Solar Turbines";
 
     for (const { url, pages } of documents) {
-      for (const page of pages) {
-        yield* library.evaluate(Pages.insert([{ url, page }]), { id: `${url}#page=${page}` });
-      }
+      yield* library.evaluate(Pages.insert(pages.map((page) => ({ url, page }))));
     }
 
     const entities = yield* library.evaluate(directory);

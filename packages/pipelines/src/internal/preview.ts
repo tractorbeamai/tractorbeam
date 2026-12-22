@@ -86,7 +86,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   const sql = yield* SqlClient.SqlClient;
   const logical = Pipeline.plan(pipeline.id, pipeline);
   const requirements = Worker.from(pipeline)[Worker.Resources];
-  const { plans, history, views, finite } = yield* describe(logical);
+  const { plans, history, views, finite, tables } = yield* describe(logical);
   const targets = new Set<(typeof plans)[number]["view"]>();
 
   if (query) {
@@ -111,7 +111,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const db = yield* preview();
+        const db = yield* preview(tables);
         const keys = yield* distinctInputs(db, targets);
         const work = [];
         const resources = [];
@@ -162,11 +162,11 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
 /** Inspect stored outcomes without activating workers or recovering interrupted calls. */
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
-  const { history } = yield* describe(Pipeline.plan(pipeline.id, pipeline));
+  const { history, tables } = yield* describe(Pipeline.plan(pipeline.id, pipeline));
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const db = yield* preview();
+        const db = yield* preview(tables);
         const functions = [];
 
         for (const [name, { table, physicalCalls }] of history) {

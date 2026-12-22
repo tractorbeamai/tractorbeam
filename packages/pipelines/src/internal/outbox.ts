@@ -36,7 +36,7 @@ export const Status = Schema.TaggedUnion({
 });
 export type Status = typeof Status.Type;
 
-function relations<N extends string, P extends Fields>(name: N, query: Query<P>) {
+function historyTables<N extends string, P extends Fields>(name: N, query: Query<P>) {
   const changes = query.schema.pipe(Change, Schema.Array);
   return {
     deliveries: {
@@ -67,7 +67,7 @@ export type Logical = {
 
 // The logical declaration and its physical procedure, without a writer.
 export interface Outbox<N extends string, P extends Fields, F extends Fields> extends ReturnType<
-  typeof relations<N, P>
+  typeof historyTables<N, P>
 > {
   readonly [Worker.RpcId]: ReturnType<
     typeof batchRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>
@@ -108,7 +108,7 @@ function declare<N extends string, P extends Fields, F extends Fields>(
 
   validateRetry(name, retry);
 
-  const tables = relations<N, P>(name, options.query);
+  const tables = historyTables<N, P>(name, options.query);
 
   const input: Schema.Codec<Delivery<P>> = Schema.Struct({
     deliveryId: Schema.String,

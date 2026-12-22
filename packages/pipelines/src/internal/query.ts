@@ -54,16 +54,18 @@ export type Node =
 export const ExpressionTypeId: unique symbol = Symbol.for(
   "@tractorbeam/pipelines/Query/Expression",
 );
+// The input name catches cross-query references in TypeScript. At runtime,
+// requireScope also distinguishes two queries over the same input.
 export type Expression<A, R extends string, S extends Schema.Schema<A> = Schema.Schema<A>> = {
-  readonly [ExpressionTypeId]: { readonly relation: R; readonly schema: S; readonly node: Node };
+  readonly [ExpressionTypeId]: { readonly from?: R; readonly schema: S; readonly node: Node };
 };
+type From<E> = E extends Expression<unknown, infer R> ? R : never;
 
 export function expression<S extends Schema.Schema<unknown>, R extends string>(
-  relation: R,
   schema: S,
   node: Node,
-) {
-  return { [ExpressionTypeId]: { relation, schema, node } } as const;
+): Expression<S["Type"], R, S> {
+  return { [ExpressionTypeId]: { schema, node } };
 }
 
 type Scalar = string | number | boolean;
@@ -75,8 +77,7 @@ export type AggregateNode = {
 };
 const AggregateTypeId = Symbol.for("@tractorbeam/pipelines/Query/Aggregate");
 type Aggregate<R extends string> = {
-  readonly [AggregateTypeId]: AggregateNode;
-  readonly relation?: R | undefined;
+  readonly [AggregateTypeId]: AggregateNode & { readonly from?: R };
   readonly schema: Schema.Schema<unknown>;
 };
 
@@ -96,7 +97,7 @@ function aggregate<R extends string, S extends Schema.Schema<unknown>>(
   const value =
     arg && (ExpressionTypeId in arg ? arg[ExpressionTypeId] : arg.distinct[ExpressionTypeId]);
 
-  const node: AggregateNode = {
+  const node: Aggregate<R>[typeof AggregateTypeId] = {
     op,
     value: value?.node ?? { literal: 1 },
     distinct: arg !== undefined && !(ExpressionTypeId in arg),
@@ -104,7 +105,6 @@ function aggregate<R extends string, S extends Schema.Schema<unknown>>(
 
   return {
     [AggregateTypeId]: node,
-    relation: value?.relation,
     schema,
     // ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW. Require a total order per partition.
     over: <N extends string>({
@@ -114,7 +114,7 @@ function aggregate<R extends string, S extends Schema.Schema<unknown>>(
       orderBy: Expression<number | bigint, N>;
       partitionBy?: Expression<unknown, N>;
     }) =>
-      expression<S, R | N>(orderBy[ExpressionTypeId].relation, schema, {
+      expression<S, R | N>(schema, {
         window: node,
         orderBy: orderBy[ExpressionTypeId].node,
         ...(partitionBy && { partitionBy: partitionBy[ExpressionTypeId].node }),
@@ -209,15 +209,12 @@ export function eq<
   E extends Expression<Scalar | null, string>,
   const V extends
     | (E[typeof ExpressionTypeId]["schema"]["Type"] & Scalar)
-    | Expression<
-        E[typeof ExpressionTypeId]["schema"]["Type"],
-        E[typeof ExpressionTypeId]["relation"]
-      >,
+    | Expression<E[typeof ExpressionTypeId]["schema"]["Type"], From<E>>,
 >(left: E, right: V) {
-  return expression(left[ExpressionTypeId].relation, Schema.Boolean, {
+  return expression(Schema.Boolean, {
     op: "eq",
     args: [left[ExpressionTypeId].node, operand(right)],
-  }) as Expression<boolean, E[typeof ExpressionTypeId]["relation"], typeof Schema.Boolean> &
+  }) as Expression<boolean, From<E>, typeof Schema.Boolean> &
     (V extends Scalar ? Proves<E, { eq: V }> : unknown);
 }
 
@@ -229,7 +226,7 @@ function binary<S extends Schema.Schema<unknown>>(
     left: Expression<number, R>,
     right: number | Expression<number, NoInfer<R>>,
   ) =>
-    expression(left[ExpressionTypeId].relation, schema, {
+    expression<S, R>(schema, {
       op,
       args: [left[ExpressionTypeId].node, operand(right)],
     });
@@ -249,14 +246,14 @@ export function cosineSimilarity<R extends string>(
   left: Expression<readonly number[], R>,
   right: Expression<readonly number[], NoInfer<R>>,
 ) {
-  return expression(left[ExpressionTypeId].relation, Schema.Finite, {
+  return expression<typeof Schema.Finite, R>(Schema.Finite, {
     op: "cosineSimilarity",
     args: [left[ExpressionTypeId].node, right[ExpressionTypeId].node],
   });
 }
 
 export function ceil<R extends string>(value: Expression<number, R>) {
-  return expression(value[ExpressionTypeId].relation, Schema.Finite, {
+  return expression<typeof Schema.Finite, R>(Schema.Finite, {
     op: "ceil",
     args: [value[ExpressionTypeId].node],
   });
@@ -266,7 +263,7 @@ export function coalesce<R extends string>(
   value: Expression<number | null, R>,
   fallback: number | Expression<number, NoInfer<R>>,
 ) {
-  return expression(value[ExpressionTypeId].relation, Schema.Finite, {
+  return expression<typeof Schema.Finite, R>(Schema.Finite, {
     op: "coalesce",
     args: [value[ExpressionTypeId].node, operand(fallback)],
   });
@@ -282,7 +279,7 @@ export function when<R extends string>(
         number | Extract<A, null>
       >;
 
-      return expression(test[ExpressionTypeId].relation, schema, {
+      return expression<typeof schema, R>(schema, {
         op: "when",
         args: [
           test[ExpressionTypeId].node,
@@ -297,11 +294,10 @@ export function when<R extends string>(
 function predicate<A>() {
   return <T extends Test>(op: T) =>
     <E extends Expression<A, string>>(value: E) =>
-      expression(value[ExpressionTypeId].relation, Schema.Boolean, {
+      expression(Schema.Boolean, {
         op,
         args: [value[ExpressionTypeId].node],
-      }) as Expression<boolean, E[typeof ExpressionTypeId]["relation"], typeof Schema.Boolean> &
-        Proves<E, T>;
+      }) as Expression<boolean, From<E>, typeof Schema.Boolean> & Proves<E, T>;
 }
 
 export const isNotNull = predicate<unknown>()("isNotNull");
@@ -317,15 +313,15 @@ type AllFacts<Args> = Args extends [infer A, ...infer Rest]
 function logical<Op extends "and" | "or">(op: Op) {
   return <
     First extends Expression<boolean, string>,
-    Rest extends Expression<boolean, First[typeof ExpressionTypeId]["relation"]>[],
+    Rest extends Expression<boolean, From<First>>[],
   >(
     first: First,
     ...rest: Rest
   ) =>
-    expression(first[ExpressionTypeId].relation, Schema.Boolean, {
+    expression(Schema.Boolean, {
       op,
       args: [first, ...rest].map(operand),
-    }) as Expression<boolean, First[typeof ExpressionTypeId]["relation"], typeof Schema.Boolean> &
+    }) as Expression<boolean, From<First>, typeof Schema.Boolean> &
       (Op extends "and" ? Proof<AllFacts<[First, ...Rest]>> : unknown);
 }
 
@@ -354,7 +350,6 @@ function schemasOf<P extends Selection<string>>(fields: P) {
 }
 
 function column<R extends string, S extends Schema.Schema<unknown>>(
-  relation: R,
   schema: S,
   path: readonly string[],
   scope?: Scope,
@@ -365,17 +360,15 @@ function column<R extends string, S extends Schema.Schema<unknown>>(
     scopes.set(node, scope);
   }
 
-  return expression(relation, schema, node);
+  return expression<S, R>(schema, node);
 }
 
 function columns<R extends string, F extends Fields>(
-  relation: R,
   fields: F,
   prefix: string[] = [],
   scope?: Scope,
 ) {
-  const make = (schema: Schema.Schema<unknown>, path: string[]) =>
-    column(relation, schema, path, scope);
+  const make = (schema: Schema.Schema<unknown>, path: string[]) => column(schema, path, scope);
 
   return Object.fromEntries(
     Object.entries(fields).map(([key, schema]) => [key, mapField(schema, make, [...prefix, key])]),
@@ -560,7 +553,7 @@ export type Step =
   | { readonly where: Node }
   | { readonly select: Projection }
   | { readonly distinct: true }
-  | { readonly join: Join; readonly right: RelationPlan; readonly on: Node }
+  | { readonly join: Join; readonly right: Plan; readonly on: Node }
   | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, AggregateNode>> }
   | { readonly extend: Projection }
   | { readonly unnest: Node; readonly as: string }
@@ -589,7 +582,7 @@ type Selected<P extends Selection<string>> = {
   readonly [K in keyof P]: P[K][typeof ExpressionTypeId]["schema"];
 };
 
-export type RelationPlan = {
+export type Plan = {
   readonly from: string;
   readonly steps: readonly Step[];
   readonly select: Projection;
@@ -598,7 +591,7 @@ export type RelationPlan = {
 export const Plan = Symbol.for("@tractorbeam/pipelines/Query/Plan");
 export type Query<F extends Fields> = {
   readonly schema: Schema.Struct<F>;
-  readonly [Plan]: RelationPlan;
+  readonly [Plan]: Plan;
 };
 type Input<R extends string, F extends Fields> =
   | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F> }
@@ -703,13 +696,13 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   where<B extends Expression<boolean, R>>(test: (row: C) => B) {
     const where = resolve(test(this.#row), this.#scope);
     const schema = filtered(Schema.Struct(schemasOf(this.#row)), where);
-    const row = columns(this.#from, schema.fields, [], this.#scope);
+    const row = columns(schema.fields, [], this.#scope);
 
     if (ExpressionTypeId in this.#row) {
       const original = (this.#row as Expression<unknown, R>)[ExpressionTypeId]
         .schema as Schema.Struct<Fields>;
 
-      Object.assign(row, column(this.#from, filtered(original, where), [], this.#scope));
+      Object.assign(row, column(filtered(original, where), [], this.#scope));
     }
 
     return new Rows(this.#from, row as Filtered<R, C, B>, [...this.#steps, { where }], this.#scope);
@@ -735,13 +728,13 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 
     return new Rows(
       this.#from,
-      { ...this.#row, ...columns(this.#from, element, [], scope) },
+      { ...this.#row, ...columns<R, typeof element>(element, [], scope) },
       [...this.#steps, { unnest: resolve(value, this.#scope), as }],
       scope,
     );
   }
 
-  // Relations have no presentation order. Ordering chooses membership in a bounded relation.
+  // Ordering chooses which rows survive the limit, not their presentation order.
   orderBy(build: (row: C) => readonly [Order<R>, ...Order<R>[]]) {
     const orderBy = build(this.#row).map(({ value, direction }) => ({
       node: resolve(value, this.#scope),
@@ -767,23 +760,17 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   ) {
     const fields = input.schema.fields;
 
-    const right: RelationPlan =
+    const right: Plan =
       Plan in input
         ? input[Plan]
-        : { from: input.id, steps: [], select: project(columns(input.id, fields), {}) };
+        : { from: input.id, steps: [], select: project(columns(fields), {}) };
 
     const left = schemasOf(this.#row);
 
     const pair: Scope = {};
 
     const on: Node = test
-      ? resolve(
-          test(
-            columns(this.#from, left, ["left"], pair),
-            columns(this.#from, fields, ["right"], pair),
-          ),
-          pair,
-        )
+      ? resolve(test(columns(left, ["left"], pair), columns(fields, ["right"], pair)), pair)
       : { literal: true };
 
     if (windowsIn(on).length) {
@@ -798,12 +785,8 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       kind === "left" ? Struct.map(fields, Schema.NullOr) : fields
     ) as K extends "left" ? Nullable<F> : F;
 
-    const joined = columns(
-      this.#from,
-      { left: Schema.Struct(left), right: Schema.Struct(output) },
-      [],
-      pair,
-    );
+    const sides = { left: Schema.Struct(left), right: Schema.Struct(output) };
+    const joined = columns<R, typeof sides>(sides, [], pair);
 
     const filters = kind === "semi" || kind === "anti";
 
@@ -850,7 +833,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 
         return new Rows(
           this.#from,
-          columns(this.#from, fields, [], scope),
+          columns<R, typeof fields>(fields, [], scope),
           [...this.#steps, { groupBy: project(group, this.#scope), aggregate }],
           scope,
         ).select((r) => r);
@@ -878,7 +861,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const fields = build(this.#row);
 
     const scope = { extends: this.#scope };
-    const bound = columns(this.#from, schemasOf<P>(fields), [], scope);
+    const bound = columns<R, Selected<P>>(schemasOf<P>(fields), [], scope);
 
     return new Rows(
       this.#from,
@@ -897,7 +880,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 
     const schema = Schema.Struct(schemas);
 
-    const plan: RelationPlan = {
+    const plan: Plan = {
       from: this.#from,
       steps: this.#steps,
       select: project(fields, this.#scope),
@@ -911,26 +894,24 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
         [Plan]: {
           from: this.#from,
           steps: [...plan.steps, { select: plan.select }, { distinct: true }],
-          select: project(columns(this.#from, schemas), {}),
+          select: project(columns(schemas), {}),
         },
       }),
     };
   }
 }
 
-export function from<R extends string = "subquery", F extends Fields = Fields>(
-  relation: Input<R, F>,
-) {
-  const id = (Plan in relation ? relation[Plan].from : relation.id) as R;
-  const { schema } = relation;
+export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
+  const id = (Plan in input ? input[Plan].from : input.id) as R;
+  const { schema } = input;
   // An empty path denotes the original input row, independent of later extensions.
   const scope: Scope = {};
-  const row = column(id, schema, [], scope);
+  const row = column<R, typeof schema>(schema, [], scope);
 
   return new Rows(
     id,
-    Object.assign(row, columns(id, schema.fields, [], scope)),
-    Plan in relation ? [...relation[Plan].steps, { select: relation[Plan].select }] : [],
+    Object.assign(row, columns<R, F>(schema.fields, [], scope)),
+    Plan in input ? [...input[Plan].steps, { select: input[Plan].select }] : [],
     scope,
   );
 }
@@ -980,7 +961,7 @@ export function calledFunctions({ [Plan]: { steps, select } }: Query<Fields>) {
   return [...names];
 }
 
-export function inputs(source: Query<Fields> | RelationPlan): Set<string> {
+export function inputs(source: Query<Fields> | Plan): Set<string> {
   const plan = Plan in source ? source[Plan] : source;
   const names = new Set([plan.from]);
 

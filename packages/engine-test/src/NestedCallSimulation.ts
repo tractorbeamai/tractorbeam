@@ -157,7 +157,7 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
             log.push(`request ${parent}`);
 
             const evaluation = yield* service
-              .evaluate(Requests.insert([{ id, parent }]), { id: String(id), wait: false })
+              .evaluate(Requests.insert([{ id, parent }]), { wait: false })
               .pipe(Effect.orDie);
 
             const wait = yield* evaluation.pipe(Effect.exit, Effect.forkChild);

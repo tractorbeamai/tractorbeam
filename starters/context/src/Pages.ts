@@ -4,7 +4,10 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 const Page = Schema.Struct({ url: Schema.String, page: Schema.Int });
-export const Pages = Inbox.make("Pages", { schema: Page });
+export const Pages = Inbox.make("Pages", {
+  schema: Page,
+  key: ({ url, page }) => `${url}#page=${page}`,
+});
 
 export class ReductoError extends Schema.TaggedError<ReductoError>(
   "context-library/Pages/ReductoError",

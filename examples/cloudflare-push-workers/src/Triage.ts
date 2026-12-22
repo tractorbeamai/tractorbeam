@@ -3,7 +3,13 @@ import * as Schema from "effect/Schema";
 
 // An agent harness reports each tool call that failed.
 export const Failures = Inbox.make("Failures", {
-  schema: Schema.Struct({ traceId: Schema.String, tool: Schema.String, message: Schema.String }),
+  schema: Schema.Struct({
+    traceId: Schema.String,
+    callIndex: Schema.Int,
+    tool: Schema.String,
+    message: Schema.String,
+  }),
+  key: (failure) => `${failure.traceId}:${failure.callIndex}`,
 });
 
 const Classify = Ai.generateObject("Classify", {

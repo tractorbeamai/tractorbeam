@@ -68,7 +68,7 @@ Run `npx tractorbeam run Chevron` again. You get a new index and still no new ex
 Add a page number or another public PDF to `documents` in [`tractorbeam.run.ts`](tractorbeam.run.ts). The next run pays only for the pages it hasn't read.
 
 - Pages accumulate. Removing one from the list leaves its results in the catalog.
-- Each URL and page number is read once. If the PDF behind a URL changes, the catalog keeps the text it first read. Inserting different rows under a batch ID you've already used has no effect either: the first contents win.
+- The inbox uses the URL and page number as its key. If the PDF behind a URL changes, the catalog keeps the text it first read.
 - Moving `context.db` aside starts over and pays for every page again.
 
 ## Tell a failure from an empty result

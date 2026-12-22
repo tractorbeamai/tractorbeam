@@ -181,8 +181,8 @@ export class Database extends Context.Service<
 const Cursor = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
 const decodeCursor = Schema.decodeUnknownEffect(Cursor);
 
-const encodeCursor = (relation: string, revision: number) =>
-  Schema.encodeEffect(Cursor)([relation, revision]).pipe(DatabaseError.refail);
+const encodeCursor = (viewId: string, revision: number) =>
+  Schema.encodeEffect(Cursor)([viewId, revision]).pipe(DatabaseError.refail);
 
 // Tables need no services, which Table's contract states.
 export const codec = <A>(schema: Schema.Schema<A>) =>
@@ -358,11 +358,11 @@ export function feeds(
     subscribe: <A>(view: View<A>, after: string) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          const [relation, revision] = yield* decodeCursor(after).pipe(
+          const [viewId, revision] = yield* decodeCursor(after).pipe(
             Effect.mapError((cause) => InvalidCursor.make({ cause })),
           );
 
-          if (relation !== view.id || revision < 0) {
+          if (viewId !== view.id || revision < 0) {
             return yield* InvalidCursor.make();
           }
 

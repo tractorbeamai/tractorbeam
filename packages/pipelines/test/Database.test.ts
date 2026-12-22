@@ -1,4 +1,3 @@
-import { SqliteClient } from "@effect/sql-sqlite-node";
 import { describe, expect, it } from "@effect/vitest";
 import { eq, Fn, Query } from "@tractorbeam/pipelines";
 import * as Arbitrary from "effect/Arbitrary";
@@ -16,6 +15,7 @@ import * as Internal from "../src/internal/database.ts";
 import { Database, table, Transaction, type View } from "../src/internal/database.ts";
 import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { encode } from "../src/internal/value.ts";
+import { Sql, Storage } from "./sqlite.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
 const Text = Schema.Union([Schema.String, Schema.Literals(["", "a\0b", "\ud800", '"', "😀"])]);
@@ -111,8 +111,6 @@ const Write = Schema.Union([
 
 const Step = Schema.Struct({ writes: Schema.Array(Write), abort: Schema.Boolean });
 const byId = (a: Job, b: Job) => a.id.localeCompare(b.id);
-
-const Storage = SqlDatabase.layerMemory;
 
 describe("storage", () => {
   it.effect.prop(
@@ -409,21 +407,118 @@ describe("storage", () => {
   );
 });
 
-it.effect("storage keeps readable rows and refuses names that differ only by case", () =>
+it.effect("storage exposes typed columns and rejects incompatible layouts and names", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const db = yield* Database;
     yield* db.define(jobs);
     const put = Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n: 2 }));
     yield* db.transaction(put);
-    const rows = yield* sql`SELECT row ->> '$.state' AS state FROM jobs WHERE row ->> '$.n' > 1`;
-    expect(rows).toMatchObject([{ state: "done" }]);
+    const rows = yield* sql`SELECT state, typeof(n) AS storage FROM jobs WHERE n > 1`;
+    expect(rows).toEqual([{ state: "done", storage: "real" }]);
+
+    const changed = table("jobs", Schema.Struct({ ...Job.fields, n: Schema.String }), {
+      key: (job) => job.id,
+    });
+
+    const mismatch = yield* Effect.flip(db.define(changed));
+    const saved = yield* db.get(jobs, "a");
+    expect(String(mismatch.cause)).toMatch(/Incompatible/);
+    expect(saved).toEqual({ id: "a", state: "done", n: 2 });
     const cased = table("Jobs", Job, { key: (job) => job.id });
     const error = yield* Effect.flip(db.define(cased));
     expect(String(error.cause)).toMatch(/only by case/);
-  }).pipe(
-    Effect.provide(
-      SqlDatabase.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" }))),
-    ),
-  ),
+  }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provideMerge(Sql)))),
+);
+
+it.effect(
+  "the internal key leaves user columns intact, including optional and nullable values",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const db = yield* Database;
+
+      const records = table(
+        "records",
+        Schema.Struct({
+          __TB_KEY: Schema.String,
+          key: Schema.String,
+          row: Schema.Boolean,
+          "a.b": Schema.NullOr(Schema.Int),
+          note: Schema.String.pipe(Schema.NullOr, Schema.optionalKey),
+          item: Schema.Union([Schema.String, Schema.Int]),
+        }),
+        { key: (record) => record.key },
+      );
+
+      yield* db.define(records);
+      const first = { __TB_KEY: "user", key: "one", row: true, "a.b": null, item: "42" };
+      const second = { ...first, key: "two", row: false, "a.b": 3, note: null, item: 42 };
+
+      yield* db.transaction(
+        Effect.gen(function* () {
+          const tx = yield* Transaction;
+          yield* tx.put(records, first);
+          yield* tx.put(records, second);
+        }),
+      );
+
+      const rows =
+        yield* sql`SELECT __TB_KEY, key, row, "a.b", note, item FROM records ORDER BY key`;
+
+      const one = yield* db.get(records, "one");
+      const two = yield* db.get(records, "two");
+
+      expect(rows).toEqual([
+        { ...first, row: 1, note: "undefined", item: '"42"' },
+        { ...second, row: 0, note: "null", item: "42" },
+      ]);
+
+      expect(one).toStrictEqual(first);
+      expect(two).toStrictEqual(second);
+    }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provideMerge(Sql)))),
+);
+
+it.effect("reopening reuses installed views without replacing unrelated tables or views", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE VIEW tb_view_0 AS SELECT 42 AS n`;
+    yield* sql`CREATE TABLE tb_view_1 (n INTEGER)`;
+    const jobsView = view("jobsView", all, new Map([["jobs", all]]));
+
+    const open = Effect.gen(function* () {
+      const db = yield* Database;
+      yield* db.define(jobs, weights, jobsView);
+      return db;
+    }).pipe(Effect.provide(SqlDatabase.layer));
+
+    const db = yield* open;
+    const job = { id: "a", state: "done", n: 2 } as const;
+    yield* db.transaction(Effect.flatMap(Transaction, (tx) => tx.put(jobs, job)));
+    const reopened = yield* open;
+    const saved = yield* reopened.get(jobs, "a");
+    const snapshot = yield* reopened.snapshot(jobsView);
+    const original = yield* sql`SELECT n FROM tb_view_0`;
+    const installed = yield* sql`SELECT id, state, n FROM tb_view_2`;
+    const views = yield* sql`SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name`;
+    expect(saved).toEqual(job);
+    expect(snapshot.rows).toEqual([job]);
+    expect(original).toEqual([{ n: 42 }]);
+    expect(installed).toEqual([job]);
+
+    expect(views).toEqual([{ name: "tb_view_0" }, { name: "tb_view_2" }]);
+  }).pipe(Effect.provide(Sql)),
+);
+
+it.effect("opening a legacy database fails before any schema changes", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE tb_versions (relation TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (relation, revision))`;
+    yield* sql`CREATE VIEW tb_view_0 AS SELECT 42 AS n`;
+    const before = yield* sql`SELECT * FROM sqlite_master`;
+    const error = yield* Database.pipe(Effect.provide(SqlDatabase.layer), Effect.flip);
+    const after = yield* sql`SELECT * FROM sqlite_master`;
+    expect(String(error.cause)).toMatch(/tb_versions/);
+    expect(after).toEqual(before);
+  }).pipe(Effect.provide(Sql)),
 );

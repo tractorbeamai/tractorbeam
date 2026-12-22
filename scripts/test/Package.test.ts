@@ -113,10 +113,7 @@ it("packs compiled code, sources and notices, and nothing from the workspace", (
   expect(license).toBe("Apache-2.0");
   expect(peerDependencies).toStrictEqual({ effect: "^4.2.1" });
 
-  expect(Object.keys(dependencies)).toStrictEqual([
-    "@effect/platform-node-shared",
-    "@effect/sql-sqlite-node",
-  ]);
+  expect(Object.keys(dependencies)).toStrictEqual(["@effect/platform-node-shared"]);
 
   expect(JSON.stringify(dependencies)).not.toMatch(/workspace:|catalog:/);
 });

@@ -40,8 +40,8 @@
       },
       {
         "files": ["packages/pipelines/src/internal/sqlite/query.ts"],
-        "functions": ["relation"],
-        "maxCognitive": 32,
+        "functions": ["query"],
+        "maxCognitive": 26,
       },
       {
         "files": ["packages/pipelines/src/internal/query.ts"],

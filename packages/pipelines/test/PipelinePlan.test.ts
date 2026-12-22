@@ -53,9 +53,7 @@ it.effect(
       yield* Effect.gen(function* () {
         const service = yield* library;
 
-        yield* service.evaluate(pages.insert([row, row, { text: "other", estimate: 9 }]), {
-          id: "one",
-        });
+        yield* service.evaluate(pages.insert([row, row, { text: "other", estimate: 9 }]));
       }).pipe(Effect.provide(Live));
 
       const query = lookup({ name: row.text });

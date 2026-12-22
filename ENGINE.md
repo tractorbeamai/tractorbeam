@@ -1,6 +1,6 @@
 # Programming model and engine contract
 
-Two traces with the same message can share one classification. If both match the query, the result contains **two rows**. Resending the same inbox batch adds **no rows**. A worker can still invoke the model twice if it loses the first reply. The contract distinguishes input occurrences, logical calls and physical work.
+Two traces with the same message can share one classification. If both match the query, the result contains **two rows**. In an inbox keyed by trace ID, resending either trace adds **no rows**. A worker can still invoke the model twice if it loses the first reply. The contract distinguishes input occurrences, logical calls and physical work.
 
 This document defines what a pipeline can observe on any engine that accepts its plan. Reject unsupported plans rather than silently changing their meaning. When engines disagree, use these rules to judge the result.
 
@@ -16,14 +16,14 @@ This document defines what a pipeline can observe on any engine that accepts its
 ```ts
 const program = Effect.gen(function* () {
   const analytics = yield* AgentAnalytics;
-  yield* analytics.evaluate(Deliveries.insert([delivery]), { id: delivery.id });
+  yield* analytics.evaluate(Deliveries.insert([delivery]));
   return yield* analytics.evaluate(
     FailedTraces.select((t) => ({ traceId: t.id, duration: t.durationMs })),
   );
 });
 ```
 
-The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state, which failures it survives and which subscription positions it can resume. A committed input need not survive the loss of an in-memory engine.
+The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state, which failures it survives and which subscription positions it can resume. A committed input need not survive the loss of an in-memory database.
 
 A deployment is a concrete engine and its storage. The `Resource.make` name identifies one resource within that scope. All pipelines that require it compete for the same capacity. Two pipelines using the same model account share its request window even when they use different functions or workers. Sharing a resource grants no access to another pipeline's inputs, memoized answers or execution history. Reusing the same policy on two differently named resources creates independent budgets. An identical name in another deployment also has independent capacity.
 
@@ -35,7 +35,7 @@ A deployment is a concrete engine and its storage. The `Resource.make` name iden
 
 Each query describes its operations through `from`, `steps` and `select`. `query.schema` describes one output row after projection and narrowing. `Schema.toRepresentation(Schema.toCodecIso(query.schema))` exposes structural fields and tags while keeping a number parsed from text numeric. Keep the codec to check narrowed cases and reconstruct native values. The [schema properties](packages/pipelines/test/LogicalPlan.test.ts) exercise these guarantees.
 
-`Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation`, an Effect that waits for that execution each time you yield it. Only inserts require an `id` option and expose an evaluation ID.
+`Pipeline.Statement` is a query or an inbox insert. Building either does no work. `pipeline.evaluate(statement, options)` waits by default. With `wait: false` it returns a `Pipeline.Evaluation`, an Effect that waits for that execution each time you yield it. Only insert evaluations expose an ID.
 
 For an insert, `wait: false` returns after the engine commits the batch. The default wait or `yield* evaluation` returns `void` after outstanding work through that input finishes, including the downstream calls it unlocks. By then every delivery it causes is in the outbox, but the destination may not have it yet. Later inserts cannot extend the wait's input range. A queued call that nothing needs any more is not outstanding.
 
@@ -51,7 +51,7 @@ Registering a view or outbox requests continuous maintenance, even without a sub
 
 The programming model describes relations. Incremental maintenance is an execution strategy. For a fixed plan, the same input facts and recorded function outcomes must produce the same rows, including duplicates, regardless of batch size, storage layout or evaluation strategy. A snapshot has no implicit order.
 
-- **Input:** `pipeline.evaluate(inbox.insert(rows), { id })` accepts a batch of immutable facts together. Within a pipeline and inbox, the first valid submission wins. Reusing the ID with different valid rows preserves the original evaluation ID and wait boundary and ignores the new rows. Distinct batches can contain identical facts.
+- **Input:** `pipeline.evaluate(inbox.insert(rows))` validates the whole insert and commits new facts together. Without `key`, each occurrence counts. With `key`, the first accepted row per key wins within a pipeline and inbox, including repeats within one insert. When every key is already present, return the evaluation ID and wait boundary of the latest commit among those records.
 - **Execution:** Share active demand by function and key. Preserve committed outcomes for the engine's stated lifetime. Only `deterministic: true` allows the engine to reconstruct an outcome instead of retaining it. Neither handler placement nor batch composition may change the answer.
 - **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its cursor. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidCursor`.
 - **Delivery:** An outbox requests change batches. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
@@ -83,7 +83,7 @@ Like Effect Workflow, the SDK distinguishes the backend service from the operati
 
 For example, a local engine can discover missing keys by scanning a snapshot. Another engine can maintain the same demand and outcome relations incrementally. Only the engine assigns meaning to those relations. The substrate that evaluates them never calls a worker or makes a scheduling decision.
 
-Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine` provides a layer over in-memory SQLite and one over a SQL client you supply. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
+Applications choose a supported engine by providing a layer. `PipelineEngine` names the portable requirement, errors and observation types. `LocalPipelineEngine.layerSql` runs against the SQLite client you supply. The SDK keeps registration, plans, scheduling and the worker protocol under `src/internal/` so these can change together without changing application code.
 
 ## Where the contracts belong
 

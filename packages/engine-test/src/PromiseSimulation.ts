@@ -64,6 +64,7 @@ type Promised = keyof typeof promises;
 
 const Docs = Inbox.make("Docs", {
   schema: Schema.Struct({ id: Schema.Int, key: Schema.Int, at: Schema.Int, text: Schema.String }),
+  key: (doc) => String(doc.id),
 });
 
 type Doc = typeof Docs.schema.Type;
@@ -419,10 +420,7 @@ export function suite<E, SE>(
         const insert = Effect.fnUntraced(function* (service: Service, batch: number) {
           log.push(`  insert batch ${batch}: ${encode(batches[batch])}`);
 
-          const evaluation = yield* service.evaluate(Docs.insert(batches[batch]!), {
-            id: `${batch}`,
-            wait: false,
-          });
+          const evaluation = yield* service.evaluate(Docs.insert(batches[batch]!), { wait: false });
 
           const wait = Effect.gen(function* () {
             const exit = yield* Effect.exit(evaluation);
@@ -581,7 +579,7 @@ export function suite<E, SE>(
           const inserted = changes.filter((change) => Predicate.isTagged(change, "Insert"));
           const removed = changes.filter((change) => Predicate.isTagged(change, "Remove"));
 
-          // Insertions first: the relation doesn't promise delivery order.
+          // Insertions first: the view doesn't promise delivery order.
           const net = apply<{ id: number; vector: string }>([], [...inserted, ...removed]);
 
           check(

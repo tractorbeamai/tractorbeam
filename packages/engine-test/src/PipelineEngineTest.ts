@@ -131,6 +131,7 @@ function destination<A>() {
 
 const Requests = Inbox.make("Requests", {
   schema: Schema.Struct({ id: Schema.String, text: Schema.String }),
+  key: (request) => request.id,
 });
 
 const a = { id: "a", text: "hello" };
@@ -209,7 +210,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
             { id: "1", items: [low, high, high, { name: "0", score: 5 }] },
             { id: "2", items: [] },
           ]),
-          { id: "first" },
         );
 
         const previous = { name: "a", occurrences: 2, traces: 1 };
@@ -225,7 +225,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         const failure = yield* Effect.flip(service.evaluate(ambiguous));
         expect(failure._tag).toBe("EngineError");
 
-        yield* service.evaluate(findings.insert([{ id: "3", items: [low] }]), { id: "next" });
+        yield* service.evaluate(findings.insert([{ id: "3", items: [low] }]));
 
         const second = yield* service.evaluate(leader);
         expect(second).toEqual([{ name: "b", occurrences: 2, traces: 2 }]);
@@ -273,7 +273,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       yield* service.evaluate(
         Requests.insert([a, { ...b, text: "slow" }, { id: "c", text: "blocked" }]),
-        { id: "1" },
       );
 
       const evaluation = yield* service.evaluate(query, { wait: false });
@@ -333,7 +332,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       return Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Requests.insert([a]), { id: "1" });
+        yield* service.evaluate(Requests.insert([a]));
         const evaluation = yield* service.evaluate(query, { wait: false });
         const reading = yield* Effect.forkChild(evaluation);
         const initial = yield* Queue.take(started);
@@ -400,7 +399,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
             { id: "a", text: "42" },
             { id: "b", text: "bad" },
           ]),
-          { id: "1" },
         );
 
         const ok = [{ id: "a", value: 42 }];
@@ -466,7 +464,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
           { id: "c", text: "bad" },
           { id: "d", text: "bad" },
         ]),
-        { id: "1" },
       );
 
       const snapshot = yield* service.snapshot(sizes);
@@ -567,7 +564,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([a, b]), { id: "1" });
+      yield* service.evaluate(Requests.insert([a, b]));
       const result = yield* service.evaluate(query);
       expect(result).toEqual([{ size: 10 }]);
       expect(seen).toEqual([10]);
@@ -616,13 +613,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const x = [3, 4];
       const y = [0, -2];
 
-      yield* service.evaluate(vectors.insert([x, y, y].map((vector) => ({ group: "a", vector }))), {
-        id: "first",
-      });
+      yield* service.evaluate(vectors.insert([x, y, y].map((vector) => ({ group: "a", vector }))));
 
-      yield* service.evaluate(vectors.insert([y, y, x].map((vector) => ({ group: "b", vector }))), {
-        id: "second",
-      });
+      yield* service.evaluate(vectors.insert([y, y, x].map((vector) => ({ group: "b", vector }))));
 
       const result = yield* service.evaluate(groups);
       expect(result).toHaveLength(2);
@@ -675,13 +668,11 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([a, b]), { id: "1" });
+      yield* service.evaluate(Requests.insert([a, b]));
       const empty = yield* service.snapshot(Summary);
       expect(empty.rows).toEqual([{ rows: 2, matched: 0, prices: 0, total: null, unique: null }]);
 
-      yield* service.evaluate(Events.insert([row(3, "x"), row(3, "y"), row(8, "z", "c")]), {
-        id: "2",
-      });
+      yield* service.evaluate(Events.insert([row(3, "x"), row(3, "y"), row(8, "z", "c")]));
 
       const result = yield* service.snapshot(Summary);
       expect(result.rows).toEqual([{ rows: 3, matched: 2, prices: 1, total: 6, unique: 3 }]);
@@ -755,9 +746,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service.evaluate(Events.insert([row(3, "x"), row(3, "deleted", "b"), row(1, "y")]), {
-        id: "1",
-      });
+      yield* service.evaluate(Events.insert([row(3, "x"), row(3, "deleted", "b"), row(1, "y")]));
 
       const result = yield* service.evaluate(debt);
 
@@ -767,7 +756,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       ]);
 
       // A tie within a partition has no defined running total.
-      yield* service.evaluate(Events.insert([row(3, "tie")]), { id: "2" });
+      yield* service.evaluate(Events.insert([row(3, "tie")]));
 
       const failed = yield* Effect.flip(service.evaluate(debt));
       expect(failed._tag).toBe("EngineError");
@@ -819,9 +808,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const grouped = yield* service.evaluate(totals);
       expect(grouped).toEqual([]);
 
-      yield* service.evaluate(Events.insert([row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]), {
-        id: "1",
-      });
+      yield* service.evaluate(Events.insert([row(2, "x"), row(5, "x", "b"), row(1, "y", "c")]));
 
       const before = yield* service.snapshot(Totals);
 
@@ -830,7 +817,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { label: "y", copies: 1, total: 1, first: 1, last: 1 },
       ]);
 
-      yield* service.evaluate(Events.insert([row(6, "y"), row(7, "deleted", "b")]), { id: "2" });
+      yield* service.evaluate(Events.insert([row(6, "y"), row(7, "deleted", "b")]));
 
       const after = yield* service.snapshot(Totals);
       expect(after.rows).toEqual([{ label: "y", copies: 2, total: 7, first: 1, last: 6 }]);
@@ -878,7 +865,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([a, b]), { id: "1" });
+      yield* service.evaluate(Requests.insert([a, b]));
       const before = yield* service.snapshot(Texts);
       yield* mirror.follow(before.rows);
       expect(calls).toEqual([]);
@@ -931,12 +918,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const resumed = replica(empty.rows);
 
       // "late" arrives after "published" but sorts before it.
-      for (const [id, at, value, expected] of [
-        ["1", 1, "draft", "draft"],
-        ["3", 3, "published", "published"],
-        ["2", 2, "late", "published"],
+      for (const [at, value, expected] of [
+        [1, "draft", "draft"],
+        [3, "published", "published"],
+        [2, "late", "published"],
       ] as const) {
-        yield* service.evaluate(Events.insert([row(at, value)]), { id });
+        yield* service.evaluate(Events.insert([row(at, value)]));
 
         const state = yield* service.snapshot(Latest);
         expect(state.rows).toEqual([{ value: expected }]);
@@ -952,7 +939,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         ),
       );
 
-      yield* service.evaluate(Events.insert([row(4, "deleted")]), { id: "4" });
+      yield* service.evaluate(Events.insert([row(4, "deleted")]));
 
       const final = yield* service.snapshot(Latest);
       const log = yield* service.snapshot(History);
@@ -987,7 +974,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       return Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Requests.insert([a]), { id: "1" });
+        yield* service.evaluate(Requests.insert([a]));
         return yield* service.evaluate(Query.from(Copy).select((r) => ({ id: r.id })));
       }).pipe(Effect.provide(layer(pipeline)));
     };
@@ -1012,23 +999,91 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }).pipe(Effect.provide(engine(Worker.make())));
   });
 
-  it.effect(`${name}: named pipelines on one engine isolate inbox rows and insert IDs`, () => {
+  it.effect(`${name}: named pipelines on one engine isolate inbox rows and record keys`, () => {
     const members = { inboxes: [Requests], functions: [], outboxes: [] };
     const East = Pipeline.make("East", members);
     const West = Pipeline.make("West", members);
     const Live = Layer.merge(East.layer, West.layer).pipe(Layer.provide(engine(Worker.make())));
-    const ids = Query.from(Requests).select((r) => ({ id: r.id }));
+    const requests = Query.from(Requests).select((r) => r);
+    const other = { ...a, text: "west" };
 
     return Effect.gen(function* () {
       const east = yield* East;
       const west = yield* West;
-      yield* east.evaluate(Requests.insert([a]), { id: "one" });
-      yield* west.evaluate(Requests.insert([b]), { id: "one" });
-      const eastRows = yield* east.evaluate(ids);
-      const westRows = yield* west.evaluate(ids);
-      expect(eastRows).toEqual([{ id: "a" }]);
-      expect(westRows).toEqual([{ id: "b" }]);
+      yield* east.evaluate(Requests.insert([a]));
+      yield* west.evaluate(Requests.insert([other]));
+      const eastRows = yield* east.evaluate(requests);
+      const westRows = yield* west.evaluate(requests);
+      expect(eastRows).toEqual([a]);
+      expect(westRows).toEqual([other]);
     }).pipe(Effect.provide(Live));
+  });
+
+  it.effect(
+    `${name}: overlapping writes keep the first row per key and retry the latest matching commit`,
+    () => {
+      const seeded = Inbox.make("Seeded", {
+        initial: [a, { ...a, text: "ignored" }],
+        key: (r) => r.id,
+      });
+
+      const pipeline = Pipeline.make("Overlap", {
+        inboxes: [Requests, seeded],
+        functions: [],
+        outboxes: [],
+      });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+
+        const write = (...rows: (typeof a)[]) =>
+          service.evaluate(Requests.insert(rows), { wait: false });
+
+        const c = { id: "c", text: "third" };
+        const d = { id: "d", text: "later" };
+        const first = yield* write(a, { ...a, text: "ignored" });
+        const second = yield* write({ ...a, text: "changed" }, b, c, { ...b, text: "ignored" });
+        expect(second.id).not.toBe(first.id);
+        yield* service.evaluate(Requests.insert([d]));
+
+        const original = yield* write(a);
+        const subset = yield* write(c);
+        const combined = yield* write(b, a);
+        expect(original.id).toBe(first.id);
+        expect(subset.id).toBe(second.id);
+        expect(combined.id).toBe(second.id);
+        const accepted = yield* service.evaluate(Query.from(Requests).select((r) => r));
+        expectRows(accepted, [a, b, c, d]);
+
+        yield* service.evaluate(seeded.insert([{ ...a, text: "changed" }, b]));
+        const initial = yield* service.evaluate(Query.from(seeded).select((r) => r));
+        expectRows(initial, [a, b]);
+      }).pipe(Effect.provide(layer(pipeline)));
+    },
+  );
+
+  it.effect(`${name}: unkeyed initial rows retain duplicates across pipeline builds`, () => {
+    const Seeded = Inbox.make("Seeded", { initial: [a, a] });
+
+    const ids = Query.from(Seeded).select((r) => ({ id: r.id }));
+    const pipeline = Pipeline.make("Samples", { inboxes: [Seeded], functions: [], outboxes: [] });
+
+    const append = Effect.gen(function* () {
+      const first = yield* pipeline;
+      const initial = yield* first.evaluate(ids);
+      expectRows(initial, [{ id: "a" }, { id: "a" }]);
+      yield* first.evaluate(Seeded.insert([b]));
+    });
+
+    return Effect.gen(function* () {
+      yield* append.pipe(Effect.provide(pipeline.layer));
+
+      const rebuilt = yield* pipeline
+        .use((p) => p.evaluate(ids))
+        .pipe(Effect.provide(pipeline.layer));
+
+      expectRows(rebuilt, [{ id: "a" }, { id: "a" }, { id: "b" }]);
+    }).pipe(Effect.provide(engine(Worker.make())));
   });
 
   it.effect(`${name}: building one pipeline twice on an engine shares its state`, () => {
@@ -1052,9 +1107,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const build = Layer.build(pipeline.layer).pipe(Effect.map(Context.get(pipeline)));
       const first = yield* build;
       const second = yield* build;
-      yield* first.evaluate(Requests.insert([a]), { id: "one" });
-      yield* second.evaluate(Requests.insert([b]), { id: "two" });
-      yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]), { id: "three" });
+      yield* first.evaluate(Requests.insert([a]));
+      yield* second.evaluate(Requests.insert([b]));
+      yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]));
       const snapshot = yield* second.snapshot(Ids);
       expectRows(snapshot.rows, [{ id: "a" }, { id: "b" }, { id: "c" }]);
       yield* delivered(first, Out);
@@ -1095,11 +1150,11 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const healthy = yield* Healthy;
 
       const failure = yield* Effect.flip(
-        failing.evaluate(Requests.insert([{ id: "", text: "hello" }]), { id: "zero" }),
+        failing.evaluate(Requests.insert([{ id: "", text: "hello" }])),
       );
 
       expect(String(failure.cause)).toMatch(/finite/);
-      yield* healthy.evaluate(Requests.insert([a]), { id: "one" });
+      yield* healthy.evaluate(Requests.insert([a]));
       const snapshot = yield* healthy.snapshot(Sizes);
       expect(snapshot.rows).toEqual([{ size: 5 }]);
     }).pipe(Effect.provide(Live));
@@ -1133,7 +1188,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(Requests.insert([a]), { id: "one" });
+      yield* service.evaluate(Requests.insert([a]));
       const child = Query.from(Requests).select((r) => ({ size: size.call(r.text) }));
       const parent = Query.from(Requests).select((r) => ({ double: double.call(r.text) }));
       const sizes = yield* service.evaluate(child);
@@ -1213,13 +1268,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
             .evaluate(Query.from(fn.logicalCalls).select((r) => ({ status: r.status })))
             .pipe(Effect.repeat({ until: (rows) => rows.some((r) => r.status._tag === status) }));
 
-        const first = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
+        const first = yield* service.evaluate(Requests.insert([a]), { wait: false });
         yield* Deferred.await(replaying);
         yield* Deferred.await(losing);
         yield* TestClock.adjust("5 seconds");
         yield* until(read, "Indeterminate");
 
-        const second = yield* service.evaluate(Requests.insert([b]), { id: "two", wait: false });
+        const second = yield* service.evaluate(Requests.insert([b]), { wait: false });
         yield* until(parent, "Suspended");
         const running = yield* until(child, "Running");
         expect(running).toHaveLength(1);
@@ -1263,9 +1318,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const east = yield* East;
       const west = yield* West;
       const staging = yield* Staging;
-      yield* east.evaluate(Requests.insert([a]), { id: "one" });
-      yield* west.evaluate(Requests.insert([a]), { id: "one" });
-      yield* staging.evaluate(Requests.insert([a]), { id: "one" });
+      yield* east.evaluate(Requests.insert([a]));
+      yield* west.evaluate(Requests.insert([a]));
+      yield* staging.evaluate(Requests.insert([a]));
       const start = yield* Clock.currentTimeMillis;
       const first = yield* east.evaluate(query);
       const waiting = yield* Effect.forkChild(west.evaluate(query));
@@ -1322,14 +1377,14 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const service = yield* pipeline;
       const rows = [row(1, "busy", "a")];
-      yield* service.evaluate(Events.insert(rows), { id: "1", wait: false }).pipe(Effect.asVoid);
+      yield* service.evaluate(Events.insert(rows), { wait: false }).pipe(Effect.asVoid);
       yield* TestClock.adjust(0);
 
       // The only slot is taken, so these two wait. One loses its row before it starts.
       const batch = [row(1, "dropped", "b"), row(1, "read", "c")];
-      const accepted = yield* service.evaluate(Events.insert(batch), { id: "2", wait: false });
+      const accepted = yield* service.evaluate(Events.insert(batch), { wait: false });
       const gone = [row(2, "deleted", "b"), row(2, "deleted", "c")];
-      yield* service.evaluate(Events.insert(gone), { id: "3", wait: false }).pipe(Effect.asVoid);
+      yield* service.evaluate(Events.insert(gone), { wait: false }).pipe(Effect.asVoid);
 
       // A finite query needs its calls even though no view does.
       const read = yield* service.evaluate(
@@ -1352,7 +1407,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { value: "read", status: "Succeeded" },
       ]);
 
-      yield* service.evaluate(Events.insert([row(3, "dropped", "b")]), { id: "4" });
+      yield* service.evaluate(Events.insert([row(3, "dropped", "b")]));
       expect(runs).toEqual(["busy", "read", "dropped"]);
       const snapshot = yield* service.snapshot(Results);
       expectRows(snapshot.rows, [{ value: "busy" }, { value: "dropped" }]);
@@ -1397,9 +1452,9 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
-      yield* engine.evaluate(Requests.insert([a, b]), { id: "1" });
+      yield* engine.evaluate(Requests.insert([a, b]));
 
-      yield* engine.evaluate(Requests.insert([{ id: "c", text: "other" }]), { id: "2" });
+      yield* engine.evaluate(Requests.insert([{ id: "c", text: "other" }]));
 
       const snapshot = yield* engine.snapshot(Pairs);
       expect(snapshot.rows).toEqual(Array(3).fill({ left: "left", right: "right" }));
@@ -1431,8 +1486,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     return Effect.gen(function* () {
       const engine = yield* pipeline;
       const events = [row(1, "hello"), row(1, "hello", "b")];
-      yield* engine.evaluate(Events.insert(events), { id: "1" });
-      yield* engine.evaluate(Events.insert(events), { id: "1" });
+      yield* engine.evaluate(Events.insert(events));
       const start = yield* engine.snapshot(Scores);
 
       expectRows(start.rows, [
@@ -1440,7 +1494,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { id: "b", score: 1 },
       ]);
 
-      yield* engine.evaluate(Events.insert([row(2, "deleted")]), { id: "2" });
+      yield* engine.evaluate(Events.insert([row(2, "deleted")]));
 
       const resumed = replica(start.rows);
       const removed = yield* engine.snapshot(Scores);
@@ -1453,13 +1507,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
         ),
       );
 
-      yield* engine.evaluate(Events.insert([row(2, "deleted", "b")]), { id: "3" });
+      yield* engine.evaluate(Events.insert([row(2, "deleted", "b")]));
 
       const empty = yield* engine.snapshot(Scores);
       expect(empty.rows).toEqual([]);
       expect(runs).toBe(1);
 
-      yield* engine.evaluate(Events.insert([row(3, "hello")]), { id: "4" });
+      yield* engine.evaluate(Events.insert([row(3, "hello")]));
 
       const again = yield* engine.snapshot(Scores);
       expect(again.rows).toEqual([{ id: "a", score: 1 }]);
@@ -1475,65 +1529,72 @@ export function durability<R, E, SE>(
   engine: PipelineLayer<R, E>,
   storage: Layer.Layer<R, SE>,
 ) {
-  it.effect(`${name}: insert IDs, outcomes and acknowledged deliveries survive reopening`, () => {
-    let runs = 0;
+  it.effect(
+    `${name}: record keys, evaluations, outcomes and acknowledged deliveries survive reopening`,
+    () => {
+      let runs = 0;
 
-    const score = Fn.make("Score", {
-      input: Schema.String,
-      output: Schema.Int,
-      run: () => Effect.sync(() => ++runs),
-    });
+      const score = Fn.make("Score", {
+        input: Schema.String,
+        output: Schema.Int,
+        run: () => Effect.sync(() => ++runs),
+      });
 
-    const query = Query.from(Requests).select((r) => ({ id: r.id, score: score.call(r.text) }));
-    const scores = View.make("Scores", { query });
-    const deliveries: string[] = [];
+      const query = Query.from(Requests).select((r) => ({ id: r.id, score: score.call(r.text) }));
+      const scores = View.make("Scores", { query });
+      const deliveries: string[] = [];
 
-    const mirror = Outbox.make("Mirror", {
-      query,
-      to: ({ deliveryId }) =>
-        Effect.sync(() => {
-          deliveries.push(deliveryId);
-        }),
-    });
+      const mirror = Outbox.make("Mirror", {
+        query,
+        to: ({ deliveryId }) =>
+          Effect.sync(() => {
+            deliveries.push(deliveryId);
+          }),
+      });
 
-    const pipeline = Pipeline.make("Reopen", {
-      inboxes: [Requests],
-      functions: [score],
-      views: [scores],
-      outboxes: [mirror],
-    });
+      const pipeline = Pipeline.make("Reopen", {
+        inboxes: [Requests],
+        functions: [score],
+        views: [scores],
+        outboxes: [mirror],
+      });
 
-    const live = engine(pipeline);
-    return Effect.gen(function* () {
-      const original = yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        const first = yield* service.evaluate(Requests.insert([a]), { id: "one", wait: false });
-        yield* first;
-        yield* delivered(service, mirror);
-        expect(deliveries).toHaveLength(1);
-        return first.id;
-      }).pipe(Effect.provide(live));
+      const live = engine(pipeline);
+      return Effect.gen(function* () {
+        const original = yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const first = yield* service.evaluate(Requests.insert([a]), { wait: false });
+          yield* first;
+          yield* delivered(service, mirror);
+          expect(deliveries).toHaveLength(1);
+          return first.id;
+        }).pipe(Effect.provide(live));
 
-      yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        const retry = yield* service.evaluate(Requests.insert([b]), { id: "one", wait: false });
-        yield* retry;
-        expect(retry.id).toBe(original);
-        const reopened = yield* service.snapshot(scores);
-        expect(reopened.rows).toEqual([{ id: "a", score: 1 }]);
-        expect(deliveries).toHaveLength(1);
-        yield* service.evaluate(Requests.insert([b]), { id: "two" });
-        const updated = yield* service.snapshot(scores);
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
 
-        expectRows(updated.rows, [
-          { id: "a", score: 1 },
-          { id: "b", score: 1 },
-        ]);
+          const retry = yield* service.evaluate(Requests.insert([{ ...a, text: "changed" }]), {
+            wait: false,
+          });
 
-        expect(runs).toBe(1);
-        yield* delivered(service, mirror);
-        expect(new Set(deliveries).size).toBe(2);
-      }).pipe(Effect.provide(live));
-    }).pipe(Effect.provide(storage));
-  });
+          yield* retry;
+          expect(retry.id).toBe(original);
+          const reopened = yield* service.snapshot(scores);
+          expect(reopened.rows).toEqual([{ id: "a", score: 1 }]);
+          expect(deliveries).toHaveLength(1);
+          yield* service.evaluate(Requests.insert([a, b]));
+          const updated = yield* service.snapshot(scores);
+
+          expectRows(updated.rows, [
+            { id: "a", score: 1 },
+            { id: "b", score: 1 },
+          ]);
+
+          expect(runs).toBe(1);
+          yield* delivered(service, mirror);
+          expect(new Set(deliveries).size).toBe(2);
+        }).pipe(Effect.provide(live));
+      }).pipe(Effect.provide(storage));
+    },
+  );
 }

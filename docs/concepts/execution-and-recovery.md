@@ -6,16 +6,16 @@ To decide what to do next, you need to know how far each operation got. The engi
 
 ## What did the engine record?
 
-> 1. **Input commits.** With `wait: false`, the sender gets an evaluation at this point. Sending the same batch ID again won't append another copy.
+> 1. **Input commits.** With `wait: false`, the sender gets an evaluation at this point. A keyed inbox skips records it has already accepted.
 > 2. **A worker runs the function.** The provider may have processed the request before the engine sees a reply.
 > 3. **The engine records the outcome.** Other queries can reuse it. A successful answer can change a view or produce a delivery.
 > 4. **The destination acknowledges the write.** Until the engine records that acknowledgement, the destination may see the same delivery again.
 
-[Persistent storage](../reference/engines.md#storage-and-recovery) lets the engine reopen its records after a restart. It can't reconstruct what happened inside a remote service from a missing reply. In-memory engines lose those records when the host exits.
+[Persistent storage](../reference/engines.md#storage-and-recovery) lets the engine reopen its records after a restart. It can't reconstruct what happened inside a remote service from a missing reply. SQLite in memory loses those records when the connection closes.
 
 ## Retry the operation that failed
 
-If you lost the reply, you can send the original batch with the same ID. The engine will either accept it for the first time or recognize a batch it already has. A new ID would tell the engine you meant to add another copy of those documents.
+If you might lose the reply, [key the inbox](../reference/inbox.md#identify-a-record) by document ID and revision. You can resend a page of documents, even if the page now includes new edits. The engine accepts each revision once. Without a key it appends every occurrence.
 
 If the extractor stops halfway through a document, the engine may have no answer to reuse. The function's [retry policy](../reference/fn.md#implementation-options) determines whether it can try again. The provider may already have done the work, so a second attempt can cost money even if you only see one answer.
 

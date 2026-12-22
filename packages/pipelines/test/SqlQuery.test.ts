@@ -10,12 +10,20 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction, view } from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
+import { Plan } from "../src/internal/query.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/resourcePolicy.ts";
 // fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
-import { compile } from "../src/internal/sqlite/query.ts";
+import {
+  compile,
+  quoted,
+  row as encodeRow,
+  type Columns,
+  type Kind,
+} from "../src/internal/sqlite/query.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
+import { Storage } from "./sqlite.ts";
 
 it.prop(
   "SQL gives a plan the rows the evaluator gives, while some calls wait",
@@ -54,30 +62,39 @@ it.prop(
     const db = new DatabaseSync(":memory:");
 
     try {
-      db.exec("CREATE TABLE T (row TEXT); CREATE TABLE U (row TEXT)");
+      db.exec("CREATE TABLE T (id REAL, n REAL); CREATE TABLE U (id REAL, n REAL)");
       db.exec("CREATE TABLE answers (name TEXT, key TEXT, value TEXT)");
 
       for (const [name, source] of sources) {
         for (const row of source) {
-          db.prepare(`INSERT INTO ${name} VALUES (?)`).run(stringify(row));
+          db.prepare(`INSERT INTO ${name} VALUES (?, ?)`).run(row.id, row.n);
         }
       }
 
       for (const [key, { name, value }] of recorded) {
         db.prepare("INSERT INTO answers VALUES (?, ?, ?)").run(
           name,
-          stringify(key),
+          key,
           value === undefined ? null : stringify(value),
         );
       }
 
       const statement = compile(plan, {
-        relation: (name) => name,
+        source: (name) => ({
+          sql: name,
+          columns: new Map([
+            ["id", "number"],
+            ["n", "number"],
+          ]),
+        }),
         answers: (name) => `(SELECT key, value FROM answers WHERE name = '${name}')`,
         key: (name) => ({ prefix: [name] }),
       });
 
-      const actual = db.prepare(statement).all();
+      const actual = db
+        .prepare(`SELECT ${encodeRow(statement.columns, "t")} AS row FROM (${statement.sql}) AS t`)
+        .all();
+
       const parsed = actual.map(({ row }) => encode(parse(String(row))));
       // The evaluator can leave a computed field undefined, which JSON omits.
       const plain = expected.map((row) => encode(parse(stringify(row))));
@@ -120,6 +137,115 @@ const vectors = Schema.Struct({
 const items = table("items", Row, { key: (row) => String(row.id) });
 const points = table("points", vectors, { key: (row) => String(row.id) });
 const q = () => Query.from(items);
+
+function runInObject(
+  query: Query.Query<any>,
+  tables: Record<string, readonly Record<string, unknown>[]>,
+) {
+  const db = new DatabaseSync(":memory:", {
+    limits: { exprDepth: 100, functionArg: 32, sqlLength: 100_000 },
+  });
+
+  try {
+    const sources = new Map<string, Columns>();
+
+    for (const [name, rows] of Object.entries(tables)) {
+      const columns = new Map<string, Kind>();
+
+      for (const [key, v] of Object.entries(rows[0]!)) {
+        const type = typeof v;
+        columns.set(key, type === "number" || type === "boolean" ? type : "json");
+      }
+
+      sources.set(name, columns);
+      db.exec(`CREATE TABLE ${quoted(name)} (${[...columns.keys()].map(quoted).join(", ")})`);
+
+      for (const row of rows) {
+        db.prepare(
+          `INSERT INTO ${quoted(name)} VALUES (${[...columns].map(() => "?").join(", ")})`,
+        ).run(
+          ...[...columns].map(([key, kind]) =>
+            kind === "json" ? stringify(row[key]) : Number(row[key]),
+          ),
+        );
+      }
+    }
+
+    const sql = compile(query[Plan], {
+      source: (name) => ({ sql: quoted(name), columns: sources.get(name)! }),
+      answers: (name) => name,
+      key: (name) => ({ prefix: [name] }),
+    });
+
+    db.exec(`CREATE VIEW results AS ${sql.sql}`);
+    return db
+      .prepare(`SELECT ${encodeRow(sql.columns, "t")} AS row FROM results AS t ORDER BY row`)
+      .all()
+      .map(({ row }) => parse(String(row)));
+  } finally {
+    db.close();
+  }
+}
+
+it("runs four dependent windows under Durable Object SQL limits", () => {
+  const query = q().select(({ id }) => {
+    const order = { orderBy: id };
+    const sum = Query.sum(id).over(order);
+    const n = Query.count(sum).over(order);
+    const y = Query.count(n).over(order);
+    return { x: Query.count(y).over(order), y };
+  });
+
+  expect(runInObject(query, { items: [{ id: 3 }, { id: 1 }, { id: 2 }] })).toEqual([
+    { x: 1, y: 1 },
+    { x: 2, y: 2 },
+    { x: 3, y: 3 },
+  ]);
+});
+
+it("computes the token bucket refill under Durable Object SQL limits", () => {
+  const demand = Schema.Struct({ tokens: Schema.Int });
+  const sources = policyTables("quota", demand);
+
+  const bucket = tokenBucket<typeof demand.fields>({
+    limit: 4,
+    window: 1000,
+    tokens: (d) => d.tokens,
+  });
+
+  const [query] = bucket[Build](sources);
+
+  // Three tokens spent at 1000 leave one. The next token arrives at 1250.
+  expect(
+    runInObject(query!, {
+      [sources.candidate.id]: [{ demand: { tokens: 2 } }],
+      [sources.admitted.id]: [{ grant: 1, at: 1000, demand: { tokens: 3 } }],
+    }),
+  ).toEqual([{ fits: true, readyAt: 1250 }]);
+});
+
+it("runs long predicates and arithmetic under Durable Object SQL limits", () => {
+  const query = q().select((r) => {
+    const terms = Array.from({ length: 12 }, (_, i) => Query.gt(r.id, i));
+    const sum = terms.reduce((total) => Query.add(total, 1), Query.add(r.id, 1));
+
+    return {
+      result: Query.when(Query.and(r.flag, ...terms), sum).otherwise(
+        Query.when(r.flag, Query.mul(r.x, 2)).otherwise(0),
+      ),
+    };
+  });
+
+  expect(
+    runInObject(query, {
+      items: [
+        { id: 12, flag: true, x: huge },
+        { id: 11, flag: true, x: 3 },
+        { id: 12, flag: false, x: huge },
+      ],
+    }),
+  ).toEqual([{ result: 0 }, { result: 25 }, { result: 6 }]);
+});
 
 const queries: Record<string, Query.Query<any>> = {
   "whole rows": q().select((r) => ({ r })),
@@ -301,7 +427,7 @@ describe("the database and the evaluator give the same rows, or fail for the sam
           );
 
           expect(actual).toEqual(expected);
-        }).pipe(Effect.provide(Layer.fresh(SqlDatabase.layerMemory)));
+        }).pipe(Effect.provide(Layer.fresh(Storage)));
       },
     );
   }

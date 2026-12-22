@@ -33,8 +33,11 @@ Assemble the worker before providing dependencies. `Worker.make` needs the names
 Give the worker to a local engine and the engine to the pipeline:
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
+
 const InProcess = Analytics.layer.pipe(
-  Layer.provide(LocalPipelineEngine.layerMemory(worker)),
+  Layer.provide(LocalPipelineEngine.layerSql(worker)),
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(ModelLive),
 );
 ```
@@ -56,18 +59,19 @@ To try this locally, run `pnpm --filter @tractorbeam/pipelines customer` from th
 
 ## Serve it over HTTP
 
-Pass `WorkerHttp.layerProtocol` as the second argument to `layerMemory` or `layerSql`. The engine enforces resource limits and sends each batch directly to that endpoint. Supply the model where the worker runs.
+Pass `WorkerHttp.layerProtocol` as the second argument to `LocalPipelineEngine.layerSql`. The engine enforces resource limits and sends each batch directly to that endpoint. Supply the model where the worker runs.
 
 ```ts
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 const protocol = WorkerHttp.layerProtocol({ url: "http://localhost:3000" });
-const Engine = LocalPipelineEngine.layerMemory(Analytics, protocol).pipe(
+const Engine = LocalPipelineEngine.layerSql(Analytics, protocol).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
   Layer.provide(FetchHttpClient.layer),
 );
 ```
 
-For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how to reach a private Worker over a service binding. Its engine doesn't run on Cloudflare yet, but its worker and HTTP client apply to an engine on Node.js.
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how an engine in a Durable Object reaches a private Worker over a service binding.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 
@@ -90,7 +94,7 @@ const push = Effect.gen(function* () {
 
 ## Current limits
 
-The polling examples use an in-memory host built with private SDK modules. Restarting that host loses batch IDs, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
+The polling examples use an in-memory host built with private SDK modules. Restarting that host loses inbox records, recorded answers and outstanding assignments. There is no public polling host constructor. For [restart recovery](engines.md#storage-and-recovery), use persistent storage with an in-process worker or a direct HTTP connection.
 
 ### When a worker disconnects
 

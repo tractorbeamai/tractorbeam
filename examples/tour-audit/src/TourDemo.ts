@@ -1,3 +1,4 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine, Query } from "@tractorbeam/pipelines";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
@@ -38,27 +39,16 @@ const demo = Effect.gen(function* () {
         },
       },
     ]),
-    { id: "conversation" },
   );
 
-  yield* audit.evaluate(Tours.insert([{ id: "4pm", revision: 1, status: "booked" }]), {
-    id: "new",
-  });
+  yield* audit.evaluate(Tours.insert([{ id: "4pm", revision: 1, status: "booked" }]));
 
   const waiting = yield* audit.evaluate(AwaitingEvidence);
   yield* Console.log("Waiting for booking records", waiting);
 
-  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 2, status: "booked" }]), {
-    id: "original",
-  });
-
-  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]), {
-    id: "correction",
-  });
-
-  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 1, status: "booked" }]), {
-    id: "late",
-  });
+  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 2, status: "booked" }]));
+  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]));
+  yield* audit.evaluate(Tours.insert([{ id: "3pm", revision: 1, status: "booked" }]));
 
   // An insert finishes once its changes are in the outbox. Let the writes finish before exiting.
   yield* audit
@@ -71,5 +61,8 @@ const demo = Effect.gen(function* () {
     );
 });
 
-const Live = LocalPipelineEngine.layerMemory(TourAudit).pipe(Layer.provide(Offline));
+const Live = LocalPipelineEngine.layerSql(TourAudit).pipe(
+  Layer.provide([Offline, SqliteClient.layer({ filename: ":memory:" })]),
+);
+
 await Effect.runPromise(demo.pipe(Effect.provide(Live)));

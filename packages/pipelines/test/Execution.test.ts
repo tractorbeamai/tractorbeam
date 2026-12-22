@@ -15,8 +15,8 @@ import * as Fn from "../src/internal/fn.ts";
 import * as LogicalCall from "../src/internal/logicalCall.ts";
 import * as PhysicalCall from "../src/internal/physicalCall.ts";
 import * as Replay from "../src/internal/replay.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import * as Worker from "../src/internal/worker.ts";
+import { Storage } from "./sqlite.ts";
 
 const Job = Fn.make("Job", {
   input: Schema.Int,
@@ -260,7 +260,7 @@ it.effect.prop(
         // The engine continues from what it stored.
         call = stored!;
       }
-    }).pipe(Effect.provide(SqlDatabase.layerMemory)),
+    }).pipe(Effect.provide(Storage)),
 );
 
 it("a shared physical call retries only the input with budget left", () => {

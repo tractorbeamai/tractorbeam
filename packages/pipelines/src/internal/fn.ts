@@ -95,7 +95,7 @@ export type Status<Output, Error> = ReturnType<
   typeof status<Schema.Schema<Output>, Schema.Schema<Error>>
 >["Type"];
 
-function relations<
+function historyTables<
   N extends string,
   I extends Schema.Top,
   O extends Schema.Top,
@@ -179,7 +179,7 @@ export interface Fn<
   O extends Schema.Top,
   E extends Schema.Top,
 >
-  extends Contract<N, I, O, E>, ReturnType<typeof relations<N, I, O, E>> {
+  extends Contract<N, I, O, E>, ReturnType<typeof historyTables<N, I, O, E>> {
   /** Calling a child can replay the enclosing handler. Keep direct I/O in leaf functions. */
   (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation>;
   readonly [Logical]: Logical;
@@ -293,7 +293,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
   const { input, output, key, error = Schema.Never } = options;
 
   const call = <R extends string>(arg: Expression<I, R>) =>
-    expression(arg[ExpressionTypeId].relation, output, {
+    expression<O, R>(output, {
       call: name,
       argument: arg[ExpressionTypeId].node,
     });
@@ -304,7 +304,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     output,
     error,
     [Operation]: options[Operation],
-    ...relations(name, input, output, error),
+    ...historyTables(name, input, output, error),
     key,
   };
 
@@ -314,7 +314,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     {
       [Logical]: logical,
       memoKey: <R extends string>(arg: Expression<I, R>) =>
-        expression(arg[ExpressionTypeId].relation, MemoKey, {
+        expression<typeof MemoKey, R>(MemoKey, {
           memoKey: name,
           argument: arg[ExpressionTypeId].node,
         }),

@@ -4,16 +4,13 @@
 
 ## Run locally or reopen a file
 
-| Layer | SQLite database | Lifetime and costs |
-| --- | --- | --- |
-| `LocalPipelineEngine.layerMemory(pipeline)` | A new in-memory one for each engine, through Node's `node:sqlite` | Tests and examples. Closing the layer loses all state, including receipts. |
-| `LocalPipelineEngine.layerSql(pipeline)` | The one behind the `SqlClient` you provide | A file-backed SQLite client can reopen a named pipeline. One writer. |
+Provide a SQLite `SqlClient` to `LocalPipelineEngine.layerSql`. On Node, use `SqliteClient.layer({ filename: ":memory:" })` for a fresh database that lasts until the connection closes. Use a file to reopen a named pipeline across runs. Keep one writer per file.
 
-Import `{ LocalPipelineEngine }` from `@tractorbeam/pipelines`. Both constructors accept a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerMemory(worker)))`. `LocalPipelineEngine.layerSql` additionally requires `SqlClient`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
+Import `{ LocalPipelineEngine }` from `@tractorbeam/pipelines`. `layerSql` accepts a pipeline with inline handlers or `.toLayer(...)` results. TypeScript checks that every function and outbox has an implementation and tracks the services those handlers need. With an explicit worker, provide the engine to the declaration: `Analytics.layer.pipe(Layer.provide(LocalPipelineEngine.layerSql(worker)))`. The engine acquires dependencies when building its layer. Service operations return `Effect<A, E, never>` or dependency-free streams.
 
 With Node 26, run `pnpm install` and `pnpm --filter @tractorbeam/example-analytics dev` for an in-memory run. Run `pnpm --filter @tractorbeam/example-analytics dev analytics.db` twice to reopen a file. The [demo](examples/analytics/src/Demo.ts) resubmits the same input and prints the same analysis both times. Only the first run delivers the outbox changes.
 
-Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` does not migrate stored state. Rows can hold plain data, byte arrays, bigints, dates and instances of schema classes. The database retains every version of a view and gives subscribers net differences.
+Start with a fresh SQLite file. Reopen it with the same storage schema and a compatible plan. `LocalPipelineEngine` rejects files with the old single-JSON-column layout. It never migrates or resets them. Rows can hold plain data, byte arrays, bigints, dates and instances of schema classes. The database retains every version of a view and gives subscribers net differences.
 
 Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. A logical call that exhausts its attempts without a reply stays `Indeterminate` with no typed outcome.
 
@@ -23,27 +20,30 @@ The engine and its storage are separate modules. The engine schedules work, runs
 
 Each of those operations lands as one transaction. [Pipeline storage](packages/pipelines/src/internal/pipelineStorage.ts) writes the triggering fact (receipt and inputs or execution progress), call history and outbox changes. The [database](packages/pipelines/src/internal/database.ts) then recomputes every view of that pipeline and commits a new version of each with those writes. Calls without an outcome tell the engine what to resume.
 
-The engine keeps no copy of stored state, and only reopening a pipeline loads the whole call history, to find how each unfinished call's last attempt ended. Storage finds a call by its memo key and asks the database for the rest: the calls and deliveries without an outcome, and what those calls requested. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. Each operation reads the current rows, applies the change with everything that follows from it, and writes the rows that changed. Each read decodes whole tables and evaluates the query over them, with no index or cache. This is a reference engine: it favors one obvious way to get the right answer over speed. Once an operation lands, the engine wakes waiters and free slots. Each free slot asks storage again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
+Storage finds a call by its memo key and asks SQLite for the calls and deliveries without an outcome and what those calls requested. A request can cross functions, and each function has its own table, so TypeScript follows requests from child to parent. SQLite evaluates the query and the SDK decodes the result rows.
+
+Once an operation lands, the engine wakes waiters and free slots. Each free slot asks storage again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
 
 Each inbox, function and outbox has its own tables, named `<pipeline>/<kind>/<id>`. Open the file with any SQLite client to read them:
 
 ```sql
-SELECT row ->> '$.event.traceId', row ->> '$.event.message' FROM "Analytics/inbox/Failures";
-SELECT row ->> '$.input', row ->> '$.status._tag' FROM "Analytics/calls/Classify";
-SELECT row ->> '$.input.changes', row ->> '$.status._tag' FROM "Analytics/calls/Metrics";
+SELECT id, event FROM "AgentAnalytics/inbox/Deliveries";
+SELECT input, status ->> '$._tag' FROM "AgentAnalytics/calls/AnalyzeTrace";
+SELECT input ->> '$.changes', status ->> '$._tag' FROM "AgentAnalytics/calls/Investigations";
+SELECT name, sql FROM sqlite_master WHERE type = 'view';
 ```
 
-Each table has a `key` and a `row`, which holds the row as JSON. SQLite's `->>` operator reads any field of it. Each installed query is a SQLite view named `tb_view_<n>`, and `tb_versions` holds every version of its rows. SQLite writes every number and memo key, so opening a file with a SQLite version that prints decimals differently can make calls run again.
+Each top-level field has its own column. SQLite stores strings as text, numbers as reals and booleans as 0 or 1. Structured values and mixed types use canonical JSON. Optional fields use the text `undefined` for an absent field, distinct from JSON `null`. An unkeyed inbox counts identical events separately. A keyed inbox stores only the first record for each key, even across overlapping inserts.
 
-SQLite limits how deeply views can nest, and it expands a view again for each read. About 75 views that filter and project can build on each other, but only 5 that each join the previous one to itself. Past the limit, the first insert fails with "VIEWs and/or subqueries nested too deep".
+Each installed query becomes a SQLite view named `tb_view_<n>`. A one-off query runs as a `SELECT`. SQLite expands view definitions when it reads them, so deeply nested queries can still hit the database's limits. The engine saves snapshots separately in `tb_versions` for cursors and subscriptions. SQLite formats numbers in memo keys, so opening a file with a SQLite version that prints decimals differently can make calls run again.
 
 A connection can fail after the database commits. [The database](packages/pipelines/src/internal/sqlite/database.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 
-A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/logicalCall.ts) as a function call. An outbox differs in one way: it needs only its oldest unacknowledged delivery, so later ones stay queued. The current status and retry budget belong to the logical call. One function, `close`, decides what follows when an attempt ends or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/pipelines/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
+A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/logicalCall.ts) as a function call. Only functions can suspend to request children, so only functions have dependency tables. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The current status and retry budget belong to the logical call. One function, `close`, decides what follows when an attempt ends or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/pipelines/src/internal/physicalCall.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 
-1. **Commit.** The [registered pipeline](packages/pipelines/src/internal/registeredPipeline.ts) assigns the input a position under the engine’s [writer lock](packages/pipelines/src/internal/localPipelineEngine.ts). Logical calls inherit the position of the transition that exposed them. When one reply answers calls from several inputs, that is the earliest of their positions. A wait also asks the database which calls the installed queries would use over only the inputs through its position, and covers those and the calls they wait for. An insert therefore waits for a shared call even when a later one requested it first. A duplicate input keeps its original stored receipt and position. With `wait: false`, the insert returns an evaluation after commit.
+1. **Commit.** The [registered pipeline](packages/pipelines/src/internal/registeredPipeline.ts) assigns new records a shared position under the engine’s [writer lock](packages/pipelines/src/internal/localPipelineEngine.ts). Each inbox key keeps a receipt for the commit that first accepted it. If every record is a duplicate, the wait covers the latest of their positions. Logical calls inherit the position of the transition that exposed them. When one reply answers calls from several inputs, that is the earliest of their positions. A wait also asks the database which calls the installed queries would use over only the inputs through its position, and covers those and the calls they wait for. An insert therefore waits for a shared call even when a later one requested it first. With `wait: false`, the insert returns an evaluation after commit.
 2. **Run.** The engine admits ready calls and the first unacknowledged delivery from each outbox. A slow destination holds up later deliveries to that destination, while other destinations and workers continue. A mixed batch can retry its failed inputs without repeating its successes.
 3. **Publish.** Each reply goes back through the same writer. It commits the outcome together with downstream work so the wait for an insert cannot finish between stages. For both the default wait and `yield* evaluation`, the engine checks committed calls through the receipt's position without maintaining separate work counters. The same commit records any delivery, and no wait covers writing it to the destination. Finite queries join pending calls by logical ID. A private call has no input position until an installed query needs it.
 4. **Reopen.** SQLite loads unfinished calls and unacknowledged deliveries on registration. It reuses durable answers and resumes calls with attempts left under the same logical IDs. Delivery retries keep the same ID and payload. Destinations must deduplicate because a successful write can lose its acknowledgment. An exhausted delivery still blocks the rest of its outbox after a restart.
@@ -56,7 +56,7 @@ The [E2E runner](packages/pipelines/test/e2e/Analytics.ts) feeds webhook deliver
 
 | From the workspace root | Where the handlers run |
 | --- | --- |
-| `pnpm --filter @tractorbeam/pipelines local` | `LocalPipelineEngine.layerMemory(worker)` runs the example's handlers in process. |
+| `pnpm --filter @tractorbeam/pipelines local` | `LocalPipelineEngine.layerSql(worker)` runs the example's handlers in process. |
 | `pnpm --filter @tractorbeam/pipelines customer` | A separate Node process runs [Slot.ts](packages/pipelines/test/e2e/Slot.ts). The worker initiates every HTTP request and needs no listening port. |
 | `pnpm --filter @tractorbeam/pipelines managed` | The [host](packages/pipelines/test/e2e/Host.ts) starts and stops the same HTTP worker in its own Effect scope. |
 
@@ -68,7 +68,7 @@ The [scheduler](packages/pipelines/src/internal/scheduler.ts) proposes a batch f
 
 ### A worker can only acquire work that fits the shared budget
 
-Pipelines registered with the same engine share its [resource limits](packages/pipelines/test/scheduling.ts). The engine owns one writer and 16 direct slots. A free slot requests a batch, commits its start and charges together, then invokes the local handler or HTTP endpoint outside the writer. Outbound workers request batches through the same [scheduler](packages/pipelines/src/internal/scheduler.ts). Only outbound starts also record a [lease](packages/pipelines/src/internal/leases.ts).
+Pipelines registered with the same engine share its [resource limits](packages/pipelines/test/scheduling.ts). The engine owns one writer and 16 direct slots. A free slot requests a batch, commits its start and charges together, then invokes the local handler or HTTP endpoint outside the writer. It retains the running call until it settles the reply. Outbound workers request batches through the same [scheduler](packages/pipelines/src/internal/scheduler.ts). An outbound start also records a [lease](packages/pipelines/src/internal/leases.ts) so the engine can look up the running call even after a restart.
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
@@ -91,7 +91,7 @@ const concurrency = Resource.policy(({ active }) => {
 });
 ```
 
-The [built-in policies](packages/pipelines/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The engine runs each policy in its database, over every charge on record.
+The [built-in policies](packages/pipelines/src/internal/resourcePolicy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine runs each policy in its database, over every charge on record.
 
 ### The scheduler selects one batch per free slot
 

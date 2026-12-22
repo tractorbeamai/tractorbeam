@@ -326,7 +326,7 @@ View.make("WrongView", { schema, query: wrongType });
 FailedTraces.select((t) => ({ category: t.analysis.category }));
 
 FailedTraces.where((t) => {
-  // @ts-expect-error A nested query cannot capture columns from another relation.
+  // @ts-expect-error A nested query cannot capture columns from the outer query.
   Query.from(Embeddings).select(() => ({ id: t.id }));
   return eq(t.status, "failed");
 });

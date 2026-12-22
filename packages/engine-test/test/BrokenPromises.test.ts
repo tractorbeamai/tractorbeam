@@ -19,10 +19,12 @@ import {
 import { EngineError } from "@tractorbeam/pipelines/PipelineEngine";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { describe } from "vitest";
 
+const Sql = SqliteClient.layer({ filename: ":memory:" });
 // Each regression quotes the documented promise it checks.
 
 const Jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.String }) });
@@ -87,12 +89,10 @@ describe("broken promises", () => {
         const doc = { key: "guide", text: "hello" };
 
         const newest = yield* service.evaluate(Docs.insert([{ ...doc, revision: 2 }]), {
-          id: "newest",
           wait: false,
         });
 
         const stale = yield* service.evaluate(Docs.insert([{ ...doc, revision: 1 }]), {
-          id: "stale",
           wait: false,
         });
 
@@ -109,7 +109,7 @@ describe("broken promises", () => {
         const { rows } = yield* service.snapshot(Current);
         expect(rows).toEqual([{ revision: 2, vector: "<hello>" }]);
         yield* stale;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -157,8 +157,8 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "a", wait: false });
-        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { id: "b", wait: false });
+        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false });
+        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { wait: false });
         yield* Deferred.await(labelling);
         yield* Deferred.succeed(read, undefined);
 
@@ -172,7 +172,7 @@ describe("broken promises", () => {
         const { rows } = yield* service.snapshot(Labels);
         expect(rows).toEqual([{ label: "some" }]);
         yield* b;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -210,8 +210,8 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "a", wait: false });
-        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { id: "b", wait: false });
+        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false });
+        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { wait: false });
 
         yield* service.snapshot(Total).pipe(
           Effect.repeat({
@@ -225,7 +225,7 @@ describe("broken promises", () => {
         const { rows } = yield* service.snapshot(Share);
         expect(rows).toEqual([{ share: 1 }]);
         yield* b;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -272,7 +272,7 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* Effect.exit(service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" }));
+        yield* Effect.exit(service.evaluate(Jobs.insert([{ id: "a" }])));
 
         const written = yield* Deferred.await(applied);
         expect(written).toBe("a");
@@ -285,7 +285,7 @@ describe("broken promises", () => {
           );
 
         expect(deliveries).toEqual([{ status: { _tag: "Succeeded" } }]);
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
@@ -312,11 +312,11 @@ describe("broken promises", () => {
 
       const exit = yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
       }).pipe(
         Effect.catchDefect((defect) => Effect.succeed({ defect })),
         Effect.flip,
-        Effect.provide(LocalPipelineEngine.layerMemory(pipeline)),
+        Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))),
         Effect.catch(Effect.succeed),
       );
 
@@ -338,7 +338,7 @@ describe("broken promises", () => {
 
       const deliveries = yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
 
         return yield* service
           .evaluate(Query.from(Out.deliveries).select((d) => ({ tag: d.status._tag })))
@@ -346,7 +346,7 @@ describe("broken promises", () => {
             Effect.delay("10 millis"),
             Effect.repeat({ until: ([delivery]) => !/Queued|Running/u.test(delivery!.tag) }),
           );
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 
       expect(deliveries).not.toEqual([{ tag: "Retrying" }]);
     }),
@@ -384,9 +384,7 @@ describe("broken promises", () => {
         return Effect.gen(function* () {
           const service = yield* pipeline;
 
-          yield* service
-            .evaluate(Jobs.insert([{ id: "a" }]), { id: "1", wait: false })
-            .pipe(Effect.asVoid);
+          yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false }).pipe(Effect.asVoid);
 
           // The attempt has ended once the call is no longer unfinished work
           // that is about to start or running.
@@ -401,9 +399,7 @@ describe("broken promises", () => {
 
       const deploys = Effect.andThen(open(2), open(1));
 
-      const calls = yield* deploys.pipe(
-        Effect.provide(SqliteClient.layer({ filename: ":memory:" })),
-      );
+      const calls = yield* deploys.pipe(Effect.provide(Sql));
 
       expect(calls).toEqual([{ status: { _tag: "Failed", error: "invalid document" } }]);
     }),
@@ -427,7 +423,7 @@ describe("broken promises", () => {
 
       yield* Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]), { id: "1" });
+        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
 
         const last = yield* service.evaluate(
           Query.from(Jobs)
@@ -443,12 +439,11 @@ describe("broken promises", () => {
 
         expect(last).toEqual([{ id: "a" }]);
         expect(first).toEqual(last);
-      }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 
-  // packages/pipelines/test/Query.types.ts: "A nested query cannot capture columns
-  // from another relation."
+  // packages/pipelines/test/Query.types.ts checks the same rule at compile time.
   it("a join on a captured column is rejected", () => {
     const Orders = Inbox.make("Orders", { schema: Schema.Struct({ id: Schema.Int }) });
     const Refunds = Inbox.make("Refunds", { schema: Schema.Struct({ id: Schema.Int }) });

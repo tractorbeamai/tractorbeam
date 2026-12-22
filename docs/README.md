@@ -139,13 +139,13 @@ Start with [continuous computation](concepts/continuous-computation.md) to see h
 
 ## What works today
 
-Tractorbeam is in beta. The engine runs in one Node.js process. Releases can change the API and the format of stored data, so start each version with a fresh database. The local engine shares function results by key. Reusing a model answer saves inference, but processing time can still grow with the size of your input history.
+Tractorbeam is in beta. Run the engine in one Node.js process or a [Cloudflare Durable Object](../examples/cloudflare-do/README.md) with SQLite. Releases can change the API and the format of stored data, so start each version with a fresh database. The local engine shares function results by key. Reusing a model answer saves inference, but processing time can still grow with the size of your input history.
 
 | Capability | Status |
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
 | Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Supported by both local storage options |
-| Batch deduplication by ID and shared function calls by key | Last as long as you keep the pipeline's history |
+| [Inbox deduplication by record key](reference/inbox.md#identify-a-record) and shared function calls | Last as long as you keep the pipeline's history |
 | `evaluate`, `snapshot` and `subscribe` | Supported by both local storage options |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |
 | [Reopening a named pipeline](reference/engines.md#storage-and-recovery) | Requires persistent storage and one local writer per store |

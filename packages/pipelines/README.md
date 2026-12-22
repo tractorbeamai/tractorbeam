@@ -5,7 +5,7 @@ Keep answers over documents, conversations and agent traces up to date without p
 You write the model call as a TypeScript function and the result you want as a query. Tractorbeam runs the function for inputs it hasn't answered, records each answer in SQLite and reuses it when you add data, ask a new question or restart the program.
 
 ```sh
-npm install @tractorbeam/pipelines effect
+npm install @tractorbeam/pipelines effect @effect/sql-sqlite-node
 ```
 
 This is a beta: releases can change the API and the storage format. Tractorbeam doesn't migrate a database between versions, so start each version with a fresh file.
@@ -15,6 +15,7 @@ This is a beta: releases can change the API and the storage format. Tractorbeam 
 This program needs no API key. Save it as `failures.ts` in a project whose `package.json` has `"type": "module"`, then run `node failures.ts`.
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import {
   count,
   Fn,
@@ -25,10 +26,12 @@ import {
   View,
 } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 const Failures = Inbox.make("Failures", {
   schema: Schema.Struct({ session: Schema.String, message: Schema.String }),
+  key: (row) => row.session,
 });
 
 // Your model call goes here.
@@ -64,12 +67,16 @@ const program = Effect.gen(function* () {
     { session: "c", message: "Request timed out" },
   ]);
 
-  yield* analytics.evaluate(batch, { id: "batch-1" });
+  yield* analytics.evaluate(batch);
   const { rows } = yield* analytics.snapshot(Totals);
   console.log(rows);
 });
 
-await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
+const live = LocalPipelineEngine.layerSql(Analytics).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
 Three sessions failed, but `Classify` runs twice, because two of them have the same message. The totals still count all three.
@@ -91,7 +98,7 @@ Then read [what Tractorbeam is for](https://github.com/tractorbeamai/tractorbeam
 | TypeScript | `strict`, with `nodenext` or `bundler` module resolution                           |
 | Modules    | ESM only                                                                           |
 
-The engine runs in one Node.js process and stores its state in SQLite. Cloudflare Workers and browsers aren't supported.
+The example runs in one Node.js process and stores its state in SQLite. On Cloudflare Workers, use a [Durable Object's SQLite storage](https://github.com/tractorbeamai/tractorbeam/tree/main/examples/cloudflare-do) instead of the Node client. Browsers aren't supported.
 
 Import from the package root or from a named module such as `@tractorbeam/pipelines/Query`. The package includes files under `internal/` because the public modules need them, but you can't import them and they can change in any release.
 

@@ -39,10 +39,10 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
 
     const row = { text: "private input" };
 
-    const run = (id: string) =>
+    const run = () =>
       Effect.gen(function* () {
         const service = yield* pipeline;
-        yield* service.evaluate(requests.insert([row, row]), { id });
+        yield* service.evaluate(requests.insert([row, row]));
         const snapshot = yield* service.snapshot(sizes);
         return snapshot.rows.length;
       }).pipe(
@@ -51,7 +51,7 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
         Pipeline.withReport,
       );
 
-    const first = yield* run("one");
+    const first = yield* run();
     expect(first.value).toBe(2);
     expect(observedAtInvocation).toEqual([1, 3]);
 
@@ -86,7 +86,7 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
     const json = yield* Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown))(events);
     expect(json).not.toContain("private");
 
-    const reopened = yield* run("two");
+    const reopened = yield* run();
     expect(reopened.value).toBe(4);
 
     expect(reopened.report).toMatchObject({

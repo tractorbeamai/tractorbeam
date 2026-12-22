@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 
 import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
+import type { Database } from "../src/internal/database.ts";
 import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
 import { Handlers } from "../src/internal/worker.ts";
 import { Inference } from "./scheduling.ts";
@@ -63,6 +64,9 @@ const render = Fn.make("Render", {
 const worker = Worker.from({ functions: [count, render], outboxes: [] });
 const Queue = layerAssignments(worker);
 
-true satisfies Types.Equals<Layer.Services<typeof Queue>, "Resource/Inference" | "Resource/GPU">;
+true satisfies Types.Equals<
+  Layer.Services<typeof Queue>,
+  Database | "Resource/Inference" | "Resource/GPU"
+>;
 
 true satisfies Types.Equals<Layer.Services<(typeof worker)[typeof Handlers]>, Model>;

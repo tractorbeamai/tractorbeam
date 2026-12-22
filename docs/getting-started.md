@@ -8,7 +8,7 @@ You need Node.js 24 or later. Everything runs locally without an API key. Create
 mkdir first-pipeline && cd first-pipeline
 npm init --yes
 npm pkg set type=module
-npm install @tractorbeam/pipelines effect
+npm install @tractorbeam/pipelines effect @effect/sql-sqlite-node
 ```
 
 ## Classify one message
@@ -18,13 +18,16 @@ There are two parts to a Tractorbeam program. First, you describe the data you e
 Save the following program as `first.ts`. Look for the two lines that print to the console. The first tells you when the classifier runs. The second shows you what the query returns. For now there's one of each, but that will change as you send more data.
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 const Failures = Inbox.make("Failures", {
   schema: Schema.Struct({ traceId: Schema.String, message: Schema.String }),
+  key: (row) => row.traceId,
 });
 
 const Classify = Fn.make("Classify", {
@@ -50,12 +53,16 @@ const Analytics = Pipeline.make("Analytics", {
 const program = Effect.gen(function* () {
   const analytics = yield* Analytics;
   const first = Failures.insert([{ traceId: "a", message: "Request timed out" }]);
-  yield* analytics.evaluate(first, { id: "page-1" });
+  yield* analytics.evaluate(first);
   const rows = yield* analytics.evaluate(classified);
   yield* Console.log(rows);
 });
 
-await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
+const live = LocalPipelineEngine.layerSql(Analytics).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+await Effect.runPromise(program.pipe(Effect.provide(live)));
 ```
 
 Run `node first.ts` after each step. Here's the first result:
@@ -81,9 +88,9 @@ Notice that defining the query doesn't run the classifier. Tractorbeam knows whi
 
 Tractorbeam uses [Effect](https://effect.website/) to describe operations that can take time or fail. Inside `Effect.gen`, each `yield*` runs an operation and gives you its result. Here `yield* Analytics` gives you the running pipeline.
 
-`Failures.insert(...)` describes the batch to add. The first `evaluate` appends it to the inbox under the ID `page-1`. Nothing needs a classification yet. The second `evaluate` asks for the rows of `classified`. That's when you see the `classify` line.
+`Failures.insert(...)` describes the rows to add. The first `evaluate` appends the failure to the inbox. Each trace reports one failure here, so `key` uses the trace ID to recognize a retry. Nothing needs a classification yet. The second `evaluate` asks for the rows of `classified`. That's when you see the `classify` line.
 
-The last line supplies an in-memory engine and runs the program. For the next few steps, each run starts with an empty inbox and no saved classifications. Make each change to the same file, keeping the changes from the previous step.
+The last line starts the local engine with an in-memory SQLite database and runs the program. For the next few steps, each run starts with an empty inbox and no saved classifications. Make each change to the same file, keeping the changes from the previous step.
 
 ## Send another failure
 
@@ -105,13 +112,13 @@ Send a second batch before running the query. This time the session is new but t
 
 ```diff
 +  const second = Failures.insert([{ traceId: "c", message: "Request timed out" }]);
-+  yield* analytics.evaluate(second, { id: "page-2" });
++  yield* analytics.evaluate(second);
    const rows = yield* analytics.evaluate(classified);
 ```
 
 You get **three rows and two classifications**. Tractorbeam makes two separate decisions here.
 
-First, should it add the new session to the inbox? Yes. You gave this batch a new ID, `page-2`. If you had used `page-1` again, Tractorbeam would have treated the insert as a retry of the first batch and kept its original contents.
+First, should it add the new session to the inbox? Yes. Trace `c` has a different key from trace `a`, even though the messages match. Sending trace `a` again would leave the original row in place.
 
 Second, does the classifier need to run for both sessions that timed out? Look back at `Classify.call(f.message)`. The query passes only the message to the function. Sessions `a` and `c` have different IDs but the same message, so they can share an answer.
 
@@ -164,22 +171,14 @@ A `snapshot` gives you the rows available at the moment you read it. Why are bot
 
 Each time you've run this program, you've watched it classify the same messages all over again. If the classifier were a paid model, each restart would cost you money.
 
-To keep the inbox, classifications and counts between runs, tell the local engine to use SQLite. Install the SQLite client, choose a fresh filename and use one writer per file. You can leave the query and the rest of the program alone.
-
-```sh
-npm install @effect/sql-sqlite-node
-```
+To keep the inbox, classifications and counts between runs, use a SQLite file instead of `:memory:`. Choose a fresh filename and use one writer per file. Replace the last lines of `first.ts` so you can run the same program from the Tractorbeam command line:
 
 ```diff
-+import { SqliteClient } from "@effect/sql-sqlite-node";
- import { count, Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/pipelines";
- import * as Console from "effect/Console";
- import * as Effect from "effect/Effect";
-+import * as Layer from "effect/Layer";
-```
-
-```diff
--await Effect.runPromise(program.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Analytics))));
+-const live = LocalPipelineEngine.layerSql(Analytics).pipe(
+-  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+-);
+-
+-await Effect.runPromise(program.pipe(Effect.provide(live)));
 +export default LocalPipelineEngine.run(
 +  Analytics,
 +  { storage: SqliteClient.layer({ filename: "analytics.db" }), providers: Layer.empty },
@@ -196,7 +195,7 @@ mv first.ts tractorbeam.run.ts
 npx tractorbeam run
 ```
 
-Run `npx tractorbeam run` a second time. The second run prints the same totals **without a single `classify` line**. SQLite kept the batch IDs and the answers. Sending the same batch IDs again doesn't add more failures.
+Run `npx tractorbeam run` a second time. The second run prints the same totals **without a single `classify` line**. SQLite kept the trace keys and the answers. Sending the same traces again doesn't add more failures.
 
 ## Next steps
 

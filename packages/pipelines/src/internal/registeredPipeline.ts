@@ -138,8 +138,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     }
   });
 
-  const send = Effect.fnUntraced(function* (inbox: string, id: string, events: readonly unknown[]) {
-    const { receipt, created } = yield* storage.accept(inbox, id, events);
+  const send = Effect.fnUntraced(function* (inbox: string, rows: readonly Pipeline.Input[]) {
+    const { receipt, created } = yield* storage.accept(inbox, rows);
 
     if (created) {
       yield* follow;
@@ -151,7 +151,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   });
 
   const operations = {
-    send: (inbox, id, rows) => withWriterLock(send(inbox, id, rows)),
+    send: (inbox, rows) => withWriterLock(send(inbox, rows)),
     submit: (query) => Effect.map(withWriterLock(submit(query)), Fiber.join),
     snapshot: storage.snapshot,
     subscribe: storage.subscribe,

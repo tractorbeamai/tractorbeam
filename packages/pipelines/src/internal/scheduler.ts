@@ -19,8 +19,8 @@ export type Computation = {
 export type Candidate = { readonly calls: Arr.NonEmptyReadonlyArray<number> };
 
 // A policy needs the collection to compare tenants, pack batches and reuse warm prefixes.
-// A distributed scheduler should read indexed
-// relations at one logical time rather than shipping a complete queue to every solver.
+// A distributed scheduler should query indexed tables at one logical time
+// rather than shipping a complete queue to every solver.
 export type State = {
   readonly pending: readonly Computation[];
   readonly now: number;
@@ -34,7 +34,7 @@ export type State = {
 // Outside-TI: delay every input including clock observations. Feed committed reservations
 // back at the next logical time. Otherwise a selection can consume the last slot, retract
 // itself, free the slot and repeat. Withdrawal never undoes a committed physical call.
-// TODO: Explore user-defined relational operators with indexed partition state and
+// TODO: Explore user-defined query operators with indexed partition state and
 // change batches for solvers that consume and retract many rows, beyond scalar Fn and batching.
 // One free worker slot per selection. Undefined waits for new facts or a resource deadline.
 export type Policy = { readonly select: (state: State) => Effect.Effect<Candidate | undefined> };

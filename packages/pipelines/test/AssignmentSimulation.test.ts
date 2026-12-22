@@ -94,7 +94,7 @@ it.effect.prop(
       const log: string[] = [];
       const fail = (message: string) => expect.fail(`${message}\n\nSimulation:\n${log.join("\n")}`);
 
-      const queue = yield* Assignments.makeMemory(Worker.make(Job)).pipe(
+      const queue = yield* Assignments.makeQueue(Worker.make(Job)).pipe(
         Effect.provide(
           Inference.layer(
             Resource.maxConcurrency(limit),

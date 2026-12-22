@@ -11,6 +11,7 @@ import {
 } from "@tractorbeam/pipelines";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
@@ -23,8 +24,8 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import * as Database from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { Handlers, RpcId, Rpcs } from "../src/internal/worker.ts";
+import { Storage, Sql } from "./sqlite.ts";
 
 const transaction = <A, E>(body: Effect.Effect<A, E, Database.Transaction>) =>
   Effect.flatMap(Database.Database, (db) => db.transaction(body));
@@ -100,7 +101,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
       claims: [{ callId: "a", attemptId: "try1" }],
       reservations: [{ slotId: "gpu", attemptId: "try1" }],
     });
-  }).pipe(Effect.provide(SqlDatabase.layerMemory)),
+  }).pipe(Effect.provide(Storage)),
 );
 
 it.effect(
@@ -129,10 +130,21 @@ it.effect(
       const service = yield* pipeline;
       const before = yield* service.snapshot(Bytes);
 
-      yield* service.evaluate(Deliveries.insert([delivery]), { id: "traces/e1" });
+      yield* service.evaluate(Deliveries.insert([delivery]));
+
+      yield* service.evaluate(
+        Deliveries.insert([
+          { ...delivery, offset: 4n, body: new Uint8Array([1]) },
+          { ...delivery, offset: 5n, endpoint: "logs" },
+          { ...delivery, offset: 6n, id: "e2" },
+        ]),
+      );
 
       const snapshot = yield* service.snapshot(Bytes);
-      expect(snapshot.rows).toEqual([{ body: delivery.body, offset: 3n }]);
+
+      expect(snapshot.rows).toEqual(
+        [3n, 5n, 6n].map((offset) => ({ body: delivery.body, offset })),
+      );
 
       const incompatible = {
         ...query,
@@ -157,7 +169,7 @@ it.effect(
       const expired = yield* service.subscribe(Bytes, "expired").pipe(Stream.runDrain, Effect.flip);
 
       expect(expired._tag).toBe("InvalidCursor");
-    }).pipe(Effect.provide(LocalPipelineEngine.layerMemory(pipeline)));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
 );
 

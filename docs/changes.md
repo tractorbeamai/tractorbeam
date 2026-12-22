@@ -32,8 +32,10 @@ To see how to apply those changes in your own application, let's build a smaller
 Put the TypeScript snippets below in `examples/tour-audit/src/Changes.ts` in order. They reuse the demo's `Tours` inbox.
 
 ```ts
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
 import { Tours } from "./TourAudit.ts";
@@ -81,7 +83,7 @@ const load = Effect.gen(function* () {
     { id: "4pm", revision: 1, status: "booked" },
     { id: "3pm", revision: 2, status: "booked" },
   ]);
-  yield* schedule.evaluate(bookings, { id: "both" });
+  yield* schedule.evaluate(bookings);
   return yield* schedule.snapshot(Booked);
 });
 ```
@@ -99,7 +101,7 @@ const demo = Effect.gen(function* () {
   const schedule = yield* Schedule;
   const start = yield* load;
   const cancellation = Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]);
-  yield* schedule.evaluate(cancellation, { id: "correction" });
+  yield* schedule.evaluate(cancellation);
 
   let bookings = start.rows.length;
   yield* schedule.subscribe(Booked, start.cursor).pipe(
@@ -115,7 +117,11 @@ const demo = Effect.gen(function* () {
   );
 });
 
-await Effect.runPromise(demo.pipe(Effect.provide(LocalPipelineEngine.layerMemory(Schedule))));
+const live = LocalPipelineEngine.layerSql(Schedule).pipe(
+  Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+await Effect.runPromise(demo.pipe(Effect.provide(live)));
 ```
 
 Run `node examples/tour-audit/src/Changes.ts`. One `Remove` subtracts **one copy**, leaving one booking:

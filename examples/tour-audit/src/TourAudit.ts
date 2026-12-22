@@ -20,6 +20,7 @@ export const Turns = Inbox.make("Turns", {
     replacementId: Schema.String,
     conversation: Window,
   }),
+  key: (row) => `${row.traceId}:${row.turn}`,
 });
 
 export const Tours = Inbox.make("Tours", {
@@ -28,6 +29,7 @@ export const Tours = Inbox.make("Tours", {
     revision: Schema.Int,
     status: Schema.Literals(["booked", "canceled"]),
   }),
+  key: (tour) => `${tour.id}:${tour.revision}`,
 });
 
 const Claim = Schema.Struct({ promise: Schema.Literals(["moved", "other", "unclear"]) });

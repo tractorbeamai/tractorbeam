@@ -46,9 +46,13 @@ type Grant = {
   charges: ReadonlyMap<string, readonly Charge[]>;
 };
 
-const close = ({ token }: Lease, exit?: Schema.Json): PipelineStorage.Alongside => ({
-  delete: [{ table: leases, key: token }],
-  put: exit === undefined ? [] : [{ table: receipts, row: { token, exit } }],
+const close = Effect.fnUntraced(function* ({ token }: Lease, exit?: Schema.Json) {
+  const tx = yield* Transaction;
+  yield* tx.delete(leases, token);
+
+  if (exit !== undefined) {
+    yield* tx.put(receipts, { token, exit });
+  }
 });
 
 /**
@@ -81,13 +85,20 @@ export const make = Effect.fnUntraced(function* (
     return lease && now < lease.expires ? lease : yield* StaleAssignment.make();
   });
 
-  const reserve = ({ lease, charges }: Grant): PipelineStorage.Alongside => ({
-    put: [
-      ...(lease ? [{ table: leases, row: lease }] : []),
-      ...[...charges].flatMap(([resource, rows]) =>
-        rows.map((row) => ({ table: ledgers.get(resource)!, row })),
-      ),
-    ],
+  const reserve = Effect.fnUntraced(function* ({ lease, charges }: Grant) {
+    const tx = yield* Transaction;
+
+    if (lease) {
+      yield* tx.put(leases, lease);
+    }
+
+    for (const [resource, rows] of charges) {
+      const ledger = ledgers.get(resource)!;
+
+      for (const row of rows) {
+        yield* tx.put(ledger, row);
+      }
+    }
   });
 
   return {
@@ -113,8 +124,7 @@ export const make = Effect.fnUntraced(function* (
         )
         .pipe(Effect.catchTag(["DatabaseError", "ViewError"], Effect.die)),
     // Closes a lease whose call no registered pipeline is running.
-    release: (lease: Lease) =>
-      db.transaction(PipelineStorage.land(close(lease))).pipe(EngineError.refail),
+    release: (lease: Lease) => db.transaction(close(lease)).pipe(EngineError.refail),
     // Every charge recorded against a resource. Fails if its demand schema changed.
     charges: (resource: string): Effect.Effect<readonly Charge[], EngineError> =>
       db.query(from(ledgers.get(resource)!).select((charge) => charge)).pipe(EngineError.refail),
@@ -198,7 +208,12 @@ export const make = Effect.fnUntraced(function* (
           report?: { lease: Lease; exit: Schema.Json | undefined },
         ) =>
           Effect.andThen(
-            storage.settle(call, outcome, at, report ? close(report.lease, report.exit) : {}),
+            storage.settle(
+              call,
+              outcome,
+              at,
+              report ? close(report.lease, report.exit) : Effect.void,
+            ),
             emit(observers, plan.name, call, outcome),
           ),
       };
