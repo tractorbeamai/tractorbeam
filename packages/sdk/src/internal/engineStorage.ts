@@ -116,9 +116,9 @@ export const make = Effect.fnUntraced(function* (
       db.query(from(ledgers.get(resource)!).select((charge) => charge)).pipe(EngineError.refail),
     pipeline: Effect.fnUntraced(function* (
       plan: Pipeline.LogicalPlan,
-      maxAttempts: (id: string) => number,
+      retry: Parameters<typeof PipelineStorage.make>[2],
     ) {
-      const store = yield* PipelineStorage.make(plan, db, maxAttempts);
+      const store = yield* PipelineStorage.make(plan, db, retry);
 
       return {
         ...store,

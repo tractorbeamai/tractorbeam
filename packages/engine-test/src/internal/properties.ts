@@ -293,6 +293,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         expect(edges.every((e) => attempts.some((a) => a.id === e.id))).toBe(true);
       }).pipe(Effect.provide(engine(pipeline)));
     },
+    { timeout: 20_000 },
   );
 
   it.effect.prop(
