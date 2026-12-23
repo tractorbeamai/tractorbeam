@@ -4,8 +4,8 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { Execution } from "./execution.ts";
-import type { LogicalCall } from "./logicalCall.ts";
-import { Outcome, physicalCalls } from "./physicalCall.ts";
+import type { LogicalCall } from "./execution/logicalCall.ts";
+import { Outcome, physicalCalls } from "./execution/physicalCall.ts";
 import { batchRpc, Rejected } from "./physicalRpc.ts";
 import { Change, type Expression, type Fields, from, type Output, type Query } from "./query.ts";
 import { type Retry, validateRetry } from "./retry.ts";

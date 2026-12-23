@@ -48,6 +48,12 @@ export type Node =
   | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
 
+// What a call's memo key covers: `prefix`, then the named input fields or the whole input.
+export type KeyParts = {
+  readonly prefix: readonly Schema.Json[];
+  readonly fields?: readonly string[];
+};
+
 // A registered symbol lets two copies of the SDK recognize each other's
 // expressions. A string key would turn every row, which is both
 // an expression and a record of columns, into a column named after the ID.
@@ -579,7 +585,7 @@ const project = (fields: Selection<string>, scope: Scope): Projection =>
   Rec.map(fields, (value) => resolve(value, scope));
 
 type Selected<P extends Selection<string>> = {
-  readonly [K in keyof P]: P[K][typeof ExpressionTypeId]["schema"];
+  readonly [K in keyof P & string]: P[K][typeof ExpressionTypeId]["schema"];
 };
 
 export type Plan = {

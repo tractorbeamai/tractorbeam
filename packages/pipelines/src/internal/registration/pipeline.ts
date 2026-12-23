@@ -4,21 +4,15 @@ import type * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 
-import type * as Inbox from "../Inbox.ts";
-import type { View } from "../View.ts";
-import type { EngineError } from "./engineError.ts";
-import * as Fn from "./fn.ts";
-import type * as Outbox from "./outbox.ts";
-import {
-  PipelineEngine,
-  type Evaluate,
-  type ReadError,
-  type Snapshot,
-  type Frame,
-  type InvalidCursor,
-} from "./pipelineEngine.ts";
-import type { Fields, Query } from "./query.ts";
-import { named } from "./service.ts";
+import type * as Inbox from "../../Inbox.ts";
+import type { View } from "../../View.ts";
+import type { EngineError } from "../engineError.ts";
+import * as Fn from "../fn.ts";
+import type * as Outbox from "../outbox.ts";
+import { PipelineEngine, type Evaluate, type ReadError } from "../pipelineEngine.ts";
+import type { Fields, Query } from "../query.ts";
+import { named } from "../service.ts";
+import type { Frame, InvalidCursor, Snapshot } from "../snapshot.ts";
 
 export type Members<
   Inboxes extends readonly Inbox.Any[] = readonly Inbox.Any[],

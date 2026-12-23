@@ -5,7 +5,7 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 
 import * as Resource from "../src/internal/resource.ts";
-import * as Scheduler from "../src/internal/scheduler.ts";
+import * as Scheduler from "../src/internal/scheduling/scheduler.ts";
 import { project } from "../src/internal/value.ts";
 
 const schedule = Effect.fnUntraced(function* (

@@ -11,9 +11,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
-import * as Internal from "../src/internal/database.ts";
-import { Database, table, Transaction, type View } from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
+import * as Internal from "../src/internal/database/database.ts";
+import { Database, table, Transaction, type View } from "../src/internal/database/database.ts";
+import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
+import { Plan } from "../src/internal/query.ts";
+import { demand } from "../src/internal/registration/demand.ts";
 import { encode } from "../src/internal/value.ts";
 import { Sql, Storage } from "./sqlite.ts";
 
@@ -70,12 +72,11 @@ const weights = table("weights", Schema.Struct({ key: Schema.String, weight: Sch
 
 const Weigh = Fn.make("Weigh", { input: Schema.Int, output: Schema.Finite });
 
-const answers = new Map([
+const lookups = new Map([
   [
     "Weigh",
     {
       key: { prefix: ["Weigh"] },
-      input: Schema.Int,
       settled: Query.from(weights).select((w) => ({ key: w.key })),
       recorded: Query.from(weights).select((w) => ({ key: w.key, value: w.weight })),
     },
@@ -86,7 +87,7 @@ const view = <F extends Query.Fields>(
   id: string,
   query: Query.Query<F>,
   sources: View<unknown>["sources"],
-) => Internal.view(id, query, { sources, answers });
+) => Internal.view(id, query, { sources, lookups, keeps: "every" });
 
 // A job shows up once its weight is recorded.
 const weighed = view(
@@ -94,6 +95,13 @@ const weighed = view(
   Query.from(jobs).select((job) => ({ id: job.id, scaled: Query.mul(Weigh.call(job.n), 10) })),
   new Map([["jobs", all]]),
 );
+
+const argument = Schema.Struct({ n: Schema.Int });
+const Uses = Schema.Struct({ key: Schema.String, input: Schema.Int });
+
+// Each call that `weighed` makes, as the rows of an ordinary view.
+const [{ uses }] = demand(weighed.query[Plan]) as [ReturnType<typeof demand>[number]];
+const demanded = view("demanded", { schema: Uses, [Plan]: uses }, weighed.sources);
 
 const total = view(
   "total",
@@ -203,7 +211,7 @@ describe("storage", () => {
     ({ batches }) =>
       Effect.gen(function* () {
         const db = yield* Database;
-        yield* db.define(jobs, weights, weighed, total);
+        yield* db.define(jobs, weights, weighed, demanded, total);
         type Model = { jobs: Map<string, Job>; weights: Map<number, number> };
         let committed: Model = { jobs: new Map(), weights: new Map() };
         let written = false;
@@ -236,25 +244,40 @@ describe("storage", () => {
                     yield* tx.put(jobs, change.job);
                   } else {
                     staged.weights.set(change.n, change.weight);
-                    const key = yield* tx.memoKey(answers.get("Weigh")!, change.n);
-                    yield* tx.put(weights, { key, weight: change.weight });
+
+                    const [use] = yield* tx.rows(
+                      view(
+                        "key",
+                        Query.from({ kind: "table", id: "argument", schema: argument }).select(
+                          ({ n }) => ({ key: Weigh.memoKey(n) }),
+                        ),
+                        new Map([["argument", { schema: argument, values: [{ n: change.n }] }]]),
+                      ),
+                    );
+
+                    yield* tx.put(weights, { key: use!.key, weight: change.weight });
                   }
                 }
 
                 const rows = expected(staged);
-                const uses = yield* tx.uses(weighed);
-                const demanded = [...staged.jobs.values()].map(({ n }) => n);
+                const uses = yield* tx.rows(demanded);
+                const added = [...staged.jobs.values()].map(({ n }) => n);
 
                 for (const { n } of committed.jobs.values()) {
-                  const index = demanded.indexOf(n);
+                  const index = added.indexOf(n);
 
                   if (index >= 0) {
-                    demanded.splice(index, 1);
+                    added.splice(index, 1);
                   }
                 }
 
-                const gained = yield* tx.newUses(weighed);
-                expect(gained.map(({ input }) => input).toSorted()).toEqual(demanded.toSorted());
+                const demand = yield* tx.changes(demanded);
+
+                const gained = demand.flatMap(({ _tag, row }) =>
+                  _tag === "Insert" ? [row.input] : [],
+                );
+
+                expect(gained.toSorted()).toEqual(added.toSorted());
 
                 if (changes.length) {
                   expect(uses.map(({ input }) => input).toSorted()).toEqual(
@@ -406,6 +429,78 @@ describe("storage", () => {
       }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 });
+
+it.effect("a view that keeps its latest rows follows writes, rollbacks and redefinition", () =>
+  Effect.gen(function* () {
+    const Id = Schema.Struct({ id: Schema.String });
+
+    const keep = (state: Job["state"]) =>
+      Internal.view(
+        "kept",
+        Query.from(jobs)
+          .where((job) => eq(job.state, state))
+          .select(({ id }) => ({ id })),
+        { keeps: "latest" },
+      );
+
+    // A union reads kept and computed members together, with every duplicate.
+    const twice = (kept: View<unknown>) => {
+      const source = {
+        schema: Id,
+        union: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
+      };
+
+      const both = Internal.relation("both", Id, source);
+      return Internal.derive(
+        "twice",
+        Query.from(both).select((row) => row),
+        both,
+      ).source;
+    };
+
+    const sorted = (rows: readonly { readonly id: string }[]) =>
+      rows.map(({ id }) => id).toSorted();
+
+    const open = Effect.fnUntraced(function* (kept: View<unknown>) {
+      const db = yield* Database;
+      yield* db.define(jobs, kept);
+      return db;
+    }, Effect.provide(SqlDatabase.layer));
+
+    const queued = keep("queued");
+    const db = yield* open(queued);
+
+    const write = Effect.gen(function* () {
+      const tx = yield* Transaction;
+      yield* tx.put(jobs, { id: "a", state: "queued", n: 0 });
+      const first = yield* tx.rows(twice(queued));
+      yield* tx.put(jobs, { id: "b", state: "queued", n: 0 });
+      yield* tx.put(jobs, { id: "a", state: "done", n: 0 });
+      const second = yield* tx.rows(twice(queued));
+      return [sorted(first), sorted(second)];
+    });
+
+    const staged = [
+      ["a", "a", "a"],
+      ["a", "b", "b", "b"],
+    ];
+
+    const aborted = yield* Effect.flip(db.transaction(Effect.flatMap(write, Effect.fail)));
+    const afterAbort = yield* db.rows(twice(queued));
+    const committed = yield* db.transaction(write);
+    const afterCommit = yield* db.rows(twice(queued));
+    expect(aborted).toEqual(staged);
+    expect(afterAbort).toEqual([]);
+    expect(committed).toEqual(staged);
+    expect(sorted(afterCommit)).toEqual(staged[1]);
+
+    // Reopening with another query must not serve the rows kept for the old one.
+    const done = keep("done");
+    const reopened = yield* open(done);
+    const redefined = yield* reopened.rows(twice(done));
+    expect(sorted(redefined)).toEqual(["a", "a", "a", "b"]);
+  }).pipe(Effect.provide(Sql)),
+);
 
 it.effect("storage exposes typed columns and rejects incompatible layouts and names", () =>
   Effect.gen(function* () {

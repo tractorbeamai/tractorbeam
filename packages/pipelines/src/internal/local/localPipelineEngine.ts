@@ -21,25 +21,26 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import type { Database } from "./database.ts";
-import { EngineError } from "./engineError.ts";
-import * as EngineStorage from "./engineStorage.ts";
-import { Requirements } from "./fn.ts";
-import * as Leases from "./leases.ts";
-import * as PhysicalCall from "./physicalCall.ts";
-import { type PhysicalRpc, Rejected, type Procedure } from "./physicalRpc.ts";
-import type * as Pipeline from "./pipeline.ts";
-import * as PipelineEngine from "./pipelineEngine.ts";
-import * as Preview from "./preview.ts";
-import type { Fields, Query } from "./query.ts";
-import * as RegisteredPipeline from "./registeredPipeline.ts";
-import * as ResourceBudgets from "./resourceBudgets.ts";
-import * as Revision from "./revision.ts";
-import * as Scheduler from "./scheduler.ts";
-import * as SqlDatabase from "./sqlite/database.ts";
-import { project } from "./value.ts";
-import * as Worker from "./worker.ts";
-import { Control, exitCodec, InvalidCompletion } from "./workerProtocol.ts";
+import { Database } from "../database/database.ts";
+import * as SqlDatabase from "../database/sqlite/database.ts";
+import { EngineError } from "../engineError.ts";
+import * as PhysicalCall from "../execution/physicalCall.ts";
+import * as Work from "../execution/work.ts";
+import { Requirements } from "../fn.ts";
+import { type PhysicalRpc, Rejected, type Procedure } from "../physicalRpc.ts";
+import * as PipelineEngine from "../pipelineEngine.ts";
+import { Observers } from "../pipelineReport.ts";
+import * as Preview from "../preview.ts";
+import type { Fields, Query } from "../query.ts";
+import * as RegisteredPipeline from "../registeredPipeline.ts";
+import type * as Pipeline from "../registration/pipeline.ts";
+import * as Revision from "../revision.ts";
+import * as ResourceBudgets from "../scheduling/resourceBudgets.ts";
+import * as Scheduler from "../scheduling/scheduler.ts";
+import { project } from "../value.ts";
+import * as Worker from "../worker.ts";
+import { Control, exitCodec, InvalidCompletion } from "../workerProtocol.ts";
+import * as Assignments from "./assignments.ts";
 
 // An attempt that can start now.
 type Item = ResourceBudgets.Demand & { rpc: Procedure; call: PhysicalCall.Attempt };
@@ -258,13 +259,28 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const worker = Worker.from(source);
   const group = worker[Worker.Rpcs];
 
-  const storage = yield* EngineStorage.make(
+  const db = yield* Database;
+  const observers = yield* Observers;
+
+  const assignments = yield* Assignments.make(
     new Map([...worker[Worker.Resources].values()].flat().map(({ key, schema }) => [key, schema])),
   );
 
   const scope = yield* Effect.scope;
   const scheduler = yield* Scheduler.Scheduler;
   const pipelines = new Map<string, Registered>();
+
+  // The work of each pipeline that can have any.
+  const works = () =>
+    [...pipelines.values()].flatMap(({ plan, work }) =>
+      plan.functions.length || plan.outboxes.length ? [work] : [],
+    );
+
+  const awaited = () =>
+    Work.ids(
+      "awaited",
+      [...pipelines.values()].flatMap((pipeline) => [...pipeline.awaited()]),
+    );
 
   const lookup = (tag: string): Effect.Effect<Procedure> => {
     const rpc = group.requests.get(tag);
@@ -273,22 +289,15 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       : Effect.die(`Missing implementation for function or outbox: ${tag}`);
   };
 
-  // A grant holds capacity while its call runs. Until its pipeline registers,
-  // only the lease shows that.
-  const active = Effect.gen(function* () {
-    const open = yield* storage.leases;
-    const holders: { physicalCallId: string }[] = open.filter((l) => !pipelines.has(l.pipeline));
+  const budgets = yield* ResourceBudgets.make(
+    db,
+    assignments,
+    worker[Worker.Resources],
+    // A grant holds capacity while its call runs.
+    () => Assignments.holders(pipelines),
+  );
 
-    for (const pipeline of pipelines.values()) {
-      holders.push(...(yield* pipeline.running));
-    }
-
-    return holders.map((holder) => holder.physicalCallId);
-  });
-
-  const budgets = yield* ResourceBudgets.make(storage, worker[Worker.Resources], active);
-  const held = yield* storage.leases;
-  let nextGrant = held.reduce((next, l) => Math.max(next, l.grant + 1), budgets.nextGrant);
+  let { nextGrant } = assignments;
 
   const permit = yield* Semaphore.make(1);
   const stopped = Deferred.makeUnsafe<never, EngineError>();
@@ -304,44 +313,52 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const latest = SubscriptionRef.get(revision);
   const wake = Revision.advance(revision);
 
-  // Every attempt that can start, longest ready first, the calls whose demand
-  // can't be read, and when the next retry comes due.
+  // Every attempt that can start now, longest ready first, and the calls whose demand
+  // can't be read.
   const queue = Effect.fnUntraced(function* (now: number) {
     const items: Item[] = [];
     const refused = new Map<Omit<Item, "demands">, EngineError>();
-    let nextAt = Infinity;
+    const active = works();
 
-    for (const [pipeline, registered] of pipelines) {
-      for (const [id, calls] of yield* registered.ready) {
-        const rpc = yield* lookup(id);
+    if (!active.length) {
+      return { items, refused };
+    }
 
-        for (const call of calls) {
-          if (call.readyAt > now) {
-            nextAt = Math.min(nextAt, call.readyAt);
-            continue;
-          }
+    // Calls that became ready together start in the order their pipeline created
+    // them, grouped by function so that they can share a batch.
+    const rows = yield* db.rows(
+      Work.queue(active, awaited(), now).source,
+      "readyAt",
+      "place",
+      "first",
+      "sequence",
+    );
 
-          const demands = yield* Effect.result(budgets.prepare(id, call.input));
+    for (const row of rows) {
+      const { pipeline, functionId } = row;
+      const rpc = yield* lookup(functionId);
+      const call = yield* pipelines.get(pipeline)!.attempt(row);
+      const demands = yield* Effect.result(budgets.prepare(functionId, call.input));
 
-          if (Result.isFailure(demands)) {
-            refused.set({ pipeline, rpc, call }, EngineError.make({ cause: demands.failure }));
-          } else {
-            items.push({ pipeline, rpc, call, demands: demands.success });
-          }
-        }
+      if (Result.isFailure(demands)) {
+        refused.set({ pipeline, rpc, call }, EngineError.make({ cause: demands.failure }));
+      } else {
+        items.push({ pipeline, rpc, call, demands: demands.success });
       }
     }
 
-    return { items: items.toSorted((a, b) => a.call.readyAt - b.call.readyAt), refused, nextAt };
+    return { items, refused };
+  });
+
+  const nextDue = Effect.fnUntraced(function* (now: number) {
+    const active = works();
+    const [next] = active.length ? yield* db.rows(Work.next(active, now).source) : [];
+    return next?.at ?? Infinity;
   });
 
   // Whether these members of one batch can all still start.
-  const waits = Effect.fnUntraced(function* (batch: readonly Omit<Item, "demands">[]) {
-    const { pipeline, rpc } = batch[0]!;
-    const groups = yield* pipelines.get(pipeline)!.ready;
-    const attempts = new Map(groups.get(rpc._tag)?.map((c) => [c.logicalCallId, c.attempt]));
-    return batch.every(({ call }) => attempts.get(call.logicalCallId) === call.attempt);
-  });
+  const waits = (batch: readonly Omit<Item, "demands">[]) =>
+    pipelines.get(batch[0]!.pipeline)!.canStart(batch.map(({ call }) => call));
 
   // Records calls that can't start as `Stopped`.
   const halt = Effect.fnUntraced(function* (
@@ -350,7 +367,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   ) {
     if (yield* waits(batch)) {
       const ids = batch.map(({ call }) => call.logicalCallId);
-      yield* pipelines.get(batch[0]!.pipeline)!.stop(ids, error);
+      const { pipeline, rpc } = batch[0]!;
+      yield* pipelines.get(pipeline)!.stop(rpc._tag, ids, error);
     }
   });
 
@@ -364,7 +382,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   const settleLeased = Effect.fnUntraced(function* (
-    lease: Leases.Lease,
+    lease: Assignments.Lease,
     outcome: PhysicalCall.Outcome,
     at: number,
     exit?: Schema.Json,
@@ -377,7 +395,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         return yield* Effect.die("Missing running call for a live report");
       }
 
-      yield* storage.release(lease);
+      yield* assignments.release(lease);
       return yield* wake;
     }
 
@@ -386,15 +404,17 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const expire = Effect.fnUntraced(function* () {
     const now = yield* Clock.currentTimeMillis;
+    const next = yield* assignments.nextExpiry;
 
-    for (const lease of yield* storage.leases) {
-      if (lease.expires <= now) {
-        yield* settleLeased(lease, PhysicalCall.Outcome.Unknown(), lease.expires);
-      }
+    if (now < next) {
+      return next;
     }
 
-    const open = yield* storage.leases;
-    return open.reduce((at, lease) => Math.min(at, lease.expires), Infinity);
+    for (const lease of yield* assignments.expired(now)) {
+      yield* settleLeased(lease, PhysicalCall.Outcome.Unknown(), lease.expires);
+    }
+
+    return yield* assignments.nextExpiry;
   });
 
   yield* exclusive(expire());
@@ -419,22 +439,21 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         running: PhysicalCall.Running,
         grant: number,
         at: number,
-      ) => { lease?: Leases.Lease; value: A },
+      ) => { lease?: Assignments.Lease; value: A },
       Schema.SchemaError
     >,
   ) {
     while (true) {
       const now = yield* Clock.currentTimeMillis;
       const seen = yield* latest;
-      const { items, refused, nextAt } = yield* queue(now);
-      const check = yield* budgets.snapshot(items);
-      let deadline = nextAt;
+      const { items, refused } = yield* queue(now);
+      let deadline = Infinity;
 
       const weigh = Effect.fnUntraced(function* (
         batch: Arr.NonEmptyReadonlyArray<Item>,
         at: number,
       ) {
-        const evaluation = yield* check(batch, at);
+        const evaluation = yield* budgets.weigh(items, batch, at);
 
         if (evaluation.status === "waiting") {
           deadline = Math.min(deadline, evaluation.recheckAt ?? Infinity);
@@ -499,7 +518,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
             if (evaluation.status !== "ready") {
               // If the batch was ready when selected, another may be ready now.
-              const before = at === now ? evaluation : yield* check(batch, now);
+              const before = at === now ? evaluation : yield* budgets.weigh(items, batch, now);
               return before.status === "ready" ? undefined : null;
             }
 
@@ -542,7 +561,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         continue;
       }
 
-      yield* wait(seen, deadline);
+      const dueAt = yield* nextDue(now);
+      yield* wait(seen, Math.min(deadline, dueAt));
     }
   }, EngineError.refail);
 
@@ -560,7 +580,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         ({ physicalCallId }, grant, at) => {
           const { timeout } = Context.get(rpc.annotations, Requirements);
 
-          const lease = Leases.issue(
+          const lease = Assignments.issue(
             pipeline,
             physicalCallId,
             grant,
@@ -572,7 +592,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             lease,
             value: {
               token: lease.token,
-              renewAfterMs: Leases.renewAfterMs,
+              renewAfterMs: Assignments.renewAfterMs,
               tag: rpc._tag,
               payload,
               ...(call.trace && { parent: call.trace }),
@@ -587,14 +607,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     Renew: Effect.fnUntraced(function* ({ token }) {
       const now = yield* Clock.currentTimeMillis;
 
-      yield* storage.renew(token, now);
+      yield* assignments.renew(token, now);
       yield* wake;
     }, exclusive),
     Complete: Effect.fnUntraced(function* ({ token, exit }) {
       while (true) {
         const seen = yield* latest;
         const receivedAt = yield* Clock.currentTimeMillis;
-        const lease = yield* storage.report(token, exit, receivedAt);
+        const lease = yield* assignments.report(token, exit, receivedAt);
 
         if (!lease) {
           return;
@@ -633,7 +653,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         return yield* exclusive(
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
-            const current = yield* storage.report(token, exit, now);
+            const current = yield* assignments.report(token, exit, now);
 
             if (current) {
               yield* settleLeased(current, outcome, now, exit).pipe(Effect.orDie);
@@ -695,11 +715,14 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       }
 
       const registered = yield* RegisteredPipeline.make(pipeline, {
-        storage,
+        db,
+        assignments,
+        observers,
         scope,
         exclusive,
         wake,
         stopped: Deferred.await(stopped),
+        place: pipelines.size,
         retry: (id) => Context.get(procedures.get(id)!.annotations, Requirements).retry,
       });
 

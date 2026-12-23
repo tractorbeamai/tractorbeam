@@ -7,7 +7,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { Operation } from "../src/internal/fn.ts";
-import { plan } from "../src/internal/pipeline.ts";
+import { plan } from "../src/internal/registration/pipeline.ts";
 
 class BadTrace extends Schema.TaggedError<BadTrace>()("BadTrace", { detail: Schema.String }) {}
 

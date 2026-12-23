@@ -5,16 +5,8 @@ import * as Stream from "effect/Stream";
 
 import type { Any as Inbox, Insert } from "../Inbox.ts";
 import { EngineError } from "./engineError.ts";
-import type * as Pipeline from "./pipeline.ts";
 import { Change, type Fields, type Query } from "./query.ts";
-
-// The engine cannot resume from this snapshot position.
-export class InvalidCursor extends Schema.TaggedError<InvalidCursor>(
-  "@tractorbeam/pipelines/PipelineEngine/InvalidCursor",
-)("InvalidCursor", { cause: Schema.optional(Schema.Defect()) }) {}
-
-export type Snapshot<A> = { readonly cursor: string; readonly rows: readonly A[] };
-export type Frame<A> = { readonly cursor: string; readonly changes: readonly Change<A>[] };
+import type * as Pipeline from "./registration/pipeline.ts";
 
 // Like WorkflowEngine.register, this is where a backend takes responsibility
 // for planning, admission, dispatch and recovery. A remote engine may do all

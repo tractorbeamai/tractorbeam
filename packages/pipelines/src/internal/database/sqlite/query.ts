@@ -1,16 +1,16 @@
 import * as Predicate from "effect/Predicate";
 
-import type { KeyParts } from "../fn.ts";
 import {
   expressions,
   windowParts,
   windowsIn,
   type AggregateNode,
+  type KeyParts,
   type Node,
   type Plan,
   type Step,
-} from "../query.ts";
-import { stringify } from "../value.ts";
+} from "../../query.ts";
+import { encode, stringify } from "../../value.ts";
 
 export type Kind = "number" | "string" | "boolean" | "json";
 export type Columns = ReadonlyMap<string, Kind>;
@@ -43,8 +43,12 @@ export function encodeColumn(value: string, kind: Kind): string {
   }
 }
 
+// SQLite indexes a joined column only if its type matches the one it's compared
+// with, and an extracted value has none.
+const typed = (value: string, kind: Kind) => (kind === "string" ? `CAST(${value} AS TEXT)` : value);
+
 export const decodeColumn = (value: string, kind: Kind) =>
-  kind === "json" ? `coalesce(${value}, ${absent})` : `(${value} ->> '$')`;
+  kind === "json" ? `coalesce(${value}, ${absent})` : typed(`(${value} ->> '$')`, kind);
 
 // Balance concatenation to stay under workerd's expression depth limit on wide rows.
 function concat(parts: readonly string[]): string {
@@ -82,7 +86,7 @@ export function row(columns: Columns, alias: string, nullable = false) {
 const field = (input: string, path: readonly string[]) =>
   `coalesce(${input} -> ${text(`$${path.map((name) => `.${stringify(name)}`).join("")}`)}, ${absent})`;
 
-export function keyText({ prefix, fields }: KeyParts, input: string) {
+function keyText({ prefix, fields }: KeyParts, input: string) {
   const head = stringify(prefix).slice(0, -1);
   const parts = fields ? fields.map((name) => field(input, [name])) : [input];
   return concat([text(head), ...parts.flatMap((part) => ["','", part]), "']'"]);
@@ -213,6 +217,92 @@ const columnsOf = (fields: Fields): Columns =>
 
 const references = (columns: Columns, alias: string): Fields =>
   new Map([...columns].map(([name, kind]) => [name, { kind, sql: `${alias}.${quoted(name)}` }]));
+
+/** The columns a reader needs. Undefined means all of them. */
+export type Wanted = ReadonlySet<string> | undefined;
+
+export const pick = (columns: Columns, wanted: Wanted): Columns =>
+  wanted ? new Map([...columns].filter(([name]) => wanted.has(name))) : columns;
+
+function operands(node: Node): readonly Node[] {
+  if ("argument" in node) {
+    return [node.argument];
+  }
+
+  if ("window" in node) {
+    return windowParts(node);
+  }
+
+  return "args" in node ? node.args : [];
+}
+
+// Every name in these expressions that could be a column, or undefined if one of them
+// reads a whole row. A nested field's name counts too, so this may find too many.
+function columnsIn(nodes: readonly Node[], found = new Set<string>()): Wanted {
+  for (const node of nodes) {
+    if ("path" in node) {
+      const last = node.path.at(-1);
+
+      if (last === undefined || last === "left" || last === "right") {
+        return undefined;
+      }
+
+      for (const name of node.path) {
+        found.add(name);
+      }
+    } else if (!columnsIn(operands(node), found)) {
+      return undefined;
+    }
+  }
+
+  return found;
+}
+
+/**
+ * The same plan without the columns that its reader, or a semi-join inside it, ignores.
+ * Only plain columns go. An expression can fail or withhold a row.
+ */
+export function prune(plan: Plan, wanted?: Wanted): Plan {
+  const kept = Object.entries(plan.select).filter(
+    ([name, node]) => !wanted || wanted.has(name) || !("path" in node),
+  );
+
+  return {
+    ...plan,
+    select: Object.fromEntries(kept),
+    steps: plan.steps.map((step) => {
+      if (!("join" in step)) {
+        return step;
+      }
+
+      const tests = step.join === "semi" || step.join === "anti";
+      return { ...step, right: prune(step.right, tests ? columnsIn([step.on]) : undefined) };
+    }),
+  };
+}
+
+/** The columns that a plan reads from each of its sources. */
+export function reads(plan: Plan, found = new Map<string, Wanted>()): ReadonlyMap<string, Wanted> {
+  const { from, steps, select } = plan;
+
+  // Comparing whole rows needs every column.
+  const whole = steps.some((step) => "distinct" in step);
+
+  const own = whole
+    ? undefined
+    : columnsIn([...steps.flatMap(expressions), ...Object.values(select)]);
+
+  const others = found.get(from);
+  found.set(from, found.has(from) ? own && others && new Set([...own, ...others]) : own);
+
+  for (const step of steps) {
+    if ("join" in step) {
+      reads(step.right, found);
+    }
+  }
+
+  return found;
+}
 
 export function compile(root: Plan, names: Names, output?: Columns): Statement {
   const steps: string[] = [];
@@ -492,16 +582,19 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         windows,
       );
 
-      const rightFrom = `(${right.sql}) AS r`;
-      const predicate = holds(on);
+      // SQLite can only use an index for a comparison it sees directly.
+      const predicate = on.kind === "boolean" && !on.waits ? on.sql : `${holds(on)} IS 1`;
 
       if (step.join === "semi" || step.join === "anti") {
+        // SQLite indexes a stored relation once, but scans a subquery for every left row.
+        const matches = add(right.sql);
+
         store(
-          `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "anti" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${rightFrom} WHERE ${predicate} IS 1)`,
+          `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "anti" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${matches} AS r WHERE ${predicate})`,
         );
       } else {
         store(
-          `SELECT ${left} AS "left", ${other} AS "right" FROM ${source} AS l ${step.join.toUpperCase()} JOIN ${rightFrom} ON ${predicate} IS 1`,
+          `SELECT ${left} AS "left", ${other} AS "right" FROM ${source} AS l ${step.join.toUpperCase()} JOIN (${right.sql}) AS r ON ${predicate}`,
         );
 
         columns = original = new Map([
@@ -716,7 +809,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
     const v = fields.get(name)!;
 
     if (kind !== "json" && v.kind === "json") {
-      fields.set(name, { sql: plain(v), kind });
+      fields.set(name, { sql: typed(plain(v), kind), kind });
       convert = true;
     }
   }
@@ -727,6 +820,41 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
     sql: steps.length ? `WITH ${steps.join(",\n")} ${sql}` : sql,
   };
 }
+
+// workerd allows five terms in one compound SELECT, but any number of nested ones.
+function unionAll(parts: readonly string[]): string {
+  if (parts.length <= 5) {
+    return parts.join(" UNION ALL ");
+  }
+
+  const size = Math.ceil(parts.length / 5);
+
+  return unionAll(
+    Array.from(
+      { length: Math.ceil(parts.length / size) },
+      (_, i) => `SELECT * FROM (${unionAll(parts.slice(i * size, (i + 1) * size))})`,
+    ),
+  );
+}
+
+// Every row of each source, with its columns stored the way `columns` says.
+export const union = (sources: readonly Statement[], columns: Columns): Statement => ({
+  columns,
+  sql: unionAll(
+    sources.map((source) => {
+      if (encode([...source.columns]) === encode([...columns])) {
+        return `SELECT * FROM ${source.sql}`;
+      }
+
+      const fields = Array.from(columns, ([name, kind]): [string, Value] => {
+        const v = { sql: `u.${quoted(name)}`, kind: source.columns.get(name)! };
+        return [name, v.kind === kind ? v : { sql: kind === "json" ? json(v) : plain(v), kind }];
+      });
+
+      return `SELECT ${projection(new Map(fields))} FROM ${source.sql} AS u`;
+    }),
+  ),
+});
 
 function identity(select: Plan["select"], columns: Columns) {
   return (

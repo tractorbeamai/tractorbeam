@@ -1,0 +1,450 @@
+import * as Graph from "effect/Graph";
+import * as Rec from "effect/Record";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+
+import {
+  bound,
+  derive,
+  type Lookup,
+  type Source,
+  table,
+  type View,
+  view,
+} from "../database/database.ts";
+import { EngineError } from "../engineError.ts";
+import * as LogicalCall from "../execution/logicalCall.ts";
+import * as PhysicalCall from "../execution/physicalCall.ts";
+import * as Fn from "../fn.ts";
+import * as Outbox from "../outbox.ts";
+import {
+  calledFunctions,
+  eq,
+  type Expression,
+  expression,
+  from,
+  inputs,
+  lte,
+  or,
+  Plan,
+  type Fields,
+  type Query,
+} from "../query.ts";
+import { encode } from "../value.ts";
+import { demand } from "./demand.ts";
+import type * as Pipeline from "./pipeline.ts";
+
+const Receipt = Schema.Struct({
+  inbox: Schema.String,
+  key: Schema.String,
+  id: Schema.String,
+  since: Schema.Int,
+});
+
+export type Receipt = typeof Receipt.Type;
+
+// One use of a function by a query. Equal calls have equal keys.
+export type Use = { readonly functionId: string; readonly key: string; readonly input: unknown };
+
+// A row for each use of one function by a query, as far as recorded answers show.
+export type Uses = {
+  readonly functionId: string;
+  readonly view: View<Omit<Use, "functionId">>;
+};
+
+// A query with the calls it makes. A finite query settles each level before the next.
+type Calling = {
+  readonly view: View<unknown>;
+  readonly levels: readonly (readonly Uses[])[];
+};
+
+// A query to keep current, and the outbox that delivers its changes, if any.
+type Installed = Calling & { readonly outbox: string | undefined };
+
+export type History = ReturnType<typeof history>;
+export type PipelinePlan = Extract<
+  ReturnType<typeof make>,
+  { readonly _tag: "Success" }
+>["success"];
+
+const error = (cause: unknown) => Result.fail(EngineError.make({ cause }));
+
+// Keeps a "/" inside a name from reading as a separator.
+const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2F");
+
+type Name = (kind: string, ...id: readonly string[]) => string;
+
+function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][number]) {
+  const fields = (schema as Schema.Struct<Fields>).fields;
+  // Keep the inbox's own names even when an event contains our bookkeeping fields.
+  const names = new Set(Object.keys(fields).map((key) => key.toLowerCase()));
+  let prefix = "tb_";
+
+  while (names.has(`${prefix}since`) || names.has(`${prefix}index`)) {
+    prefix += "_";
+  }
+
+  const position = `${prefix}since`;
+  const offset = `${prefix}index`;
+
+  const row = Schema.Struct({
+    ...Rec.map(fields, Schema.toType),
+    [position]: Schema.Int,
+    [offset]: Schema.Int,
+  });
+
+  const events = table(name("inbox", id), row, {
+    key: (value) => encode([value[position], value[offset]]),
+  });
+
+  const event = Rec.map(fields, (field, key) => expression(field, { path: [key] }));
+
+  return {
+    table: events,
+    row: (since: number, index: number, value: unknown) => ({
+      ...(value as object),
+      [position]: since,
+      [offset]: index,
+    }),
+    all: from(events).select(() => event),
+    // The rows that the inserts through a position added.
+    through: (through: number) => {
+      const last = bound(through);
+
+      return derive(
+        "through",
+        from(events)
+          .semiJoin(last, (row, { at }) =>
+            lte((row as Record<string, Expression<number, string>>)[position]!, at),
+          )
+          .select(() => event),
+        last,
+      ).source;
+    },
+  };
+}
+
+type Procedure = {
+  id: string;
+  input: Schema.Top;
+  output: Schema.Top;
+  error: Schema.Top;
+  status: Schema.Top;
+};
+
+// The history of one function or outbox. A delivery is a call to its outbox.
+function history(name: Name, outbox: boolean, { id, input, output, error, status }: Procedure) {
+  const calls = table(name("calls", id), LogicalCall.LogicalCall(input, status), {
+    key: (call) => call.memoKey,
+  });
+
+  const physicalCalls = table(
+    name("physicalCalls", id),
+    PhysicalCall.PhysicalCall({ output, error }),
+    { key: (call) => call.physicalCallId },
+  );
+
+  // Only functions can suspend to request child calls.
+  const dependencies = outbox
+    ? undefined
+    : table(name("dependencies", id), LogicalCall.Dependency, {
+        key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
+      });
+
+  return { id, outbox, input, calls, physicalCalls, dependencies };
+}
+
+// Where a query finds the recorded outcomes of a function's calls.
+function answers(fn: Fn.Logical, { calls }: History): Lookup {
+  const recorded = from(calls)
+    .where((call) => eq(call.status._tag, "Succeeded"))
+    .select((call) => ({ key: call.memoKey, value: call.status.value }));
+
+  return {
+    key: Fn.keyParts(fn),
+    // Every function's success has a value.
+    recorded: recorded as Lookup["recorded"],
+    settled: from(calls)
+      .where(({ status }) =>
+        or(
+          eq(status._tag, "Succeeded"),
+          eq(status._tag, "Failed"),
+          eq(status._tag, "Indeterminate"),
+        ),
+      )
+      .select((call) => ({ key: call.memoKey })),
+  };
+}
+
+/** The relations and queries a pipeline declares, in the order to evaluate them. */
+export function make(pipeline: Pipeline.LogicalPlan) {
+  // TODO: Check plan compatibility and migrate retained state on upgrades.
+  // Deployment revisions must not reset receipts or pending deliveries.
+  const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
+
+  // Each function and outbox gets its own tables so each table has one row type.
+
+  // The latest input's position and the next sequence number.
+  const clock = table(
+    name("clock"),
+    Schema.Struct({ position: Schema.Int, sequence: Schema.Int }),
+    { key: () => "" },
+  );
+
+  const receipts = table(name("records"), Receipt, {
+    key: ({ inbox, key }) => encode([inbox, key]),
+  });
+
+  const inboxes = new Map(pipeline.inboxes.map((item) => [item.id, inbox(name, item)]));
+  const functions = new Map(pipeline.functions.map((fn) => [fn.id, fn]));
+
+  const histories = new Map(
+    [
+      ...pipeline.functions.map(({ id, input, output, error }) =>
+        history(name, false, {
+          id,
+          input: Schema.toType(input),
+          output,
+          error,
+          status: Fn.status(Schema.toType(output), Schema.toType(error)),
+        }),
+      ),
+      ...pipeline.outboxes.map(({ id, query }) =>
+        history(name, true, {
+          id,
+          input: Outbox.Input(query),
+          output: Schema.Void,
+          error: Schema.String,
+          status: Outbox.Status,
+        }),
+      ),
+    ].map((item) => [item.id, item]),
+  );
+
+  // What each name in a query refers to in storage.
+  const sources = new Map<string, Source>(Array.from(inboxes, ([id, { all }]) => [id, all]));
+
+  for (const fn of pipeline.functions) {
+    const { calls, physicalCalls, dependencies } = histories.get(fn.id)!;
+    sources.set(fn.logicalCalls.id, LogicalCall.visible(calls));
+    sources.set(fn.dependencies.id, LogicalCall.visibleDependencies(dependencies!));
+    sources.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));
+  }
+
+  for (const outbox of pipeline.outboxes) {
+    const { calls, physicalCalls } = histories.get(outbox.id)!;
+    sources.set(outbox.deliveries.id, Outbox.visible(calls));
+    sources.set(outbox.physicalCalls.id, PhysicalCall.visible(physicalCalls));
+  }
+
+  const lookups = new Map(
+    pipeline.functions.map((fn) => [fn.id, answers(fn, histories.get(fn.id)!)]),
+  );
+
+  const calling = (
+    id: string,
+    query: Query<Fields>,
+    options: Pick<View<unknown>, "sources" | "keeps">,
+  ): Calling => {
+    const uses = demand(query[Plan]).map(({ functionId, level, uses }, index) => {
+      const schema = Schema.Struct({ key: Schema.String, input: functions.get(functionId)!.input });
+
+      return {
+        functionId,
+        level,
+        view: view(`${id}/uses/${index}`, { schema, [Plan]: uses }, { ...options, lookups }),
+      };
+    });
+
+    const levels = [...Map.groupBy(uses, ({ level }) => level)].sort(([a], [b]) => a - b);
+    return {
+      view: view(id, query, { ...options, lookups }),
+      levels: levels.map(([, uses]) => uses),
+    };
+  };
+
+  // A name covers the query too, so a cursor can't resume a different one.
+  const install = (kind: string, { id, query }: { id: string; query: Query<Fields> }) =>
+    calling(name(kind, id, encode(query[Plan])), query, { sources, keeps: "every" });
+
+  const views = new Map(pipeline.views.map((item) => [item.id, install("view", item)]));
+
+  for (const [id, { view }] of views) {
+    sources.set(id, view);
+  }
+
+  // Every query to keep current, including views with no downstream consumer.
+  const plans: Installed[] = [
+    ...Array.from(views.values(), (item) => ({ ...item, outbox: undefined })),
+    ...pipeline.outboxes.map((outbox) => ({ ...install("outbox", outbox), outbox: outbox.id })),
+  ];
+
+  const order = ordered(pipeline, plans, views);
+
+  // The same query over only the inputs through a position.
+  const through = <A>(target: View<A>, position: number): View<A> => {
+    const bound = new Map(target.sources);
+
+    for (const name of inputs(target.query)) {
+      const source = target.sources.get(name)!;
+      const inbox = inboxes.get(name);
+
+      if (inbox) {
+        bound.set(name, inbox.through(position));
+      } else if ("query" in source) {
+        bound.set(name, through(source, position));
+      }
+    }
+
+    return { ...target, sources: bound, keeps: "none" };
+  };
+
+  // A query to run once over the inputs through a position: the views it reads,
+  // each before its readers, and then the query. `sources` starts without the
+  // histories they read, which must be copied so the result can't keep changing.
+  const finite = (query: Query<Fields>, position: number) => {
+    const sources = new Map<string, Source>(
+      Array.from(inboxes, ([id, { through }]) => [id, through(position)]),
+    );
+
+    const steps: Calling[] = [];
+
+    const add = (id: string, query: Query<Fields>) => {
+      for (const name of inputs(query)) {
+        const view = views.get(name)?.view;
+
+        if (view && !sources.has(name)) {
+          sources.set(name, add(view.id, view.query));
+        }
+      }
+
+      const step = calling(id, query, { sources, keeps: "none" });
+      steps.push(step);
+      return step.view;
+    };
+
+    return { result: add("finite", query), steps, sources };
+  };
+
+  // A query over everything recorded so far.
+  const current = (query: Query<Fields>) => calling("current", query, { sources, keeps: "none" });
+
+  // The key under which a query looks up a call with this input. The database
+  // computes it, so that it always agrees with the keys in `Uses`.
+  const memoKey = (functionId: string, input: unknown): View<{ readonly key: string }> => {
+    const { input: schema } = functions.get(functionId)!;
+    const argument = { memoKey: functionId, argument: { path: ["call", "input"] } };
+
+    const source = {
+      schema: Schema.Struct({ call: Schema.Struct({ input: Schema.toType(schema) }) }),
+      values: [{ call: { input } }],
+    };
+
+    return view(
+      "key",
+      {
+        schema: Schema.Struct({ key: Schema.String }),
+        [Plan]: { from: "argument", steps: [], select: { key: argument } },
+      },
+      { sources: new Map([["argument", source]]), lookups },
+    );
+  };
+
+  return Result.map(order, (order) => ({
+    id: pipeline.name,
+    name,
+    clock,
+    receipts,
+    inboxes,
+    functions,
+    histories,
+    sources,
+    lookups,
+    views,
+    order,
+    through,
+    finite,
+    current,
+    memoKey,
+    tables: [
+      clock,
+      receipts,
+      ...Array.from(inboxes.values(), ({ table }) => table),
+      ...[...histories.values()].flatMap(({ calls, physicalCalls, dependencies }) => [
+        calls,
+        physicalCalls,
+        ...(dependencies ? [dependencies] : []),
+      ]),
+    ],
+  }));
+}
+
+// Each query after the ones it reads.
+function ordered(
+  pipeline: Pipeline.LogicalPlan,
+  plans: readonly Installed[],
+  views: ReadonlyMap<string, Calling>,
+): Result.Result<readonly Installed[], EngineError> {
+  // The views and outboxes that each name in a query depends on. A function's
+  // history depends on everything that calls the function.
+  const producers = new Map<string, readonly Installed[]>(
+    pipeline.inboxes.map(({ id }) => [id, []]),
+  );
+
+  for (const [id, { view }] of views) {
+    producers.set(
+      id,
+      plans.filter((plan) => plan.view === view),
+    );
+  }
+
+  for (const { id, deliveries, physicalCalls } of pipeline.outboxes) {
+    const writer = plans.filter((plan) => plan.outbox === id);
+    producers.set(deliveries.id, writer);
+    producers.set(physicalCalls.id, writer);
+  }
+
+  for (const fn of pipeline.functions) {
+    const callers = plans.filter(({ view }) => calledFunctions(view.query).includes(fn.id));
+
+    for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
+      producers.set(id, callers);
+    }
+  }
+
+  const missing = plans
+    .flatMap(({ view }) => [...inputs(view.query)])
+    .find((id) => !producers.has(id));
+
+  if (missing !== undefined) {
+    return error(`Unknown input: ${missing}`);
+  }
+
+  const order = Graph.directed<Installed, undefined>((graph) => {
+    const nodes = new Map(plans.map((plan) => [plan, Graph.addNode(graph, plan)]));
+
+    for (const [plan, node] of nodes) {
+      for (const id of inputs(plan.view.query)) {
+        for (const producer of producers.get(id)!) {
+          Graph.addEdge(graph, nodes.get(producer)!, node, undefined);
+        }
+      }
+    }
+  });
+
+  return Graph.isAcyclic(order)
+    ? Result.succeed([...order.pipe(Graph.topo(), Graph.values)])
+    : error("Cyclic view or execution dependency");
+}
+
+/** Why a query can't run against this plan, if it can't. */
+export function invalid({ functions, sources }: PipelinePlan, query: Query<Fields>) {
+  const unknown = calledFunctions(query).find((id) => !functions.has(id));
+
+  if (unknown !== undefined) {
+    return `Unknown function: ${unknown}`;
+  }
+
+  const missing = [...inputs(query)].find((id) => !sources.has(id));
+  return missing === undefined ? undefined : `Unknown input: ${missing}`;
+}

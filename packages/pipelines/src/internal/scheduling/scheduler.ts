@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Order from "effect/Order";
 
-import type * as Resource from "./resource.ts";
+import type * as Resource from "../resource.ts";
 
 // IDs name inputs in this snapshot. Each batch key holds the pipeline, the
 // function and the input's projected fields.

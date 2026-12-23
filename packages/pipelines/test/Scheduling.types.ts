@@ -6,8 +6,8 @@ import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 
 import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
-import type { Database } from "../src/internal/database.ts";
-import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
+import type { Database } from "../src/internal/database/database.ts";
+import { layerAssignments } from "../src/internal/local/localPipelineEngine.ts";
 import { Handlers } from "../src/internal/worker.ts";
 import { Inference } from "./scheduling.ts";
 

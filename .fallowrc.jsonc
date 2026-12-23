@@ -33,13 +33,7 @@
     // function gets simpler.
     "thresholdOverrides": [
       {
-        "files": ["packages/pipelines/src/internal/pipelineStorage.ts"],
-        "functions": ["advance"],
-        "maxCyclomatic": 22,
-        "maxCognitive": 34,
-      },
-      {
-        "files": ["packages/pipelines/src/internal/sqlite/query.ts"],
+        "files": ["packages/pipelines/src/internal/database/sqlite/query.ts"],
         "functions": ["query"],
         "maxCognitive": 26,
       },
@@ -47,11 +41,6 @@
         "files": ["packages/pipelines/src/internal/query.ts"],
         "functions": ["atPath"],
         "maxCognitive": 28,
-      },
-      {
-        "files": ["packages/pipelines/src/internal/database.ts"],
-        "functions": ["<anonymous>"],
-        "maxCognitive": 23,
       },
       {
         "files": ["packages/pipelines/src/internal/value.ts"],
@@ -85,11 +74,12 @@
           "engineError.ts",
           "evaluation.ts",
           "execution.ts",
-          "logicalCall.ts",
-          "physicalCall.ts",
+          "execution/logicalCall.ts",
+          "execution/physicalCall.ts",
           "physicalRpc.ts",
           "query.ts",
           "retry.ts",
+          "snapshot.ts",
           "value.ts",
         ],
       },
@@ -97,17 +87,17 @@
         "name": "worker-protocol",
         "patterns": ["packages/pipelines/src/internal/workerProtocol.ts"],
       },
-      { "name": "database", "patterns": ["packages/pipelines/src/internal/database.ts"] },
+      { "name": "database", "patterns": ["packages/pipelines/src/internal/database/database.ts"] },
       {
         "name": "sqlite",
-        "root": "packages/pipelines/src/internal/sqlite",
+        "root": "packages/pipelines/src/internal/database/sqlite",
         "patterns": ["**"],
         "publicFiles": ["database.ts"],
       },
       {
         "name": "local-engine",
         "patterns": [
-          "packages/pipelines/src/internal/localPipelineEngine.ts",
+          "packages/pipelines/src/internal/local/localPipelineEngine.ts",
           "packages/pipelines/src/internal/preview.ts",
           "packages/pipelines/src/internal/cli.ts",
         ],
@@ -124,16 +114,12 @@
       { "from": "execution", "allow": [] },
       { "from": "worker-protocol", "allow": ["execution"] },
       // Only the local engine selects SQLite. Only SQLite imports the compiler.
-      { "from": "database", "allow": ["execution", "pipelines-internal"] },
-      {
-        "from": "sqlite",
-        "allow": ["database", "execution"],
-        "allowTypeOnly": ["pipelines-internal"],
-      },
+      // The database knows nothing of functions, plans or scheduling.
+      { "from": "database", "allow": ["execution"] },
+      { "from": "sqlite", "allow": ["database", "execution"] },
       {
         "from": "local-engine",
-        "allow": ["sqlite", "pipelines-internal", "execution", "worker-protocol"],
-        "allowTypeOnly": ["database"],
+        "allow": ["sqlite", "database", "pipelines-internal", "execution", "worker-protocol"],
       },
       {
         "from": "pipelines-internal",

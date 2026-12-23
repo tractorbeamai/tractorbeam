@@ -29,7 +29,7 @@ A deployment is a concrete engine and its storage. The `Resource.make` name iden
 
 `Query` describes a relation. Its Effect schema describes the logical row type. Each engine decides how to lower that schema and whether to serialize any part of the graph. A remote adapter might transmit a compiled plan or a registered identifier. The in-process interpreter can use the original objects.
 
-`Pipeline.make` closes over the [logical plan](packages/pipelines/src/internal/pipeline.ts) the engine receives at registration. A planner can inspect inboxes, function schemas and memo keys, execution relations, views and outboxes without building a worker. Each procedure name identifies one function or outbox. Each relation name identifies one inbox, view or generated execution relation. `Pipeline.make` rejects duplicates within either namespace.
+`Pipeline.make` closes over the [logical plan](packages/pipelines/src/internal/registration/pipeline.ts) the engine receives at registration. A planner can inspect inboxes, function schemas and memo keys, execution relations, views and outboxes without building a worker. Each procedure name identifies one function or outbox. Each relation name identifies one inbox, view or generated execution relation. `Pipeline.make` rejects duplicates within either namespace.
 
 `Fn.Logical` describes a function without its worker implementation. The engine uses its error schema to reconstruct typed failures when reading call history.
 
@@ -74,10 +74,10 @@ const current = Query.from(Events)
 
 | Boundary | Owns | Example |
 | --- | --- | --- |
-| Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/pipelines/src/internal/pipeline.ts), [Query](packages/pipelines/src/internal/query.ts), [Fn](packages/pipelines/src/internal/fn.ts), views, inboxes and outboxes |
+| Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/pipelines/src/internal/registration/pipeline.ts), [Query](packages/pipelines/src/internal/query.ts), [Fn](packages/pipelines/src/internal/fn.ts), views, inboxes and outboxes |
 | Engine contract | Register a plan. Provide `Pipeline.Service` for `evaluate`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/pipelines/src/internal/pipelineEngine.ts) and its [schema checks](packages/pipelines/test/AnalyticsPipeline.test.ts) |
-| Engine implementation | Pick a physical plan, discover demand, admit and dispatch work, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/pipelines/src/internal/localPipelineEngine.ts) checks the [scheduler’s](packages/pipelines/src/internal/scheduler.ts) choice against shared [resource budgets](packages/pipelines/src/internal/resourceBudgets.ts), commits the physical call and dispatches it through Effect RPC. |
-| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine stores and evaluates snapshots in [SQLite](packages/pipelines/src/internal/sqlite/database.ts). |
+| Engine implementation | Pick a physical plan, discover demand, admit and dispatch work, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/pipelines/src/internal/local/localPipelineEngine.ts) checks the [scheduler’s](packages/pipelines/src/internal/scheduling/scheduler.ts) choice against shared [resource budgets](packages/pipelines/src/internal/scheduling/resourceBudgets.ts), commits the physical call and dispatches it through Effect RPC. |
+| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine stores and evaluates snapshots in [SQLite](packages/pipelines/src/internal/database/sqlite/database.ts). |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `evaluate`. Both can implement `PipelineEngine` without implementing a shared database API.
 
@@ -89,7 +89,7 @@ Applications choose a supported engine by providing a layer. `PipelineEngine` na
 
 `PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
 
-[LocalPipelineEngine](packages/pipelines/src/internal/localPipelineEngine.ts) uses the SDK’s private [PipelineEngine.makeUnsafe](packages/pipelines/src/internal/pipelineEngine.ts) adapter to check inbox rows before dispatch and decode collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and cursor, which schema checks alone cannot establish.
+[LocalPipelineEngine](packages/pipelines/src/internal/local/localPipelineEngine.ts) uses the SDK’s private [PipelineEngine.makeUnsafe](packages/pipelines/src/internal/pipelineEngine.ts) adapter to check inbox rows before dispatch and decode collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and cursor, which schema checks alone cannot establish.
 
 A [worker](packages/pipelines/src/internal/worker.ts) groups procedures in an Effect `RpcGroup`. Pass the implemented pipeline directly to host all its procedures. A dedicated HTTP endpoint can use `Worker.make(EmbedTrace.toLayer(...))` to host just the embedding function. The local assignment queue can send any procedure to any worker polling it, so each polling worker must implement every procedure in that queue.
 

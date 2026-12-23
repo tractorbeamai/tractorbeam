@@ -5,10 +5,10 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import type { EngineError } from "./engineError.ts";
-import type { Results, Suspended } from "./evaluation.ts";
-import type { ParentSpan } from "./execution.ts";
-import { from } from "./query.ts";
+import type { EngineError } from "../engineError.ts";
+import type { Results, Suspended } from "../evaluation.ts";
+import type { ParentSpan } from "../execution.ts";
+import { from } from "../query.ts";
 
 export const logicalCallId = Schema.String.check(Schema.isUUID(4));
 export const physicalCallId = Schema.String.check(Schema.isUUID(4));
@@ -55,7 +55,7 @@ export type Outcome = Data.TaggedEnum<{
 }>;
 export const Outcome = Data.taggedEnum<Outcome>();
 
-type Reply = Extract<Outcome, { _tag: "Replied" }>["replies"][number];
+export type Reply = Extract<Outcome, { _tag: "Replied" }>["replies"][number];
 
 // The reply to the call at this position in its batch, if the worker sent one.
 export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
@@ -72,8 +72,8 @@ export type Running = PhysicalCall & { readonly status: "running" };
 
 // How a physical call ended for one of its members. Undefined if nobody knows.
 export function replyOf(
-  { status }: PhysicalCall,
-  { result }: PhysicalCall["calls"][number],
+  { status }: Pick<PhysicalCall, "status">,
+  { result }: Pick<PhysicalCall["calls"][number], "result">,
 ): Ended["reply"] {
   return status === "completed"
     ? Option.getOrElse(result, () => ({ _tag: "Suspended" as const }))

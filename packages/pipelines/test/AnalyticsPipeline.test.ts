@@ -23,7 +23,7 @@ import {
   Investigations,
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
-import * as Database from "../src/internal/database.ts";
+import * as Database from "../src/internal/database/database.ts";
 import { Handlers, RpcId, Rpcs } from "../src/internal/worker.ts";
 import { Storage, Sql } from "./sqlite.ts";
 

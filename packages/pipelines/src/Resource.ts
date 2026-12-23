@@ -9,4 +9,4 @@ export {
   prefixAffinity,
   tokenBucket,
   type Policy,
-} from "./internal/resourcePolicy.ts";
+} from "./internal/scheduling/resourcePolicy.ts";

@@ -13,7 +13,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Unschedulable } from "../src/internal/localPipelineEngine.ts";
+import { Unschedulable } from "../src/internal/local/localPipelineEngine.ts";
 import { Rejected } from "../src/internal/physicalRpc.ts";
 import type { ReadError } from "../src/internal/pipelineEngine.ts";
 import { RpcId } from "../src/internal/worker.ts";

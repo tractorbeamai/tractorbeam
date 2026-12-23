@@ -9,9 +9,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Database, table, Transaction, view } from "../src/internal/database.ts";
-import { Plan } from "../src/internal/query.ts";
-import { Build, policyTables, tokenBucket } from "../src/internal/resourcePolicy.ts";
+import { Database, table, Transaction, view } from "../src/internal/database/database.ts";
 // fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import {
   compile,
@@ -19,7 +17,9 @@ import {
   row as encodeRow,
   type Columns,
   type Kind,
-} from "../src/internal/sqlite/query.ts";
+} from "../src/internal/database/sqlite/query.ts";
+import { Plan } from "../src/internal/query.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/scheduling/resourcePolicy.ts";
 import { encode, parse, stringify } from "../src/internal/value.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
@@ -380,7 +380,6 @@ describe("the database and the evaluator give the same rows, or fail for the sam
             ["items", q().select((r) => r)],
             ["points", Query.from(points).select((r) => r)],
           ]),
-          answers: new Map(),
         });
 
         const sorted = (found: readonly unknown[]) =>

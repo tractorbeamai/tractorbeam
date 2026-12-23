@@ -18,7 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Scheduler from "../src/internal/scheduler.ts";
+import * as Scheduler from "../src/internal/scheduling/scheduler.ts";
 import { Sql } from "./sqlite.ts";
 
 const Requests = Inbox.make("Requests", {

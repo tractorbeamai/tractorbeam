@@ -12,10 +12,10 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database } from "../src/internal/database.ts";
-import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
+import { Database } from "../src/internal/database/database.ts";
+import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
+import { layerAssignments } from "../src/internal/local/localPipelineEngine.ts";
 import { Rejected } from "../src/internal/physicalRpc.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
 import { RpcId } from "../src/internal/worker.ts";
 import { Control, exitCodec, StaleAssignment } from "../src/internal/workerProtocol.ts";
 import { Sql } from "./sqlite.ts";
@@ -359,5 +359,83 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     yield* service.evaluate(jobs.insert([{ id: 7 }]));
     const snapshot = yield* service.snapshot(results);
     expect(snapshot.rows).toEqual([{ id: 7 }]);
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
+
+it.effect("a batch leased before a redeploy keeps the children of every suspended member", () =>
+  Effect.gen(function* () {
+    const Child = Fn.make("Child", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: Effect.succeed,
+    });
+
+    const Parent = Fn.make("Parent", { input: Schema.Int, output: Schema.Int });
+
+    const Totals = View.make("Totals", {
+      query: Query.from(jobs).select((row) => ({ id: row.id, total: Parent.call(row.id) })),
+    });
+
+    const Redeployed = Pipeline.make("Redeployed", {
+      inboxes: [jobs],
+      functions: [Parent, Child],
+      views: [Totals],
+    });
+
+    const Batched = Parent.toLayer({
+      batch: { maxSize: 2, maxWait: 0 },
+      run: (inputs) => Effect.succeed(inputs.map((id) => Result.succeed(id))),
+    });
+
+    const Single = Parent.toLayer({ run: (id) => Child(id) });
+
+    const deploy = Effect.fnUntraced(function* (parent: typeof Batched | typeof Single) {
+      const Engine = Redeployed.layer.pipe(
+        Layer.provideMerge(layerAssignments(Worker.make(parent, Child))),
+        Layer.provide(SqlDatabase.layer),
+      );
+
+      const services = yield* Layer.build(Engine);
+      const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(services));
+      return { service: Context.get(services, Redeployed), client };
+    });
+
+    const grant = yield* Effect.gen(function* () {
+      const { service, client } = yield* deploy(Batched);
+
+      yield* service
+        .evaluate(jobs.insert([{ id: 1 }, { id: 2 }]), { wait: false })
+        .pipe(Effect.asVoid);
+
+      return yield* client.Acquire();
+    }).pipe(Effect.scoped);
+
+    const { service, client } = yield* deploy(Single);
+
+    const complete = Effect.fnUntraced(function* (token: string, replies: readonly unknown[]) {
+      const exit = yield* Schema.encodeUnknownEffect(exitCodec(Parent[RpcId]))(
+        Exit.succeed(replies),
+      );
+
+      yield* client.Complete({ token, exit });
+    });
+
+    yield* complete(grant.token, [
+      Result.succeed(10),
+      { _tag: "Suspended", calls: [{ functionId: "Child", input: 2 }] },
+    ]);
+
+    const child = yield* client.Acquire();
+    expect(child).toMatchObject({ tag: "Child", payload: { inputs: [2] } });
+    yield* complete(child.token, [Result.succeed(20)]);
+    const parent = yield* client.Acquire();
+    expect(parent).toMatchObject({ tag: "Parent", payload: { inputs: [2] } });
+    yield* complete(parent.token, [Result.succeed(20)]);
+    const { rows } = yield* service.snapshot(Totals);
+
+    expect(rows).toEqual([
+      { id: 1, total: 10 },
+      { id: 2, total: 20 },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );

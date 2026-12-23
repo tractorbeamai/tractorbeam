@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 
-import type * as PhysicalCall from "./physicalCall.ts";
+import type * as PhysicalCall from "./execution/physicalCall.ts";
 import { ConsumptionObservers, type Consumption } from "./resource.ts";
 
 type Replies = {
@@ -42,7 +42,7 @@ export type Report = Counts & {
   readonly consumption: readonly Consumption[];
 };
 
-type Observer = (event: Event) => Effect.Effect<void>;
+export type Observer = (event: Event) => Effect.Effect<void>;
 
 export const Observers = Context.Reference<readonly Observer[]>(
   "@tractorbeam/pipelines/Observers",

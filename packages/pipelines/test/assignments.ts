@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
-import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
+import { layerAssignments } from "../src/internal/local/localPipelineEngine.ts";
 import type { Procedure } from "../src/internal/physicalRpc.ts";
 import type { Worker } from "../src/internal/worker.ts";
 import { Storage } from "./sqlite.ts";

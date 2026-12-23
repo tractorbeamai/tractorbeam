@@ -4,12 +4,12 @@ import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import type { EngineError } from "./engineError.ts";
-import { Call } from "./evaluation.ts";
-import { ParentSpan } from "./execution.ts";
-import type { Attempt, Ended, replyAt } from "./physicalCall.ts";
-import { from } from "./query.ts";
-import type { Retry } from "./retry.ts";
+import type { EngineError } from "../engineError.ts";
+import { Call } from "../evaluation.ts";
+import { ParentSpan } from "../execution.ts";
+import { from } from "../query.ts";
+import type { Retry } from "../retry.ts";
+import type { Attempt, Ended } from "./physicalCall.ts";
 
 // Covers both histories. A table's schema keeps only the fields its history shows:
 // a delivery's shows why it is retrying, and a function's shows its answer.
@@ -57,12 +57,6 @@ export const Dependency = Schema.Struct({
 });
 export type Dependency = typeof Dependency.Type;
 
-// The calls without an outcome by ID, and what each has requested, in order.
-export type Unsettled = {
-  readonly calls: ReadonlyMap<string, LogicalCall>;
-  readonly requests: ReadonlyMap<string, readonly Dependency[]>;
-};
-
 export const queued = Status.cases.Queued.make({});
 const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
 
@@ -79,7 +73,12 @@ const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: 
     Number.MAX_SAFE_INTEGER,
   );
 
-function ordinal(call: LogicalCall) {
+type Startable = Pick<LogicalCall, "logicalCallId" | "input" | "attempt" | "readyAt" | "trace"> & {
+  readonly status: { readonly _tag: LogicalCall["status"]["_tag"] };
+};
+
+// The number of a call's next attempt, if it can have one.
+export function ordinal(call: Pick<Startable, "attempt" | "status">) {
   const advance = () => call.attempt + 1;
   const idle = () => undefined;
   return Match.valueTags(call.status, {
@@ -94,56 +93,31 @@ function ordinal(call: LogicalCall) {
   });
 }
 
-// The children a suspended call last asked for. Earlier results are replayed
-// but must not wake the parent again.
-function awaited(logicalCallId: string, requests: Unsettled["requests"]) {
-  const edges = requests.get(logicalCallId)!;
-  const latest = edges.at(-1)!.physicalCallId;
-
-  return edges
-    .filter(({ physicalCallId }) => physicalCallId === latest)
-    .map(({ childLogicalCallId }) => childLogicalCallId);
-}
-
-/** The unsettled calls among these, with every unsettled call they wait for. */
-export function waitingOn(ids: Iterable<string>, { calls, requests }: Unsettled) {
-  const reached = new Set(ids);
-  const found: LogicalCall[] = [];
-
-  for (const id of reached) {
-    const call = calls.get(id);
-
-    if (call) {
-      found.push(call);
-
-      if (Status.guards.Suspended(call.status)) {
-        for (const child of awaited(id, requests)) {
-          reached.add(child);
-        }
-      }
-    }
-  }
-
-  return found;
-}
-
-export function next(call: LogicalCall, unsettled: Unsettled): Attempt | undefined {
-  const attempt = ordinal(call);
-
-  if (attempt === undefined) {
-    return;
-  }
-
+// The next attempt of a call that can have one. Whether a suspended call has an answer
+// to resume with depends on other calls, which a query decides.
+export function next(call: Startable): Attempt | undefined {
   const { logicalCallId, input, readyAt, trace } = call;
+  const attempt = ordinal(call);
+  return attempt === undefined ? undefined : { logicalCallId, input, attempt, readyAt, trace };
+}
 
-  if (
-    Status.guards.Suspended(call.status) &&
-    awaited(logicalCallId, unsettled.requests).every((id) => unsettled.calls.has(id))
-  ) {
-    return;
+/**
+ * What a use from this input position makes of the call for its key. The first use
+ * creates it. One from an earlier position moves unfinished work there, so that
+ * input waits for it.
+ */
+export function demand(
+  existing: LogicalCall | undefined,
+  since: number | undefined,
+  fresh: () => LogicalCall,
+): LogicalCall {
+  if (!existing) {
+    return fresh();
   }
 
-  return { logicalCallId, input, attempt, readyAt, trace };
+  return settled(existing) || (existing.since ?? Infinity) <= (since ?? Infinity)
+    ? existing
+    : { ...existing, since };
 }
 
 export function start(call: LogicalCall): LogicalCall {
@@ -155,8 +129,6 @@ export function start(call: LogicalCall): LogicalCall {
 
   return { ...call, attempt, status: Status.cases.Running.make({}) };
 }
-
-export type Reply = ReturnType<typeof replyAt>;
 
 // Decides what follows from how the last physical call ended, if there was one.
 // Nothing else compares attempts with the budget.
@@ -228,15 +200,12 @@ export function recover(
 }
 
 /** A suspended call can never finish once a child it needs has no known result. */
-export function abandon(
-  call: LogicalCall,
-  requests: Unsettled["requests"],
-  indeterminate: ReadonlySet<string>,
-): LogicalCall {
-  return Status.guards.Suspended(call.status) &&
-    awaited(call.logicalCallId, requests).some((id) => indeterminate.has(id))
-    ? { ...call, status: Status.cases.Indeterminate.make({}) }
-    : call;
+export function abandon(call: LogicalCall): LogicalCall {
+  if (!Status.guards.Suspended(call.status)) {
+    throw new Error(`Cannot abandon ${call.status._tag}`);
+  }
+
+  return { ...call, status: Status.cases.Indeterminate.make({}) };
 }
 
 type CallTable = { kind: "table"; id: string; schema: ReturnType<typeof LogicalCall> };

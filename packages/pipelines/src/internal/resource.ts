@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 
 import { Execution } from "./execution.ts";
 import { calledFunctions, type Fields, inputs, type Query } from "./query.ts";
-import { Build, type Policy, policyTables, type Tables } from "./resourcePolicy.ts";
+import { Build, type Policy, policyTables, type Tables } from "./scheduling/resourcePolicy.ts";
 import { named } from "./service.ts";
 
 export type Evaluation =
@@ -30,10 +30,8 @@ export type Demand = {
   readonly plans: readonly Query<Fields>[];
 };
 
-// What a policy reads besides the charges recorded against its resource.
+// What a policy reads besides the charges on record and the calls that hold a slot.
 export type Observation = {
-  // The physical calls that hold a slot.
-  readonly active: readonly string[];
   // Demands, one for each logical input.
   readonly pending: readonly unknown[];
   readonly candidate: readonly unknown[];

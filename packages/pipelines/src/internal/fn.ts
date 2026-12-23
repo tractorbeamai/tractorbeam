@@ -8,9 +8,9 @@ import * as Schema from "effect/Schema";
 
 import { type Evaluation, invoke, run as evaluate, Results, Suspended } from "./evaluation.ts";
 import { Execution } from "./execution.ts";
-import { logicalCallId, physicalCallId, physicalCalls } from "./physicalCall.ts";
+import { logicalCallId, physicalCallId, physicalCalls } from "./execution/physicalCall.ts";
 import { batchRpc, type PhysicalRpc, Rejected } from "./physicalRpc.ts";
-import { ExpressionTypeId, expression, type Expression } from "./query.ts";
+import { ExpressionTypeId, expression, type Expression, type KeyParts } from "./query.ts";
 import type { Requirement } from "./resource.ts";
 import { type Retry, validateRetry } from "./retry.ts";
 import { project } from "./value.ts";
@@ -156,12 +156,6 @@ export interface Logical extends Contract {
   readonly physicalCalls: { id: string; schema: Schema.Top };
   readonly dependencies: { id: string; schema: Schema.Top };
 }
-
-// What a memo key covers: `prefix`, then the named input fields or the whole input.
-export type KeyParts = {
-  readonly prefix: readonly Schema.Json[];
-  readonly fields?: readonly string[];
-};
 
 export function keyParts(fn: Logical): KeyParts {
   const operation = fn[Operation];

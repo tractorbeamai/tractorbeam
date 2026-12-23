@@ -8,13 +8,15 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Database, table, Transaction } from "../src/internal/database.ts";
+import { Database, table, Transaction } from "../src/internal/database/database.ts";
 import { EngineError } from "../src/internal/engineError.ts";
 import { Suspended } from "../src/internal/evaluation.ts";
+import * as LogicalCall from "../src/internal/execution/logicalCall.ts";
+import * as PhysicalCall from "../src/internal/execution/physicalCall.ts";
+import * as Work from "../src/internal/execution/work.ts";
 import * as Fn from "../src/internal/fn.ts";
-import * as LogicalCall from "../src/internal/logicalCall.ts";
-import * as PhysicalCall from "../src/internal/physicalCall.ts";
-import * as Replay from "../src/internal/replay.ts";
+import * as Pipeline from "../src/internal/registration/pipeline.ts";
+import * as PipelinePlan from "../src/internal/registration/pipelinePlan.ts";
 import * as Worker from "../src/internal/worker.ts";
 import { Storage } from "./sqlite.ts";
 
@@ -81,12 +83,7 @@ it.effect.prop(
       let retry = { maxAttempts: initial, initialDelay: 100 };
       let readyAt = 0;
 
-      // Every child settles at once, so only the parent is ever unsettled.
-      const unsettled = { calls: new Map([[logicalCallId, call]]), requests: new Map() };
-      const edges: LogicalCall.Dependency[] = [];
-      const children = new Map<string, LogicalCall.LogicalCall>();
       const finishedCalls: PhysicalCall.PhysicalCall[] = [];
-      const functions = new Map([[Job.id, Job]]);
 
       let attempt = 0;
       let ended: "none" | "failure" | "lost" | "suspend" = "none";
@@ -110,7 +107,8 @@ it.effect.prop(
       for (const [step, move] of moves.entries()) {
         if (LogicalCall.settled(call)) {
           expect(LogicalCall.recover(call, undefined, retry, step)).toBe(call);
-          expect(LogicalCall.abandon(call, unsettled.requests, new Set())).toBe(call);
+          expect(LogicalCall.demand(call, -1, () => queued("other"))).toBe(call);
+          expect(() => LogicalCall.abandon(call)).toThrow(/Cannot abandon/);
           expect(() => LogicalCall.start(call)).toThrow(/Cannot start/);
           expect(() => LogicalCall.stop(call, unreachable)).toThrow(/Cannot stop/);
           expect(() => LogicalCall.settle(call, undefined, retry, step)).toThrow(/Cannot settle/);
@@ -136,7 +134,7 @@ it.effect.prop(
 
           expect(call.attempt).toBe(attempt);
         } else if (call.status._tag === "Stopped") {
-          expect(LogicalCall.next(call, unsettled)).toBeUndefined();
+          expect(LogicalCall.next(call)).toBeUndefined();
         } else if (move.type === "stop") {
           call = LogicalCall.stop(call, unreachable);
           expect(call.status).toEqual({ _tag: "Stopped", reason: "unreachable" });
@@ -147,13 +145,8 @@ it.effect.prop(
             attempt++;
           }
 
-          const pending = LogicalCall.next(call, unsettled)!;
-          expect(pending.readyAt).toBe(readyAt);
-
-          const next = yield* Replay.prepare(pending, functions, edges, (edge) =>
-            Effect.succeed(children.get(edge.childLogicalCallId)!),
-          );
-
+          const next = LogicalCall.next(call)!;
+          expect(next.readyAt).toBe(readyAt);
           expect(next.attempt).toBe(attempt);
 
           // Resuming a suspension continues an attempt that already started.
@@ -208,35 +201,12 @@ it.effect.prop(
           }
 
           if (move.type === "suspend") {
-            const child = {
-              ...queued(`child${step}`),
-              status: { _tag: "Succeeded" as const, value: step },
-            };
-
-            children.set(child.logicalCallId, child);
-
-            const added = yield* Replay.bind(
-              call,
-              physicalCallId,
-              reply,
-              functions,
-              unsettled.requests,
-              () => Effect.succeed(child),
-            );
-
-            edges.push(...added);
-            unsettled.requests.set(logicalCallId, edges);
-            expect(LogicalCall.next(call, unsettled)).toBeDefined();
-            expect(LogicalCall.abandon(call, unsettled.requests, new Set())).toBe(call);
-
-            const lost = new Set([child.logicalCallId]);
-            const abandoned = LogicalCall.abandon(call, unsettled.requests, lost);
-            expect(abandoned.status._tag).toBe("Indeterminate");
+            expect(LogicalCall.next(call)?.attempt).toBe(attempt);
+            expect(LogicalCall.abandon(call).status._tag).toBe("Indeterminate");
             expect(finished.calls[0].result).toEqual(Option.none());
           }
         }
 
-        unsettled.calls.set(logicalCallId, call);
         const latest = finishedCalls.find((item) => item.physicalCallId === uuid(step));
 
         yield* db.transaction(
@@ -278,9 +248,7 @@ it("a shared physical call retries only the input with budget left", () => {
   let batch = 0;
 
   while (Arr.isArrayNonEmpty(pending)) {
-    const items = Arr.map(pending, (call) =>
-      LogicalCall.next(call, { calls, requests: new Map() })!,
-    );
+    const items = Arr.map(pending, (call) => LogicalCall.next(call)!);
 
     const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
     const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
@@ -315,3 +283,67 @@ it("a shared physical call retries only the input with budget left", () => {
   expect(calls.get("a")!.status).toEqual({ _tag: "Failed", error: "boom" });
   expect(calls.get("b")!.status).toEqual({ _tag: "Succeeded", value: 2 });
 });
+
+it.effect("the database allows only the attempt number that a call would start with", () =>
+  Effect.gen(function* () {
+    const pipeline = Pipeline.plan("Numbers", {
+      inboxes: [],
+      functions: [Job],
+      views: [],
+      outboxes: [],
+    });
+
+    const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
+    const work = Work.make(plan, 0);
+    const { calls, dependencies } = plan.histories.get(Job.id)!;
+
+    const statuses: readonly LogicalCall.LogicalCall["status"][] = [
+      { _tag: "Queued" },
+      { _tag: "Retrying", error: "no" },
+      { _tag: "Suspended" },
+      { _tag: "Running" },
+      { _tag: "Stopped", reason: "no" },
+      { _tag: "Indeterminate" },
+      { _tag: "Failed", error: "no" },
+      { _tag: "Succeeded", value: 1 },
+    ];
+
+    const stored = statuses.map((status, n) => ({ ...queued(uuid(n)), attempt: 1, status }));
+    const db = yield* Database;
+    yield* db.define(...plan.tables, ...work.definitions);
+
+    yield* db.transaction(
+      Effect.gen(function* () {
+        const tx = yield* Transaction;
+
+        for (const [n, call] of stored.entries()) {
+          yield* tx.put(calls, call);
+
+          // An answered request lets a suspended call resume.
+          yield* tx.put(dependencies!, {
+            parentLogicalCallId: call.logicalCallId,
+            sequence: 0,
+            physicalCallId: uuid(100 + n),
+            childLogicalCallId: uuid(statuses.length - 1),
+            request: { functionId: Job.id, input: 0 },
+          });
+        }
+      }),
+    );
+
+    const awaited = Work.ids(
+      "awaited",
+      stored.map(({ logicalCallId }) => logicalCallId),
+    );
+
+    for (const attempt of [0, 1, 2, 3]) {
+      const attempts = stored.map((call) => ({ ...call, attempt }));
+      const rows = yield* db.rows(Work.still(work, awaited, attempts).source);
+      const expected = stored.filter((call) => LogicalCall.ordinal(call) === attempt);
+
+      expect(rows.map(({ id }) => id).toSorted()).toEqual(
+        expected.map(({ logicalCallId }) => logicalCallId).toSorted(),
+      );
+    }
+  }).pipe(Effect.provide(Storage)),
+);

@@ -1,8 +1,8 @@
 import * as Duration from "effect/Duration";
 import * as Schema from "effect/Schema";
 
-import * as Q from "./query.ts";
-import type { Decision } from "./resource.ts";
+import * as Q from "../query.ts";
+import type { Decision } from "../resource.ts";
 
 type Input<D extends Q.Fields> = { demand: Schema.Struct<D> };
 
