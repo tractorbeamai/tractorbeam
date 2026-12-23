@@ -40,24 +40,32 @@ Review the plan before deploying. Alchemy keeps state in `deploy/github/.alchemy
 
 [npm requires an existing package](https://docs.npmjs.com/cli/v11/commands/npm-trust/) before it can trust a workflow. Use npm 11.15 or later with an account that has 2FA enabled and can create packages in `@tractorbeam`.
 
-From a clean `main` checkout at version `0.0.0`, build and inspect the bootstrap package:
+From a clean `main` checkout at version `0.0.0`, build and inspect the bootstrap package. Run these steps in the same shell. The release workflow and `public_npm` both set the default and `@tractorbeam` registries because npm prefers a scoped registry over `--registry`.
 
 ```sh
-npm whoami
+public_npm() {
+  npm "$@" --registry=https://registry.npmjs.org/ --@tractorbeam:registry=https://registry.npmjs.org/
+}
+public_npm whoami
 pnpm -C packages/pipelines run build
 pnpm -C packages/pipelines pack --out "$PWD/pipelines.tgz"
-npm publish ./pipelines.tgz --access public --tag bootstrap --dry-run
+public_npm publish ./pipelines.tgz --access public --tag bootstrap --dry-run
 ```
 
-The next command makes `0.0.0` public. npm can point `latest` at the first version even with a separate tag. Register only the publishing job's identity, then check it:
+Confirm the dry run says `Publishing to https://registry.npmjs.org/`. The next command makes `0.0.0` public. npm can point `latest` at the first version even with a separate tag.
 
 ```sh
-npm publish ./pipelines.tgz --access public --tag bootstrap
-npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish
-npm trust list @tractorbeam/pipelines
+public_npm publish ./pipelines.tgz --access public --tag bootstrap
 ```
 
-The workflow uses [short-lived credentials](https://docs.npmjs.com/trusted-publishers/). Don't add an npm token to GitHub. Use **`0.1.0-beta.1`** for the first workflow run. Verify `npm view @tractorbeam/pipelines dist-tags` shows that version as `latest` before sharing the install command.
+Wait until `public_npm view @tractorbeam/pipelines@0.0.0 version` returns `0.0.0`, then register only the publishing job's identity and check it:
+
+```sh
+public_npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish
+public_npm trust list @tractorbeam/pipelines
+```
+
+The workflow uses [short-lived credentials](https://docs.npmjs.com/trusted-publishers/). Don't add an npm token to GitHub. Use **`0.1.0-beta.1`** for the first workflow run. Verify `public_npm view @tractorbeam/pipelines dist-tags` shows that version as `latest` before sharing the install command.
 
 ### Choose a version
 
