@@ -18,7 +18,6 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import * as Scheduler from "../src/internal/scheduling/scheduler.ts";
 import { Sql } from "./sqlite.ts";
 
 const Requests = Inbox.make("Requests", {
@@ -126,53 +125,33 @@ const row = (at: number, value: string, id = "a") => ({
 });
 
 it.effect.prop(
-  "arbitrary scheduler groupings preserve each RPC result and execution identity",
+  "FIFO packs adjacent compatible inputs and preserves each RPC result and execution identity",
   {
     keys: Arbitrary.array(Arbitrary.schema(Schema.Literals(["a", "b", "c"])), { maxLength: 24 }),
     maxSize: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
-    choices: Arbitrary.array(
-      Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1000 }))),
-      { minLength: 1, maxLength: 16 },
-    ),
+    keyed: Schema.Boolean,
   },
-  ({ keys, maxSize, choices }) => {
-    let turn = 0;
-    const choose = (n: number) => choices[turn++ % choices.length]! % n;
+  ({ keys, maxSize, keyed }) => {
     const inputs = keys.map((text, id) => ({ text, id: String(id) }));
     const planned: string[][] = [];
     const started: string[][] = [];
     const physical = new Set<string>();
     const logical = new Set<string>();
 
-    const Scattered = Layer.succeed(Scheduler.Scheduler, {
-      select: ({ pending }) =>
-        Effect.sync(() => {
-          // IDs are queue positions, and the queue holds the inputs not yet planned, in order.
-          const waiting = inputs.filter(({ id }) => !planned.flat().includes(id));
-          const first = pending[choose(pending.length)]!;
-          const size = 1 + choose(first.maxSize);
-          const peers = choose(2) ? pending.toReversed() : pending;
-          const calls: [number, ...number[]] = [first.id];
+    for (const [index, { text, id }] of inputs.entries()) {
+      const last = planned.at(-1);
 
-          for (const { id } of peers) {
-            if (
-              calls.length < size &&
-              id !== first.id &&
-              waiting[id]!.text === waiting[first.id]!.text
-            ) {
-              calls.push(id);
-            }
-          }
-
-          planned.push(calls.map((id) => waiting[id]!.id));
-          return { calls };
-        }),
-    });
+      if (last && last.length < maxSize && (!keyed || keys[index - 1] === text)) {
+        last.push(id);
+      } else {
+        planned.push([id]);
+      }
+    }
 
     const Label = Fn.make("Label", {
       input: Requests.schema,
       output: Schema.String,
-      batch: { maxSize, maxWait: 0, key: ["text"] },
+      batch: { maxSize, maxWait: 0, ...(keyed && { key: ["text"] as const }) },
       run: (inputs) =>
         Effect.map(Execution, ({ physicalCallId, attempts }) => {
           started.push(inputs.map((i) => i.id));
@@ -206,9 +185,7 @@ it.effect.prop(
       expect(inAnyOrder(started)).toEqual(inAnyOrder(planned));
       expect(physical.size).toBe(planned.length);
       expect(logical.size).toBe(inputs.length);
-    }).pipe(
-      Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([Sql, Scattered]))),
-    );
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
   // The timeout covers all 20 pipeline startups and up to 24 calls in each.
   15_000,

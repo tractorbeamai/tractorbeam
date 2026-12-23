@@ -25,16 +25,16 @@ import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
-import { layerAssignments, Unschedulable } from "../src/internal/local/localPipelineEngine.ts";
-import { Client } from "../src/internal/outboundWorker.ts";
-import * as Scheduler from "../src/internal/scheduling/scheduler.ts";
-import { RpcId } from "../src/internal/worker.ts";
+import { Database } from "../src/internal/database/database.ts";
+import { layerAssignments, Unschedulable } from "../src/internal/local/engine.ts";
+import { Client } from "../src/internal/worker/outbound.ts";
 import {
   Control,
   exitCodec,
   InvalidCompletion,
   StaleAssignment,
-} from "../src/internal/workerProtocol.ts";
+} from "../src/internal/worker/protocol.ts";
+import { RpcId } from "../src/internal/worker/worker.ts";
 import * as Assignments from "./assignments.ts";
 import {
   EmbeddingsLive,
@@ -714,79 +714,91 @@ it.effect(
     }),
 );
 
-it.effect("a custom selector cannot bypass eligibility and sleeps until the exact deadline", () =>
-  Effect.gen(function* () {
-    const GPU = Resource.make("GPU");
+it.effect(
+  "acquisition waits until the exact eligibility deadline and breaks ties in FIFO order",
+  () =>
+    Effect.gen(function* () {
+      const GPU = Resource.make("GPU");
 
-    const fn = Fn.make("Render", {
-      input: Schema.String,
-      output: Schema.String,
-      resources: [GPU],
-      run: Effect.succeed,
-    });
+      const fn = Fn.make("Render", {
+        input: Schema.String,
+        output: Schema.String,
+        resources: [GPU],
+        run: Effect.succeed,
+      });
 
-    const observations: number[] = [];
-
-    const queue = yield* Assignments.makeQueue(Worker.make(fn)).pipe(
-      Effect.provide(
-        GPU.layer(
-          Resource.policy(({ clock }) =>
-            Query.from(clock).select(({ now }) => ({
-              readyAt: Query.greatest(now, 713),
-            })),
+      const queue = yield* Assignments.makeQueue(Worker.make(fn)).pipe(
+        Effect.provide(
+          GPU.layer(
+            Resource.policy(({ clock }) =>
+              Query.from(clock).select(({ now }) => ({
+                readyAt: Query.greatest(now, 713),
+              })),
+            ),
           ),
         ),
-      ),
-      Effect.provideService(Scheduler.Scheduler, {
-        select: ({ pending, now }) => {
-          observations.push(now);
-          return Effect.succeed({ calls: [pending.at(-1)!.id] as const });
-        },
-      }),
-    );
+      );
 
-    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
-    yield* queue.submit(fn, ["a", "b"]);
-    const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
-    yield* TestClock.adjust(712);
-    expect(waiting.pollUnsafe()).toBeUndefined();
-    expect(observations).toEqual([0]);
-    yield* TestClock.adjust(1);
-    const grant = yield* Fiber.join(waiting);
-    expect(grant.payload).toMatchObject({ inputs: ["b"] });
-    expect(observations).toEqual([0, 713]);
-  }),
+      const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+      yield* queue.submit(fn, ["a", "b"]);
+      const waiting = yield* engine.Acquire().pipe(Effect.forkChild);
+      yield* TestClock.adjust(712);
+      expect(waiting.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(1);
+      const grant = yield* Fiber.join(waiting);
+      expect(grant.payload).toMatchObject({ inputs: ["a"] });
+    }),
 );
 
-it.effect("two selectors observing the same free slot cannot both claim it", () =>
-  Effect.gen(function* () {
-    const paused = yield* Deferred.make<void>();
-    const resume = yield* Deferred.make<void>();
-    let first = true;
+// Hold a real policy result after SQLite has released the connection, before authorization.
+function pauseFirstDecision() {
+  const paused = Deferred.makeUnsafe<void>();
+  const resume = Deferred.makeUnsafe<void>();
+  let first = true;
 
-    const queue = yield* Assignments.makeQueue(worker).pipe(
-      Effect.provide(Inference.layer(Resource.maxConcurrency(1))),
-      Effect.provideService(Scheduler.Scheduler, {
-        select: Effect.fnUntraced(function* (state: Scheduler.State) {
-          const selected = yield* Scheduler.fifo.select(state);
+  const Paused = Layer.effect(
+    Database,
+    Effect.map(Database, (db) =>
+      Database.of({
+        ...db,
+        rows: (view, ...order) =>
+          db.rows(view, ...order).pipe(
+            Effect.tap(() => {
+              if (first && view.id === "policy") {
+                first = false;
+                return Deferred.succeed(paused, undefined).pipe(
+                  Effect.andThen(Deferred.await(resume)),
+                );
+              }
 
-          if (first) {
-            first = false;
-            yield* Deferred.succeed(paused, undefined);
-            yield* Deferred.await(resume);
-          }
-
-          return selected;
-        }),
+              return Effect.void;
+            }),
+          ),
       }),
+    ),
+  ).pipe(Layer.provide(Storage));
+
+  return {
+    storage: Paused,
+    paused: Deferred.await(paused),
+    resume: Deferred.succeed(resume, undefined),
+  };
+}
+
+it.effect("two acquisitions observing the same free slot cannot both claim it", () =>
+  Effect.gen(function* () {
+    const { storage, paused, resume } = pauseFirstDecision();
+
+    const queue = yield* Assignments.makeQueue(worker, storage).pipe(
+      Effect.provide(Inference.layer(Resource.maxConcurrency(1))),
     );
 
     const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
     const wave = yield* queue.submit(embed, [row("a"), row("two")]);
     const slow = yield* engine.Acquire().pipe(Effect.forkChild);
-    yield* Deferred.await(paused);
+    yield* paused;
     const fast = yield* engine.Acquire();
-    yield* Deferred.succeed(resume, undefined);
+    yield* resume;
     yield* TestClock.adjust(1);
     expect(slow.pollUnsafe()).toBeUndefined();
     yield* report(fast.token, [1, 3]).pipe(Effect.flatMap(engine.Complete));
@@ -803,7 +815,9 @@ it.effect("two selectors observing the same free slot cannot both claim it", () 
 
 it.effect("a window closing during selection lets the next eligible batch run", () =>
   Effect.gen(function* () {
-    const queue = yield* Assignments.makeQueue(worker).pipe(
+    const { storage, paused, resume } = pauseFirstDecision();
+
+    const queue = yield* Assignments.makeQueue(worker, storage).pipe(
       Effect.provide(
         Inference.layer(
           Resource.policy(({ candidate, clock }) =>
@@ -815,17 +829,15 @@ it.effect("a window closing during selection lets the next eligible batch run", 
           ),
         ),
       ),
-      Effect.provideService(Scheduler.Scheduler, {
-        select: (state) => Scheduler.fifo.select(state).pipe(Effect.delay(50)),
-      }),
     );
 
     const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
     yield* queue.submit(embed, [row("a")]);
     yield* queue.submit(embed, [row("longer")]);
-    yield* TestClock.adjust(0);
     const slot = yield* engine.Acquire().pipe(Effect.forkChild);
-    yield* TestClock.adjust(100);
+    yield* paused;
+    yield* TestClock.adjust(50);
+    yield* resume;
     const grant = yield* Fiber.join(slot);
     expect(grant.payload).toMatchObject({ inputs: [row("longer")] });
   }),

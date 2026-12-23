@@ -1,14 +1,42 @@
 import * as Arr from "effect/Array";
+import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import type { EngineError } from "../engineError.ts";
-import type { Results, Suspended } from "../evaluation.ts";
-import type { ParentSpan } from "../execution.ts";
-import { from } from "../query.ts";
+import type { EngineError } from "../engine.ts";
+import { from, type Query } from "../query/query.ts";
+import type { Results, Suspended } from "./replay.ts";
+
+const CallId = Schema.String.check(Schema.isUUID(4));
+export const executionFields = {
+  physicalCallId: CallId,
+  attempts: Schema.NonEmptyArray(
+    Schema.Struct({
+      logicalCallId: CallId,
+      attempt: Schema.Int.check(Schema.isGreaterThan(0)),
+    }),
+  ),
+};
+
+export const ParentSpan = Schema.Struct({
+  traceId: Schema.String,
+  spanId: Schema.String,
+  sampled: Schema.Boolean,
+});
+
+// Logical IDs follow input order and survive regrouping. Each new physical call
+// gets a fresh physical ID, even when it retries the exact same batch.
+export class Execution extends Context.Service<
+  Execution,
+  Schema.Struct.Type<typeof executionFields>
+>()(
+  // Providers and handlers must agree on the public service key across SDK versions.
+  // @effect-diagnostics-next-line deterministicKeys:off
+  "@tractorbeam/pipelines/Execution",
+) {}
 
 export const logicalCallId = Schema.String.check(Schema.isUUID(4));
 export const physicalCallId = Schema.String.check(Schema.isUUID(4));
@@ -123,11 +151,9 @@ export function finish(physicalCall: Running, outcome: Outcome, at: number): Phy
 }
 
 // Stored calls as queries see them.
-export const visible = (calls: {
-  kind: "table";
-  id: string;
-  schema: ReturnType<typeof PhysicalCall>;
-}) =>
+export const visible = (
+  calls: Query<Omit<ReturnType<typeof PhysicalCall>["fields"], "functionId">>,
+) =>
   from(calls).select((call) => ({
     physicalCallId: call.physicalCallId,
     status: call.status,

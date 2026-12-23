@@ -4,9 +4,9 @@ import * as Layer from "effect/Layer";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcTest from "effect/rpc/RpcTest";
 
-import type { Procedure } from "./physicalRpc.ts";
+import type { Procedure } from "./protocol.ts";
+import * as WorkerProtocol from "./protocol.ts";
 import * as Worker from "./worker.ts";
-import * as WorkerProtocol from "./workerProtocol.ts";
 
 export class Client extends Context.Service<Client>()(
   // Keep the service key used by existing Worker.Client providers.

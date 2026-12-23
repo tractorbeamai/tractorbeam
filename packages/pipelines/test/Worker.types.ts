@@ -14,8 +14,8 @@ import {
   EmbeddingsLive,
   type Model,
 } from "../../../examples/analytics/src/Analytics.ts";
-import { Handlers, Rpcs } from "../src/internal/worker.ts";
-import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
+import * as WorkerProtocol from "../src/internal/worker/protocol.ts";
+import { Handlers, Rpcs } from "../src/internal/worker/worker.ts";
 
 const embeddings = Worker.make(EmbeddingsLive);
 // @ts-expect-error A worker only hosts functions and outboxes.

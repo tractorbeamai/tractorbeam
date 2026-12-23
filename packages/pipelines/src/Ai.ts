@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import * as Fn from "./internal/fn.ts";
-import { type Children, mapField, readPath } from "./internal/value.ts";
+import { type Children, mapField, readPath } from "./internal/query/value.ts";
 
 export function embed<const N extends string>(name: N, options: Fn.ExecutionOptions = {}) {
   return Fn.make(name, {

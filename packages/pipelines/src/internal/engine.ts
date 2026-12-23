@@ -4,9 +4,34 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import type { Any as Inbox, Insert } from "../Inbox.ts";
-import { EngineError } from "./engineError.ts";
-import { Change, type Fields, type Query } from "./query.ts";
+import { Change, type Fields, type Query } from "./query/query.ts";
 import type * as Pipeline from "./registration/pipeline.ts";
+
+export class EngineError extends Schema.TaggedError<EngineError>(
+  "@tractorbeam/pipelines/PipelineEngine/EngineError",
+)("EngineError", { cause: Schema.Defect() }) {
+  // Wraps every other failure, so a nested EngineError is never wrapped twice.
+  static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, EngineError, R> {
+    return Effect.mapError(effect, (cause) =>
+      Schema.is(EngineError)(cause) ? cause : EngineError.make({ cause }),
+    );
+  }
+}
+
+// The engine cannot resume from this snapshot position.
+export class InvalidCursor extends Schema.TaggedError<InvalidCursor>(
+  "@tractorbeam/pipelines/PipelineEngine/InvalidCursor",
+)("InvalidCursor", { cause: Schema.optional(Schema.Defect()) }) {}
+
+export type Snapshot<A> = { readonly cursor: string; readonly rows: readonly A[] };
+export type Frame<A> = { readonly cursor: string; readonly changes: readonly Change<A>[] };
+
+// Each declaration gets a distinct service identity even when two share a client or row type.
+// The type identifier stays short; the runtime key follows the package's path scheme.
+export function named<A>() {
+  return <K extends string, N extends string>(kind: K, name: N) =>
+    Context.Service<`${K}/${N}`, A>(`@tractorbeam/pipelines/${kind}/${name}`);
+}
 
 // Like WorkflowEngine.register, this is where a backend takes responsibility
 // for planning, admission, dispatch and recovery. A remote engine may do all
@@ -19,7 +44,7 @@ export class PipelineEngine extends Context.Service<
       inboxes: readonly Inbox[],
     ) => Effect.Effect<Pipeline.Service, EngineError>;
   }
->()("@tractorbeam/pipelines/internal/pipelineEngine") {}
+>()("@tractorbeam/pipelines/internal/engine/PipelineEngine") {}
 
 interface Encoded {
   readonly register: (plan: Pipeline.LogicalPlan) => Effect.Effect<Pipeline.Encoded, EngineError>;

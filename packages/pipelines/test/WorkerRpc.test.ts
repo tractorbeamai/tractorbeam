@@ -30,9 +30,9 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Requirements } from "../src/internal/fn.ts";
-import { Rejected } from "../src/internal/physicalRpc.ts";
-import { Handlers, RpcId, Rpcs } from "../src/internal/worker.ts";
-import * as WorkerProtocol from "../src/internal/workerProtocol.ts";
+import { Rejected } from "../src/internal/worker/protocol.ts";
+import * as WorkerProtocol from "../src/internal/worker/protocol.ts";
+import { Handlers, RpcId, Rpcs } from "../src/internal/worker/worker.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),

@@ -588,8 +588,81 @@ type Selected<P extends Selection<string>> = {
   readonly [K in keyof P & string]: P[K][typeof ExpressionTypeId]["schema"];
 };
 
-export type Plan = {
-  readonly from: string;
+// What a name in a query refers to. A name without a source is a defined table.
+export type Source =
+  // A query over defined tables.
+  | Query<any>
+  | View<any>
+  // Rows from outside the database.
+  | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] }
+  // Every row of each source, with duplicates. The schema names their shared columns.
+  | { readonly schema: Schema.Schema<any>; readonly union: readonly Source[] }
+  // One row for each `key` among the views: the first one listed, taking the views in turn.
+  // A view lists its rows here in the order that `rows` and `changes` return them.
+  | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
+  // Each distinct `id` among the seeds, and every one that a chain of edges leads to.
+  | { readonly seeds: Source; readonly edges: Source };
+
+// What a call in a query reads: at most one value for each key.
+export type Lookup = {
+  readonly key: KeyParts;
+  readonly recorded: Query<{ key: Schema.Schema<string>; value: Schema.Schema<any> }>;
+  // The keys whose value, or lack of one, is final. A row that reads any other
+  // key without a value waits.
+  readonly settled: Query<{ key: Schema.Schema<string> }>;
+};
+
+export interface View<A, F extends Fields = Fields> {
+  readonly id: string;
+  readonly schema: Schema.Schema<A>;
+  readonly query: Query<F>;
+  readonly sources: ReadonlyMap<string, Source>;
+  readonly lookups: ReadonlyMap<string, Lookup>;
+  // Which versions of a defined view the database keeps. Every transaction that writes
+  // to a table defined together with the view makes a new one. With `every`, a cursor can
+  // name a version, and the view has no rows before the first. With `latest`, many reads
+  // share one computation. A view that keeps none is computed when read.
+  readonly keeps: "none" | "latest" | "every";
+}
+
+export function view<F extends Fields>(
+  id: string,
+  query: Query<F>,
+  {
+    sources = bindings(query[Plan]),
+    lookups = new Map(),
+    keeps = "none",
+  }: Partial<View<unknown>> = {},
+): View<Schema.Struct.Type<F>, F> {
+  return { id, schema: Schema.toType(query.schema), query, sources, lookups, keeps };
+}
+
+// A source under a name that queries can read.
+export type Relation<F extends Fields, S extends Source = Source> = {
+  readonly kind: "view";
+  readonly id: string;
+  readonly schema: Schema.Struct<F>;
+  readonly source: S;
+};
+
+export const relation = <F extends Fields, S extends Source>(
+  id: string,
+  schema: Schema.Struct<F>,
+  source: S,
+): Relation<F, S> => ({ kind: "view", id, schema, source });
+const At = Schema.Struct({ at: Schema.Finite });
+
+/**
+ * One number, such as the time, as a row that a query compares with. A literal would
+ * make the database compile the query again for each value.
+ */
+export const bound = (at: number) => relation("bound", At, { schema: At, values: [{ at }] });
+
+// Application plans name their inputs. Engine queries can also bind them directly,
+// so a composed query carries the relations it reads, including nested joins.
+type Origin<R extends string> = { readonly from: R; readonly source?: Source };
+
+export type Plan = Origin<string> & {
   readonly steps: readonly Step[];
   readonly select: Projection;
 };
@@ -600,8 +673,40 @@ export type Query<F extends Fields> = {
   readonly [Plan]: Plan;
 };
 type Input<R extends string, F extends Fields> =
-  | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F> }
+  | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F>; source?: Source }
+  | (View<unknown, F> & { id: R })
   | Query<F>;
+
+function origin<R extends string, F extends Fields>(input: Input<R, F>): Origin<R> {
+  if (Plan in input) {
+    const { from, source } = input[Plan];
+    return source ? { from: from as R, source } : { from: from as R };
+  }
+
+  const source = "keeps" in input ? input : input.source;
+  return source ? { from: input.id, source } : { from: input.id };
+}
+
+function bindings(plan: Plan, found = new Map<string, Source>()) {
+  if (plan.source) {
+    const other = found.get(plan.from);
+
+    if (other && other !== plan.source) {
+      throw new Error(`Conflicting sources for ${plan.from}`);
+    }
+
+    found.set(plan.from, plan.source);
+  }
+
+  for (const step of plan.steps) {
+    if ("join" in step) {
+      bindings(step.right, found);
+    }
+  }
+
+  return found;
+}
+
 type Nullable<F extends Fields> = { [K in keyof F]: Schema.NullOr<F[K]> };
 
 // The expressions a step evaluates for each row.
@@ -686,12 +791,12 @@ function orderType(ast: SchemaAST.AST): "string" | "number" | "bigint" {
 }
 
 class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
-  readonly #from: R;
+  readonly #from: Origin<R>;
   readonly #row: C;
   readonly #steps: readonly Step[];
   readonly #scope: Scope;
 
-  constructor(from: R, row: C, steps: readonly Step[], scope: Scope) {
+  constructor(from: Origin<R>, row: C, steps: readonly Step[], scope: Scope) {
     super();
     this.#from = from;
     this.#row = row;
@@ -764,12 +869,12 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     input: Input<string, F>,
     test?: On<R, C, F>,
   ) {
-    const fields = input.schema.fields;
+    const fields = ("keeps" in input ? input.query.schema : input.schema).fields;
 
     const right: Plan =
       Plan in input
         ? input[Plan]
-        : { from: input.id, steps: [], select: project(columns(fields), {}) };
+        : { ...origin(input), steps: [], select: project(columns(fields), {}) };
 
     const left = schemasOf(this.#row);
 
@@ -887,7 +992,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const schema = Schema.Struct(schemas);
 
     const plan: Plan = {
-      from: this.#from,
+      ...this.#from,
       steps: this.#steps,
       select: project(fields, this.#scope),
     };
@@ -898,7 +1003,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
       distinct: () => ({
         schema,
         [Plan]: {
-          from: this.#from,
+          ...this.#from,
           steps: [...plan.steps, { select: plan.select }, { distinct: true }],
           select: project(columns(schemas), {}),
         },
@@ -908,14 +1013,13 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 }
 
 export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
-  const id = (Plan in input ? input[Plan].from : input.id) as R;
-  const { schema } = input;
+  const schema = "keeps" in input ? input.query.schema : input.schema;
   // An empty path denotes the original input row, independent of later extensions.
   const scope: Scope = {};
   const row = column<R, typeof schema>(schema, [], scope);
 
   return new Rows(
-    id,
+    origin(input),
     Object.assign(row, columns<R, F>(schema.fields, [], scope)),
     Plan in input ? [...input[Plan].steps, { select: input[Plan].select }] : [],
     scope,

@@ -10,17 +10,23 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
-import { calledFunctions, Change, type Fields, Plan, type Query } from "../../query.ts";
-import { InvalidCursor } from "../../snapshot.ts";
-import { parse, stringify } from "../../value.ts";
+import { InvalidCursor } from "../../engine.ts";
+import {
+  type Source,
+  type View,
+  calledFunctions,
+  Change,
+  type Fields,
+  Plan,
+  type Query,
+} from "../../query/query.ts";
+import { parse, stringify } from "../../query/value.ts";
 import {
   DatabaseError,
   Database,
   type Reads,
-  type Source,
   type Table,
   Transaction,
-  type View,
   ViewError,
 } from "../database.ts";
 import {

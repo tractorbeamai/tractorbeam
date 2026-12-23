@@ -11,12 +11,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
-import * as Internal from "../src/internal/database/database.ts";
-import { Database, table, Transaction, type View } from "../src/internal/database/database.ts";
+import { Database, table, Transaction } from "../src/internal/database/database.ts";
 import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
-import { Plan } from "../src/internal/query.ts";
+import { Plan, type View } from "../src/internal/query/query.ts";
+import * as Internal from "../src/internal/query/query.ts";
+import { encode } from "../src/internal/query/value.ts";
 import { demand } from "../src/internal/registration/demand.ts";
-import { encode } from "../src/internal/value.ts";
 import { Sql, Storage } from "./sqlite.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
@@ -451,11 +451,10 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
       };
 
       const both = Internal.relation("both", Id, source);
-      return Internal.derive(
+      return Internal.view(
         "twice",
         Query.from(both).select((row) => row),
-        both,
-      ).source;
+      );
     };
 
     const sorted = (rows: readonly { readonly id: string }[]) =>

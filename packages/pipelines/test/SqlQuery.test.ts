@@ -9,7 +9,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Database, table, Transaction, view } from "../src/internal/database/database.ts";
+import { Database, table, Transaction } from "../src/internal/database/database.ts";
 // fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import {
   compile,
@@ -18,9 +18,9 @@ import {
   type Columns,
   type Kind,
 } from "../src/internal/database/sqlite/query.ts";
-import { Plan } from "../src/internal/query.ts";
-import { Build, policyTables, tokenBucket } from "../src/internal/scheduling/resourcePolicy.ts";
-import { encode, parse, stringify } from "../src/internal/value.ts";
+import { Plan, view } from "../src/internal/query/query.ts";
+import { encode, parse, stringify } from "../src/internal/query/value.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/scheduling/policy.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
 import { Storage } from "./sqlite.ts";

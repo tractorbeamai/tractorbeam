@@ -6,17 +6,22 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { type Evaluation, invoke, run as evaluate, Results, Suspended } from "./evaluation.ts";
-import { Execution } from "./execution.ts";
-import { logicalCallId, physicalCallId, physicalCalls } from "./execution/physicalCall.ts";
-import { batchRpc, type PhysicalRpc, Rejected } from "./physicalRpc.ts";
-import { ExpressionTypeId, expression, type Expression, type KeyParts } from "./query.ts";
-import type { Requirement } from "./resource.ts";
-import { type Retry, validateRetry } from "./retry.ts";
-import { project } from "./value.ts";
-import * as Worker from "./worker.ts";
+import { Execution, logicalCallId, physicalCallId, physicalCalls } from "./execution/attempt.ts";
+import { type Retry, validateRetry } from "./execution/call.ts";
+import {
+  type Evaluation,
+  invoke,
+  run as evaluate,
+  Results,
+  Suspended,
+} from "./execution/replay.ts";
+import { ExpressionTypeId, expression, type Expression, type KeyParts } from "./query/query.ts";
+import { project } from "./query/value.ts";
+import type { Requirement } from "./scheduling/resource.ts";
+import { batchRpc, type PhysicalRpc, Rejected } from "./worker/protocol.ts";
+import * as Worker from "./worker/worker.ts";
 
-export { all } from "./evaluation.ts";
+export { all } from "./execution/replay.ts";
 
 type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never;
 

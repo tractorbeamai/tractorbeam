@@ -3,8 +3,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
 
-import type { Change, Fields, KeyParts, Query } from "../query.ts";
-import type { Frame, InvalidCursor, Snapshot } from "../snapshot.ts";
+import type { Frame, InvalidCursor, Snapshot } from "../engine.ts";
+import type { Change, Fields, Query, View } from "../query/query.ts";
 
 export class DatabaseError extends Schema.TaggedError<DatabaseError>(
   "@tractorbeam/pipelines/internal/database/DatabaseError",
@@ -37,83 +37,6 @@ export function table<const N extends string, F extends Fields>(
 ) {
   return { kind: "table" as const, id, schema, ...options };
 }
-
-// What a name in a query refers to. A name without a source is a defined table.
-export type Source =
-  // A query over defined tables.
-  | Query<any>
-  | View<any>
-  // Rows from outside the database.
-  | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] }
-  // Every row of each source, with duplicates. The schema names their shared columns.
-  | { readonly schema: Schema.Schema<any>; readonly union: readonly Source[] }
-  // One row for each `key` among the views: the first one listed, taking the views in turn.
-  // A view lists its rows here in the order that `rows` and `changes` return them.
-  | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
-  // Each distinct `id` among the seeds, and every one that a chain of edges leads to.
-  | { readonly seeds: Source; readonly edges: Source };
-
-// What a call in a query reads: at most one value for each key.
-export type Lookup = {
-  readonly key: KeyParts;
-  readonly recorded: Query<{ key: Schema.Schema<string>; value: Schema.Schema<any> }>;
-  // The keys whose value, or lack of one, is final. A row that reads any other
-  // key without a value waits.
-  readonly settled: Query<{ key: Schema.Schema<string> }>;
-};
-
-export interface View<A> {
-  readonly id: string;
-  readonly schema: Schema.Schema<A>;
-  readonly query: Query<Fields>;
-  readonly sources: ReadonlyMap<string, Source>;
-  readonly lookups: ReadonlyMap<string, Lookup>;
-  // Which versions of a defined view the database keeps. Every transaction that writes
-  // to a table defined together with the view makes a new one. With `every`, a cursor can
-  // name a version, and the view has no rows before the first. With `latest`, many reads
-  // share one computation. A view that keeps none is computed when read.
-  readonly keeps: "none" | "latest" | "every";
-}
-
-export function view<F extends Fields>(
-  id: string,
-  query: Query<F>,
-  { sources = new Map(), lookups = new Map(), keeps = "none" }: Partial<View<unknown>> = {},
-): View<Schema.Struct.Type<F>> {
-  return { id, schema: Schema.toType(query.schema), query, sources, lookups, keeps };
-}
-
-// A source under a name that queries can read.
-export type Relation<F extends Fields, S extends Source = Source> = {
-  readonly kind: "view";
-  readonly id: string;
-  readonly schema: Schema.Struct<F>;
-  readonly source: S;
-};
-
-export const relation = <F extends Fields, S extends Source>(
-  id: string,
-  schema: Schema.Struct<F>,
-  source: S,
-): Relation<F, S> => ({ kind: "view", id, schema, source });
-
-export const sourcesOf = (...relations: readonly Relation<any>[]): ReadonlyMap<string, Source> =>
-  new Map(relations.map(({ id, source }) => [id, source]));
-
-// A relation computed by a query over others.
-export const derive = <F extends Fields>(
-  id: string,
-  query: Query<F>,
-  ...reads: readonly Relation<any>[]
-) => relation(id, query.schema, view(id, query, { sources: sourcesOf(...reads) }));
-
-const At = Schema.Struct({ at: Schema.Finite });
-
-/**
- * One number, such as the time, as a row that a query compares with. A literal would
- * make the database compile the query again for each value.
- */
-export const bound = (at: number) => relation("bound", At, { schema: At, values: [{ at }] });
 
 export type Reads = {
   readonly get: <A>(table: Table<A>, key: string) => Effect.Effect<A | undefined, DatabaseError>;

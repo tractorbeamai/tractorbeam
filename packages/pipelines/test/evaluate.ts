@@ -14,8 +14,8 @@ import {
   type Query,
   type AggregateNode,
   type Node,
-} from "../src/internal/query.ts";
-import { encode, readPath } from "../src/internal/value.ts";
+} from "../src/internal/query/query.ts";
+import { encode, readPath } from "../src/internal/query/value.ts";
 
 // Why a call has no value: it may still answer, or it finished without one.
 export const pending = Symbol("pending");

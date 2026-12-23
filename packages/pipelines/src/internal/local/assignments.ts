@@ -3,12 +3,12 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
-import { bound, Database, derive, relation, table, Transaction } from "../database/database.ts";
-import { EngineError } from "../engineError.ts";
+import { Database, table, Transaction } from "../database/database.ts";
+import { EngineError } from "../engine.ts";
 import { type Ids, ids, union, type Work } from "../execution/work.ts";
-import { eq, from, lte, max, min } from "../query.ts";
-import { encode } from "../value.ts";
-import { StaleAssignment } from "../workerProtocol.ts";
+import { bound, eq, from, lte, max, min, relation, view } from "../query/query.ts";
+import { encode } from "../query/value.ts";
+import { StaleAssignment } from "../worker/protocol.ts";
 
 const Lease = Schema.Struct({
   token: Schema.String,
@@ -89,12 +89,11 @@ export function holders(
 ): Ids {
   const names = ids("registered", registered.keys());
 
-  const unopened = derive(
+  const unopened = view(
     "unopened",
     from(leases)
       .antiJoin(names, (lease, pipeline) => eq(lease.pipeline, pipeline.id))
       .select((lease) => ({ id: lease.physicalCallId })),
-    names,
   );
 
   return union("holders", names.schema, [
@@ -105,14 +104,11 @@ export function holders(
 
 // The leases that ended by now.
 function ended(now: number) {
-  const clock = bound(now);
-
-  return derive(
+  return view(
     "ended",
     from(leases)
-      .semiJoin(clock, (lease, { at }) => lte(lease.expires, at))
+      .semiJoin(bound(now), (lease, { at }) => lte(lease.expires, at))
       .select((lease) => lease),
-    clock,
   );
 }
 
@@ -155,13 +151,12 @@ export const make = Effect.fnUntraced(function* (
     ],
   });
 
-  const last = derive(
+  const last = view(
     "last",
     from(grants).aggregate(({ grant }) => ({ grant: max(grant) })),
-    grants,
   );
 
-  const [granted] = yield* db.rows(last.source);
+  const [granted] = yield* db.rows(last);
 
   for (const charges of ledgers.values()) {
     // Fails if the resource's demand schema changed.
@@ -186,7 +181,7 @@ export const make = Effect.fnUntraced(function* (
     // Higher than every grant on record.
     nextGrant: (granted?.grant ?? -1) + 1,
     // The leases that ended by now.
-    expired: (now: number) => db.rows(ended(now).source).pipe(EngineError.refail),
+    expired: (now: number) => db.rows(ended(now)).pipe(EngineError.refail),
     // When the next lease ends.
     nextExpiry: db.query(from(leases).aggregate((lease) => ({ at: min(lease.expires) }))).pipe(
       Effect.map(([next]) => next?.at ?? Infinity),

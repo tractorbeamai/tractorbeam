@@ -1,4 +1,4 @@
-export { make } from "./internal/resource.ts";
+export { make } from "./internal/scheduling/resource.ts";
 export {
   all,
   exclusive,
@@ -9,4 +9,4 @@ export {
   prefixAffinity,
   tokenBucket,
   type Policy,
-} from "./internal/scheduling/resourcePolicy.ts";
+} from "./internal/scheduling/policy.ts";

@@ -4,14 +4,33 @@ import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import type { EngineError } from "../engineError.ts";
-import { Call } from "../evaluation.ts";
-import { ParentSpan } from "../execution.ts";
-import { from } from "../query.ts";
-import type { Retry } from "../retry.ts";
-import type { Attempt, Ended } from "./physicalCall.ts";
+import type { EngineError } from "../engine.ts";
+import { eq, from, type Query } from "../query/query.ts";
+import { type Attempt, type Ended, ParentSpan } from "./attempt.ts";
+import { Call } from "./replay.ts";
 
-// Covers both histories. A table's schema keeps only the fields its history shows:
+// TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
+export type Retry = {
+  readonly maxAttempts: number;
+  readonly initialDelay?: Duration.Input;
+  readonly maxDelay?: Duration.Input;
+  readonly multiplier?: number;
+};
+
+export function validateRetry(name: string, retry: Retry) {
+  if (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1) {
+    throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
+  }
+
+  if (
+    retry.multiplier !== undefined &&
+    (!Number.isFinite(retry.multiplier) || retry.multiplier <= 0)
+  ) {
+    throw new RangeError(`${name}: retry.multiplier must be positive and finite`);
+  }
+}
+
+// Covers both histories. Each procedure keeps only the fields its history shows:
 // a delivery's shows why it is retrying, and a function's shows its answer.
 export const Status = Schema.TaggedUnion({
   Queued: {},
@@ -208,11 +227,11 @@ export function abandon(call: LogicalCall): LogicalCall {
   return { ...call, status: Status.cases.Indeterminate.make({}) };
 }
 
-type CallTable = { kind: "table"; id: string; schema: ReturnType<typeof LogicalCall> };
+export type Calls = Query<Omit<ReturnType<typeof LogicalCall>["fields"], "functionId">>;
 type DependencyTable = { kind: "table"; id: string; schema: typeof Dependency };
 
 // Stored rows as queries see them.
-export const visible = (calls: CallTable) =>
+export const visible = (calls: Calls) =>
   from(calls).select(({ logicalCallId, input, memoKey, status }) => ({
     logicalCallId,
     input,
@@ -220,10 +239,12 @@ export const visible = (calls: CallTable) =>
     status,
   }));
 
-export const visibleDependencies = (edges: DependencyTable) =>
-  from(edges).select((edge) => ({
-    parentLogicalCallId: edge.parentLogicalCallId,
-    physicalCallId: edge.physicalCallId,
-    childLogicalCallId: edge.childLogicalCallId,
-    functionId: edge.request.functionId,
-  }));
+export const visibleDependencies = (edges: DependencyTable, parents: Calls) =>
+  from(edges)
+    .semiJoin(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
+    .select((edge) => ({
+      parentLogicalCallId: edge.parentLogicalCallId,
+      physicalCallId: edge.physicalCallId,
+      childLogicalCallId: edge.childLogicalCallId,
+      functionId: edge.request.functionId,
+    }));

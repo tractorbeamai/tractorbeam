@@ -1,8 +1,8 @@
 import { expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 
+import { encode } from "../src/internal/query/value.ts";
 import { demand } from "../src/internal/registration/demand.ts";
-import { encode } from "../src/internal/value.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
 

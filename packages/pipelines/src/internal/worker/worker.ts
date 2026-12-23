@@ -4,9 +4,9 @@ import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as Scope from "effect/Scope";
 
-import type { Execution } from "./execution.ts";
-import type { Procedure, Rejected } from "./physicalRpc.ts";
-import type { Requirement } from "./resource.ts";
+import type { Execution } from "../execution/attempt.ts";
+import type { Requirement } from "../scheduling/resource.ts";
+import type { Procedure, Rejected } from "./protocol.ts";
 
 export const Rpcs = Symbol.for("@tractorbeam/pipelines/Worker/Rpcs");
 export const Handlers = Symbol.for("@tractorbeam/pipelines/Worker/Handlers");

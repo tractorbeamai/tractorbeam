@@ -9,8 +9,8 @@ import {
   type Node,
   type Plan,
   type Step,
-} from "../../query.ts";
-import { encode, stringify } from "../../value.ts";
+} from "../../query/query.ts";
+import { encode, stringify } from "../../query/value.ts";
 
 export type Kind = "number" | "string" | "boolean" | "json";
 export type Columns = ReadonlyMap<string, Kind>;

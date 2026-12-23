@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 
-import * as PipelineEngine from "../src/internal/pipelineEngine.ts";
+import * as PipelineEngine from "../src/internal/engine.ts";
 import * as Pipeline from "../src/internal/registration/pipeline.ts";
 
 it.prop(

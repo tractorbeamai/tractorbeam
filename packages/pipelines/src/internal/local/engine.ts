@@ -23,27 +23,27 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { Database } from "../database/database.ts";
 import * as SqlDatabase from "../database/sqlite/database.ts";
-import { EngineError } from "../engineError.ts";
-import * as PhysicalCall from "../execution/physicalCall.ts";
+import { EngineError } from "../engine.ts";
+import * as PipelineEngine from "../engine.ts";
+import * as PhysicalCall from "../execution/attempt.ts";
 import * as Work from "../execution/work.ts";
 import { Requirements } from "../fn.ts";
-import { type PhysicalRpc, Rejected, type Procedure } from "../physicalRpc.ts";
-import * as PipelineEngine from "../pipelineEngine.ts";
-import { Observers } from "../pipelineReport.ts";
-import * as Preview from "../preview.ts";
-import type { Fields, Query } from "../query.ts";
-import * as RegisteredPipeline from "../registeredPipeline.ts";
+import type { Fields, Query } from "../query/query.ts";
+import { Observers } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
-import * as Revision from "../revision.ts";
-import * as ResourceBudgets from "../scheduling/resourceBudgets.ts";
-import * as Scheduler from "../scheduling/scheduler.ts";
-import { project } from "../value.ts";
-import * as Worker from "../worker.ts";
-import { Control, exitCodec, InvalidCompletion } from "../workerProtocol.ts";
+import { resourceBudgets, fifo, type Item } from "../scheduling/scheduler.ts";
+import {
+  type PhysicalRpc,
+  Rejected,
+  type Procedure,
+  Control,
+  exitCodec,
+  InvalidCompletion,
+} from "../worker/protocol.ts";
+import * as Worker from "../worker/worker.ts";
 import * as Assignments from "./assignments.ts";
-
-// An attempt that can start now.
-type Item = ResourceBudgets.Demand & { rpc: Procedure; call: PhysicalCall.Attempt };
+import * as LocalPipeline from "./pipeline.ts";
+import * as Preview from "./preview.ts";
 
 export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/pipelines/internal/assignments/Unschedulable",
@@ -184,7 +184,7 @@ export const layerAssignments = <S extends Worker.Source<Procedure>>(source: S) 
     Layer.unwrap,
   );
 
-type Registered = Effect.Success<ReturnType<typeof RegisteredPipeline.make>>;
+type Registered = Effect.Success<ReturnType<typeof LocalPipeline.make>>;
 
 function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<PhysicalCall.Attempt>) {
   const results = calls.find((call) => call.results !== undefined)?.results;
@@ -267,7 +267,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   );
 
   const scope = yield* Effect.scope;
-  const scheduler = yield* Scheduler.Scheduler;
   const pipelines = new Map<string, Registered>();
 
   // The work of each pipeline that can have any.
@@ -289,7 +288,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       : Effect.die(`Missing implementation for function or outbox: ${tag}`);
   };
 
-  const budgets = yield* ResourceBudgets.make(
+  const budgets = yield* resourceBudgets(
     db,
     assignments,
     worker[Worker.Resources],
@@ -309,9 +308,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const stop = (cause: Cause.Cause<EngineError>) =>
     Deferred.fail(stopped, EngineError.make({ cause }));
 
-  const revision = yield* Revision.make;
+  const revision = yield* LocalPipeline.revision;
   const latest = SubscriptionRef.get(revision);
-  const wake = Revision.advance(revision);
+  const wake = LocalPipeline.notify(revision);
 
   // Every attempt that can start now, longest ready first, and the calls whose demand
   // can't be read.
@@ -327,7 +326,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     // Calls that became ready together start in the order their pipeline created
     // them, grouped by function so that they can share a batch.
     const rows = yield* db.rows(
-      Work.queue(active, awaited(), now).source,
+      Work.queue(active, awaited(), now),
       "readyAt",
       "place",
       "first",
@@ -352,7 +351,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const nextDue = Effect.fnUntraced(function* (now: number) {
     const active = works();
-    const [next] = active.length ? yield* db.rows(Work.next(active, now).source) : [];
+    const [next] = active.length ? yield* db.rows(Work.next(active, now)) : [];
     return next?.at ?? Infinity;
   });
 
@@ -376,7 +375,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
     const delay = deadline - (yield* Clock.currentTimeMillis);
 
     if (delay > 0) {
-      const signal = Revision.changed(revision, seen);
+      const signal = LocalPipeline.changed(revision, seen);
       yield* Number.isFinite(delay) ? Effect.timeoutOption(signal, delay) : signal;
     }
   });
@@ -467,31 +466,9 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         return evaluation;
       });
 
-      const entries = new Map(
-        items.map(({ pipeline, rpc, call }, id): [number, Scheduler.Computation] => {
-          const { batch } = Context.get(rpc.annotations, Requirements);
-          const key = batch?.key ? project(call.input, batch.key) : [];
-          return [id, { id, maxSize: batch?.maxSize ?? 1, batchKey: [pipeline, rpc._tag, ...key] }];
-        }),
-      );
+      const batch = refused.size ? undefined : yield* fifo(items, (calls) => weigh(calls, now));
 
-      const members = (candidate: Scheduler.Candidate) => {
-        Scheduler.validate(entries, candidate);
-        return Arr.map(candidate.calls, (id) => items[id]!);
-      };
-
-      const selected =
-        items.length && !refused.size
-          ? yield* scheduler.select({
-              now,
-              pending: [...entries.values()],
-              evaluate: (candidate) =>
-                Effect.suspend(() => weigh(members(candidate), now)).pipe(Effect.orDie),
-            })
-          : undefined;
-
-      if (selected && !refused.size) {
-        const batch = members(selected);
+      if (batch && !refused.size) {
         const calls = Arr.map(batch, ({ call }) => call);
         const physicalCallId = SecureRandom.uuidV4Unsafe();
 
@@ -517,9 +494,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             const evaluation = yield* weigh(batch, at);
 
             if (evaluation.status !== "ready") {
-              // If the batch was ready when selected, another may be ready now.
-              const before = at === now ? evaluation : yield* budgets.weigh(items, batch, now);
-              return before.status === "ready" ? undefined : null;
+              // The selected batch lost eligibility. Another may be ready now.
+              return;
             }
 
             const grant = nextGrant++;
@@ -545,9 +521,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           return granted;
         }
 
-        if (granted === undefined) {
-          continue;
-        }
+        continue;
       }
 
       if (refused.size) {
@@ -714,7 +688,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         procedures.set(procedure.id, rpc);
       }
 
-      const registered = yield* RegisteredPipeline.make(pipeline, {
+      const registered = yield* LocalPipeline.make(pipeline, {
         db,
         assignments,
         observers,

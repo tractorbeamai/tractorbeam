@@ -5,15 +5,16 @@ import * as Layer from "effect/Layer";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
 
-import { layerAssignments } from "../src/internal/local/localPipelineEngine.ts";
-import type { Procedure } from "../src/internal/physicalRpc.ts";
-import type { Worker } from "../src/internal/worker.ts";
+import { layerAssignments } from "../src/internal/local/engine.ts";
+import type { Procedure } from "../src/internal/worker/protocol.ts";
+import type { Worker } from "../src/internal/worker/worker.ts";
 import { Storage } from "./sqlite.ts";
 
 export const makeQueue = Effect.fnUntraced(function* <R extends Procedure, Id extends string>(
   source: Worker<R, never, never, Id>,
+  storage = Storage,
 ) {
-  const host = yield* Layer.build(layerAssignments(source).pipe(Layer.provide(Storage)));
+  const host = yield* Layer.build(layerAssignments(source).pipe(Layer.provide(storage)));
   let sequence = 0;
 
   // Each insert waits only for its own wave. All pipelines share the same worker slots and budgets.

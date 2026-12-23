@@ -3,9 +3,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { derive, relation } from "./database/database.ts";
-import { preview } from "./database/sqlite/database.ts";
-import { EngineError } from "./engineError.ts";
+import { preview } from "../database/sqlite/database.ts";
+import { EngineError } from "../engine.ts";
 import {
   count,
   eq,
@@ -17,11 +16,13 @@ import {
   type Query,
   sum,
   when,
-} from "./query.ts";
-import * as Pipeline from "./registration/pipeline.ts";
-import * as PipelinePlan from "./registration/pipelinePlan.ts";
-import type { Requirement } from "./resource.ts";
-import * as Worker from "./worker.ts";
+  view,
+  relation,
+} from "../query/query.ts";
+import * as Pipeline from "../registration/pipeline.ts";
+import * as PipelinePlan from "../registration/plan.ts";
+import type { Requirement } from "../scheduling/resource.ts";
+import * as Worker from "../worker/worker.ts";
 
 type Definition = { readonly id: string } & Required<Pipeline.Members>;
 
@@ -45,7 +46,7 @@ const progress = Effect.fnUntraced(function* (
   // Different inputs can share a key. Execution creates their call from the first one listed.
   const demanded = relation("uses", schema, { schema, first: uses.map(({ view }) => view) });
 
-  const recorded = derive(
+  const recorded = view(
     "recorded",
     from(calls)
       .semiJoin(demanded, (call, use) => eq(call.memoKey, use.key))
@@ -54,23 +55,21 @@ const progress = Effect.fnUntraced(function* (
         answered: having(eq(status._tag, "Succeeded")),
         unsuccessful: having(or(eq(status._tag, "Failed"), eq(status._tag, "Indeterminate"))),
       })),
-    demanded,
   );
 
-  const missing = derive(
+  const missing = view(
     "missing",
     from(demanded)
       .antiJoin(calls, (use, call) => eq(use.key, call.memoKey))
       .select(({ input }) => ({ input })),
-    demanded,
   );
 
-  const [found] = yield* db.rows(recorded.source);
+  const [found] = yield* db.rows(recorded);
   const { total, answered, unsuccessful } = found!;
 
   return {
     counts: { answered, unsuccessful, pending: total - answered - unsuccessful },
-    missing: yield* db.rows(missing.source),
+    missing: yield* db.rows(missing),
   };
 });
 
@@ -97,15 +96,14 @@ const estimate = Effect.fnUntraced(function* (
 
   const amounts = relation("amounts", Amount, { schema: Amount, values });
 
-  const totals = derive(
+  const totals = view(
     "totals",
     from(amounts)
       .groupBy(({ field }) => ({ field }))
       .aggregate(({ value }) => ({ total: sum(value) })),
-    amounts,
   );
 
-  const found = yield* db.rows(totals.source);
+  const found = yield* db.rows(totals);
   // Every group holds a number, so no total is null.
   return Object.fromEntries(found.map(({ field, total }) => [field, total!]));
 });
@@ -164,8 +162,8 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
         const resources = [];
         const changes = [];
 
-        for (const [name, { calls }] of histories) {
-          if (!db.tables.has(calls.id) && (!query || demanded.has(name))) {
+        for (const name of histories.keys()) {
+          if (!db.tables.has(planned.calls.id) && (!query || demanded.has(name))) {
             changes.push({ kind: "New call history", name });
           }
         }

@@ -24,7 +24,7 @@ import {
   Model,
 } from "../../../examples/analytics/src/Analytics.ts";
 import * as Database from "../src/internal/database/database.ts";
-import { Handlers, RpcId, Rpcs } from "../src/internal/worker.ts";
+import { Handlers, RpcId, Rpcs } from "../src/internal/worker/worker.ts";
 import { Storage, Sql } from "./sqlite.ts";
 
 const transaction = <A, E>(body: Effect.Effect<A, E, Database.Transaction>) =>

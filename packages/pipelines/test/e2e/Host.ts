@@ -5,8 +5,8 @@ import * as Layer from "effect/Layer";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
-import { layerAssignments } from "../../src/internal/local/localPipelineEngine.ts";
-import { Control } from "../../src/internal/workerProtocol.ts";
+import { layerAssignments } from "../../src/internal/local/engine.ts";
+import { Control } from "../../src/internal/worker/protocol.ts";
 import { Storage } from "../sqlite.ts";
 import { AgentAnalytics, run, worker } from "./Analytics.ts";
 

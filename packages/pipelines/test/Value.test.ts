@@ -6,7 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { encode } from "../src/internal/value.ts";
+import { encode } from "../src/internal/query/value.ts";
 
 // Engines key memo entries, distinct rows, groups and Z-set weights by `encode`.
 // Equal encodings must mean strictly equal values, so decoding must restore them.

@@ -5,10 +5,10 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Execution } from "./execution.ts";
-import { calledFunctions, type Fields, inputs, type Query } from "./query.ts";
-import { Build, type Policy, policyTables, type Tables } from "./scheduling/resourcePolicy.ts";
-import { named } from "./service.ts";
+import { named } from "../engine.ts";
+import { Execution } from "../execution/attempt.ts";
+import { calledFunctions, type Fields, inputs, type Query } from "../query/query.ts";
+import { Build, type Policy, policyTables, type Tables } from "./policy.ts";
 
 export type Evaluation =
   | { readonly status: "ready"; readonly scores?: readonly number[] }

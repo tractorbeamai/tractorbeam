@@ -7,8 +7,8 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 
-import { Client } from "./internal/outboundWorker.ts";
-import * as Worker from "./internal/worker.ts";
+import { Client } from "./internal/worker/outbound.ts";
+import * as Worker from "./internal/worker/worker.ts";
 
 // Push physical calls to a worker using the host's HTTP client.
 export const layerProtocol = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>

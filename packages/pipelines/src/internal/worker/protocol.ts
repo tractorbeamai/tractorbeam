@@ -1,8 +1,10 @@
+import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as Predicate from "effect/Predicate";
+import type * as Result from "effect/Result";
 import * as Rpc from "effect/rpc/Rpc";
 import type * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
@@ -11,8 +13,57 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-import { ParentSpan } from "./execution.ts";
-import type { PhysicalRpc, Procedure } from "./physicalRpc.ts";
+import { executionFields, ParentSpan } from "../execution/attempt.ts";
+import type { Results, Suspended } from "../execution/replay.ts";
+
+// The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
+export class Rejected extends Schema.TaggedError<Rejected>(
+  "@tractorbeam/pipelines/WorkerProtocol/Rejected",
+)("Rejected", { reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]) }) {}
+
+// One RPC represents one physical call. The engine retains the ordered
+// mapping to logical calls, even if a retry splits the batch across workers.
+// The engine sends domain values, so the payload and replies use type schemas:
+// input transformations (e.g. parsing an inbox envelope) must not run again
+// when the transport decodes the request.
+export type PhysicalRpc<
+  N extends string = string,
+  I extends Schema.Top = Schema.Top,
+  O = unknown,
+  E = unknown,
+> = Rpc.Rpc<
+  N,
+  Schema.Codec<
+    Schema.Struct.Type<typeof executionFields> & {
+      readonly results?: typeof Results.Type | undefined;
+      readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
+    }
+  >,
+  Schema.Codec<readonly (Result.Result<O, E> | typeof Suspended.Type)[]>,
+  typeof Rejected
+>;
+
+export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
+  name: N,
+  fn: {
+    input: I;
+    output: Schema.Schema<O>;
+    error: Schema.Schema<E>;
+  },
+) {
+  return Rpc.make(name, {
+    payload: {
+      ...executionFields,
+      results: Schema.optionalKey(Schema.Never),
+      inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
+    },
+    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+    error: Rejected,
+  });
+}
+
+// RPC tags are invariant. A deployment may contain any mix of literal tags.
+export type Procedure = PhysicalRpc<any>;
 
 export class StaleAssignment extends Schema.TaggedError<StaleAssignment>(
   "@tractorbeam/pipelines/WorkerProtocol/StaleAssignment",

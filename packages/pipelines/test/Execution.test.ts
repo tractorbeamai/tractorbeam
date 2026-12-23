@@ -9,15 +9,15 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction } from "../src/internal/database/database.ts";
-import { EngineError } from "../src/internal/engineError.ts";
-import { Suspended } from "../src/internal/evaluation.ts";
-import * as LogicalCall from "../src/internal/execution/logicalCall.ts";
-import * as PhysicalCall from "../src/internal/execution/physicalCall.ts";
+import { EngineError } from "../src/internal/engine.ts";
+import * as PhysicalCall from "../src/internal/execution/attempt.ts";
+import * as LogicalCall from "../src/internal/execution/call.ts";
+import { Suspended } from "../src/internal/execution/replay.ts";
 import * as Work from "../src/internal/execution/work.ts";
 import * as Fn from "../src/internal/fn.ts";
 import * as Pipeline from "../src/internal/registration/pipeline.ts";
-import * as PipelinePlan from "../src/internal/registration/pipelinePlan.ts";
-import * as Worker from "../src/internal/worker.ts";
+import * as PipelinePlan from "../src/internal/registration/plan.ts";
+import * as Worker from "../src/internal/worker/worker.ts";
 import { Storage } from "./sqlite.ts";
 
 const Job = Fn.make("Job", {
@@ -295,7 +295,7 @@ it.effect("the database allows only the attempt number that a call would start w
 
     const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
     const work = Work.make(plan, 0);
-    const { calls, dependencies } = plan.histories.get(Job.id)!;
+    const { calls, dependencies } = plan;
 
     const statuses: readonly LogicalCall.LogicalCall["status"][] = [
       { _tag: "Queued" },
@@ -320,7 +320,7 @@ it.effect("the database allows only the attempt number that a call would start w
           yield* tx.put(calls, call);
 
           // An answered request lets a suspended call resume.
-          yield* tx.put(dependencies!, {
+          yield* tx.put(dependencies, {
             parentLogicalCallId: call.logicalCallId,
             sequence: 0,
             physicalCallId: uuid(100 + n),
@@ -338,7 +338,7 @@ it.effect("the database allows only the attempt number that a call would start w
 
     for (const attempt of [0, 1, 2, 3]) {
       const attempts = stored.map((call) => ({ ...call, attempt }));
-      const rows = yield* db.rows(Work.still(work, awaited, attempts).source);
+      const rows = yield* db.rows(Work.still(work, awaited, attempts));
       const expected = stored.filter((call) => LogicalCall.ordinal(call) === attempt);
 
       expect(rows.map(({ id }) => id).toSorted()).toEqual(

@@ -38,12 +38,12 @@
         "maxCognitive": 26,
       },
       {
-        "files": ["packages/pipelines/src/internal/query.ts"],
+        "files": ["packages/pipelines/src/internal/query/query.ts"],
         "functions": ["atPath"],
         "maxCognitive": 28,
       },
       {
-        "files": ["packages/pipelines/src/internal/value.ts"],
+        "files": ["packages/pipelines/src/internal/query/value.ts"],
         "functions": ["pack"],
         "maxCyclomatic": 21,
         "maxCognitive": 20,
@@ -71,21 +71,16 @@
         "name": "execution",
         "root": "packages/pipelines/src/internal",
         "patterns": [
-          "engineError.ts",
-          "evaluation.ts",
-          "execution.ts",
-          "execution/logicalCall.ts",
-          "execution/physicalCall.ts",
-          "physicalRpc.ts",
-          "query.ts",
-          "retry.ts",
-          "snapshot.ts",
-          "value.ts",
+          "engine.ts",
+          "execution/attempt.ts",
+          "execution/call.ts",
+          "execution/replay.ts",
+          "query/**",
         ],
       },
       {
         "name": "worker-protocol",
-        "patterns": ["packages/pipelines/src/internal/workerProtocol.ts"],
+        "patterns": ["packages/pipelines/src/internal/worker/protocol.ts"],
       },
       { "name": "database", "patterns": ["packages/pipelines/src/internal/database/database.ts"] },
       {
@@ -97,8 +92,8 @@
       {
         "name": "local-engine",
         "patterns": [
-          "packages/pipelines/src/internal/local/localPipelineEngine.ts",
-          "packages/pipelines/src/internal/preview.ts",
+          "packages/pipelines/src/internal/local/engine.ts",
+          "packages/pipelines/src/internal/local/preview.ts",
           "packages/pipelines/src/internal/cli.ts",
         ],
       },
@@ -110,8 +105,8 @@
       { "name": "examples", "patterns": ["examples/**"] },
     ],
     "rules": [
-      // Shared execution must not depend on Fn, Outbox or polling, even through types.
-      { "from": "execution", "allow": [] },
+      // The engine contract names the pipeline and inbox types without loading them.
+      { "from": "execution", "allow": [], "allowTypeOnly": ["pipelines-internal", "pipelines"] },
       { "from": "worker-protocol", "allow": ["execution"] },
       // Only the local engine selects SQLite. Only SQLite imports the compiler.
       // The database knows nothing of functions, plans or scheduling.
@@ -126,7 +121,11 @@
         "allow": ["execution", "worker-protocol", "database"],
         "allowTypeOnly": ["pipelines"],
       },
-      { "from": "pipelines", "allow": ["pipelines-internal", "execution", "local-engine"] },
+      {
+        "from": "pipelines",
+        "allow": ["pipelines-internal", "execution", "local-engine"],
+        "allowTypeOnly": ["worker-protocol"],
+      },
       { "from": "testing", "allow": [] },
       // Fallow follows named re-exports to their definitions, including query
       // operators in execution and PipelineEngine types in pipelines-internal.

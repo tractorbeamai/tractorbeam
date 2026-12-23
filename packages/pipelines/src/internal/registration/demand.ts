@@ -1,4 +1,4 @@
-import { expressions, windowParts, type Node, type Plan, type Step } from "../query.ts";
+import { expressions, windowParts, type Node, type Plan, type Step } from "../query/query.ts";
 
 // One row per use of a function: the call's memo key and its input. A finite
 // query settles every call at one level before it reads the uses at the next,

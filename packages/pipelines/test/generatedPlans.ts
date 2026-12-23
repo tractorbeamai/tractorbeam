@@ -1,7 +1,7 @@
 import * as Arbitrary from "effect/Arbitrary";
 import * as Schema from "effect/Schema";
 
-import type { AggregateNode, Node, Plan } from "../src/internal/query.ts";
+import type { AggregateNode, Node, Plan } from "../src/internal/query/query.ts";
 export const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 

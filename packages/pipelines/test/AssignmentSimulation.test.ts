@@ -13,11 +13,10 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Unschedulable } from "../src/internal/local/localPipelineEngine.ts";
-import { Rejected } from "../src/internal/physicalRpc.ts";
-import type { ReadError } from "../src/internal/pipelineEngine.ts";
-import { RpcId } from "../src/internal/worker.ts";
-import { Control, exitCodec } from "../src/internal/workerProtocol.ts";
+import type { ReadError } from "../src/internal/engine.ts";
+import { Unschedulable } from "../src/internal/local/engine.ts";
+import { Rejected, Control, exitCodec } from "../src/internal/worker/protocol.ts";
+import { RpcId } from "../src/internal/worker/worker.ts";
 import * as Assignments from "./assignments.ts";
 import { Inference } from "./scheduling.ts";
 

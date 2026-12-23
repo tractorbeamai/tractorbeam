@@ -3,13 +3,18 @@ import * as Inspectable from "effect/Inspectable";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution } from "./execution.ts";
-import type { LogicalCall } from "./execution/logicalCall.ts";
-import { Outcome, physicalCalls } from "./execution/physicalCall.ts";
-import { batchRpc, Rejected } from "./physicalRpc.ts";
-import { Change, type Expression, type Fields, from, type Output, type Query } from "./query.ts";
-import { type Retry, validateRetry } from "./retry.ts";
-import * as Worker from "./worker.ts";
+import { Execution, Outcome, physicalCalls } from "./execution/attempt.ts";
+import { type Calls, type Retry, validateRetry } from "./execution/call.ts";
+import {
+  Change,
+  type Expression,
+  type Fields,
+  from,
+  type Output,
+  type Query,
+} from "./query/query.ts";
+import { batchRpc, Rejected } from "./worker/protocol.ts";
+import * as Worker from "./worker/worker.ts";
 
 // A destination must deduplicate deliveryId or transact it with its write.
 export type Delivery<F extends Fields> = {
@@ -181,14 +186,10 @@ export const Input = (query: Query<Fields>) =>
   });
 
 // Stored deliveries as queries see them.
-export const visible = (deliveries: {
-  kind: "table";
-  id: string;
-  schema: ReturnType<typeof LogicalCall>;
-}) =>
+export const visible = (deliveries: Calls) =>
   from(deliveries).select(({ logicalCallId, input, attempt, status }) => ({
     deliveryId: logicalCallId,
-    changes: (input as unknown as Record<"changes", Expression<unknown, string>>).changes,
+    changes: (input as unknown as Record<"changes", Expression<unknown, "subquery">>).changes,
     attempt,
     status,
   }));
