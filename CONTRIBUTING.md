@@ -58,11 +58,11 @@ Confirm the dry run says `Publishing to https://registry.npmjs.org/`. The next c
 public_npm publish ./pipelines.tgz --access public --tag bootstrap
 ```
 
-Wait until `public_npm view @tractorbeam/pipelines@0.0.0 version` returns `0.0.0`, then register only the publishing job's identity and check it:
+Wait until `public_npm view @tractorbeam/pipelines@0.0.0 version` returns `0.0.0`, then register the publishing job and check its identity. Run `npm trust` directly because it accepts `--registry` but rejects the scoped flag in `public_npm`.
 
 ```sh
-public_npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish
-public_npm trust list @tractorbeam/pipelines
+npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish --registry=https://registry.npmjs.org/
+npm trust list @tractorbeam/pipelines --registry=https://registry.npmjs.org/
 ```
 
 The workflow uses [short-lived credentials](https://docs.npmjs.com/trusted-publishers/). Don't add an npm token to GitHub. Use **`0.1.0-beta.1`** for the first workflow run. Verify `public_npm view @tractorbeam/pipelines dist-tags` shows that version as `latest` before sharing the install command.
