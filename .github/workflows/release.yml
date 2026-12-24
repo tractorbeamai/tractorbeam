@@ -84,6 +84,7 @@ jobs:
           path: |
             release/pipelines.tgz
             packages/pipelines/package.json
+            examples/*/package.json
             pnpm-lock.yaml
             CHANGELOG.md
           if-no-files-found: error

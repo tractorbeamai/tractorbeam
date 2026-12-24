@@ -33,6 +33,12 @@ const stamped = text.replace(`"version": "${target.manifest.version}"`, `"versio
 fs.writeFileSync(target.file, stamped);
 
 if (!preview) {
+  for (const example of fs.globSync("examples/*/package.json")) {
+    const manifest = JSON.parse(fs.readFileSync(example, "utf8"));
+    manifest.dependencies["@tractorbeam/pipelines"] = version;
+    fs.writeFileSync(example, `${JSON.stringify(manifest, null, 2)}\n`);
+  }
+
   const file = path.join(root, "CHANGELOG.md");
   const changelog = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   fs.writeFileSync(file, addRelease(changelog, version, releaseNotes(root, version)));

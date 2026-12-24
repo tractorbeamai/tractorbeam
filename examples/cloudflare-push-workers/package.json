@@ -12,7 +12,7 @@
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
     "@effect/sql-sqlite-do": "4.2.1",
-    "@tractorbeam/pipelines": "0.1.0-beta.1",
+    "@tractorbeam/pipelines": "0.1.0-beta.2",
     "alchemy": "2.0.0-beta.88",
     "effect": "4.2.1"
   },

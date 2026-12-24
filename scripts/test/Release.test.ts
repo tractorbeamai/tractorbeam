@@ -199,6 +199,13 @@ describe("a release commit", () => {
     git(checkout, "checkout", "--quiet", "-B", "main");
     fs.mkdirSync(path.join(checkout, "packages/pipelines"), { recursive: true });
     fs.mkdirSync(path.join(checkout, "packages/connect-github"));
+    fs.mkdirSync(path.join(checkout, "examples/context"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(checkout, "examples/context/package.json"),
+      JSON.stringify({ dependencies: { "@tractorbeam/pipelines": "0.0.0", effect: "4.2.1" } }),
+    );
+
     fs.writeFileSync(path.join(checkout, "pnpm-lock.yaml"), "");
 
     for (const [dir, manifest] of [
@@ -210,6 +217,21 @@ describe("a release commit", () => {
     }
 
     change("feat: unreleased private codename");
+  });
+
+  it("pins copied examples to the tagged SDK and leaves previews out", async () => {
+    expect(await prepare("0.1.0-beta.1")).toMatchObject({ status: 0 });
+    expect(await commit("0.1.0-beta.1")).toMatchObject({ status: 0 });
+    const file = "examples/context/package.json";
+    const tagged = git(origin, "show", `v0.1.0-beta.1:${file}`);
+
+    expect(JSON.parse(tagged).dependencies).toEqual({
+      "@tractorbeam/pipelines": "0.1.0-beta.1",
+      effect: "4.2.1",
+    });
+
+    expect(await prepare("fix-replay")).toMatchObject({ status: 0 });
+    expect(fs.readFileSync(path.join(checkout, file), "utf8").trim()).toBe(tagged);
   });
 
   it("starts the public history, then describes only what follows", async () => {

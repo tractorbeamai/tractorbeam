@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Commits the stamped manifest and changelog as `chore(release): $VERSION` and
+# Commits the stamped manifests and changelog as `chore(release): $VERSION` and
 # pushes the commit to main together with its tag, or neither. A rerun after the
 # push finds the tag and reuses it. Appends the released commit's `sha` to
 # $GITHUB_OUTPUT.
 set -euo pipefail
 
 tag="v${VERSION:?}"
-git add packages/pipelines/package.json pnpm-lock.yaml CHANGELOG.md
+git add packages/pipelines/package.json examples/*/package.json pnpm-lock.yaml CHANGELOG.md
 
 if [[ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]]; then
   git fetch --quiet --force origin "refs/tags/$tag:refs/tags/$tag"
