@@ -6,7 +6,13 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution, logicalCallId, physicalCallId, physicalCalls } from "./execution/attempt.ts";
+import {
+  Execution,
+  logicalCallId,
+  type Measurement,
+  physicalCallId,
+  physicalCalls,
+} from "./execution/attempt.ts";
 import { type Retry, validateRetry } from "./execution/call.ts";
 import {
   type Evaluation,
@@ -15,7 +21,6 @@ import {
   Results,
   Suspended,
 } from "./execution/replay.ts";
-import { Observation, RecordUsage, Usage } from "./execution/usage.ts";
 import {
   ExpressionTypeId,
   expression,
@@ -30,8 +35,8 @@ import {
   type Query,
 } from "./query/query.ts";
 import { project } from "./query/value.ts";
-import type { Requirement } from "./scheduling/resource.ts";
-import { batchRpc, type PhysicalRpc, Rejected } from "./worker/protocol.ts";
+import { ConsumptionObservers, type Requirement } from "./scheduling/resource.ts";
+import { batchRpc, type PhysicalRpc, Rejected, response } from "./worker/protocol.ts";
 import * as Worker from "./worker/worker.ts";
 
 export { all } from "./execution/replay.ts";
@@ -131,7 +136,6 @@ function historyTables<
       }),
     },
     physicalCalls: physicalCalls(`@tractorbeam/pipelines/Fn/${name}/physicalCalls`, output, error),
-    usage: { kind: "table", id: `@tractorbeam/pipelines/Fn/${name}/usage`, schema: Observation },
     dependencies: {
       kind: "table",
       id: `@tractorbeam/pipelines/Fn/${name}/dependencies`,
@@ -214,16 +218,13 @@ export function summarize<O extends Schema.Top, E extends Schema.Top>(
 function single<N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
+  measurement: Schema.Codec<Measurement> = Schema.Never,
 ) {
   const rpc = batchRpc(name, fn);
-  const replies = Schema.Array(Schema.Union([rpc.successSchema.value, Suspended]));
+  const replies = Schema.Array(Schema.Union([rpc.successSchema.members[0].value, Suspended]));
   return rpc
-    .setPayload({
-      ...rpc.payloadSchema.fields,
-      results: Schema.optional(Results),
-      reportUsage: Schema.optionalKey(Schema.Boolean),
-    })
-    .setSuccess(Schema.Union([replies, Schema.Struct({ replies, usage: Usage })]));
+    .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
+    .setSuccess(response(replies, measurement));
 }
 
 interface Contract<
@@ -244,7 +245,6 @@ export const Logical = Symbol.for("@tractorbeam/pipelines/Fn/Logical");
 export interface Logical extends Contract {
   readonly logicalCalls: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
-  readonly usage: { id: string; schema: Schema.Top };
   readonly dependencies: { id: string; schema: Schema.Top };
 }
 
@@ -435,8 +435,19 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       validateRetry(name, retry);
     }
 
+    const measurement = Schema.toType(
+      Schema.Union(
+        (resources ?? []).map(({ name, consumption }) =>
+          Schema.Struct({
+            resource: Schema.Literal(name),
+            amount: consumption.schema.fields.amount,
+          }),
+        ),
+      ),
+    );
+
     const rpc: PhysicalRpc<N, S, O["Type"], E> = (
-      batch ? batchRpc(name, logical) : definition[Worker.RpcId]
+      batch ? batchRpc(name, logical, measurement) : single(name, logical, measurement)
     ).annotate(Requirements, {
       deterministic,
       batch,
@@ -449,19 +460,27 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       definition,
       rpc,
       resources ?? [],
-      ({ reportUsage, ...assignment }) => {
+      ({ reportConsumption, ...assignment }) => {
         const execute = Effect.scoped(executeBatch(handler, assignment));
 
-        if (!reportUsage || !logical[Operation]) {
+        if (!reportConsumption || !resources?.length) {
           return execute;
         }
 
-        let usage: typeof Usage.Type | undefined;
+        const consumption: Measurement[] = [];
         return execute.pipe(
-          Effect.provideService(RecordUsage, (value) => {
-            usage = value;
-          }),
-          Effect.map((replies) => (usage ? { replies, usage } : replies)),
+          Effect.updateService(ConsumptionObservers, (listeners) => [
+            (entry) => {
+              if (resources.some((r) => r.name === entry.resource)) {
+                consumption.push({ resource: entry.resource, amount: entry.amount });
+              } else {
+                for (const observe of listeners) {
+                  observe(entry);
+                }
+              }
+            },
+          ]),
+          Effect.map((replies) => (consumption.length ? { replies, consumption } : replies)),
         );
       },
     );

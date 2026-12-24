@@ -77,8 +77,6 @@ npx tractorbeam inspect
 
 `inspect` shows the [execution profile](fn.md#count-attempts-and-retries) for each function and outbox across runs. Check `retries` even when `failed` is zero: a later attempt can succeed. A handler can send several provider requests or none, so these counts alone can't tell you what the provider billed.
 
-For `Ai.generateObject` and `Ai.embed`, `inspect` also shows [provider token counts](ai.md#measure-provider-usage). In `inspect --json`, compare `usage[].reports` with `inputReports` and `outputReports` to see how many reports contributed to each total. A total is `null` if no report included that count.
-
 Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
 
 ### Check work from a script or coding agent
@@ -99,7 +97,34 @@ npx tractorbeam inspect --json
 
 Wrap the Effect returned by `LocalPipelineEngine.run` with `program.pipe(Pipeline.onEvent(Effect.log))` to see physical calls start and finish. Keep observers short: the engine waits for them before continuing. `yield* program.pipe(Pipeline.withReport)` returns `{ value, report }`. `report.functions` counts starts and worker replies by function across the whole run. A retry can produce a failed reply and then a successful one for the same logical call.
 
-Inside a local handler, `yield* model.consume({ tokens: actualTokens })` reports consumption using the resource's demand schema. `report.consumption` holds those observations by physical call ID for this run only. An absent observation means usage is unknown. Reporting usage doesn't change reservations or persist consumption in SQLite.
+`report.consumption` lists the amounts reported during this run by physical call ID. For totals across runs, query the resource's `consumption` relation or run `npx tractorbeam inspect`.
+
+### Compare demand with measured consumption
+
+Suppose you reserve 1,000 tokens before a call, then the provider reports 750 input tokens and 80 output tokens. The reservation still counts toward the limit. Record the two measurements separately from the estimate:
+
+```ts
+const Model = Resource.make("Model", {
+  demand: Schema.Struct({ tokens: Schema.Int }),
+  consumption: Schema.Struct({ inputTokens: Schema.Int, outputTokens: Schema.NullOr(Schema.Int) }),
+});
+```
+
+Declare `resources: [Model.require({ tokens: "estimatedTokens" })]` on the function and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.consume({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `consumption` schema, `consume` accepts the same fields as `demand`.
+
+```ts
+const totals = Query.from(Model.consumption)
+  .groupBy((c) => ({ functionId: c.functionId }))
+  .aggregate((c) => ({
+    reports: Query.count(),
+    measured: Query.count(c.amount.outputTokens),
+    outputTokens: Query.sum(c.amount.outputTokens),
+  }));
+```
+
+Each `consume` on a declared resource adds one row when the engine accepts the worker's reply, even if the function returned a typed failure. A retry can add more rows. Reusing an answer or redelivering the same completion adds none. A lost reply can leave no measurement. Use `null` for an unknown count and zero only for a reported zero. `inspect --json` shows `reports`, `measured` and `total` for each numeric field.
+
+The query sees only this pipeline's reports, even if other pipelines share the budget. Join `physicalCallId` to the function's `physicalCalls` to inspect a batch. `sequence` distinguishes multiple reports in one physical call. Count a batch total once before expanding its inputs. A local handler can also report an undeclared resource to `Pipeline.withReport`, but that observation lasts only for the run.
 
 ## Choose local storage
 

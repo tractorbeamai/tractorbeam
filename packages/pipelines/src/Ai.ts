@@ -1,11 +1,8 @@
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
-import * as Telemetry from "effect/ai/Telemetry";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import { RecordUsage } from "./internal/execution/usage.ts";
 import * as Fn from "./internal/fn.ts";
 import { type Children, mapField, readPath } from "./internal/query/value.ts";
 
@@ -17,28 +14,12 @@ export function embed<const N extends string>(name: N, options: Fn.ExecutionOpti
     error: Schema.Literal("InferenceFailed"),
     [Fn.Operation]: { name: "Ai.Embed" },
     run: (text) =>
-      Effect.gen(function* () {
-        const model = yield* EmbeddingModel.EmbeddingModel;
-        // Only the batch response carries usage, even for a single input.
-        const { embeddings, usage } = yield* model.embedMany([text]);
-
-        if (usage.inputTokens !== undefined) {
-          const record = yield* RecordUsage;
-
-          record({
-            model: null,
-            inputTokens: usage.inputTokens,
-            uncachedInputTokens: null,
-            cacheReadTokens: null,
-            cacheWriteTokens: null,
-            outputTokens: null,
-            textTokens: null,
-            reasoningTokens: null,
-          });
-        }
-
-        return embeddings[0]!.vector;
-      }).pipe(Effect.mapError(() => "InferenceFailed" as const)),
+      EmbeddingModel.EmbeddingModel.use((model) => model.embed(text)).pipe(
+        Effect.mapBoth({
+          onSuccess: (response) => response.vector,
+          onFailure: () => "InferenceFailed" as const,
+        }),
+      ),
   });
 }
 
@@ -128,45 +109,11 @@ export function generateObject<
           text += json + strings[i + 1]!;
         }
 
-        const record = yield* RecordUsage;
-        const previous = yield* Effect.serviceOption(Telemetry.CurrentSpanTransformer);
-
-        // Effect exposes the finish part before it validates structured output. A
-        // malformed answer can still cost tokens, even if the next try succeeds.
-        const observe: Telemetry.SpanTransformer = (event) => {
-          if (Option.isSome(previous)) {
-            previous.value(event);
-          }
-
-          const finish = event.response.find((part) => part.type === "finish");
-
-          if (!finish) {
-            return;
-          }
-
-          const { inputTokens, outputTokens } = finish.usage;
-
-          const counts = {
-            inputTokens: inputTokens.total ?? null,
-            uncachedInputTokens: inputTokens.uncached ?? null,
-            cacheReadTokens: inputTokens.cacheRead ?? null,
-            cacheWriteTokens: inputTokens.cacheWrite ?? null,
-            outputTokens: outputTokens.total ?? null,
-            textTokens: outputTokens.text ?? null,
-            reasoningTokens: outputTokens.reasoning ?? null,
-          };
-
-          if (Object.values(counts).some((n) => n !== null)) {
-            const metadata = event.response.find((part) => part.type === "response-metadata");
-            record({ model: metadata?.modelId ?? null, ...counts });
-          }
-        };
-
         const response = yield* LanguageModel.generateObject({
           objectName: name,
           schema: output,
           prompt: text,
-        }).pipe(Effect.provideService(Telemetry.CurrentSpanTransformer, observe));
+        });
 
         return response.value;
       }).pipe(Effect.mapError(() => "InferenceFailed" as const)),

@@ -377,13 +377,7 @@ it("separates JSON verification reports from program output", () => {
     report: { physicalCallsStarted: 5, successReplies: 5, failureReplies: 0 },
   });
 
-  const inspection = read("inspect", "--json");
-
-  expect(inspection.usage).toMatchObject([
-    { name: "Extract", reports: 2, inputTokens: 2, outputTokens: 2, cacheReadTokens: 0 },
-  ]);
-
-  expect(inspection.functions).toContainEqual(
+  expect(read("inspect", "--json").functions).toContainEqual(
     expect.objectContaining({ name: "ReadPage", succeeded: 3, attempts: 3, retries: 0 }),
   );
 
