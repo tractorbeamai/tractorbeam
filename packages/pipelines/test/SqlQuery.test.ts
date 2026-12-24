@@ -264,6 +264,12 @@ it("runs long predicates and arithmetic under Durable Object SQL limits", () => 
   ).toEqual([{ result: 0 }, { result: 25 }, { result: 6 }]);
 });
 
+// Rows with 40 more columns, which their type leaves out.
+const wide = () =>
+  q().extend((r) =>
+    Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`c${i}`, r.id])),
+  ) as unknown as ReturnType<typeof q>;
+
 const queries: Record<string, Query.Query<any>> = {
   "whole rows": q().select((r) => ({ r })),
   add: q().select((r) => ({ v: Query.add(r.x, r.y) })),
@@ -366,6 +372,19 @@ const queries: Record<string, Query.Query<any>> = {
   "left join": q()
     .leftJoin(items, (a, b) => Query.and(Query.eq(a.s, b.s), Query.lt(a.id, b.id)))
     .select((r) => ({ a: r.left.id, b: r.right.id, maybe: r.right.maybe, big: r.right.big })),
+  // Too wide to keep every column apart, so the compiler packs each side into one.
+  "a wide join of a join": wide()
+    .leftJoin(items, (a, b) => Query.eq(a.s, b.s))
+    .leftJoin(
+      wide().select((r) => r),
+      (pair, c) => Query.eq(pair.left.id, c.id),
+    )
+    .select((r) => ({
+      a: r.left.left.id,
+      b: r.left.right.id,
+      c: r.right.id,
+      big: r.left.right.big,
+    })),
   "an absent field stays absent": q()
     .extend((r) => ({ again: r.maybe, far2: r.far }))
     .select((r) => r),

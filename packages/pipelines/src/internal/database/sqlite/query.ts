@@ -61,14 +61,14 @@ function concat(parts: readonly string[]): string {
 }
 
 export function row(columns: Columns, alias: string, nullable = false) {
-  if (!columns.size) {
-    return "'{}'";
-  }
-
   return objectOf(references(columns, alias), nullable);
 }
 
 function objectOf(fields: Fields, nullable = false) {
+  if (!fields.size) {
+    return "'{}'";
+  }
+
   const parts = [...fields]
     .sort(([a], [b]) => (a < b ? -1 : 1))
     .map(([name, { sql, kind }]) => {
@@ -146,18 +146,58 @@ function given(args: readonly Value[], kind: Kind, body: string): Value {
   return { sql, kind, waits: true };
 }
 
+// A join names each side's columns after the side, such as `left` and `id`, until a step
+// reads one. Packing a side into JSON would make every read parse its whole row.
+const separator = "\u001f";
+
+// workerd allows 100 columns in a result. A wider join packs its sides instead.
+const widest = 80;
+
+const sideOf = (columns: Columns, side: string): Columns =>
+  new Map(
+    [...columns]
+      .filter(([name]) => name.startsWith(side + separator))
+      .map(([name, kind]) => [name.slice(side.length + 1), kind]),
+  );
+
+function rowOf(columns: Columns, alias: string, prefix = ""): string {
+  const names = new Set(Array.from(columns.keys(), (name) => name.split(separator)[0]!));
+
+  return objectOf(
+    new Map(
+      Array.from(names, (name) => {
+        const kind = columns.get(name);
+
+        const sql = kind
+          ? `${alias}.${quoted(prefix + name)}`
+          : rowOf(sideOf(columns, name), alias, prefix + name + separator);
+
+        return [name, { sql, kind: kind ?? "json" }];
+      }),
+    ),
+  );
+}
+
 function pathOf(
   columns: Columns,
   alias: string,
   [name, ...path]: readonly string[],
   original = columns,
+  prefix = "",
 ): Value {
   if (name === undefined) {
-    return { sql: row(original, alias), kind: "json" };
+    return { sql: rowOf(original, alias, prefix), kind: "json" };
   }
 
-  const sql = `${alias}.${quoted(name)}`;
-  return path.length ? { sql: field(sql, path), kind: "json" } : { sql, kind: columns.get(name)! };
+  const kind = columns.get(name);
+
+  if (!kind) {
+    const side = sideOf(columns, name);
+    return pathOf(side, alias, path, side, prefix + name + separator);
+  }
+
+  const sql = `${alias}.${quoted(prefix + name)}`;
+  return path.length ? { sql: field(sql, path), kind: "json" } : { sql, kind };
 }
 
 function cosine(a: string, b: string) {
@@ -598,8 +638,6 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
 
     function join(step: Extract<Step, { join: string }>) {
       const right = query(step.right);
-      const left = row(columns, "l");
-      const other = row(right.columns, "r", step.join === "left");
 
       const on = expr(
         step.on,
@@ -619,14 +657,32 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
           `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "anti" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${matches} AS r WHERE ${predicate})`,
         );
       } else {
+        const outer = step.join === "left";
+        const wide = columns.size + right.columns.size > widest;
+
+        const side = (name: string, from: Columns, alias: string, packed: string): Fields =>
+          wide || !from.size
+            ? new Map([[name, { kind: "json", sql: packed }]])
+            : new Map(
+                Array.from(from, ([column, kind]) => {
+                  const sql = `${alias}.${quoted(column)}`;
+                  const present = `coalesce(nullif(${sql}, ${absent}), 'null')`;
+                  const missable = outer && alias === "r" && kind === "json";
+                  return [name + separator + column, { kind, sql: missable ? present : sql }];
+                }),
+              );
+
+        // The left side can itself be a join, whose sides stay nested when packed.
+        const pair = new Map([
+          ...side("left", columns, "l", rowOf(columns, "l")),
+          ...side("right", right.columns, "r", row(right.columns, "r", outer)),
+        ]);
+
         store(
-          `SELECT ${left} AS "left", ${other} AS "right" FROM ${source} AS l ${step.join.toUpperCase()} JOIN (${right.sql}) AS r ON ${predicate}`,
+          `SELECT ${projection(pair)} FROM ${source} AS l ${step.join.toUpperCase()} JOIN (${right.sql}) AS r ON ${predicate}`,
         );
 
-        columns = original = new Map([
-          ["left", "json"],
-          ["right", "json"],
-        ]);
+        columns = original = columnsOf(pair);
       }
     }
 
