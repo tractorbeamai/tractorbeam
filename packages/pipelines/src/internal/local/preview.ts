@@ -8,7 +8,6 @@ import { EngineError } from "../engine.ts";
 import {
   count,
   eq,
-  type Expression,
   type Fields,
   from,
   or,
@@ -27,9 +26,6 @@ type Definition = { readonly id: string } & Required<Pipeline.Members>;
 
 type Preview = Effect.Success<ReturnType<typeof preview>>;
 type Calls = PipelinePlan.History["logicalCalls"];
-
-const having = <R extends string>(test: Expression<boolean, R>) =>
-  count(when(test, 1).otherwise(null));
 
 // How much of what these uses need is on record, and the calls still to create.
 const progress = Effect.fnUntraced(function* (
@@ -51,8 +47,10 @@ const progress = Effect.fnUntraced(function* (
       .semiJoin(demanded, (call, use) => eq(call.memoKey, use.key))
       .aggregate(({ status }) => ({
         total: count(),
-        answered: having(eq(status._tag, "Succeeded")),
-        unsuccessful: having(or(eq(status._tag, "Failed"), eq(status._tag, "Indeterminate"))),
+        answered: count(when(eq(status._tag, "Succeeded"), 1).otherwise(null)),
+        unsuccessful: count(
+          when(or(eq(status._tag, "Failed"), eq(status._tag, "Indeterminate")), 1).otherwise(null),
+        ),
       })),
   );
 
@@ -197,8 +195,8 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
           const [outcomes] = yield* db.rows(
             from(logicalCalls).aggregate(({ status }) => ({
               total: count(),
-              succeeded: having(eq(status._tag, "Succeeded")),
-              failed: having(eq(status._tag, "Failed")),
+              succeeded: count(when(eq(status._tag, "Succeeded"), 1).otherwise(null)),
+              failed: count(when(eq(status._tag, "Failed"), 1).otherwise(null)),
             })),
           );
 

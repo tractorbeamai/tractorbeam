@@ -6,29 +6,26 @@ import {
   asc,
   count,
   eq,
-  type Expression,
   expression,
-  type Fields,
   from,
   gt,
   isNotNull,
+  isSome,
   lte,
   min,
   mul,
   or,
-  type Query,
   when,
   bound,
   relation,
   view,
   type Lookup,
   type Relation,
-  type Source,
   type View,
 } from "../query/query.ts";
 import type { History, PipelinePlan, Use, Uses } from "../registration/plan.ts";
 import * as PhysicalCall from "./attempt.ts";
-import { last, startableStatuses, Status, Stored } from "./call.ts";
+import { Status, Stored } from "./call.ts";
 
 // Which work is needed, which can start and which is finished. These are queries for
 // the database to run, so nothing here reads a row.
@@ -49,24 +46,10 @@ const Call = Schema.Struct({
 
 const Key = Schema.Struct({ key: Schema.String });
 
-type Tag = (typeof Call.Type)["status"];
-
-const among = <R extends string>(tag: Expression<Tag, R>, first: Tag, ...rest: readonly Tag[]) => {
-  const is = (name: Tag): Expression<boolean, R> => eq(tag, name) as Expression<boolean, R>;
-  return or<Expression<boolean, R>, Expression<boolean, R>[]>(is(first), ...rest.map(is));
-};
-
 export const ids = (name: string, ids: Iterable<string>) =>
   relation(name, Id, { schema: Id, values: Array.from(ids, (id) => ({ id })) });
 
 export type Ids = Relation<typeof Id.fields>;
-
-/** Every row of each member. */
-export const union = <F extends Fields>(
-  id: string,
-  schema: Schema.Struct<F>,
-  members: readonly Source[],
-) => relation(id, schema, { schema, union: members });
 
 const Attempt = Schema.Struct({ id: Schema.String, attempt: Schema.Int });
 
@@ -81,7 +64,6 @@ export function make(
   { id: pipeline, name, logicalCalls, physicalCalls, dependencies, histories, order }: PipelinePlan,
   place: number,
 ) {
-  const definitions: View<unknown>[] = [];
   const schema = Schema.Struct({ id: Schema.String, lane: Schema.String, outbox: Schema.Boolean });
 
   const values = Array.from(histories.values(), ({ id, outbox }) => ({
@@ -92,25 +74,28 @@ export function make(
 
   const procedures = relation("procedures", schema, { schema, values });
 
-  const keep = <F extends Fields>(id: string, query: Query<F>) => {
-    const source = view(name("work", id), query, { keeps: "latest" });
-    definitions.push(source);
-    return source;
-  };
-
-  const running = keep(
-    "running",
+  const running = view(
+    name("work", "running"),
     from(physicalCalls)
       .where((call) => eq(call.status, "running"))
       .semiJoin(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select((call) => ({ id: call.physicalCallId })),
+    { keeps: "latest" },
   );
 
   // The calls and deliveries without an outcome.
-  const unsettled = keep(
-    "unsettled",
+  const unsettled = view(
+    name("work", "unsettled"),
     from(logicalCalls)
-      .where((c) => among(c.status._tag, "Queued", "Running", "Retrying", "Suspended", "Stopped"))
+      .where((call) =>
+        or(
+          eq(call.status._tag, "Queued"),
+          eq(call.status._tag, "Running"),
+          eq(call.status._tag, "Retrying"),
+          eq(call.status._tag, "Suspended"),
+          eq(call.status._tag, "Stopped"),
+        ),
+      )
       .join(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select(({ left: call, right: procedure }) => ({
         pipeline: expression(Schema.String, { literal: pipeline }),
@@ -127,6 +112,7 @@ export function make(
         input: call.input,
         status: call.status._tag,
       })),
+    { keeps: "latest" },
   );
 
   // Those whose outcome will never be known.
@@ -138,8 +124,8 @@ export function make(
   );
 
   // What the unsettled calls have requested.
-  const requests = keep(
-    "requests",
+  const requests = view(
+    name("work", "requests"),
     from(dependencies)
       .semiJoin(unsettled, (edge, call) => eq(edge.parentLogicalCallId, call.logicalCallId))
       .select((edge) => ({
@@ -148,6 +134,7 @@ export function make(
         physicalCallId: edge.physicalCallId,
         child: edge.childLogicalCallId,
       })),
+    { keeps: "latest" },
   );
 
   const suspended = from(unsettled)
@@ -175,22 +162,23 @@ export function make(
 
   // An outbox delivers in order, so it needs only its oldest unacknowledged
   // delivery, even one with no attempts left.
-  const oldest = (values.some(({ outbox }) => outbox) ? keep : view)(
-    "oldest",
+  const delivers = values.some(({ outbox }) => outbox);
+
+  const oldest = view(
+    delivers ? name("work", "oldest") : "oldest",
     from(logicalCalls)
       .semiJoin(procedures, (call, procedure) =>
         and(eq(call.functionId, procedure.id), eq(procedure.outbox, true)),
       )
       .where((call) =>
-        among(
-          call.status._tag,
-          "Queued",
-          "Running",
-          "Retrying",
-          "Suspended",
-          "Stopped",
-          "Failed",
-          "Indeterminate",
+        or(
+          eq(call.status._tag, "Queued"),
+          eq(call.status._tag, "Running"),
+          eq(call.status._tag, "Retrying"),
+          eq(call.status._tag, "Suspended"),
+          eq(call.status._tag, "Stopped"),
+          eq(call.status._tag, "Failed"),
+          eq(call.status._tag, "Indeterminate"),
         ),
       )
       .latestBy(
@@ -198,7 +186,7 @@ export function make(
         (call) => mul(call.sequence, -1),
       )
       .select((call) => ({ id: call.logicalCallId })),
-    procedures,
+    { keeps: delivers ? "latest" : "none" },
   );
 
   const answered = from(waits)
@@ -206,42 +194,58 @@ export function make(
     .select((wait) => ({ id: wait.parent }));
 
   // The suspended calls that no answer has reached yet.
-  const blocked = keep(
-    "blocked",
+  const blocked = view(
+    name("work", "blocked"),
     from(suspended)
       .antiJoin(answered, (call, { id }) => eq(call.id, id))
       .select((call) => call),
+    { keeps: "latest" },
   );
 
-  const demanded = union(
-    "demanded",
-    Key,
-    order.flatMap(({ levels }) => levels.flat().map(({ view }) => view)),
-  );
+  const demanded = relation("demanded", Key, {
+    schema: Key,
+    union: order.flatMap(({ levels }) => levels.flat().map(({ view }) => view)),
+  });
 
   // The queued calls that nothing in the pipeline needs. None of them starts, and no
   // insert waits for one. A call that has started runs to its end.
-  const idle = keep(
-    "idle",
+  const idle = view(
+    name("work", "idle"),
     from(unsettled)
       .where((call) => eq(call.status, "Queued"))
       .antiJoin(demanded, (call, use) => eq(call.memoKey, use.key))
       .antiJoin(requests, (call, edge) => eq(call.logicalCallId, edge.child))
       .antiJoin(oldest, (call, { id }) => eq(call.logicalCallId, id))
       .select((call) => ({ id: call.logicalCallId })),
+    { keeps: "latest" },
   );
 
-  const kept = { running, unsettled, idle, blocked };
-
   return {
-    definitions,
-    ...kept,
+    // Each comes after those it reads.
+    definitions: [
+      running,
+      unsettled,
+      requests,
+      ...(delivers ? [oldest] : []),
+      blocked,
+      idle,
+    ] as readonly View<unknown>[],
+    running,
+    unsettled,
+    idle,
+    blocked,
     // The calls that the inputs through a position still wait for. A delivery has no
     // position: it is done once recorded.
     accepted: (awaited: Ids, position: number) =>
       view(
         "accepted",
-        from(outstanding([kept], awaited))
+        from(relation("unsettled", Call, unsettled))
+          .antiJoin(
+            from(idle)
+              .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+              .select((call) => call),
+            (call, { id }) => eq(call.logicalCallId, id),
+          )
           .where((call) => isNotNull(call.since))
           .semiJoin(bound(position), (call, { at }) => lte(call.since, at))
           .select((call) => ({ id: call.logicalCallId })),
@@ -250,7 +254,13 @@ export function make(
     shared: (awaited: Ids, uses: View<{ readonly key: string }>) =>
       view(
         "shared",
-        from(outstanding([kept], awaited))
+        from(unsettled)
+          .antiJoin(
+            from(idle)
+              .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+              .select((call) => call),
+            (call, { id }) => eq(call.logicalCallId, id),
+          )
           .semiJoin(relation("keys", Key, uses), (call, use) => eq(call.memoKey, use.key))
           .select((call) => ({ id: call.logicalCallId })),
       ),
@@ -307,7 +317,7 @@ export function make(
       const origin = ids("origin", [parent]);
 
       const outcomes = from(logicalCalls)
-        .where((call) => among(call.status._tag, "Succeeded", "Failed"))
+        .where((call) => or(eq(call.status._tag, "Succeeded"), eq(call.status._tag, "Failed")))
         .select((call) => ({
           id: call.logicalCallId,
           status: expression(Schema.Json, { path: ["status"] }),
@@ -327,61 +337,37 @@ export function make(
 
 type Kept = Pick<Work, "unsettled" | "idle" | "blocked">;
 
-const unsettledIn = (works: readonly Pick<Kept, "unsettled">[]) =>
-  union(
-    "unsettled",
-    Call,
-    works.map(({ unsettled }) => unsettled),
-  );
+/**
+ * The attempts that can start by now in several pipelines. `first` is the lowest
+ * sequence number among those of the same function or outbox. `awaited` names the calls
+ * that running finite queries wait for.
+ */
+export function queue(works: readonly Kept[], awaited: Ids, now: number) {
+  const unsettled = relation("unsettled", Call, {
+    schema: Call,
+    union: works.map(({ unsettled }) => unsettled),
+  });
 
-// `awaited` names the calls that running finite queries wait for.
-const outstanding = (works: readonly Pick<Kept, "unsettled" | "idle">[], awaited: Ids) =>
-  view(
-    "outstanding",
-    from(unsettledIn(works))
+  const idle = relation("idle", Id, { schema: Id, union: works.map(({ idle }) => idle) });
+
+  const blocked = relation("blocked", Id, {
+    schema: Id,
+    union: works.map(({ blocked }) => blocked),
+  });
+
+  return view(
+    "queue",
+    from(unsettled)
+      .where((call) =>
+        or(eq(call.status, "Queued"), eq(call.status, "Retrying"), eq(call.status, "Suspended")),
+      )
       .antiJoin(
-        from(
-          union(
-            "idle",
-            Id,
-            works.map(({ idle }) => idle),
-          ),
-        )
+        from(idle)
           .antiJoin(awaited, (call, { id }) => eq(call.id, id))
           .select((call) => call),
         (call, { id }) => eq(call.logicalCallId, id),
       )
-      .select((call) => call),
-  );
-
-// The attempts that can start once their time comes.
-const startable = (works: readonly Kept[], awaited: Ids) =>
-  view(
-    "startable",
-    from(outstanding(works, awaited))
-      .where((call) => among(call.status, ...startableStatuses))
-      .antiJoin(
-        union(
-          "blocked",
-          Id,
-          works.map(({ blocked }) => blocked),
-        ),
-        (call, { id }) => eq(call.logicalCallId, id),
-      )
-      .select((call) => ({
-        ...call,
-        attempt: add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1)),
-      })),
-  );
-
-/**
- * The attempts that can start by now in several pipelines. `first` is the lowest
- * sequence number among those of the same function or outbox.
- */
-export const queue = (works: readonly Kept[], awaited: Ids, now: number) =>
-  view(
-    "queue",
-    from(startable(works, awaited))
+      .antiJoin(blocked, (call, { id }) => eq(call.logicalCallId, id))
       .extend((call) => ({
         first: min(call.sequence).over({ orderBy: call.sequence, partitionBy: call.lane }),
       }))
@@ -393,41 +379,70 @@ export const queue = (works: readonly Kept[], awaited: Ids, now: number) =>
         logicalCallId: call.logicalCallId,
         sequence: call.sequence,
         first: call.first,
-        attempt: call.attempt,
+        // A suspended attempt runs again under the same number.
+        attempt: add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1)),
         readyAt: call.readyAt,
         trace: call.trace,
         input: call.input,
         status: call.status,
       })),
   );
+}
 
 /**
  * When the next attempt comes due. It counts calls that nothing needs, since looking for
  * work too early is harmless.
  */
-export const next = (works: readonly Kept[], now: number) =>
-  view(
+export function next(works: readonly Kept[], now: number) {
+  const unsettled = relation("unsettled", Call, {
+    schema: Call,
+    union: works.map(({ unsettled }) => unsettled),
+  });
+
+  return view(
     "next",
-    from(unsettledIn(works))
+    from(unsettled)
       .semiJoin(bound(now), (call, { at }) => gt(call.readyAt, at))
       .aggregate((call) => ({ at: min(call.readyAt) })),
   );
+}
 
 export type Ready = Omit<typeof Call.Type, "lane" | "memoKey" | "since">;
 
 /** The attempts among these that can still start under the same number. */
-export const still = (work: Kept, awaited: Ids, attempts: readonly PhysicalCall.Attempt[]) => {
+export function still(
+  { unsettled, idle, blocked }: Kept,
+  awaited: Ids,
+  attempts: readonly PhysicalCall.Attempt[],
+) {
   const values = attempts.map(({ logicalCallId: id, attempt }) => ({ id, attempt }));
   const candidates = relation("attempts", Attempt, { schema: Attempt, values });
+
+  const startable = from(unsettled)
+    .where((call) =>
+      or(eq(call.status, "Queued"), eq(call.status, "Retrying"), eq(call.status, "Suspended")),
+    )
+    .antiJoin(
+      from(idle)
+        .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+        .select((call) => call),
+      (call, { id }) => eq(call.logicalCallId, id),
+    )
+    .antiJoin(blocked, (call, { id }) => eq(call.logicalCallId, id))
+    .select((call) => ({
+      id: call.logicalCallId,
+      attempt: add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1)),
+    }));
+
   return view(
     "still",
     from(candidates)
-      .semiJoin(startable([work], awaited), (next, call) =>
-        and(eq(next.id, call.logicalCallId), eq(next.attempt, call.attempt)),
+      .semiJoin(startable, (next, call) =>
+        and(eq(next.id, call.id), eq(next.attempt, call.attempt)),
       )
       .select((next) => next),
   );
-};
+}
 
 /** How many requests a call has made. */
 export function requested(dependencies: PipelinePlan["dependencies"], parent: string) {
@@ -494,12 +509,38 @@ export const interrupted = (
   );
 
 /** The calls that a restart decides again, each with the end of its last physical call. */
-export const recoverable = ({ logicalCalls, physicalCalls }: PipelinePlan, { unsettled }: Work) =>
-  view(
+export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { unsettled }: Work) {
+  // A suspended attempt runs again under the same number, so any other reply to
+  // that attempt came later.
+  const endings = from(physicalCalls)
+    .unnest(() => ({
+      member: expression(Schema.Array(PhysicalCall.Stored.fields.calls.value), { path: ["calls"] }),
+    }))
+    .where((call) => or(eq(call.status, "completed"), eq(call.status, "indeterminate")))
+    .select(({ member, status }) => ({
+      id: member.logicalCallId,
+      status,
+      result: member.result,
+      rank: add(
+        mul(member.attempt, 2),
+        when(eq(status, "completed"), when(isSome(member.result), 1).otherwise(0)).otherwise(1),
+      ),
+    }))
+    .distinct();
+
+  const last = from(endings)
+    .latestBy(
+      (ending) => ending.id,
+      (ending) => ending.rank,
+    )
+    .select((ending) => ending);
+
+  return view(
     "recoverable",
     from(logicalCalls)
-      .where((call) => among(call.status._tag, "Retrying", "Stopped"))
+      .where((call) => or(eq(call.status._tag, "Retrying"), eq(call.status._tag, "Stopped")))
       .semiJoin(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
-      .leftJoin(last(physicalCalls), (call, end) => eq(call.logicalCallId, end.id))
+      .leftJoin(last, (call, ending) => eq(call.logicalCallId, ending.id))
       .select(({ left, right }) => ({ call: left, status: right.status, result: right.result })),
   );
+}

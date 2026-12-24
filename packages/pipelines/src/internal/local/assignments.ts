@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import { Database, table, Transaction } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import { physicalCallId } from "../execution/attempt.ts";
-import { type Ids, ids, union, type Work } from "../execution/work.ts";
+import { type Ids, ids, type Work } from "../execution/work.ts";
 import { bound, eq, from, lte, max, min, relation, view } from "../query/query.ts";
 import { encode } from "../query/value.ts";
 import { StaleAssignment } from "../worker/protocol.ts";
@@ -97,10 +97,10 @@ export function holders(
       .select((lease) => ({ id: lease.physicalCallId })),
   );
 
-  return union("holders", names.schema, [
-    unopened,
-    ...Array.from(registered.values(), ({ work }) => work.running),
-  ]);
+  return relation("holders", names.schema, {
+    schema: names.schema,
+    union: [unopened, ...Array.from(registered.values(), ({ work }) => work.running)],
+  });
 }
 
 // The leases that ended by now.

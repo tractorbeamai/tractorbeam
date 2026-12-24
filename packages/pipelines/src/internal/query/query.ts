@@ -324,6 +324,18 @@ export const isSome = predicate<Option.Option<unknown>>()("isSome");
 export const isSuccess = predicate<Result.Result<unknown, unknown>>()("isSuccess");
 export const isFailure = predicate<Result.Result<unknown, unknown>>()("isFailure");
 
+/** `when` for values of any one schema. */
+export const choose = <S extends Schema.Schema<unknown>, R extends string>(
+  schema: S,
+  test: Expression<boolean, R>,
+  yes: Expression<S["Type"], R>,
+  no: Expression<S["Type"], R>,
+) =>
+  expression<S, R>(schema, {
+    op: "when",
+    args: [test, yes, no].map(operand),
+  });
+
 type AllFacts<Args> = Args extends [infer A, ...infer Rest]
   ? [...(A extends Proof<infer F extends unknown[]> ? F : []), ...AllFacts<Rest>]
   : [];

@@ -6,20 +6,18 @@ import * as Schema from "effect/Schema";
 import type { EngineError } from "../engine.ts";
 import {
   add,
-  and,
+  choose,
   coalesce,
   eq,
   expression,
   from,
   isSome,
-  isSuccess,
   mul,
   object,
   or,
   relation,
   view,
   when,
-  type Expression,
   type Query,
 } from "../query/query.ts";
 import {
@@ -129,8 +127,6 @@ const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: 
     Number.MAX_SAFE_INTEGER,
   );
 
-export const startableStatuses = ["Queued", "Retrying", "Suspended"] as const;
-
 /**
  * What a use from this input position makes of the call for its key. The first use
  * creates it. One from an earlier position moves it there, so that
@@ -216,6 +212,9 @@ export const visibleDependencies = (edges: DependencyTable, parents: Calls) =>
       functionId: edge.request.functionId,
     }));
 
+// `_tag` is a column here, so a schema's `make` can't build it.
+const tag = "_tag";
+
 type Table<S> = { kind: "table"; id: string; schema: S };
 
 const Event = Schema.Struct({
@@ -225,50 +224,6 @@ const Event = Schema.Struct({
   order: Schema.Int,
   status: Status,
 });
-
-/** Every member of every physical call, one row each. */
-const members = (physicalCalls: Table<typeof Physical>) =>
-  from(physicalCalls)
-    .unnest(() => ({
-      member: expression(Schema.Array(Physical.fields.calls.value), { path: ["calls"] }),
-    }))
-    .select(({ member, status }) => ({
-      id: member.logicalCallId,
-      attempt: member.attempt,
-      status,
-      result: member.result,
-    }));
-
-/**
- * How each call's last physical call ended. A suspended attempt runs again under the same
- * number, so any other end to that attempt came later.
- */
-export const last = (physicalCalls: Table<typeof Physical>) =>
-  from(
-    from(members(physicalCalls))
-      .where((end) => or(eq(end.status, "completed"), eq(end.status, "indeterminate")))
-      .select((end) => ({
-        id: end.id,
-        attempt: end.attempt,
-        status: end.status,
-        result: end.result,
-        rank: add(
-          mul(end.attempt, 2),
-          when(eq(end.status, "completed"), when(isSome(end.result), 1).otherwise(0)).otherwise(1),
-        ),
-      }))
-      .distinct(),
-  )
-    .latestBy(
-      (end) => end.id,
-      (end) => end.rank,
-    )
-    .select((end) => end);
-
-const tagged = <R extends string = "subquery">(
-  tag: (typeof Status.Type)["_tag"],
-  fields: Readonly<Record<string, Expression<unknown, R>>> = {},
-) => object<typeof Status, R>(Status, { ["_tag"]: tag, ...fields });
 
 /**
  * Every call, with its status: the latest thing on record about it. Within an attempt, a
@@ -288,32 +243,44 @@ export function derive({
     id: call.logicalCallId,
     attempt: expression(Schema.Int, { literal: 0 }),
     order: expression(Schema.Int, { literal: 0 }),
-    status: tagged("Queued"),
+    status: object(Status, { [tag]: "Queued" }),
   }));
 
-  // One attempt can suspend several times.
-  const suspended = from(members(physicalCalls))
-    .where((call) => and(eq(call.status, "completed"), eq(isSome(call.result), false)))
+  // Read each physical call once. A failure or a lost reply leaves a decision instead.
+  const replies = from(physicalCalls)
+    .unnest(() => ({
+      member: expression(Schema.Array(Physical.fields.calls.value), { path: ["calls"] }),
+    }))
+    .where((call) => or(eq(call.status, "running"), eq(call.status, "completed")))
+    .select((call) => ({
+      id: call.member.logicalCallId,
+      attempt: call.member.attempt,
+      running: eq(call.status, "running"),
+      answered: isSome(call.member.result),
+      reply: expression(Schema.String, { path: ["member", "result", "value", "_tag"] }),
+      value: expression(Schema.Json, { path: ["member", "result", "value", "success"] }),
+    }));
+
+  // One attempt can suspend several times, which leaves equal rows.
+  const replied = from(replies)
+    .where((call) => or(eq(call.answered, false), eq(call.reply, "Success")))
     .select((call) => ({
       id: call.id,
       attempt: call.attempt,
-      order: expression(Schema.Int, { literal: 0 }),
-      status: tagged("Suspended"),
+      order: when(call.running, 2).otherwise(when(call.answered, 1).otherwise(0)),
+      status: choose(
+        Status,
+        call.running,
+        object(Status, { [tag]: "Running" }),
+        choose(
+          Status,
+          call.answered,
+          object(Status, { [tag]: "Succeeded", value: call.value }),
+          object(Status, { [tag]: "Suspended" }),
+        ),
+      ),
     }))
     .distinct();
-
-  const answers = from(members(physicalCalls))
-    .where((call) => isSome(call.result))
-    .select((call) => ({ id: call.id, attempt: call.attempt, result: call.result.value }));
-
-  const succeeded = from(answers)
-    .where((call) => isSuccess(call.result))
-    .select((call) => ({
-      id: call.id,
-      attempt: call.attempt,
-      order: expression(Schema.Int, { literal: 1 }),
-      status: tagged("Succeeded", { value: call.result.success }),
-    }));
 
   const decided = from(decisions).select((decision) => ({
     id: decision.logicalCallId,
@@ -322,26 +289,14 @@ export function derive({
     status: decision.status,
   }));
 
-  const running = from(members(physicalCalls))
-    .where((call) => eq(call.status, "running"))
-    .select((call) => ({
-      id: call.id,
-      attempt: call.attempt,
-      order: expression(Schema.Int, { literal: 2 }),
-      status: tagged("Running"),
-    }));
-
-  const events = relation("events", Event, {
-    schema: Event,
-    union: [queued, suspended, succeeded, decided, running],
-  });
+  const events = relation("events", Event, { schema: Event, union: [queued, replied, decided] });
 
   const latest = from(events)
     .latestBy(
       (event) => event.id,
       (event) => add(mul(event.attempt, 3), event.order),
     )
-    .select((event) => event);
+    .select((event) => ({ id: event.id, attempt: event.attempt, status: event.status }));
 
   const current = from(calls)
     .join(latest, (call, event) => eq(call.logicalCallId, event.id))
