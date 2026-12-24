@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
+import { summarize } from "../fn.ts";
 import {
   count,
   eq,
@@ -194,28 +195,14 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const functions = [];
 
         for (const [name, { logicalCalls, physicalCalls }] of histories) {
-          const [outcomes] = yield* db.rows(
-            from(logicalCalls).aggregate(({ status }) => ({
-              total: count(),
-              succeeded: having(eq(status._tag, "Succeeded")),
-              failed: having(eq(status._tag, "Failed")),
-            })),
+          const [profile] = yield* db.rows(
+            summarize(
+              from(logicalCalls).select(({ status }) => ({ tag: status._tag })),
+              physicalCalls,
+            ),
           );
 
-          const [starts] = yield* db.rows(
-            from(physicalCalls).aggregate(() => ({ total: count() })),
-          );
-
-          const { total, succeeded, failed } = outcomes!;
-
-          functions.push({
-            name,
-            calls: total,
-            succeeded,
-            failed,
-            other: total - succeeded - failed,
-            physicalCalls: starts!.total,
-          });
+          functions.push({ name, ...profile! });
         }
 
         return { pipeline: pipeline.id, functions };

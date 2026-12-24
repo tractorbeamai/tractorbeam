@@ -107,7 +107,11 @@ it.effect(
       expect(changed.changes).toMatchObject([{ name: "Catalog" }]);
       expect(changed.resources).toMatchObject([{ inputs: 2, demand: { tokens: 21 } }]);
       const history = yield* LocalPipelineEngine.inspect(library);
-      expect(history.functions).toMatchObject([{ calls: 0 }]);
+
+      expect(history.functions).toMatchObject([
+        { calls: 0, physicalCalls: 0, attempts: 0, retries: 0 },
+      ]);
+
       expect(calls).toEqual([]);
       yield* sql`PRAGMA query_only = OFF`;
 
@@ -122,6 +126,14 @@ it.effect(
       const remaining = yield* LocalPipelineEngine.plan(edited);
 
       expect(remaining.resources).toMatchObject([{ inputs: 1, demand: { tokens: 9 } }]);
+      yield* sql`PRAGMA query_only = ON`;
+      const stored = yield* LocalPipelineEngine.inspect(library);
+
+      expect(stored.functions).toMatchObject([
+        { calls: 1, physicalCalls: 1, attempts: 1, retries: 0 },
+      ]);
+
+      expect(calls).toEqual(["solar"]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
 

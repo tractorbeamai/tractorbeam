@@ -15,7 +15,19 @@ import {
   Results,
   Suspended,
 } from "./execution/replay.ts";
-import { ExpressionTypeId, expression, type Expression, type KeyParts } from "./query/query.ts";
+import {
+  ExpressionTypeId,
+  expression,
+  type Expression,
+  type KeyParts,
+  from,
+  count,
+  eq,
+  gt,
+  sub,
+  when,
+  type Query,
+} from "./query/query.ts";
 import { project } from "./query/value.ts";
 import type { Requirement } from "./scheduling/resource.ts";
 import { batchRpc, type PhysicalRpc, Rejected } from "./worker/protocol.ts";
@@ -129,6 +141,72 @@ function historyTables<
       }),
     },
   } as const;
+}
+
+type Batches<O extends Schema.Top, E extends Schema.Top> = Query<
+  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "calls">
+>;
+
+// A parent can resume in another physical call without spending another attempt.
+function byAttempt<O extends Schema.Top, E extends Schema.Top>(batches: Batches<O, E>) {
+  return from(batches)
+    .unnest((batch) => ({ member: batch.calls }))
+    .groupBy(({ member }) => ({ logicalCallId: member.logicalCallId, attempt: member.attempt }))
+    .aggregate(() => ({ physicalCalls: count() }));
+}
+
+/** One row per logical call and attempt number, including attempts still in progress. */
+export function attempts<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+>(fn: Fn<N, I, O, E>) {
+  return byAttempt(from(fn.physicalCalls).select(({ calls }) => ({ calls })));
+}
+
+/** One row of cumulative execution counts. */
+export function profile<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+>(fn: Fn<N, I, O, E>) {
+  return summarize(
+    from(fn.logicalCalls).select(({ status }) => ({ tag: status._tag })),
+    from(fn.physicalCalls).select(({ calls }) => ({ calls })),
+  );
+}
+
+export function summarize<O extends Schema.Top, E extends Schema.Top>(
+  outcomes: Query<{ tag: Schema.Schema<string> }>,
+  batches: Batches<O, E>,
+) {
+  const logical = from(outcomes).aggregate(({ tag }) => ({
+    calls: count(),
+    succeeded: count(when(eq(tag, "Succeeded"), 1).otherwise(null)),
+    failed: count(when(eq(tag, "Failed"), 1).otherwise(null)),
+  }));
+
+  const totals = from(byAttempt(batches)).aggregate(({ attempt }) => ({
+    attempts: count(),
+    retries: count(when(gt(attempt, 1), 1).otherwise(null)),
+  }));
+
+  const starts = from(batches).aggregate(() => ({ physicalCalls: count() }));
+
+  return from(logical)
+    .crossJoin(starts)
+    .crossJoin(totals)
+    .select(({ left, right }) => ({
+      calls: left.left.calls,
+      succeeded: left.left.succeeded,
+      failed: left.left.failed,
+      other: sub(sub(left.left.calls, left.left.succeeded), left.left.failed),
+      physicalCalls: left.right.physicalCalls,
+      attempts: right.attempts,
+      retries: right.retries,
+    }));
 }
 
 function single<N extends string, I extends Schema.Top, O, E>(

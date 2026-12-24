@@ -378,7 +378,7 @@ it("separates JSON verification reports from program output", () => {
   });
 
   expect(read("inspect", "--json").functions).toContainEqual(
-    expect.objectContaining({ name: "ReadPage", succeeded: 3 }),
+    expect.objectContaining({ name: "ReadPage", succeeded: 3, attempts: 3, retries: 0 }),
   );
 
   const args = ["lookup", "--name", "Solar Turbines"];
