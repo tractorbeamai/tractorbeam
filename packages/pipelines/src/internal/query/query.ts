@@ -620,9 +620,11 @@ export interface View<A, F extends Fields = Fields> {
   readonly lookups: ReadonlyMap<string, Lookup>;
   // Which versions of a defined view the database keeps. Every transaction that writes
   // to a table defined together with the view makes a new one. With `every`, a cursor can
-  // name a version, and the view has no rows before the first. With `latest`, many reads
-  // share one computation. A view that keeps none is computed when read.
-  readonly keeps: "none" | "latest" | "every";
+  // name a version, and the view has no rows before the first. `committed` drops all but the
+  // last of those, which is enough to tell what a transaction changes. With `latest`, many
+  // reads share one computation, even within a transaction. A view that keeps none is
+  // computed when read.
+  readonly keeps: "none" | "latest" | "committed" | "every";
 }
 
 export function view<F extends Fields>(

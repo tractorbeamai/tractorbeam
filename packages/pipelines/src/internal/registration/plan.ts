@@ -288,7 +288,16 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       return {
         functionId,
         level,
-        view: view(`${id}/uses/${index}`, { schema, [Plan]: uses }, { ...options, lookups }),
+        view: view(
+          `${id}/uses/${index}`,
+          { schema, [Plan]: uses },
+          {
+            ...options,
+            lookups,
+            // Only a view's own rows have cursors.
+            keeps: options.keeps === "every" ? "committed" : options.keeps,
+          },
+        ),
       };
     });
 
@@ -301,7 +310,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   // A name covers the query too, so a cursor can't resume a different one.
   const install = (kind: string, { id, query }: { id: string; query: Query<Fields> }) =>
-    calling(name(kind, id, encode(query[Plan])), query, { sources, keeps: "every" });
+    calling(name(kind, id, encode(query[Plan])), query, {
+      sources,
+      keeps: kind === "outbox" ? "committed" : "every",
+    });
 
   const views = new Map(pipeline.views.map((item) => [item.id, install("view", item)]));
 

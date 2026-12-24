@@ -873,6 +873,44 @@ it.effect(
   },
 );
 
+it.effect("a view added on reopening calls its function for rows stored before it", () => {
+  const measure = Fn.make("Measure", {
+    input: Schema.String,
+    output: Schema.Int,
+    run: (text) => Effect.succeed(text.length),
+  });
+
+  const sizes = View.make("Sizes", {
+    query: Query.from(Requests).select((row) => ({ id: row.id, size: measure.call(row.text) })),
+  });
+
+  const before = Pipeline.make("Added", { inboxes: [Requests], functions: [measure] });
+
+  const after = Pipeline.make("Added", {
+    inboxes: [Requests],
+    functions: [measure],
+    views: [sizes],
+  });
+
+  return Effect.gen(function* () {
+    yield* Effect.gen(function* () {
+      const service = yield* before;
+      yield* service.evaluate(Requests.insert([a]));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(before)));
+
+    yield* Effect.gen(function* () {
+      const service = yield* after;
+      yield* service.evaluate(Requests.insert([{ id: "b", text: "goodbye" }]));
+      const { rows } = yield* service.snapshot(sizes);
+
+      expect(rows).toEqual([
+        { id: "a", size: 5 },
+        { id: "b", size: 7 },
+      ]);
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(after)));
+  }).pipe(Effect.provide(Layer.fresh(Sql)));
+});
+
 it.effect("an interrupted final write is indeterminate and cannot spend another attempt", () => {
   const started = Deferred.makeUnsafe<void>();
   let writes = 0;

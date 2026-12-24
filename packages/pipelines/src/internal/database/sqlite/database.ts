@@ -665,12 +665,19 @@ function make(existing?: ReadonlySet<string>) {
 
     // Stores a stale view's current rows as its latest version.
     const refresh = Effect.fnUntraced(function* (view: View<unknown>, stale: Set<View<unknown>>) {
-      if (view.keeps === "every") {
+      if (view.keeps === "every" || view.keeps === "committed") {
         const payload = yield* payloadOf(view, stale);
 
         yield* sql`INSERT INTO tb_versions (view_id, revision, row_data)
           SELECT ${view.id}, COALESCE(MAX(revision), 0) + 1, ${payload}
           FROM tb_versions WHERE view_id = ${view.id}`.pipe(DatabaseError.refail);
+
+        if (view.keeps === "committed") {
+          yield* sql`DELETE FROM tb_versions WHERE view_id = ${view.id}
+            AND revision < (SELECT max(revision) FROM tb_versions WHERE view_id = ${view.id})`.pipe(
+            DatabaseError.refail,
+          );
+        }
       } else {
         const statement = yield* refreshOf(view, stale);
         yield* sql.unsafe(statement.sql, statement.parameters).pipe(viewErrors(view));

@@ -238,6 +238,68 @@ describe("broken promises", () => {
     }),
   );
 
+  // ENGINE.md: an insert's wait covers "downstream calls it unlocks". "a" alone would
+  // divide by zero, so only the position of the shared call says that "a" needs it.
+  it.effect("an insert waits for a call it reuses in a query that fails on its inputs alone", () =>
+    Effect.gen(function* () {
+      const scored = yield* Deferred.make<void>();
+      const started = yield* Deferred.make<void>();
+      const labelled = yield* Deferred.make<void>();
+
+      const Score = Fn.make("Score", {
+        input: Schema.String,
+        output: Schema.Finite,
+        run: (id) => (id === "a" ? Deferred.await(scored).pipe(Effect.as(0)) : Effect.succeed(1)),
+      });
+
+      const Label = Fn.make("Label", {
+        input: Schema.NullOr(Schema.Finite),
+        output: Schema.String,
+        run: (share) =>
+          Deferred.succeed(started, undefined).pipe(
+            Effect.andThen(Deferred.await(labelled)),
+            Effect.as(`share ${share}`),
+          ),
+      });
+
+      const Scores = View.make("Scores", {
+        query: Query.from(Jobs).select((job) => ({ score: Score.call(job.id) })),
+      });
+
+      const Total = View.make("Total", {
+        query: Query.from(Scores).aggregate((job) => ({ score: sum(job.score) })),
+      });
+
+      const Labels = View.make("Labels", {
+        query: Query.from(Scores)
+          .crossJoin(Total)
+          .select(({ right: all }) => ({
+            label: Label.call(div(coalesce(all.score, 1), coalesce(all.score, 1))),
+          })),
+      });
+
+      const pipeline = Pipeline.make("Labels", {
+        inboxes: [Jobs],
+        functions: [Score, Label],
+        views: [Scores, Total, Labels],
+        outboxes: [],
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* pipeline;
+        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false });
+        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { wait: false });
+        yield* Deferred.await(started);
+        yield* Deferred.succeed(scored, undefined);
+        yield* service.snapshot(Scores).pipe(Effect.repeat({ until: (s) => s.rows.length === 2 }));
+        yield* finishDownstream(a, labelled);
+        const { rows } = yield* service.snapshot(Labels);
+        expect(rows).toEqual([{ label: "share 1" }, { label: "share 1" }]);
+        yield* b;
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+    }),
+  );
+
   // docs/reference/fn.md: "Handler defects and protocol errors stop the
   // affected calls". docs/reference/outbox.md, `Succeeded`: "Tractorbeam
   // recorded the acknowledgement."
