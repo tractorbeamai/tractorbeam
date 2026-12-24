@@ -23,7 +23,21 @@ npm install /tmp/pipelines.tgz effect
 
 ## Write commits that make release notes
 
-Release notes come from [conventional commits](https://www.conventionalcommits.org/en/v1.0.0/) that change `packages/pipelines`. `feat`, `fix` and `perf` commits appear under their own headings. Mark a breaking change with `!` and explain what a user must do in a `BREAKING CHANGE:` footer, on one line.
+For a single change, write a [conventional commit](https://www.conventionalcommits.org/en/v1.0.0/) title that tells a developer what they can do, such as `fix(cli/plan): Show zero required calls after a restart`. The release workflow reads commits that touch `packages/pipelines`. It groups `feat`, `fix` and `perf` by product area. Use `/` for a narrower scope, such as `cli/plan`.
+
+When a squash merge would hide several changes, put a single list under `## Release notes` in the PR body. GitHub copies the body into the squash commit. Keep the section when merging. For example:
+
+```md
+## Release notes
+
+- feat(cli): Read plans and query results with `--json`
+- feat(cli/run): Write the execution report to stderr and keep application output on stdout
+- feat(agents): Run `npx @tractorbeam/pipelines guide` before installing the SDK
+```
+
+Use one bullet per change with no blank lines between them. The list replaces the title. If the list is absent or a bullet doesn't follow the convention, the generator uses the title. It adds author names, PR and commit links, and a comparison with the previous tag.
+
+Mark a breaking change with `!` before the colon and tell readers what to change. For a single migration, put `BREAKING CHANGE: Pass output to Fn.make.` in its own paragraph after the list. The footer takes precedence over the title and appears first. For several migrations, write separate `!` bullets instead.
 
 ## Release
 

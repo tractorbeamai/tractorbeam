@@ -96,23 +96,50 @@ describe("release notes", () => {
       "Merge branch 'main'",
     ];
 
-    const commits = messages.flatMap((message, i) => parseCommit(`${i}`.repeat(40), message) ?? []);
+    const commits = messages.flatMap((message, i) =>
+      parseCommit(`${i}`.repeat(40), message, ["Ada"]),
+    );
 
     const link = (i: number) =>
-      `([${`${i}`.repeat(7)}](https://github.com/tractorbeamai/tractorbeam/commit/${`${i}`.repeat(40)}))`;
+      `· by **Ada** ([${`${i}`.repeat(7)}](https://github.com/tractorbeamai/tractorbeam/commit/${`${i}`.repeat(40)}))`;
 
-    expect(render(commits)).toBe(`### Breaking changes
+    expect(render(commits)).toBe(`### 🚨 Breaking changes
 
-- **fn:** Pass output to Fn.make. ${link(2)}
-- **view:** drop the row cache ${link(4)}
+- **fn**: Pass output to Fn.make. ${link(2)}
+- **view**: drop the row cache ${link(4)}
 
-### Features
+### 🚀 Features
 
-- **query:** add percentile ${link(0)}
+- **query**: add percentile ${link(0)}
 
-### Bug fixes
+### 🐞 Bug fixes
 
 - keep null keys ${link(3)}`);
+  });
+
+  it("keeps migration instructions when bullets replace the title", () => {
+    const notes = parseCommit(
+      "abc1234",
+      "feat(cli)!: rename run (#4)\n\n## Release notes\n\n- feat(cli): add plan\n\nBREAKING CHANGE: Use start\ninstead.\n\nSigned-off-by: Ada",
+      ["Ada"],
+    );
+
+    const output = render(notes);
+    const repo = "https://github.com/tractorbeamai/tractorbeam";
+    const source = `· by **Ada** in [#4](${repo}/pull/4) ([abc1234](${repo}/commit/abc1234))`;
+    expect(output).toContain(`Use start instead. ${source}`);
+    expect(output).toContain(`add plan ${source}`);
+    expect(output).not.toMatch(/rename run|Signed-off/);
+  });
+
+  it("falls back to the title for an unstructured list", () => {
+    const notes = parseCommit(
+      "abc1234",
+      "fix(cli): keep keys (#5)\n\n## Release notes\n- See the docs",
+      ["Ada"],
+    );
+
+    expect(render(notes)).toContain("keep keys · by **Ada** in [#5]");
   });
 
   it("puts each release first and records it once", () => {
@@ -166,6 +193,8 @@ describe("a release commit", () => {
     checkout = path.join(scratch, `checkout-${n}`);
     execFileSync("git", ["init", "--quiet", "--bare", "--initial-branch=main", origin]);
     execFileSync("git", ["clone", "--quiet", origin, checkout], { stdio: "pipe" });
+    // A developer's commit hooks can add co-authors to the fixture.
+    git(checkout, "config", "core.hooksPath", ".git/hooks");
     git(checkout, "checkout", "--quiet", "-B", "main");
     fs.mkdirSync(path.join(checkout, "packages/pipelines"), { recursive: true });
     fs.mkdirSync(path.join(checkout, "packages/testing"));
@@ -197,13 +226,51 @@ describe("a release commit", () => {
       git(origin, "rev-parse", "main"),
     );
 
+    change(`feat(cli): assorted changes (#17)
+
+## Release notes
+
+- feat(cli/plan): Show the work required for
+each query
+- feat(cli/run): Report calls
+- feat(cli/run): Preserve stdout
+- fix: Retain keys
+
+## Verification
+
+- feat: ignore this
+
+Co-authored-by: Ada <ada@example.com>
+Co-authored-by: Test <test@example.com>
+Co-authored-by: robot[bot] <robot@example.com>`);
+
+    const sha = git(checkout, "rev-parse", "HEAD");
     change("feat(query): add percentile");
     change("feat(docs): describe percentile", "README.md");
     await prepare("");
     expect(await commit("0.1.0-beta.2")).toMatchObject({ status: 0 });
 
     const notes = section(read("CHANGELOG.md"), "0.1.0-beta.2");
-    expect(notes).toMatch(/^### Features\n\n- \*\*query:\*\* add percentile \(\[.{7}\]\(\S+\)\)$/);
+    const repo = "https://github.com/tractorbeamai/tractorbeam";
+    const source = `· by **Test**, **Ada** in [#17](${repo}/pull/17) ([${sha.slice(0, 7)}](${repo}/commit/${sha}))`;
+
+    expect(notes).toContain(`### 🚀 Features
+
+- **cli**:
+  - **plan**:
+    - Show the work required for each query ${source}
+  - **run**:
+    - Report calls ${source}
+    - Preserve stdout ${source}
+- **query**:
+  - add percentile · by **Test**`);
+
+    expect(notes).toContain(`### 🐞 Bug fixes\n\n- Retain keys ${source}`);
+    expect(notes).not.toMatch(/assorted|ignore this|describe percentile|@example/);
+
+    expect(notes).toContain(
+      `[View changes on GitHub](${repo}/compare/v0.1.0-beta.1...v0.1.0-beta.2)`,
+    );
   });
 
   it("reuses the tag when a rerun finds the release already pushed", async () => {
