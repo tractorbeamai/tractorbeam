@@ -360,9 +360,14 @@ describe("publish", () => {
   function publish(tarball: string) {
     const npmrc = path.join(scratch, "npmrc");
     const host = registry.replace("http:", "");
-    fs.writeFileSync(npmrc, `registry=${registry}\n${host}:_authToken=test\nfetch-retries=0\n`);
 
-    return run(scratch, "node", [path.join(scripts, "publish.ts"), tarball], {
+    // A developer's private registry must not receive release reads or writes.
+    fs.writeFileSync(
+      npmrc,
+      `registry=http://127.0.0.1:1/\n@tractorbeam:registry=http://127.0.0.1:2/\n${host}:_authToken=test\nfetch-retries=0\n`,
+    );
+
+    return run(scratch, "node", [path.join(scripts, "publish.ts"), tarball, registry], {
       NPM_CONFIG_USERCONFIG: npmrc,
       NPM_CONFIG_CACHE: path.join(scratch, "npm-cache"),
     });

@@ -27,10 +27,15 @@
       "dependsOn": ["^transit"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/**/*.ts"]
     },
-    // Packs the package and installs it into a copy of the starter.
+    // Packs the SDK and tests the examples outside the workspace.
     "@tractorbeam/scripts#test": {
       "dependsOn": ["^transit"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/starters/**", "$TURBO_ROOT$/LICENSE"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/docs/**",
+        "$TURBO_ROOT$/examples/**",
+        "$TURBO_ROOT$/LICENSE"
+      ]
     },
     // Property tests against generated inputs, seeded at random unless
     // FUZZ_SEED is set, so a run is never cached.

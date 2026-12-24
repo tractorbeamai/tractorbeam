@@ -14,13 +14,16 @@ import * as Argument from "effect/cli/Argument";
 import * as CliError from "effect/cli/CliError";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
+import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Runtime from "effect/Runtime";
+import * as Schema from "effect/Schema";
 
 import { Entry, type Queries } from "./local/engine.ts";
 import type * as Preview from "./local/preview.ts";
@@ -68,12 +71,30 @@ const load = Effect.fnUntraced(function* (args: readonly string[]) {
   return module.default;
 });
 
-const execute = Effect.fnUntraced(function* (program: Effect.Effect<unknown>, reporting = true) {
+const jsonFlag = Flag.Boolean("json").pipe(Flag.withDefault(false));
+
+// A local query parameter named `json` still takes precedence after the query name.
+const Json = GlobalFlag.Setting("json")({
+  flag: jsonFlag.pipe(Flag.withDescription("Print JSON to stdout")),
+});
+
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const printJson = (value: unknown) => Effect.flatMap(encodeJson(value), Console.log);
+
+const execute = Effect.fnUntraced(function* (
+  program: Effect.Effect<unknown>,
+  command: "run" | "query",
+  json: boolean,
+) {
   const started = new Set<string>();
 
   const { value, report } = yield* program.pipe(
     onEvent((event) => {
-      if (!Predicate.isTagged(event, "PhysicalCallStarted") || started.has(event.functionId)) {
+      if (
+        json ||
+        !Predicate.isTagged(event, "PhysicalCallStarted") ||
+        started.has(event.functionId)
+      ) {
         return Effect.void;
       }
 
@@ -84,7 +105,16 @@ const execute = Effect.fnUntraced(function* (program: Effect.Effect<unknown>, re
     withReport,
   );
 
-  if (reporting) {
+  if (json && command === "query") {
+    const rows = yield* value;
+    return yield* printJson({ rows, report });
+  }
+
+  if (json) {
+    // The program owns stdout and may stream arbitrary output for its entire lifetime.
+    const line = yield* encodeJson({ success: Exit.isSuccess(value), report });
+    yield* Console.error(line);
+  } else if (command === "query" || Entry in program) {
     for (const fn of report.functions) {
       yield* Console.error(
         `${fn.functionId}: ${fn.physicalCallsStarted} started · ${fn.successReplies} succeeded · ${fn.failureReplies} failed`,
@@ -106,16 +136,27 @@ const execute = Effect.fnUntraced(function* (program: Effect.Effect<unknown>, re
 const run = Command.make(
   "run",
   {
+    json: jsonFlag.pipe(
+      Flag.withDescription(
+        "Write the final execution report as JSON to stderr; keep program output on stdout",
+      ),
+    ),
     args: Argument.String("args").pipe(
       Argument.withDescription("Passed to the program as process.argv.slice(2)"),
       Argument.variadic(),
     ),
   },
-  ({ args }) => Effect.flatMap(load(args), (program) => execute(program, Entry in program)),
+  ({ args, json }) => Effect.flatMap(load(args), (program) => execute(program, "run", json)),
 ).pipe(Command.withDescription(`Run ${entry} from the current directory`));
 
 const showPlan = Effect.fnUntraced(function* (app: Commands, query?: Query<Fields>) {
   const result = yield* app.plan(query);
+  const downstreamInputsMayChange = result.functions.some((f) => f.required || f.pending);
+
+  if (yield* Json) {
+    return yield* printJson({ ...result, downstreamInputsMayChange, includesFutureInserts: false });
+  }
+
   yield* Console.log(`${result.pipeline} · Distinct inputs visible from stored answers`);
 
   for (const change of result.changes) {
@@ -135,7 +176,7 @@ const showPlan = Effect.fnUntraced(function* (app: Commands, query?: Query<Field
     yield* Console.log("No function calls in this plan.");
   }
 
-  if (result.functions.some((f) => f.required || f.pending)) {
+  if (downstreamInputsMayChange) {
     yield* Console.log("More inputs may depend on answers not yet available.");
   }
 
@@ -160,7 +201,8 @@ const configured = Effect.gen(function* () {
 const cli = Effect.gen(function* () {
   const args = process.argv.slice(2);
   // Only these commands need the application's declarations to build their flags.
-  const app = args[0] === "query" || args[0] === "plan" ? yield* configured : undefined;
+  const command = args.find((arg) => !arg.startsWith("-"));
+  const app = command === "query" || command === "plan" ? yield* configured : undefined;
 
   const named = (action: "query" | "plan") =>
     Object.entries(app?.queries ?? {}).map(([name, builder]) => {
@@ -171,7 +213,13 @@ const cli = Effect.gen(function* () {
         flags,
         Effect.fnUntraced(function* (values) {
           const query = "decode" in builder ? yield* builder.decode(values) : builder;
-          return yield* action === "plan" ? showPlan(app!, query) : execute(app!.query(query));
+
+          if (action === "plan") {
+            return yield* showPlan(app!, query);
+          }
+
+          const json = yield* Json;
+          return yield* execute(app!.query(query), "query", json);
         }),
       );
     });
@@ -179,13 +227,23 @@ const cli = Effect.gen(function* () {
   const plan = Command.make("plan", {}, () => showPlan(app!)).pipe(
     Command.withDescription("Estimate continuous work or one named query over existing inputs"),
     Command.withSubcommands(named("plan")),
+    Command.withGlobalFlags([Json]),
   );
 
-  const query = Command.make("query", {}, () =>
-    Console.log(`Queries: ${Object.keys(app!.queries).join(", ") || "none"}`),
+  const query = Command.make(
+    "query",
+    {},
+    Effect.fnUntraced(function* () {
+      const queries = Object.keys(app!.queries);
+      const json = yield* Json;
+      return yield* json
+        ? printJson({ queries })
+        : Console.log(`Queries: ${queries.join(", ") || "none"}`);
+    }),
   ).pipe(
     Command.withDescription("Evaluate a named query without running the entry program"),
     Command.withSubcommands(named("query")),
+    Command.withGlobalFlags([Json]),
   );
 
   const inspect = Command.make(
@@ -194,13 +252,33 @@ const cli = Effect.gen(function* () {
     Effect.fnUntraced(function* () {
       const application = yield* configured;
       const result = yield* application.inspect;
+
+      if (yield* Json) {
+        return yield* printJson(result);
+      }
+
       yield* Console.log(`${result.pipeline} · Stored history`);
       yield* Console.table(result.functions);
     }),
-  ).pipe(Command.withDescription("Inspect recorded calls without starting workers"));
+  ).pipe(
+    Command.withDescription("Inspect recorded calls without starting workers"),
+    Command.withGlobalFlags([Json]),
+  );
+
+  const guide = Command.make(
+    "guide",
+    {},
+    Effect.fnUntraced(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const file = path.resolve(import.meta.dirname, "../../skills/building-pipelines/SKILL.md");
+      const markdown = yield* fs.readFileString(file);
+      process.stdout.write(markdown);
+    }),
+  ).pipe(Command.withDescription("Print the guide to building pipelines"));
 
   const root = Command.make("tractorbeam").pipe(
-    Command.withSubcommands([run, query, plan, inspect]),
+    Command.withSubcommands([run, query, plan, inspect, guide]),
   );
 
   return yield* Command.runWith(root, { version })(args);

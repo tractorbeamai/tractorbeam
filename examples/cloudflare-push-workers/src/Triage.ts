@@ -12,7 +12,7 @@ export const Failures = Inbox.make("Failures", {
   key: (failure) => `${failure.traceId}:${failure.callIndex}`,
 });
 
-const Classify = Ai.generateObject("Classify", {
+export const Classify = Ai.generateObject("Classify", {
   input: Schema.String,
   output: Schema.Struct({
     cause: Schema.Literals(["timeout", "permission", "rate-limit", "invalid-input", "other"]),

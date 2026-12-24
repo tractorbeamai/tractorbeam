@@ -1,0 +1,4 @@
+[t] Hiking
+##The battery lasted all weekend on the trail.
+[t] Recording
+##The battery died after an hour of recording video.

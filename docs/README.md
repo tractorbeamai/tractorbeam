@@ -38,11 +38,11 @@ Conversation ──► Read the promise once ──┐
 Booking updates ──► Latest status by ID ─┘
 ```
 
-Run the [tour audit](../examples/tour-audit/src/TourDemo.ts) from the repository root with Node.js 26.15.1 and pnpm 12.28.0. It uses a simulated model and needs no API key.
+Copy [the tour audit](../examples/tour-audit) and run these commands in the copy with Node.js 24 or later. It uses a simulated model and needs no API key.
 
 ```sh
-pnpm install
-pnpm --filter @tractorbeam/example-tour-audit dev
+npm install
+npm run dev
 ```
 
 Watch the reply enter the review queue when both bookings are active and leave when the original is canceled. Four booking updates, **one model call**.
@@ -90,11 +90,11 @@ An empty queue alone can't tell you whether the customer has just one booking. C
 
 ## Where to start
 
-To work with real documents, compare [forecasts with reported results](../starters/predictions/README.md) or [find the pages behind a name](../starters/context/README.md). Both starters read public PDFs with your own Reducto and OpenAI keys and reuse the answers when you ask a second question.
+To work with real documents, compare [forecasts with reported results](../examples/predictions/README.md) or [find the pages behind a name](../examples/context/README.md). Both examples read public PDFs with your own Reducto and OpenAI keys and reuse the answers when you ask a second question.
 
 You can also try this programming model in a single Node.js process, without setting up a database server or connecting a model provider. In [Getting started](getting-started.md), you'll build a pipeline that counts failures across agent sessions. You'll see which messages the classifier reads, then save its work in SQLite and run the program again.
 
-The guides below run examples from this repository. Clone it, then run `pnpm install` from its root with Node.js 26.15.1 and pnpm 12.28.0.
+Each guide uses a [standalone example](../examples/README.md). Copy its directory from the repository.
 
 ## Concepts
 

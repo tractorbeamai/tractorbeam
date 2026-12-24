@@ -2,7 +2,7 @@
 // OIDC identity. Uses only Node's standard library, so the job that can publish
 // installs nothing. Appends `latest` to $GITHUB_OUTPUT.
 //
-// Usage: node scripts/release/publish.ts <tarball>
+// Usage: node scripts/release/publish.ts <tarball> <registry>
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
@@ -10,12 +10,14 @@ import * as path from "node:path";
 
 import { isPrerelease } from "./version.ts";
 
-const [file] = process.argv.slice(2);
+const [file, registry] = process.argv.slice(2);
 
-if (!file) {
-  throw new Error("Usage: node scripts/release/publish.ts <tarball>");
+if (!file || !registry) {
+  throw new Error("Usage: node scripts/release/publish.ts <tarball> <registry>");
 }
 
+// npm prefers a scope's registry in .npmrc even over an explicit --registry.
+const destination = [`--registry=${registry}`, `--@tractorbeam:registry=${registry}`];
 const tarball = path.resolve(file);
 
 const { name, version } = JSON.parse(
@@ -25,7 +27,7 @@ const { name, version } = JSON.parse(
 /** A field of the registry's record, or undefined if npm has no such package or version. */
 function view(spec: string, field: string): unknown {
   // Without --prefer-online npm may answer from its cache.
-  const args = ["view", spec, field, "--json", "--prefer-online"];
+  const args = ["view", spec, field, "--json", "--prefer-online", ...destination];
   const { status, stdout, stderr } = spawnSync("npm", args, { encoding: "utf8" });
 
   if (status === 0) {
@@ -65,7 +67,7 @@ const published = view(spec, "dist.integrity");
 const integrity = `sha512-${createHash("sha512").update(fs.readFileSync(tarball)).digest("base64")}`;
 
 if (published === undefined) {
-  execFileSync("npm", ["publish", tarball, "--access", "public", "--tag", tag], {
+  execFileSync("npm", ["publish", tarball, "--access", "public", "--tag", tag, ...destination], {
     stdio: "inherit",
   });
 

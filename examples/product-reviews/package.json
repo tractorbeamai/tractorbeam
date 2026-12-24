@@ -10,15 +10,15 @@
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
-    "@effect/ai-openai": "catalog:",
-    "@effect/platform-node": "catalog:",
-    "@effect/sql-sqlite-node": "catalog:",
-    "@tractorbeam/pipelines": "workspace:*",
-    "effect": "catalog:"
+    "@effect/ai-openai": "4.2.1",
+    "@effect/platform-node": "4.2.1",
+    "@effect/sql-sqlite-node": "4.2.1",
+    "@tractorbeam/pipelines": "0.1.0-beta.1",
+    "effect": "4.2.1"
   },
   "devDependencies": {
-    "@types/node": "catalog:",
-    "tsx": "catalog:",
-    "typescript": "catalog:"
+    "@types/node": "26.6.12",
+    "tsx": "4.23.16",
+    "typescript": "7.0.2"
   }
 }

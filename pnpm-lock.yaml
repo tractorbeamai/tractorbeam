@@ -194,16 +194,10 @@ catalogs:
     '@anomaly/tear':
       specifier: 0.4.0
       version: 0.4.0
-    '@effect/ai-openai':
-      specifier: 4.2.1
-      version: 4.2.1
     '@effect/platform-node':
       specifier: 4.2.1
       version: 4.2.1
     '@effect/platform-node-shared':
-      specifier: 4.2.1
-      version: 4.2.1
-    '@effect/sql-sqlite-do':
       specifier: 4.2.1
       version: 4.2.1
     '@effect/sql-sqlite-node':
@@ -251,9 +245,6 @@ catalogs:
     tsrs:
       specifier: 0.25.0-ts7.1.0-beta
       version: 0.25.0-ts7.1.0-beta
-    tsx:
-      specifier: 4.23.16
-      version: 4.23.16
     typescript:
       specifier: 7.0.2
       version: 7.0.2
@@ -261,10 +252,10 @@ catalogs:
       specifier: 5.1.2
       version: 5.1.2
 
-pnpmfileChecksum: sha256-PDb/Nrk1E+rgzgCtf17C0dH42yP3d2C0uipKTzM/HnE=
+overrides:
+  '@tractorbeam/pipelines': workspace:*
 
-patchedDependencies:
-  '@alchemy.run/cloudflare@2.0.0-beta.88': 0ecaaeab970d03ad90981405504906c47e63000da43074b272137aee927eaa2d
+pnpmfileChecksum: sha256-PDb/Nrk1E+rgzgCtf17C0dH42yP3d2C0uipKTzM/HnE=
 
 importers:
 
@@ -334,32 +325,32 @@ importers:
   examples/analytics:
     dependencies:
       '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       tsx:
-        specifier: 'catalog:'
+        specifier: 4.23.16
         version: 4.23.16
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/cloudflare-do:
     dependencies:
       '@alchemy.run/cloudflare':
         specifier: 2.0.0-beta.88
-        version: 2.0.0-beta.88(patch_hash=0ecaaeab970d03ad90981405504906c47e63000da43074b272137aee927eaa2d)(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+        version: 2.0.0-beta.88(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
       '@effect/sql-sqlite-do':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
@@ -368,29 +359,32 @@ importers:
         specifier: 2.0.0-beta.88
         version: 2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@cloudflare/workers-types':
         specifier: 5.20261217.1
         version: 5.20261217.1
       '@effect/platform-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@tractorbeam/typescript-config':
+        specifier: 0.8.0
+        version: 0.8.0
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/cloudflare-push-workers:
     dependencies:
       '@alchemy.run/cloudflare':
         specifier: 2.0.0-beta.88
-        version: 2.0.0-beta.88(patch_hash=0ecaaeab970d03ad90981405504906c47e63000da43074b272137aee927eaa2d)(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+        version: 2.0.0-beta.88(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
       '@effect/sql-sqlite-do':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
@@ -399,155 +393,205 @@ importers:
         specifier: 2.0.0-beta.88
         version: 2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@cloudflare/workers-types':
         specifier: 5.20261217.1
         version: 5.20261217.1
       '@effect/platform-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
+      '@tractorbeam/typescript-config':
+        specifier: 0.8.0
+        version: 0.8.0
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
+        version: 7.0.2
+
+  examples/context:
+    dependencies:
+      '@effect/ai-openai':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
+      '@effect/sql-sqlite-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
+      '@tractorbeam/pipelines':
+        specifier: workspace:*
+        version: link:../../packages/pipelines
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.12
+        version: 26.6.12
+      typescript:
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/failures:
     dependencies:
       '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       tsx:
-        specifier: 'catalog:'
+        specifier: 4.23.16
         version: 4.23.16
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/github-triage:
     dependencies:
-      '@tractorbeam/connect-github':
-        specifier: workspace:*
-        version: link:../../packages/connect-github
+      '@effect/sql-sqlite-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
+        version: 26.6.12
+      tsx:
+        specifier: 4.23.16
+        version: 4.23.16
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
+  examples/predictions:
+    dependencies:
+      '@effect/ai-openai':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
+      '@effect/sql-sqlite-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
+      '@tractorbeam/pipelines':
+        specifier: workspace:*
+        version: link:../../packages/pipelines
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
+    devDependencies:
+      '@types/node':
+        specifier: 26.6.12
         version: 26.6.12
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/product-reviews:
     dependencies:
       '@effect/ai-openai':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@effect/platform-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)(redis@6.4.0)
       '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       tsx:
-        specifier: 'catalog:'
+        specifier: 4.23.16
         version: 4.23.16
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/search:
     dependencies:
       '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       tsx:
-        specifier: 'catalog:'
+        specifier: 4.23.16
         version: 4.23.16
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/tour-audit:
     dependencies:
       '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       tsx:
-        specifier: 'catalog:'
+        specifier: 4.23.16
         version: 4.23.16
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   examples/trace-mining:
     dependencies:
       '@effect/sql-sqlite-node':
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)
       '@tractorbeam/pipelines':
         specifier: workspace:*
         version: link:../../packages/pipelines
       effect:
-        specifier: 'catalog:'
+        specifier: 4.2.1
         version: 4.2.1
     devDependencies:
       '@types/node':
-        specifier: 'catalog:'
+        specifier: 26.6.12
         version: 26.6.12
       tsx:
-        specifier: 'catalog:'
+        specifier: 4.23.16
         version: 4.23.16
       typescript:
-        specifier: 'catalog:'
+        specifier: 7.0.2
         version: 7.0.2
 
   packages/alchemy: {}
@@ -3663,7 +3707,7 @@ snapshots:
       - proxy-agent
       - typescript
 
-  '@alchemy.run/cloudflare@2.0.0-beta.88(patch_hash=0ecaaeab970d03ad90981405504906c47e63000da43074b272137aee927eaa2d)(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))':
+  '@alchemy.run/cloudflare@2.0.0-beta.88(@cloudflare/workers-types@5.20261217.1)(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))':
     dependencies:
       '@alchemy.run/acme': 2.0.0-beta.88(alchemy@2.0.0-beta.88(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.1)
       '@alchemy.run/cloudflare-runtime': 2.0.0-beta.88(@distilled.cloud/cloudflare@1.0.0-rc.23(effect@4.2.1))(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(@types/node@26.6.12)(effect@4.2.1)(rolldown@1.2.16)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))

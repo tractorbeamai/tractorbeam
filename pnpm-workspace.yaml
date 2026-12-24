@@ -6,12 +6,14 @@ packages:
   - packages/*
   - scripts
 
+# Copied examples install from npm. In this workspace, exercise the SDK under development.
+overrides:
+  "@tractorbeam/pipelines": "workspace:*"
+
 catalog:
   "@anomaly/tear": 0.4.0
-  "@effect/ai-openai": 4.2.1
   "@effect/platform-node": 4.2.1
   "@effect/platform-node-shared": 4.2.1
-  "@effect/sql-sqlite-do": 4.2.1
   "@effect/sql-sqlite-node": 4.2.1
   "@effect/tsgo": 0.70.0
   "@effect/vitest": 4.2.1
@@ -28,7 +30,6 @@ catalog:
   oxlint-plugin-effect: 0.32.4
   oxlint-tsgolint: 7.0.2007
   testcontainers: 12.2.3
-  tsx: 4.23.16
   tsrs: 0.25.0-ts7.1.0-beta
   typescript: 7.0.2
   vitest: 5.1.2
@@ -41,5 +42,3 @@ allowBuilds:
   protobufjs: false
   ssh2: false
   workerd: true
-patchedDependencies:
-  "@alchemy.run/cloudflare@2.0.0-beta.88": patches/@alchemy.run__cloudflare@2.0.0-beta.88.patch

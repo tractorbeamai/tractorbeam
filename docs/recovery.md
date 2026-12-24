@@ -14,11 +14,12 @@ Suppose you're importing pages of traces. [Key the inbox](reference/inbox.md#ide
 
 Within the same pipeline and inbox, the first accepted row for each key wins. Changing the data under an existing key won't correct a mistake. To do that, [send a new revision](changes.md) with its own key.
 
-Try the [dashboard](../examples/failures/src/Failures.ts) with a fresh SQLite file after `pnpm install`:
+Try the [dashboard](../examples/failures/src/Failures.ts) with a fresh SQLite file inside a copy of `examples/failures`:
 
 ```sh
-pnpm --filter @tractorbeam/example-failures dev recovery.db
-pnpm --filter @tractorbeam/example-failures dev recovery.db
+npm install
+npm run dev -- recovery.db
+npm run dev -- recovery.db
 ```
 
 The first run sends the first two traces twice. The second run sends the traces again after a restart. Compare the totals: both runs count three failures. Only the first prints `classify` and `deliver`. SQLite kept the results and the record of successful deliveries, so neither the classifier nor the destination had to do that work again.

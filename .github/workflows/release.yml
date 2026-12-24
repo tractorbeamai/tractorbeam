@@ -148,7 +148,7 @@ jobs:
 
       - name: Publish
         id: publish
-        run: node scripts/release/publish.ts release/pipelines.tgz
+        run: node scripts/release/publish.ts release/pipelines.tgz https://registry.npmjs.org/
 
   github-release:
     name: Create the GitHub release

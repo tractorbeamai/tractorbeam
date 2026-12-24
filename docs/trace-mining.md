@@ -6,11 +6,11 @@ In this guide you'll build a ranking that counts [affected sessions separately f
 
 ## Run the offline demo
 
-From the repository root with Node 26.15.1 and pnpm installed, run:
+Inside a copy of `examples/trace-mining` with Node.js 24 or later, run:
 
 ```sh
-pnpm install
-pnpm --filter @tractorbeam/example-trace-mining dev
+npm install
+npm run dev
 ```
 
 The [demo](../examples/trace-mining/src/TraceDemo.ts) sends 20 synthetic transcripts to the local engine with SQLite in memory, one every 100 milliseconds. It supplies fixed model responses, so you need no API key. The console stands in for a dashboard and a search index. Watch the changes as traces arrive, then look for `Top failures`:

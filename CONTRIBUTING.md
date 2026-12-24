@@ -11,7 +11,7 @@ pnpm run ci
 
 `pnpm run ci` runs every check that a pull request must pass. While you work, run one file, such as `pnpm -C packages/pipelines test QuerySemantics.test.ts`. [AGENTS.md](AGENTS.md) describes the design preferences, package boundaries and test conventions, for people as well as agents.
 
-In the workspace, packages import each other's TypeScript sources, so there is nothing to build. npm installs compiled files instead, because Node doesn't run TypeScript under `node_modules`. [`Package.test.ts`](scripts/test/Package.test.ts) packs the package, installs the tarball into a copy of the [starters](starters) and runs both against simulated providers.
+Each [example](examples/README.md) installs a published SDK with npm. Inside this workspace, pnpm overrides that dependency with the local TypeScript sources. [`Package.test.ts`](scripts/test/Package.test.ts) copies the context and predictions examples out of the workspace, installs the SDK tarball in each project separately and runs both against simulated providers.
 
 To try an unreleased build in your own project, pack it and install the tarball:
 
@@ -40,24 +40,32 @@ Review the plan before deploying. Alchemy keeps state in `deploy/github/.alchemy
 
 [npm requires an existing package](https://docs.npmjs.com/cli/v11/commands/npm-trust/) before it can trust a workflow. Use npm 11.15 or later with an account that has 2FA enabled and can create packages in `@tractorbeam`.
 
-From a clean `main` checkout at version `0.0.0`, build and inspect the bootstrap package:
+From a clean `main` checkout at version `0.0.0`, build and inspect the bootstrap package. Run these steps in the same shell. The release workflow and `public_npm` both set the default and `@tractorbeam` registries because npm prefers a scoped registry over `--registry`.
 
 ```sh
-npm whoami
+public_npm() {
+  npm "$@" --registry=https://registry.npmjs.org/ --@tractorbeam:registry=https://registry.npmjs.org/
+}
+public_npm whoami
 pnpm -C packages/pipelines run build
 pnpm -C packages/pipelines pack --out "$PWD/pipelines.tgz"
-npm publish ./pipelines.tgz --access public --tag bootstrap --dry-run
+public_npm publish ./pipelines.tgz --access public --tag bootstrap --dry-run
 ```
 
-The next command makes `0.0.0` public. npm can point `latest` at the first version even with a separate tag. Register only the publishing job's identity, then check it:
+Confirm the dry run says `Publishing to https://registry.npmjs.org/`. The next command makes `0.0.0` public. npm can point `latest` at the first version even with a separate tag.
 
 ```sh
-npm publish ./pipelines.tgz --access public --tag bootstrap
-npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish
-npm trust list @tractorbeam/pipelines
+public_npm publish ./pipelines.tgz --access public --tag bootstrap
 ```
 
-The workflow uses [short-lived credentials](https://docs.npmjs.com/trusted-publishers/). Don't add an npm token to GitHub. Use **`0.1.0-beta.1`** for the first workflow run. Verify `npm view @tractorbeam/pipelines dist-tags` shows that version as `latest` before sharing the install command.
+Wait until `public_npm view @tractorbeam/pipelines@0.0.0 version` returns `0.0.0`, then register the publishing job and check its identity. Run `npm trust` directly because it accepts `--registry` but rejects the scoped flag in `public_npm`.
+
+```sh
+npm trust github @tractorbeam/pipelines --repo tractorbeamai/tractorbeam --file release.yml --env npm --allow-publish --registry=https://registry.npmjs.org/
+npm trust list @tractorbeam/pipelines --registry=https://registry.npmjs.org/
+```
+
+The workflow uses [short-lived credentials](https://docs.npmjs.com/trusted-publishers/). Don't add an npm token to GitHub. Use **`0.1.0-beta.1`** for the first workflow run. Verify `public_npm view @tractorbeam/pipelines dist-tags` shows that version as `latest` before sharing the install command.
 
 ### Choose a version
 

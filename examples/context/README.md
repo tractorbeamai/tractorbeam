@@ -1,21 +1,18 @@
 # Find the pages behind a name
 
-Where does Caterpillar mention Solar Turbines? This starter reads three pages from two public PDFs, builds a directory of the companies, brands, products and places they name, and looks one up. Each match comes back with its source: the PDF, the page number and the sentence that contains the name.
+Where does Caterpillar mention Solar Turbines? This example reads three pages from two public PDFs, builds a directory of the companies, brands, products and places they name, and looks one up. Each match comes back with its source: the PDF, the page number and the sentence that contains the name.
 
 You need Node.js 24 or later, a [Reducto](https://reducto.ai) API key and an [OpenAI](https://platform.openai.com) API key.
 
 ## Run it
 
-Download the starters and install their shared dependencies:
+Copy the `context` directory into your own project and run this inside it:
 
 ```sh
-mkdir context-library && cd context-library
-curl -fsSL https://github.com/tractorbeamai/tractorbeam/archive/main.tar.gz |
-  tar -xz --strip-components=2 tractorbeam-main/starters
-npm install && cd context
+npm install
 ```
 
-Put your keys in `.env`, which `.gitignore` already excludes:
+Put your keys in `.env` and keep that file out of version control:
 
 ```sh
 REDUCTO_API_KEY=...
@@ -82,8 +79,8 @@ If a key is missing, the program names the variable and stops before it creates 
 | File | What it holds |
 | --- | --- |
 | [`src/Library.ts`](src/Library.ts) | Your application: the extraction prompt, the catalog and the queries over it |
-| [`shared/Pages.ts`](../shared/Pages.ts) | The inbox of pages and the function that reads one |
-| [`shared/Providers.ts`](../shared/Providers.ts) | The Reducto client and the OpenAI model |
+| [`src/Pages.ts`](src/Pages.ts) | The inbox of pages and the function that reads one |
+| [`src/Providers.ts`](src/Providers.ts) | The Reducto client and the OpenAI model |
 | [`tractorbeam.run.ts`](tractorbeam.run.ts) | The documents to read, the database and the printed output |
 
-To use a different parser or model, change `../shared/Providers.ts`. The queries stay the same. TypeScript reports an error on `providers` if you leave out a service that your functions need. Learn how they work in the [Tractorbeam docs](https://github.com/tractorbeamai/tractorbeam/tree/main/docs).
+To use a different parser or model, change `src/Providers.ts`. The queries stay the same. TypeScript reports an error on `providers` if you leave out a service that your functions need. Learn how they work in the [Tractorbeam docs](https://github.com/tractorbeamai/tractorbeam/tree/main/docs).
