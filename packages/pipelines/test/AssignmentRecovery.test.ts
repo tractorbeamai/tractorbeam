@@ -20,7 +20,7 @@ import { Rejected, Control, exitCodec, StaleAssignment } from "../src/internal/w
 import { RpcId } from "../src/internal/worker/worker.ts";
 import { Sql } from "./sqlite.ts";
 
-const quota = Resource.make("Quota");
+const quota = Resource.make("Quota", { consumption: Schema.Struct({ pages: Schema.Int }) });
 
 const jobs = Inbox.make("Jobs", {
   schema: Schema.Struct({ id: Schema.Int }),
@@ -190,7 +190,16 @@ it.effect("a start that storage can't even record as stopped fails the wait", ()
 it.effect("after receipt rollback and restart only the committed reply can replay", () =>
   Effect.gen(function* () {
     const grant = yield* acquire;
-    const completion = { token: grant.token, exit: yield* reply(7) };
+    const usage = Query.from(quota.consumption).select((row) => row);
+
+    const exit = yield* encode(
+      Exit.succeed({
+        replies: [Result.succeed(7)],
+        consumption: [{ resource: "Quota", amount: { pages: 12 } }],
+      }),
+    );
+
+    const completion = { token: grant.token, exit };
     const sql = yield* SqlClient.SqlClient;
 
     yield* Effect.gen(function* () {
@@ -203,6 +212,8 @@ it.effect("after receipt rollback and restart only the committed reply can repla
       expect(Exit.isFailure(attempt)).toBe(true);
       const before = yield* service.snapshot(results);
       expect(before.rows).toEqual([]);
+      const uncommitted = yield* service.evaluate(usage);
+      expect(uncommitted).toEqual([]);
       yield* sql`DROP TRIGGER reject_receipt`;
     }).pipe(Effect.scoped);
 
@@ -226,6 +237,17 @@ it.effect("after receipt rollback and restart only the committed reply can repla
     expect(after.rows).toEqual([{ id: 7 }]);
     const calls = yield* service.evaluate(physicalCalls);
     expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
+
+    const committed = yield* service.evaluate(usage);
+
+    expect(committed).toEqual([
+      {
+        physicalCallId: calls[0]!.physicalCallId,
+        functionId: "Echo",
+        sequence: 0,
+        amount: { pages: 12 },
+      },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 

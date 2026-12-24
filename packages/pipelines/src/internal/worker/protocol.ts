@@ -13,9 +13,8 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-import { executionFields, ParentSpan } from "../execution/attempt.ts";
+import { executionFields, type Measurement, ParentSpan } from "../execution/attempt.ts";
 import type { Results, Suspended } from "../execution/replay.ts";
-import type { Usage } from "../execution/usage.ts";
 
 // The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
 export class Rejected extends Schema.TaggedError<Rejected>(
@@ -25,7 +24,7 @@ export class Rejected extends Schema.TaggedError<Rejected>(
 type Replies<O, E> = readonly (Result.Result<O, E> | typeof Suspended.Type)[];
 type Response<O, E> =
   | Replies<O, E>
-  | { readonly replies: Replies<O, E>; readonly usage: typeof Usage.Type };
+  | { readonly replies: Replies<O, E>; readonly consumption: readonly Measurement[] };
 
 export const unpack = <O, E>(response: Response<O, E>) =>
   "replies" in response ? response : { replies: response };
@@ -45,13 +44,20 @@ export type PhysicalRpc<
   Schema.Codec<
     Schema.Struct.Type<typeof executionFields> & {
       readonly results?: typeof Results.Type | undefined;
-      readonly reportUsage?: boolean;
+      readonly reportConsumption?: boolean;
       readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
     }
   >,
   Schema.Codec<Response<O, E>>,
   typeof Rejected
 >;
+
+export function response<S extends Schema.Top>(replies: S, measurement: Schema.Codec<Measurement>) {
+  return Schema.Union([
+    replies,
+    Schema.Struct({ replies, consumption: Schema.Array(measurement) }),
+  ]);
+}
 
 export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
   name: N,
@@ -60,14 +66,19 @@ export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
     output: Schema.Schema<O>;
     error: Schema.Schema<E>;
   },
+  measurement: Schema.Codec<Measurement> = Schema.Never,
 ) {
   return Rpc.make(name, {
     payload: {
       ...executionFields,
+      reportConsumption: Schema.optionalKey(Schema.Boolean),
       results: Schema.optionalKey(Schema.Never),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
-    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+    success: response(
+      Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+      measurement,
+    ),
     error: Rejected,
   });
 }

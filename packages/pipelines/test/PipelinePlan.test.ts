@@ -133,6 +133,10 @@ it.effect(
         { calls: 1, physicalCalls: 1, attempts: 1, retries: 0 },
       ]);
 
+      expect(stored.consumption).toEqual([
+        { resource: "Model", field: "tokens", reports: 1, measured: 1, total: 5 },
+      ]);
+
       expect(calls).toEqual(["solar"]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

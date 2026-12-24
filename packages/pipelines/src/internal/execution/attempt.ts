@@ -9,7 +9,6 @@ import * as Schema from "effect/Schema";
 import type { EngineError } from "../engine.ts";
 import { from, type Query } from "../query/query.ts";
 import type { Results, Suspended } from "./replay.ts";
-import type { Usage } from "./usage.ts";
 
 export const logicalCallId = Schema.String.check(Schema.isUUID(4));
 export const physicalCallId = Schema.String.check(Schema.isUUID(4));
@@ -73,10 +72,12 @@ export type Attempt = {
   results?: typeof Results.Type;
 };
 
+export type Measurement = { readonly resource: string; readonly amount: unknown };
+
 export type Outcome = Data.TaggedEnum<{
   Replied: {
     readonly replies: readonly (Result.Result<unknown, unknown> | typeof Suspended.Type)[];
-    readonly usage?: typeof Usage.Type;
+    readonly consumption?: readonly Measurement[];
   };
   Unknown: {};
   Rejected: { readonly error: EngineError };

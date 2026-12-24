@@ -24,7 +24,9 @@ type AnyImplementation<D, P extends Rpc.Any = Rpc.Any> = Layer.Layer<
   readonly [Resources]: readonly Requirement<never>[];
 };
 
-export type Member<D> = (D & { readonly [RpcId]: Rpc.Any }) | AnyImplementation<D>;
+export type Member<D> =
+  | (D & { readonly [RpcId]: Rpc.Any; readonly Live?: AnyImplementation<D> })
+  | AnyImplementation<D>;
 
 export type HandlerLayer<D, P extends Rpc.Any, R, Id extends string = never> = Layer.Layer<
   Rpc.Handler<P["_tag"]>,

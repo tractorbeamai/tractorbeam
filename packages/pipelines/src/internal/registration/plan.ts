@@ -3,13 +3,11 @@ import * as Graph from "effect/Graph";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import * as Struct from "effect/Struct";
 
 import { type Reads, table } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import * as PhysicalCall from "../execution/attempt.ts";
 import * as LogicalCall from "../execution/call.ts";
-import * as Usage from "../execution/usage.ts";
 import * as Fn from "../fn.ts";
 import * as Outbox from "../outbox.ts";
 import {
@@ -31,6 +29,7 @@ import {
   view,
 } from "../query/query.ts";
 import { encode } from "../query/value.ts";
+import type { Requirement } from "../scheduling/resource.ts";
 import { demand } from "./demand.ts";
 import type * as Pipeline from "./pipeline.ts";
 
@@ -145,8 +144,7 @@ function execution(name: (kind: string) => string) {
     key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
   });
 
-  const usage = table(name("usage"), Usage.Stored, { key: (row) => row.physicalCallId });
-  return { logicalCalls, physicalCalls, dependencies, usage };
+  return { logicalCalls, physicalCalls, dependencies };
 }
 
 // Only a single procedure's rows can use its codecs. Writes know the procedure;
@@ -182,21 +180,7 @@ function history(
     ),
   );
 
-  const usage = from(tables.usage)
-    .where((row) => eq(row.functionId, id))
-    .select((row) => Struct.omit(row, ["functionId"]));
-
-  return {
-    id,
-    outbox,
-    logical,
-    physical,
-    logicalCalls,
-    physicalCalls,
-    usage,
-    decodeInput,
-    decodeResult,
-  };
+  return { id, outbox, logical, physical, logicalCalls, physicalCalls, decodeInput, decodeResult };
 }
 
 // Where a query finds the recorded outcomes of a function's calls.
@@ -221,8 +205,23 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
   };
 }
 
+export type Resources = ReadonlyMap<string, readonly Requirement<never>[]>;
+
+function measurements(name: Name, resource: Requirement<never>) {
+  const { amount, ...metadata } = resource.consumption.schema.fields;
+
+  const schema = Schema.Struct({
+    ...metadata,
+    amount: Schema.Struct(Rec.map(amount.fields, Schema.toType)),
+  });
+
+  return table(name("consumption", resource.name), schema, {
+    key: ({ physicalCallId, sequence }) => encode([physicalCallId, sequence]),
+  });
+}
+
 /** The relations and queries a pipeline declares, in the order to evaluate them. */
-export function make(pipeline: Pipeline.LogicalPlan) {
+export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new Map()) {
   const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
 
   const system = (kind: string) => `tb_${kind}/${escape(pipeline.name)}`;
@@ -265,11 +264,23 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   );
 
   const historyReads = new Map<string, Query<Fields>>();
+  const consumption = new Map<string, ReturnType<typeof measurements>>();
 
   for (const fn of pipeline.functions) {
-    const { logicalCalls, physicalCalls, usage } = histories.get(fn.id)!;
+    for (const resource of resources.get(fn.id) ?? []) {
+      if (!consumption.has(resource.name)) {
+        const rows = measurements(name, resource);
+        consumption.set(resource.name, rows);
+
+        historyReads.set(
+          resource.consumption.id,
+          from(rows).select((row) => row),
+        );
+      }
+    }
+
+    const { logicalCalls, physicalCalls } = histories.get(fn.id)!;
     historyReads.set(fn.logicalCalls.id, LogicalCall.visible(logicalCalls));
-    historyReads.set(fn.usage.id, usage);
 
     historyReads.set(
       fn.dependencies.id,
@@ -333,7 +344,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     ...pipeline.outboxes.map((outbox) => ({ ...install("outbox", outbox), outbox: outbox.id })),
   ];
 
-  const order = ordered(pipeline, plans, views);
+  const order = ordered(pipeline, plans, views, resources);
 
   // Settle each view once, before its readers, in first-use order.
   const upstream = (query: Query<Fields>) => {
@@ -435,6 +446,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     clock,
     receipts,
     ...tables,
+    consumption,
     inboxes,
     functions,
     histories,
@@ -450,6 +462,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       clock,
       receipts,
       ...Array.from(inboxes.values(), ({ table }) => table),
+      ...consumption.values(),
       ...Object.values(tables),
     ],
   }));
@@ -460,6 +473,7 @@ function ordered(
   pipeline: Pipeline.LogicalPlan,
   plans: readonly Installed[],
   views: ReadonlyMap<string, Calling>,
+  resources: Resources,
 ): Result.Result<readonly Installed[], EngineError> {
   // The views and outboxes that each name in a query depends on. A function's
   // history depends on everything that calls the function.
@@ -483,8 +497,12 @@ function ordered(
   for (const fn of pipeline.functions) {
     const callers = plans.filter(({ view }) => calledFunctions(view.query).includes(fn.id));
 
-    for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies, fn.usage]) {
+    for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
       producers.set(id, callers);
+    }
+
+    for (const { consumption } of resources.get(fn.id) ?? []) {
+      producers.set(consumption.id, [...(producers.get(consumption.id) ?? []), ...callers]);
     }
   }
 

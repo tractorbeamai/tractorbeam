@@ -31,6 +31,7 @@ import { Requirements } from "../fn.ts";
 import type { Fields, Query } from "../query/query.ts";
 import { Observers } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
+import { ConsumptionObservers } from "../scheduling/resource.ts";
 import { resourceBudgets, fifo, type Item } from "../scheduling/scheduler.ts";
 import {
   type PhysicalRpc,
@@ -196,7 +197,7 @@ function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Physic
 
   return Effect.succeed({
     physicalCallId,
-    reportUsage: true,
+    reportConsumption: true,
     attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
@@ -264,6 +265,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const db = yield* Database;
   const observers = yield* Observers;
+  const consumptionObservers = yield* ConsumptionObservers;
 
   const assignments = yield* Assignments.make(
     new Map([...worker[Worker.Resources].values()].flat().map(({ key, schema }) => [key, schema])),
@@ -695,6 +697,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         db,
         assignments,
         observers,
+        consumptionObservers,
+        resources: worker[Worker.Resources],
         scope,
         exclusive,
         wake,
