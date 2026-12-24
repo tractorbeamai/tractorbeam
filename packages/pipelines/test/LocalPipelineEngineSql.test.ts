@@ -231,6 +231,45 @@ it.effect("HTTP timeouts exhaust the attempt budget and leave the outcome indete
   }).pipe(Effect.provide(Sql)),
 );
 
+it.effect("a lost call ends every caller above it without running them again", () => {
+  const started = Deferred.makeUnsafe<void>();
+  const text = { input: Schema.String, output: Schema.String };
+
+  const leaf = Fn.make("Leaf", {
+    ...text,
+    timeout: "1 second",
+    run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.never),
+  });
+
+  const middle = Fn.make("Middle", { ...text, run: (value) => leaf(value) });
+  const top = Fn.make("Top", { ...text, run: (value) => middle(value) });
+
+  const results = View.make("Results", {
+    query: Query.from(Requests).select((r) => ({ text: top.call(r.text) })),
+  });
+
+  const pipeline = Pipeline.make("Lost", {
+    inboxes: [Requests],
+    functions: [leaf, middle, top],
+    views: [results],
+  });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    const insert = yield* service.evaluate(Requests.insert([a]), { wait: false });
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 second");
+    yield* insert;
+
+    for (const fn of [leaf, middle, top]) {
+      const calls = yield* service.evaluate(Query.from(fn.logicalCalls).select((r) => r));
+      expect(calls.map((call) => call.status)).toEqual([{ _tag: "Indeterminate" }]);
+      const runs = yield* service.evaluate(Query.from(fn.physicalCalls).select((r) => r));
+      expect(runs).toHaveLength(1);
+    }
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+});
+
 const Events = Inbox.make("Events", {
   schema: Schema.Struct({
     id: Schema.String,

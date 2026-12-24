@@ -272,21 +272,16 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   // leaves them suspended, so they can continue after a reopen.
   const abandon = Effect.gen(function* () {
     const tx = yield* Transaction;
-    const abandoned: LogicalCall.LogicalCall[] = [];
+    const parents = yield* tx.rows(work.abandoned);
 
-    for (;;) {
-      const parents = yield* tx.rows(work.abandoned);
-
-      if (!parents.length) {
-        return abandoned;
-      }
-
-      for (const { functionId, memoKey } of parents) {
+    return yield* Effect.forEach(
+      parents,
+      Effect.fnUntraced(function* ({ functionId, memoKey }) {
         const call = yield* tx.get(historyOf(functionId).logical, memoKey);
-        const saved = yield* save(LogicalCall.abandon(call!));
-        abandoned.push(saved);
-      }
-    }
+        return yield* save(LogicalCall.abandon(call!));
+      }),
+      { concurrency: 1 },
+    );
   });
 
   // Records what the installed queries make of this transaction's writes.

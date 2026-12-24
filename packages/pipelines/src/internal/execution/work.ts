@@ -282,15 +282,19 @@ export function make(
           .select((call) => call),
       );
     },
-    // The suspended calls that wait for a child with no known result.
+    // The suspended calls that wait for a child with no known result, and their parents.
     abandoned: view(
       "abandoned",
       from(unsettled)
         .semiJoin(
-          from(waits)
-            .semiJoin(lost, (wait, { id }) => eq(wait.child, id))
-            .select((wait) => wait),
-          (call, wait) => eq(call.logicalCallId, wait.parent),
+          relation("reached", Id, {
+            seeds: lost,
+            edges: view(
+              "waiters",
+              from(waits).select((wait) => ({ parent: wait.child, child: wait.parent })),
+            ),
+          }),
+          (call, { id }) => eq(call.logicalCallId, id),
         )
         .select((call) => ({ functionId: call.functionId, memoKey: call.memoKey })),
     ),
