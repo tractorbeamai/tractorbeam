@@ -1,4 +1,8 @@
 {
+  "local: installed demand joins an in-flight finite call": [{ "value": -0, "nested": false }],
+  "local: pending inference leaves inboxes and execution queryable over a fixed set of inputs": [
+    { "copies": 1, "value": -0 }
+  ],
   "local: and/or keep a row whenever their arguments prove it, in any order": [
     { "rows": [{ "n": 1 }], "test": { "all": false, "left": "present", "right": "call" } },
     { "rows": [{ "n": 1 }], "test": { "all": false, "left": "call", "right": "present" } }

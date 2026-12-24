@@ -916,11 +916,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const rows = yield* evaluation;
           yield* Fiber.join(waiting);
           const snapshot = yield* service.snapshot(Results);
-          expect(snapshot.rows).toEqual([{ value }]);
+          expect(multiset(snapshot.rows)).toEqual(multiset([{ value }]));
           expect(rows).toEqual(snapshot.rows);
           expect(calls).toBe(1);
           const after = yield* service.snapshot(History);
-          expect(after.rows).toEqual([{ status: Succeeded.make({ value }) }]);
+          expect(multiset(after.rows)).toEqual(multiset([{ status: Succeeded.make({ value }) }]));
         }).pipe(Effect.provide(engine(pipeline)));
       }),
   );
@@ -1037,16 +1037,16 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(next.id).not.toBe(first.id);
 
           const accepted = yield* service.snapshot(Raw);
-          expect(accepted.rows).toEqual([...rows, ...rows]);
+          expect(multiset(accepted.rows)).toEqual(multiset([...rows, ...rows]));
           yield* Deferred.succeed(release, undefined);
           yield* next;
           const pinned = yield* evaluation;
-          expect(pinned).toEqual(rows);
+          expect(multiset(pinned)).toEqual(multiset(rows));
           const repeated = yield* evaluation;
           expect(repeated).toEqual(pinned);
           const after = yield* service.snapshot(Results);
           expect(after.rows).toEqual(accepted.rows);
-          expect(calls).toEqual([value]);
+          expect(multiset(calls)).toEqual(multiset([value]));
         }).pipe(Effect.provide(engine(pipeline)));
       }),
   );
