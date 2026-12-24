@@ -7,7 +7,6 @@ import {
   isNotNull,
   isNull,
   or,
-  Pipeline,
   Query,
   Outbox,
   View,
@@ -175,9 +174,6 @@ joined.where(({ right }) => isNull(right.traceId)).select(({ right }) => ({ id: 
 
 FailedTraces.select((t) => t).schema satisfies Schema.Schema<{ status: "failed" }>;
 
-AnalyzeTrace.logicalCalls.id satisfies `${string}/logicalCalls`;
-AnalyzeTrace.physicalCalls.id satisfies `${string}/physicalCalls`;
-Investigations.physicalCalls.id satisfies `${string}/physicalCalls`;
 Query.from(Investigations.deliveries).select((d) => ({ id: d.deliveryId }));
 // @ts-expect-error Outboxes track deliveries rather than function calls.
 Query.from(Investigations.logicalCalls);
@@ -260,17 +256,17 @@ logicalCalls
   category: string;
 }>;
 
-const events = Query.from({
-  kind: "table",
-  id: "events",
-  schema: Schema.Struct({
-    event: Schema.TaggedUnion({
-      Sent: { to: Schema.NullOr(Schema.String), cc: Schema.NullOr(Schema.String) },
-      Received: { from: Schema.String },
+const events = Query.from(
+  Inbox.make("events", {
+    schema: Schema.Struct({
+      event: Schema.TaggedUnion({
+        Sent: { to: Schema.NullOr(Schema.String), cc: Schema.NullOr(Schema.String) },
+        Received: { from: Schema.String },
+      }),
+      seq: Schema.Finite,
     }),
-    seq: Schema.Finite,
   }),
-});
+);
 
 // @ts-expect-error Only declared tags can be compared.
 events.where((e) => eq(e.event._tag, "Unknown"));
@@ -356,13 +352,6 @@ Query.from(Traces).where((t) =>
 );
 
 View.make("Analyses", { schema, query: Investigations.query });
-
-Pipeline.make("Direct", {
-  inboxes: [],
-  views: [Traces],
-  functions: [AnalyzeTrace],
-  outboxes: [Investigations],
-});
 
 Outbox.make("VectorIndex", {
   schema: Schema.Struct({ id: Schema.String, embedding: Schema.Array(Schema.Finite) }),

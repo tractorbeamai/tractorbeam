@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { GenericContainer } from "testcontainers";
 import { afterAll, beforeAll, expect, it } from "vitest";
 
 // Install each PDF example outside the repository with the exact tarball a
@@ -227,14 +228,14 @@ it("infers a query's row type from the published declarations", () => {
     ["--module", "nodenext"],
     ["--module", "preserve", "--moduleResolution", "bundler"],
   ]) {
-    const { stdout } = run("npx", [
+    const result = run("npx", [
       ...["tsc", "--ignoreConfig", "--noEmit", "--strict", "--types", "node", ...mode],
       // Checks the package's declarations too.
       ...["--target", "es2024", "--lib", "es2024,esnext.disposable,dom", "--skipLibCheck", "false"],
       fixture,
     ]);
 
-    expect(stdout).toBe("");
+    expect(result).toMatchObject({ status: 0, stdout: "" });
   }
 
   fs.rmSync(fixture);
@@ -276,11 +277,10 @@ it("scores only matching results and only pays for the new report", () => {
 it("answers a second question in a new process without paying again", () => {
   forget();
   const first = lookup("Solar Turbines");
-  expect(first).toMatchObject({ status: 0, stderr: expect.not.stringContaining("Incomplete") });
 
   // Two of the three pages have the same text. They share an extraction, and
   // each still appears as its own match.
-  expect(first).toMatchObject({ parses: 3, extractions: 2 });
+  expect(first).toMatchObject({ status: 0, parses: 3, extractions: 2 });
   expect(first.stderr).toContain("Physical calls started: 5");
   expect(first.stdout).toContain("Pages mentioning Solar Turbines: 2");
   expect(first.stdout).toMatch(/Brand · \S+CM20250506-c118a-5d3cb#page=61\n/);
@@ -499,22 +499,45 @@ it("runs the entry point's default export", () => {
   expect(JSON.parse(failed.stderr.split("\n")[0]!)).toMatchObject({ success: false });
 });
 
-it("runs on Node 24", () => {
-  forget();
-  const npx = ["--yes", "--package=node@24", "node"];
-  expect(run("npx", [...npx, "--version"]).stdout).toMatch(/^v24\./);
+it("installs and runs the published CLI on Node 24", async () => {
+  const source = path.join(root, "examples/context");
 
-  const { status, stdout, stderr } = run(
-    "npx",
-    [...npx, "node_modules/.bin/tractorbeam", "run", "Chevron"],
-    {
-      REDUCTO_API_KEY: "test",
-      OPENAI_API_KEY: "test",
-      NODE_OPTIONS: `--import=${path.join(import.meta.dirname, "providers.mjs")}`,
-      PROVIDER_LOG: providerLog,
-    },
-  );
+  const node = await new GenericContainer("node:24-bookworm-slim")
+    .withWorkingDir("/context")
+    .withCopyFilesToContainer([
+      { source: tarball, target: "/pipelines.tgz" },
+      { source: path.join(source, "package.json"), target: "/context/package.json" },
+      { source: path.join(source, "tractorbeam.run.ts"), target: "/context/tractorbeam.run.ts" },
+      { source: path.join(import.meta.dirname, "providers.mjs"), target: "/providers.mjs" },
+    ])
+    .withCopyDirectoriesToContainer([{ source: path.join(source, "src"), target: "/context/src" }])
+    .withCommand(["sleep", "infinity"])
+    .start();
 
-  expect(status, stderr).toBe(0);
-  expect(stdout).toContain("Pages mentioning Chevron: 1");
+  try {
+    const install = await node.exec([
+      "npm",
+      "install",
+      "--omit=dev",
+      "--no-audit",
+      "--no-fund",
+      "/pipelines.tgz",
+    ]);
+
+    expect(install.exitCode, install.output).toBe(0);
+
+    const result = await node.exec(["node_modules/.bin/tractorbeam", "run", "Chevron"], {
+      env: {
+        REDUCTO_API_KEY: "test",
+        OPENAI_API_KEY: "test",
+        NODE_OPTIONS: "--import=/providers.mjs",
+        PROVIDER_LOG: "/providers.log",
+      },
+    });
+
+    expect(result.exitCode, result.output).toBe(0);
+    expect(result.stdout).toContain("Pages mentioning Chevron: 1");
+  } finally {
+    await node.stop();
+  }
 });

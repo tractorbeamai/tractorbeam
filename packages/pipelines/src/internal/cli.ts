@@ -25,10 +25,10 @@ import * as Predicate from "effect/Predicate";
 import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 
-import { Entry, type Queries } from "./localPipelineEngine.ts";
-import { onEvent, withReport } from "./pipelineReport.ts";
-import type * as Preview from "./preview.ts";
-import type { Fields, Query } from "./query.ts";
+import { Entry, type Queries } from "./local/engine.ts";
+import type * as Preview from "./local/preview.ts";
+import type { Fields, Query } from "./query/query.ts";
+import { onEvent, withReport } from "./registration/pipeline.ts";
 
 const entry = "tractorbeam.run.ts";
 

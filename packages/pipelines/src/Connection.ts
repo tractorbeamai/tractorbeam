@@ -1,6 +1,6 @@
 import type * as Context from "effect/Context";
 
-import { named } from "./internal/service.ts";
+import { named } from "./internal/engine.ts";
 
 // Two accounts can offer the same client. The name identifies the service; the
 // deployment supplies its client and secrets through Layer.effect or Layer.succeed.

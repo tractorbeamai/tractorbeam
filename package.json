@@ -7,6 +7,7 @@
     "prepare": "effect-tsgo patch --oxlint --tsrs",
     "ci": "turbo run check check:fallow lint format test --concurrency=50%",
     "fuzz": "turbo run test:fuzz --continue",
+    "mutate": "stryker run",
     "check": "tsc --noEmit",
     "check:fallow": "fallow dead-code && fallow dupes && fallow health --complexity",
     "lint": "oxlint --type-aware --quiet oxfmt.config.ts oxlint.config.ts",
@@ -15,6 +16,8 @@
   },
   "devDependencies": {
     "@effect/tsgo": "catalog:",
+    "@stryker-mutator/core": "catalog:",
+    "@stryker-mutator/vitest-runner": "catalog:",
     "@tractorbeam/oxfmt-config": "catalog:",
     "@tractorbeam/oxlint-config": "catalog:",
     "@tractorbeam/typescript-config": "catalog:",
@@ -26,7 +29,8 @@
     "oxlint-tsgolint": "catalog:",
     "tsrs": "catalog:",
     "turbo": "2.11.14",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "vitest": "catalog:"
   },
   "engines": {
     "node": "26.15.1"

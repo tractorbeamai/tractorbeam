@@ -5,8 +5,8 @@ import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 import * as Stream from "effect/Stream";
 
-import { named } from "./internal/service.ts";
-import { stringify } from "./internal/value.ts";
+import { named } from "./internal/engine.ts";
+import { stringify } from "./internal/query/value.ts";
 import type { Fields } from "./Query.ts";
 
 // A webhook adapter authenticates the original bytes before acknowledging durable

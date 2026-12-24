@@ -7,3 +7,5 @@ node_modules/
 /.agents/references/
 lib/
 /packages/pipelines/docs/
+/.stryker-tmp/
+/reports/mutation/

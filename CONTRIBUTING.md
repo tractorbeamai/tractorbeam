@@ -2,7 +2,7 @@
 
 ## Set up
 
-Use Node.js 26.15.1 and pnpm 12.28.0. The submodules under `.agents/references` are optional reading and nothing builds from them.
+Use Node.js 26.15.1 and pnpm 12.28.0. Start Docker before running the full suite. Testcontainers installs the packed CLI in a clean Node 24 container to check the oldest supported runtime. The submodules under `.agents/references` are optional reading and nothing builds from them.
 
 ```sh
 pnpm install
@@ -20,6 +20,21 @@ pnpm -C packages/pipelines run build
 pnpm -C packages/pipelines pack --out /tmp/pipelines.tgz
 npm install /tmp/pipelines.tgz effect
 ```
+
+## Check what the SDK tests catch
+
+Run `pnpm run mutate` from the repository root when you have time for a long run. Stryker changes one expression at a time and checks whether the SDK or engine tests fail. Neither `pnpm run ci` nor the nightly fuzz job runs Stryker.
+
+Start with one file or a range of lines:
+
+```sh
+pnpm run mutate --mutate packages/pipelines/src/Inbox.ts
+pnpm run mutate --mutate packages/pipelines/src/internal/execution/call.ts:20-29
+```
+
+Open `reports/mutation/mutation.html` to inspect survivors. Add a test when a change affects a result, cost or failure a caller can observe. A timeout alone doesn't show that an assertion caught the change.
+
+The run skips mutations active only during module initialization. The CLI and placement tests run in separate processes, so they can't see the mutation active in Vitest. Regular CI covers those paths.
 
 ## Write commits that make release notes
 

@@ -7,9 +7,11 @@ import {
   Query,
   Resource,
   View,
+  Worker,
 } from "@tractorbeam/pipelines";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
@@ -18,6 +20,49 @@ import { Sql } from "./sqlite.ts";
 
 const GPU = Resource.make("GPU");
 const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
+
+it("rejects a token bucket with a zero refill window", () => {
+  expect(() =>
+    Resource.tokenBucket<{ tokens: typeof Schema.Finite }>({
+      limit: 2,
+      window: 0,
+      tokens: (demand) => demand.tokens,
+    }),
+  ).toThrow(RangeError);
+});
+
+it.effect.each(["policy", "function"])("rejects a second GPU declaration in a %s", (source) =>
+  Effect.gen(function* () {
+    const other = Resource.make("GPU");
+
+    const render = Fn.make("Render", {
+      input: Schema.Int,
+      output: Schema.Int,
+      resources: [GPU],
+      run: Effect.succeed,
+    });
+
+    const encode = Fn.make("Encode", {
+      input: Schema.Int,
+      output: Schema.Int,
+      resources: [other],
+      run: Effect.succeed,
+    });
+
+    const engine =
+      source === "policy"
+        ? LocalPipelineEngine.layerSql(Worker.make(render)).pipe(Layer.provide(other.layer()))
+        : LocalPipelineEngine.layerSql(Worker.make(render, encode)).pipe(
+            Layer.provide(GPU.layer()),
+          );
+
+    const exit = yield* Layer.build(engine).pipe(Effect.provide(Sql), Effect.exit);
+
+    expect(Exit.isFailure(exit) && exit.cause.toString()).toContain(
+      "Conflicting resource declarations",
+    );
+  }),
+);
 
 for (const limit of [1, 2]) {
   it.effect(`admits only ${limit} physical calls before a GPU slot is released`, () =>

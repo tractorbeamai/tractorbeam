@@ -1,37 +1,29 @@
 import { expect, it } from "@effect/vitest";
 import * as Arbitrary from "effect/Arbitrary";
 
-import { demand } from "../src/internal/demand.ts";
-import { encode } from "../src/internal/value.ts";
-import { evaluate, pending, unavailable } from "./evaluate.ts";
-import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
+import { encode } from "../src/internal/query/value.ts";
+import { demand } from "../src/internal/registration/demand.ts";
+import { evaluate, pending } from "./evaluate.ts";
+import {
+  between,
+  choices,
+  functions,
+  generate,
+  partial,
+  partialAnswers,
+  rows,
+  tables,
+} from "./generatedPlans.ts";
 
 const memoKey = (name: string, value: unknown) => encode([name, value]);
 
 it.prop(
   "demand finds each call the evaluator makes, as often as the evaluator makes it",
-  {
-    choices,
-    left: rows,
-    right: rows,
-    unanswered: Arbitrary.array(between(0, 6), { maxLength: 4 }),
-    ended: Arbitrary.array(between(0, 6), { maxLength: 4 }),
-  },
+  partial,
   ({ choices, left, right, unanswered, ended }) => {
     const plan = generate(choices);
     const sources = tables(left, right);
-
-    // Leaves some calls without an answer, chosen by key so equal calls agree.
-    const answer = (name: string, value: unknown) => {
-      const key = memoKey(name, value);
-      const bucket = [...key].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7;
-
-      if (unanswered.includes(bucket)) {
-        return pending;
-      }
-
-      return ended.includes(bucket) ? unavailable : functions[name]!(value);
-    };
+    const answer = partialAnswers(memoKey, unanswered, ended);
 
     const called: string[] = [];
 

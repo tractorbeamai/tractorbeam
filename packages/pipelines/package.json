@@ -75,10 +75,10 @@
     "@effect/platform-node-shared": "catalog:"
   },
   "devDependencies": {
+    "@anomaly/tear": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/sql-sqlite-node": "catalog:",
     "@effect/vitest": "catalog:",
-    "@tractorbeam/testing": "workspace:*",
     "@types/node": "catalog:",
     "effect": "catalog:",
     "typescript": "catalog:",

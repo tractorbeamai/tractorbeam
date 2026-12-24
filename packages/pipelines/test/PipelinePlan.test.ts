@@ -10,10 +10,35 @@ import {
   View,
   eq,
 } from "@tractorbeam/pipelines";
+import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+
+it.effect("inspection, planning and registration reject incompatible tables before writing", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE "tb_versions" (view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision))`;
+    const before = yield* sql`SELECT * FROM sqlite_master`;
+    const library = Pipeline.make("Library", {});
+
+    const failure = {
+      cause: { cause: "Incompatible SQLite schema for tb_versions; use a fresh database" },
+    };
+
+    const inspection = yield* Effect.flip(LocalPipelineEngine.inspect(library));
+    const preview = yield* Effect.flip(LocalPipelineEngine.plan(library));
+    const opening = library.pipe(Effect.provide(LocalPipelineEngine.layerSql(library)));
+    const registration = yield* Effect.flip(opening);
+    const after = yield* sql`SELECT * FROM sqlite_master`;
+    expect(inspection).toMatchObject(failure);
+    expect(preview).toMatchObject(failure);
+    expect(registration).toMatchObject(failure);
+    expect(after).toEqual(before);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it.effect(
   "plans distinct inputs without registering views, reserving capacity or starting calls",
@@ -98,4 +123,166 @@ it.effect(
 
       expect(remaining.resources).toMatchObject([{ inputs: 1, demand: { tokens: 9 } }]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+// Only numbers count, so neither a group nor a string in `extra` may add to a total.
+const demand = Schema.Struct({
+  group: Schema.String,
+  tokens: Schema.Finite,
+  extra: Schema.Union([Schema.Finite, Schema.String, Schema.Null]),
+});
+
+const Texts = Inbox.make("Texts", {
+  schema: Schema.Struct({
+    ...demand.fields,
+    reader: Schema.String,
+  }),
+});
+
+it.effect.prop(
+  "estimates the inputs that execution picks when different inputs share a key",
+  {
+    rows: Arbitrary.array(
+      Arbitrary.schema(
+        Schema.Struct({
+          group: Schema.Literals(["1", "2", "3"]),
+          reader: Schema.Literals(["first", "second", "query"]),
+          tokens: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 })),
+          extra: Schema.NullOr(Schema.Literals([0, 5, -2, "7", "1e3", "none"])),
+        }),
+      ),
+      { minLength: 1, maxLength: 12 },
+    ),
+    evaluated: Arbitrary.schema(Schema.Boolean),
+  },
+  Effect.fnUntraced(
+    function* ({ rows, evaluated }) {
+      const model = Resource.make("Model", { demand });
+      const slots = Resource.make("Slots");
+
+      const score = Fn.make("Score", {
+        input: Texts.schema,
+        output: Schema.Finite,
+        key: ["group"],
+        resources: [model, slots],
+        run: ({ tokens }) => Effect.succeed(tokens),
+      });
+
+      const readBy = (reader: string) => Query.from(Texts).where((row) => eq(row.reader, reader));
+
+      const viewOf = <N extends string>(reader: N) =>
+        View.make(reader, {
+          query: readBy(reader).select((row) => ({ score: score.call(row) })),
+        });
+
+      const first = viewOf("first");
+      const second = viewOf("second");
+      const members = { inboxes: [Texts], functions: [score] };
+      const before = Pipeline.make("Scores", members);
+      const after = Pipeline.make("Scores", { ...members, views: [first, second] });
+
+      const Policies = Layer.merge(model.layer(), slots.layer());
+
+      const recorded = Query.from(score.logicalCalls).select(({ memoKey, input }) => ({
+        key: memoKey,
+        tokens: input.tokens,
+        extra: input.extra,
+      }));
+
+      // A plan must leave out the calls on record, even those with another input.
+      const known = yield* Effect.gen(function* () {
+        const service = yield* before;
+        yield* service.evaluate(Texts.insert(rows));
+
+        yield* service.evaluate(
+          Query.from(Texts)
+            .where((row) => eq(row.group, "1"))
+            .select((row) => ({ score: score.call(row) })),
+        );
+
+        const found = yield* service.evaluate(recorded);
+        return new Set(found.map(({ key }) => key));
+      }).pipe(Effect.provide(Layer.provide(LocalPipelineEngine.layerSql(before), Policies)));
+
+      // Reads the views in another order than the pipeline declares them.
+      const query = readBy("query")
+        .leftJoin(second, (row, view) => eq(row.tokens, view.score))
+        .leftJoin(first, ({ left }, view) => eq(left.tokens, view.score))
+        .select(({ left }) => ({ score: score.call(left.left) }));
+
+      const plan = yield* LocalPipelineEngine.plan(after, evaluated ? query : undefined);
+
+      const calls = yield* Effect.gen(function* () {
+        const service = yield* after;
+
+        if (evaluated) {
+          yield* service.evaluate(query);
+        } else {
+          const unread = { group: "4", reader: "nobody", tokens: 1, extra: 1 };
+          yield* service.evaluate(Texts.insert([unread]));
+        }
+
+        return yield* service.evaluate(recorded);
+      }).pipe(Effect.provide(Layer.provide(LocalPipelineEngine.layerSql(after), Policies)));
+
+      const created = calls.filter(({ key }) => !known.has(key));
+      const extras = created.map(({ extra }) => extra).filter(Predicate.isNumber);
+      const total = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0);
+      expect(plan.functions).toMatchObject([{ required: created.length }]);
+
+      expect(plan.resources).toEqual(
+        created.length
+          ? [
+              {
+                name: "Model",
+                functionId: "Score",
+                inputs: created.length,
+                demand: {
+                  tokens: total(created.map(({ tokens }) => tokens)),
+                  ...(extras.length && { extra: total(extras) }),
+                },
+              },
+              { name: "Slots", functionId: "Score", inputs: created.length, demand: {} },
+            ]
+          : [],
+      );
+    },
+    (effect) => Effect.provide(effect, SqliteClient.layer({ filename: ":memory:" })),
+  ),
+);
+
+it.effect("a resource total that overflows fails the plan, as sum fails a query", () =>
+  Effect.gen(function* () {
+    const model = Resource.make("Model", { demand });
+
+    const score = Fn.make("Score", {
+      input: Texts.schema,
+      output: Schema.Finite,
+      resources: [model],
+      run: ({ tokens }) => Effect.succeed(tokens),
+    });
+
+    const pipeline = Pipeline.make("Scores", { inboxes: [Texts], functions: [score] });
+    const Live = Layer.provide(LocalPipelineEngine.layerSql(pipeline), model.layer());
+
+    const rows = ["first", "second"].map((reader) => ({
+      reader,
+      group: "1",
+      tokens: Number.MAX_VALUE,
+      extra: null,
+    }));
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(Texts.insert(rows));
+    }).pipe(Effect.provide(Live));
+
+    const query = Query.from(Texts).select((row) => ({ score: score.call(row) }));
+    const failed = yield* Effect.flip(LocalPipelineEngine.plan(pipeline, query));
+
+    expect(failed).toMatchObject({
+      _tag: "EngineError",
+      cause: { cause: { message: "sum must produce a finite number" } },
+    });
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

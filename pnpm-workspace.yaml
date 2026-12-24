@@ -17,6 +17,8 @@ catalog:
   "@effect/sql-sqlite-node": 4.2.1
   "@effect/tsgo": 0.70.0
   "@effect/vitest": 4.2.1
+  "@stryker-mutator/core": 10.2.0
+  "@stryker-mutator/vitest-runner": 10.2.0
   "@tractorbeam/oxfmt-config": 0.3.0
   "@tractorbeam/oxlint-config": 0.13.0
   "@tractorbeam/typescript-config": 0.8.0
@@ -29,6 +31,7 @@ catalog:
   # tsgolint; `effect-tsgo patch --oxlint` still requires tsgolint installed.
   oxlint-plugin-effect: 0.32.4
   oxlint-tsgolint: 7.0.2007
+  testcontainers: 12.2.3
   tsrs: 0.25.0-ts7.1.0-beta
   typescript: 7.0.2
   vitest: 5.1.2
@@ -37,4 +40,7 @@ catalogMode: prefer
 
 # Alchemy runs Workers locally in workerd, which downloads its binary on install.
 allowBuilds:
+  cpu-features: false
+  protobufjs: false
+  ssh2: false
   workerd: true

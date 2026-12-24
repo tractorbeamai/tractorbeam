@@ -4,5 +4,5 @@ export {
   type Statement,
   type Evaluation,
   type Service,
-} from "./internal/pipeline.ts";
-export { onEvent, withReport, type Event, type Report } from "./internal/pipelineReport.ts";
+} from "./internal/registration/pipeline.ts";
+export { onEvent, withReport, type Event, type Report } from "./internal/registration/pipeline.ts";

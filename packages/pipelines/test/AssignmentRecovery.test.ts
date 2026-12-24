@@ -6,18 +6,18 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database } from "../src/internal/database.ts";
-import { layerAssignments } from "../src/internal/localPipelineEngine.ts";
-import { Rejected } from "../src/internal/physicalRpc.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
-import { RpcId } from "../src/internal/worker.ts";
-import { Control, exitCodec, StaleAssignment } from "../src/internal/workerProtocol.ts";
+import { Database } from "../src/internal/database/database.ts";
+import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
+import { layerAssignments } from "../src/internal/local/engine.ts";
+import { Rejected, Control, exitCodec, StaleAssignment } from "../src/internal/worker/protocol.ts";
+import { RpcId } from "../src/internal/worker/worker.ts";
 import { Sql } from "./sqlite.ts";
 
 const quota = Resource.make("Quota");
@@ -75,10 +75,35 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
 
     const grant = yield* client.Acquire();
     yield* Fiber.interrupt(waiter);
+
+    const { physicalCallId, attempts } = yield* Schema.decodeEffect(
+      Schema.toCodecJson(echo.Live[RpcId].payloadSchema),
+    )(grant.payload);
+
+    const running = yield* service.evaluate(physicalCalls);
+
+    expect(running).toMatchObject([
+      {
+        physicalCallId,
+        status: "running",
+        calls: [{ ...attempts[0], result: Option.none() }],
+      },
+    ]);
+
     yield* TestClock.adjust(10_000);
     yield* client.Renew(grant);
     yield* TestClock.adjust(20_000);
     yield* client.Complete({ token: grant.token, exit: yield* reply(7) });
+    const completed = yield* service.evaluate(physicalCalls);
+
+    expect(completed).toMatchObject([
+      {
+        physicalCallId,
+        status: "completed",
+        calls: [{ ...attempts[0], result: Option.some(Result.succeed(7)) }],
+      },
+    ]);
+
     const snapshot = yield* service.snapshot(results);
     expect(snapshot.rows).toEqual([{ id: 7 }]);
     const stale = yield* Effect.flip(client.Renew(grant));
@@ -124,7 +149,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`assignments/charges/${quota.key}`)}
+      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`tb_assignments/charges/${quota.key}`)}
         BEGIN SELECT RAISE(ABORT, 'start failed'); END`;
 
       const waiting = yield* client.Acquire().pipe(Effect.forkChild);
@@ -162,7 +187,7 @@ it.effect("a start that storage can't even record as stopped fails the wait", ()
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
-it.effect("a failed receipt commit leaves the grant live and the reply unpublished", () =>
+it.effect("after receipt rollback and restart only the committed reply can replay", () =>
   Effect.gen(function* () {
     const grant = yield* acquire;
     const completion = { token: grant.token, exit: yield* reply(7) };
@@ -171,7 +196,7 @@ it.effect("a failed receipt commit leaves the grant live and the reply unpublish
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("assignments/receipts")}
+      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("tb_assignments/receipts")}
         BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`;
 
       const attempt = yield* Effect.exit(client.Complete(completion));
@@ -181,11 +206,26 @@ it.effect("a failed receipt commit leaves the grant live and the reply unpublish
       yield* sql`DROP TRIGGER reject_receipt`;
     }).pipe(Effect.scoped);
 
+    yield* Effect.gen(function* () {
+      const { service, client } = yield* open;
+      yield* client.Renew(grant);
+      yield* TestClock.adjust(21_000);
+      yield* client.Complete(completion);
+      yield* service.evaluate(jobs.insert([{ id: 7 }]));
+    }).pipe(Effect.scoped);
+
     const { service, client } = yield* open;
-    yield* client.Renew(grant);
-    yield* client.Complete(completion);
+    yield* client.Complete(structuredClone(completion));
+
+    const conflict = yield* Effect.flip(
+      client.Complete({ token: grant.token, exit: yield* reply(8) }),
+    );
+
+    expect(conflict).toEqual(StaleAssignment.make());
     const after = yield* service.snapshot(results);
     expect(after.rows).toEqual([{ id: 7 }]);
+    const calls = yield* service.evaluate(physicalCalls);
+    expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -244,37 +284,6 @@ it.effect(
       yield* TestClock.adjust(80_000);
       const history = yield* service.evaluate(physicalCalls);
       expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
-    }).pipe(Effect.scoped, Effect.provide(Sql)),
-);
-
-it.effect(
-  "a worker renews across restart and can replay only the accepted completion after another restart",
-  () =>
-    Effect.gen(function* () {
-      const grant = yield* acquire;
-      const completion = { token: grant.token, exit: yield* reply(7) };
-
-      yield* Effect.gen(function* () {
-        const { service, client } = yield* open;
-        yield* client.Renew(grant);
-        yield* TestClock.adjust(21_000);
-        yield* client.Complete(completion);
-        yield* service.evaluate(jobs.insert([{ id: 7 }]));
-      }).pipe(Effect.scoped);
-
-      const { service, client } = yield* open;
-      yield* client.Complete(structuredClone(completion));
-
-      const conflict = yield* Effect.flip(
-        client.Complete({ token: grant.token, exit: yield* reply(8) }),
-      );
-
-      expect(conflict).toEqual(StaleAssignment.make());
-      const snapshot = yield* service.snapshot(results);
-      const calls = yield* service.evaluate(physicalCalls);
-      expect(snapshot.rows).toEqual([{ id: 7 }]);
-
-      expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -359,5 +368,83 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     yield* service.evaluate(jobs.insert([{ id: 7 }]));
     const snapshot = yield* service.snapshot(results);
     expect(snapshot.rows).toEqual([{ id: 7 }]);
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
+
+it.effect("a batch leased before a redeploy keeps the children of every suspended member", () =>
+  Effect.gen(function* () {
+    const Child = Fn.make("Child", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: Effect.succeed,
+    });
+
+    const Parent = Fn.make("Parent", { input: Schema.Int, output: Schema.Int });
+
+    const Totals = View.make("Totals", {
+      query: Query.from(jobs).select((row) => ({ id: row.id, total: Parent.call(row.id) })),
+    });
+
+    const Redeployed = Pipeline.make("Redeployed", {
+      inboxes: [jobs],
+      functions: [Parent, Child],
+      views: [Totals],
+    });
+
+    const Batched = Parent.toLayer({
+      batch: { maxSize: 2, maxWait: 0 },
+      run: (inputs) => Effect.succeed(inputs.map((id) => Result.succeed(id))),
+    });
+
+    const Single = Parent.toLayer({ run: (id) => Child(id) });
+
+    const deploy = Effect.fnUntraced(function* (parent: typeof Batched | typeof Single) {
+      const Engine = Redeployed.layer.pipe(
+        Layer.provideMerge(layerAssignments(Worker.make(parent, Child))),
+        Layer.provide(SqlDatabase.layer),
+      );
+
+      const services = yield* Layer.build(Engine);
+      const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(services));
+      return { service: Context.get(services, Redeployed), client };
+    });
+
+    const grant = yield* Effect.gen(function* () {
+      const { service, client } = yield* deploy(Batched);
+
+      yield* service
+        .evaluate(jobs.insert([{ id: 1 }, { id: 2 }]), { wait: false })
+        .pipe(Effect.asVoid);
+
+      return yield* client.Acquire();
+    }).pipe(Effect.scoped);
+
+    const { service, client } = yield* deploy(Single);
+
+    const complete = Effect.fnUntraced(function* (token: string, replies: readonly unknown[]) {
+      const exit = yield* Schema.encodeUnknownEffect(exitCodec(Parent[RpcId]))(
+        Exit.succeed(replies),
+      );
+
+      yield* client.Complete({ token, exit });
+    });
+
+    yield* complete(grant.token, [
+      Result.succeed(10),
+      { _tag: "Suspended", calls: [{ functionId: "Child", input: 2 }] },
+    ]);
+
+    const child = yield* client.Acquire();
+    expect(child).toMatchObject({ tag: "Child", payload: { inputs: [2] } });
+    yield* complete(child.token, [Result.succeed(20)]);
+    const parent = yield* client.Acquire();
+    expect(parent).toMatchObject({ tag: "Parent", payload: { inputs: [2] } });
+    yield* complete(parent.token, [Result.succeed(20)]);
+    const { rows } = yield* service.snapshot(Totals);
+
+    expect(rows).toEqual([
+      { id: 1, total: 10 },
+      { id: 2, total: 20 },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );

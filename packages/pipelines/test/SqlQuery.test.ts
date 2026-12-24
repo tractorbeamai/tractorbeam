@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 
 import { describe, expect, it } from "@effect/vitest";
-import { Query } from "@tractorbeam/pipelines";
+import { Inbox, Query } from "@tractorbeam/pipelines";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -9,9 +9,7 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Database, table, Transaction, view } from "../src/internal/database.ts";
-import { Plan } from "../src/internal/query.ts";
-import { Build, policyTables, tokenBucket } from "../src/internal/resourcePolicy.ts";
+import { Database, table, Transaction } from "../src/internal/database/database.ts";
 // fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import {
   compile,
@@ -19,42 +17,34 @@ import {
   row as encodeRow,
   type Columns,
   type Kind,
-} from "../src/internal/sqlite/query.ts";
-import { encode, parse, stringify } from "../src/internal/value.ts";
+} from "../src/internal/database/sqlite/query.ts";
+import { Plan, view } from "../src/internal/query/query.ts";
+import { encode, parse, stringify } from "../src/internal/query/value.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/scheduling/policy.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
-import { between, choices, functions, generate, rows, tables } from "./generatedPlans.ts";
+import { generate, partial, partialAnswers, tables } from "./generatedPlans.ts";
 import { Storage } from "./sqlite.ts";
 
 it.prop(
   "SQL gives a plan the rows the evaluator gives, while some calls wait",
-  {
-    choices,
-    left: rows,
-    right: rows,
-    unanswered: Arbitrary.array(between(0, 6), { maxLength: 4 }),
-    ended: Arbitrary.array(between(0, 6), { maxLength: 4 }),
-  },
+  partial,
   ({ choices, left, right, unanswered, ended }) => {
     const plan = generate(choices);
     const sources = tables(left, right);
     const recorded = new Map<string, { name: string; value: unknown }>();
     const memoKey = (name: string, value: unknown) => stringify([name, value]);
+    const lookup = partialAnswers(memoKey, unanswered, ended);
 
     const answer = (name: string, value: unknown) => {
-      const key = memoKey(name, value);
-      const bucket = [...key].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7;
+      const result = lookup(name, value);
 
-      if (unanswered.includes(bucket)) {
-        return pending;
+      if (result !== pending) {
+        recorded.set(memoKey(name, value), {
+          name,
+          value: result === unavailable ? undefined : result,
+        });
       }
 
-      if (ended.includes(bucket)) {
-        recorded.set(key, { name, value: undefined });
-        return unavailable;
-      }
-
-      const result = functions[name]!(value);
-      recorded.set(key, { name, value: result });
       return result;
     };
 
@@ -186,6 +176,33 @@ function runInObject(
     db.close();
   }
 }
+
+it("SQL rejects overflow in arithmetic, totals and running averages", () => {
+  const input = {
+    items: [
+      { id: 1, x: huge, y: -huge },
+      { id: 2, x: huge, y: -huge },
+    ],
+  };
+
+  for (const query of [
+    q().select((r) => ({ value: Query.sub(r.x, r.y) })),
+    q().aggregate((r) => ({ value: Query.sum(r.x) })),
+    q().select((r) => ({ value: Query.avg(r.x).over({ orderBy: r.id }) })),
+  ]) {
+    expect(() => runInObject(query, input)).toThrow(/finite/);
+  }
+});
+
+it("SQL computes cosine similarity even when squaring would overflow or underflow", () => {
+  const vector = Schema.Array(Schema.Finite);
+  const input = Inbox.make("vectors", { schema: Schema.Struct({ x: vector, y: vector }) });
+  const query = Query.from(input).select((r) => ({ score: Query.cosineSimilarity(r.x, r.y) }));
+
+  expect(runInObject(query, { vectors: [{ x: [1e300, 0], y: [3e-300, 4e-300] }] })).toEqual([
+    { score: 0.6 },
+  ]);
+});
 
 it("runs four dependent windows under Durable Object SQL limits", () => {
   const query = q().select(({ id }) => {
@@ -380,7 +397,6 @@ describe("the database and the evaluator give the same rows, or fail for the sam
             ["items", q().select((r) => r)],
             ["points", Query.from(points).select((r) => r)],
           ]),
-          answers: new Map(),
         });
 
         const sorted = (found: readonly unknown[]) =>
@@ -388,7 +404,8 @@ describe("the database and the evaluator give the same rows, or fail for the sam
 
         return Effect.gen(function* () {
           const db = yield* Database;
-          yield* db.define(items, points);
+          yield* db.defineTable(items);
+          yield* db.defineTable(points);
 
           // The evaluator reads the rows as the database returns them.
           const sources = yield* db.transaction(

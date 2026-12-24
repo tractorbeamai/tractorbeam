@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { Fields, Query as Definition } from "./internal/query.ts";
+import type { Fields, Query as Definition } from "./internal/query/query.ts";
 
 /** Keep the input schema beside a query builder so the CLI can decode its flags. */
 export function makeParametric<
@@ -52,4 +52,4 @@ export {
   type Fields,
   type Output,
   type Query,
-} from "./internal/query.ts";
+} from "./internal/query/query.ts";

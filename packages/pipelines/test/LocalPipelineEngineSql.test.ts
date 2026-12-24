@@ -1,3 +1,7 @@
+import { DatabaseSync } from "node:sqlite";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import {
   LocalPipelineEngine,
@@ -17,6 +21,7 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -24,11 +29,12 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
+import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database, table, Transaction } from "../src/internal/database.ts";
-import * as SqlDatabase from "../src/internal/sqlite/database.ts";
+import { Database, table, Transaction } from "../src/internal/database/database.ts";
+import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
 import { Sql } from "./sqlite.ts";
 
 const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" }).pipe(
@@ -666,6 +672,13 @@ for (const maxAttempts of [1, 2]) {
         const failure = yield* Effect.flip(evaluation);
         expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
 
+        const history = yield* service.evaluate(
+          Query.from(score.logicalCalls).select((c) => ({ status: c.status._tag })),
+        );
+
+        expect(history).toEqual([{ status: "Stopped" }, { status: "Stopped" }]);
+        const queryFailure = yield* Effect.flip(service.evaluate(query));
+        expect(queryFailure).toEqual(failure);
         expect(executions).toHaveLength(1);
       }).pipe(Effect.provide(Engine));
 
@@ -1080,10 +1093,10 @@ it.effect(
 
     return Effect.gen(function* () {
       const db = yield* Database;
-      yield* db.define(rows);
+      yield* db.defineTable(rows);
       fault = "lost reply";
       yield* db.transaction(put(a));
-      const landed = yield* db.query(all);
+      const landed = yield* db.rows(all);
       expect(landed).toEqual([a]);
 
       fault = "disconnect";
@@ -1091,7 +1104,7 @@ it.effect(
       fault = "none";
       offline = false;
       yield* Effect.flip(db.transaction(put({ ...a, text: "changed" })));
-      const kept = yield* db.query(all);
+      const kept = yield* db.rows(all);
       expect(new Set(kept)).toEqual(new Set([a, b]));
     }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Flaky))));
   },
@@ -1168,3 +1181,98 @@ it.effect("runs a program that owns its storage and providers", () => {
     }
   });
 });
+
+// SQLite limits how many subqueries one statement opens, so a query over every function
+// of a pipeline can work for two of them and fail for ten.
+it.effect("work over many functions and pipelines fits in Durable Object SQL limits", () =>
+  Effect.gen(function* () {
+    const Increment = Fn.make("Increment", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: (n) => Effect.succeed(n + 1),
+    });
+
+    const Numbers = Inbox.make("Numbers", { schema: Schema.Struct({ n: Schema.Int }) });
+
+    const scales = Array.from({ length: 8 }, (_, index) =>
+      Fn.make(`Scale${index}`, {
+        input: Schema.Int,
+        output: Schema.Int,
+        run: (n) => Effect.map(Increment(n), (next) => next * index),
+      }),
+    );
+
+    const views = scales.map((scale) =>
+      View.make(`${scale.id}View`, {
+        query: Query.from(Numbers).select(({ n }) => ({ n, scaled: scale.call(n) })),
+      }),
+    );
+
+    const outboxes = views.map((view) =>
+      Outbox.make(`${view.id}Outbox`, {
+        query: Query.from(view).select((row) => row),
+        to: () => Effect.void,
+      }),
+    );
+
+    const declare = <const Name extends string>(name: Name) =>
+      Pipeline.make(name, {
+        inboxes: [Numbers],
+        functions: [Increment, ...scales],
+        views,
+        outboxes,
+      });
+
+    const First = declare("First");
+    const Second = declare("Second");
+    const worker = Worker.make(Increment, ...scales, ...outboxes);
+    const Engine = LocalPipelineEngine.layerSql(worker);
+    const files = yield* FileSystem.FileSystem;
+    const filename = yield* files.makeTempFileScoped();
+    const statements = new Set<string>();
+
+    yield* Effect.gen(function* () {
+      for (const pipeline of [yield* First, yield* Second]) {
+        yield* pipeline.evaluate(Numbers.insert([{ n: 1 }, { n: 1 }]));
+
+        for (const [index, view] of views.entries()) {
+          const { rows } = yield* pipeline.snapshot(view);
+          const row = { n: 1, scaled: 2 * index };
+          expect(rows).toEqual([row, row]);
+        }
+      }
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(First.layer, Second.layer).pipe(
+          Layer.provide(Engine),
+          Layer.provide(SqliteClient.layer({ filename })),
+        ),
+      ),
+      Effect.provideService(Statement.CurrentTransformer, (statement) => {
+        statements.add(statement.compile()[0]);
+        return Effect.succeed(statement);
+      }),
+    );
+
+    // The limits that workerd sets.
+    const limited = new DatabaseSync(filename, {
+      limits: {
+        sqlLength: 100_000,
+        column: 100,
+        exprDepth: 100,
+        compoundSelect: 5,
+        vdbeOp: 250_000,
+        functionArg: 127,
+        variableNumber: 100,
+      },
+    });
+
+    yield* Effect.addFinalizer(() => Effect.sync(() => limited.close()));
+    const queries = [...statements].filter((sql) => !/^\s*CREATE/.test(sql));
+    expect(queries).not.toHaveLength(0);
+
+    for (const sql of queries) {
+      expect(() => limited.prepare(sql), sql.slice(0, 300)).not.toThrow();
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -1,7 +1,7 @@
-export { EngineError } from "./internal/engineError.ts";
 export {
+  EngineError,
   InvalidCursor,
-  type Frame,
   type PipelineEngine,
+  type Frame,
   type Snapshot,
-} from "./internal/pipelineEngine.ts";
+} from "./internal/engine.ts";

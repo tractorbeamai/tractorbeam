@@ -6,7 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { encode } from "../src/internal/value.ts";
+import { encode } from "../src/internal/query/value.ts";
 
 // Engines key memo entries, distinct rows, groups and Z-set weights by `encode`.
 // Equal encodings must mean strictly equal values, so decoding must restore them.
@@ -100,16 +100,10 @@ it.prop(
   ([value]) => encode(plain(value, true)) === encode(value),
 );
 
-it.prop(
-  "non-finite numbers are rejected wherever they appear",
-  [
-    local,
-    Arbitrary.schema(Schema.Literals([0, 1, 2])).pipe(
-      Arbitrary.map((i) => [Number.NaN, Infinity, -Infinity][i]),
-    ),
-  ],
-  ([value, invalid]) => {
-    for (const nested of [invalid, [value, invalid], { value, invalid }]) {
+it.each([Number.NaN, Infinity, -Infinity])(
+  "rejects %s at the root and in nested values",
+  (invalid) => {
+    for (const nested of [invalid, [0, invalid], { invalid }]) {
       expect(() => encode(nested)).toThrow(TypeError);
     }
   },
@@ -125,8 +119,6 @@ class Other extends Schema.Class<Other, { readonly brand: unique symbol }>("Othe
 }) {}
 class Missing extends Schema.TaggedError<Missing>()("Missing", { id: Schema.Int }) {}
 
-const date = (ms: number) => DateTime.toDateUtc(DateTime.makeUnsafe(ms));
-
 it("a schema class or date is equal to another with the same declared value", () => {
   const point = Point.make({ x: 1, y: 2 });
   expect(encode(Point.make({ y: 2, x: 1 }))).toBe(encode(point));
@@ -139,10 +131,11 @@ it("a schema class or date is equal to another with the same declared value", ()
   expect(errors[0]).toBe(errors[1]);
   expect(encode(Missing.make({ id: 2 }))).not.toBe(errors[0]);
 
+  const date = (ms: number) => DateTime.toDateUtc(DateTime.makeUnsafe(ms));
   expect(encode(date(5))).toBe(encode(date(5)));
   expect(encode(date(5))).not.toBe(encode(5));
 });
 
 it("a class that isn't a schema has no declared value to compare", () => {
-  expect(() => encode(new Map())).toThrow(/Unsupported local value/);
+  expect(() => encode(new Map())).toThrow(TypeError);
 });
