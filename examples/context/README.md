@@ -35,7 +35,7 @@ npx tractorbeam query lookup --name Chevron
 npx tractorbeam inspect
 ```
 
-After a successful first run, `plan` shows `0` under `required` for both functions. `query` prints the matching rows, including the full page text, and reports `Physical calls started: 0`. `inspect` shows the calls recorded across runs. Neither `plan` nor `inspect` needs provider keys.
+After a successful first run, `plan` shows `0` under `required` for both functions. `query` prints the matching rows, including the full page text, and reports `Physical calls started: 0`. `inspect` shows the calls and token counts OpenAI reported across runs. Reusing a stored extraction adds no tokens. Neither `plan` nor `inspect` needs provider keys.
 
 Try changing the prompt in [`src/Library.ts`](src/Library.ts), then run `npx tractorbeam plan` again. Look at `Extract` to see how many distinct texts need new answers. Undo the edit before running `query` or `run` unless you want to pay for those calls. The plan only sees pages already in the database. It can't predict pages that `run` will insert.
 

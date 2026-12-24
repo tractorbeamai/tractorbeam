@@ -29,6 +29,7 @@ import { encode } from "../query/value.ts";
 import { emit, type Observer } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
+import type { ConsumptionObservers } from "../scheduling/resource.ts";
 import { type Assignments, close, type Grant, type Lease, leases } from "./assignments.ts";
 
 // Counts changes to some state. Read it before the state, then wait for a
@@ -70,6 +71,8 @@ type Engine = {
   db: Database["Service"];
   assignments: Assignments;
   observers: readonly Observer[];
+  consumptionObservers: typeof ConsumptionObservers.Service;
+  resources: PipelinePlan.Resources;
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   wake: Effect.Effect<void>;
@@ -119,7 +122,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
     }).pipe(Effect.raceFirst(engine.stopped));
 
-  const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
+  const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline, engine.resources));
   const work = Work.make(plan, place);
   const { clock, receipts, histories, order } = plan;
 
@@ -432,6 +435,17 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
         yield* tx.put(physical, PhysicalCall.finish(running, known, at));
 
+        if (PhysicalCall.Outcome.$is("Replied")(known) && known.consumption) {
+          for (const [sequence, { resource, amount }] of known.consumption.entries()) {
+            yield* tx.put(plan.consumption.get(resource)!, {
+              functionId: id,
+              physicalCallId,
+              sequence,
+              amount,
+            });
+          }
+        }
+
         if (PhysicalCall.Outcome.$is("Rejected")(known)) {
           return yield* move(id, membersOf(running), (call) => LogicalCall.stop(call, known.error));
         }
@@ -693,10 +707,25 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const settle = (...[running, outcome, at, completion]: Parameters<typeof finish>) =>
     finish(running, outcome, at, completion).pipe(
+      Effect.as(outcome),
       Effect.catchTag("EngineError", (error) =>
-        finish(running, PhysicalCall.Outcome.Rejected({ error }), at, completion),
+        Effect.gen(function* () {
+          const rejected = PhysicalCall.Outcome.Rejected({ error });
+          yield* finish(running, rejected, at, completion);
+          return rejected;
+        }),
       ),
-      Effect.andThen(report(running, outcome)),
+      Effect.flatMap((committed) => {
+        if (PhysicalCall.Outcome.$is("Replied")(committed)) {
+          for (const entry of committed.consumption ?? []) {
+            for (const observe of engine.consumptionObservers) {
+              observe({ ...entry, physicalCallId: running.physicalCallId });
+            }
+          }
+        }
+
+        return report(running, committed);
+      }),
       Effect.andThen(follow),
       EngineError.refail,
     );

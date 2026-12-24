@@ -259,9 +259,16 @@ const cli = Effect.gen(function* () {
 
       yield* Console.log(`${result.pipeline} · Stored history`);
       yield* Console.table(result.functions);
+
+      if (result.consumption.length) {
+        yield* Console.log("Resource consumption · Reported amounts only");
+        yield* Console.table(result.consumption);
+      }
     }),
   ).pipe(
-    Command.withDescription("Inspect recorded calls without starting workers"),
+    Command.withDescription(
+      "Inspect stored outcomes, attempts and retries without starting workers",
+    ),
     Command.withGlobalFlags([Json]),
   );
 

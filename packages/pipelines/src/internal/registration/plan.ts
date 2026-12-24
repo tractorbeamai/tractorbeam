@@ -29,6 +29,7 @@ import {
   view,
 } from "../query/query.ts";
 import { encode } from "../query/value.ts";
+import type { Requirement } from "../scheduling/resource.ts";
 import { demand } from "./demand.ts";
 import type * as Pipeline from "./pipeline.ts";
 
@@ -204,8 +205,23 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
   };
 }
 
+export type Resources = ReadonlyMap<string, readonly Requirement<never>[]>;
+
+function measurements(name: Name, resource: Requirement<never>) {
+  const { amount, ...metadata } = resource.consumption.schema.fields;
+
+  const schema = Schema.Struct({
+    ...metadata,
+    amount: Schema.Struct(Rec.map(amount.fields, Schema.toType)),
+  });
+
+  return table(name("consumption", resource.name), schema, {
+    key: ({ physicalCallId, sequence }) => encode([physicalCallId, sequence]),
+  });
+}
+
 /** The relations and queries a pipeline declares, in the order to evaluate them. */
-export function make(pipeline: Pipeline.LogicalPlan) {
+export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new Map()) {
   const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
 
   const system = (kind: string) => `tb_${kind}/${escape(pipeline.name)}`;
@@ -248,8 +264,21 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   );
 
   const historyReads = new Map<string, Query<Fields>>();
+  const consumption = new Map<string, ReturnType<typeof measurements>>();
 
   for (const fn of pipeline.functions) {
+    for (const resource of resources.get(fn.id) ?? []) {
+      if (!consumption.has(resource.name)) {
+        const rows = measurements(name, resource);
+        consumption.set(resource.name, rows);
+
+        historyReads.set(
+          resource.consumption.id,
+          from(rows).select((row) => row),
+        );
+      }
+    }
+
     const { logicalCalls, physicalCalls } = histories.get(fn.id)!;
     historyReads.set(fn.logicalCalls.id, LogicalCall.visible(logicalCalls));
 
@@ -315,7 +344,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     ...pipeline.outboxes.map((outbox) => ({ ...install("outbox", outbox), outbox: outbox.id })),
   ];
 
-  const order = ordered(pipeline, plans, views);
+  const order = ordered(pipeline, plans, views, resources);
 
   // Settle each view once, before its readers, in first-use order.
   const upstream = (query: Query<Fields>) => {
@@ -417,6 +446,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     clock,
     receipts,
     ...tables,
+    consumption,
     inboxes,
     functions,
     histories,
@@ -432,6 +462,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       clock,
       receipts,
       ...Array.from(inboxes.values(), ({ table }) => table),
+      ...consumption.values(),
       ...Object.values(tables),
     ],
   }));
@@ -442,6 +473,7 @@ function ordered(
   pipeline: Pipeline.LogicalPlan,
   plans: readonly Installed[],
   views: ReadonlyMap<string, Calling>,
+  resources: Resources,
 ): Result.Result<readonly Installed[], EngineError> {
   // The views and outboxes that each name in a query depends on. A function's
   // history depends on everything that calls the function.
@@ -467,6 +499,10 @@ function ordered(
 
     for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
       producers.set(id, callers);
+    }
+
+    for (const { consumption } of resources.get(fn.id) ?? []) {
+      producers.set(consumption.id, [...(producers.get(consumption.id) ?? []), ...callers]);
     }
   }
 

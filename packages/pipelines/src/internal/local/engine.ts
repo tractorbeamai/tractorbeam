@@ -31,6 +31,7 @@ import { Requirements } from "../fn.ts";
 import type { Fields, Query } from "../query/query.ts";
 import { Observers } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
+import { ConsumptionObservers } from "../scheduling/resource.ts";
 import { resourceBudgets, fifo, type Item } from "../scheduling/scheduler.ts";
 import {
   type PhysicalRpc,
@@ -38,6 +39,7 @@ import {
   type Procedure,
   Control,
   exitCodec,
+  unpack,
   InvalidCompletion,
 } from "../worker/protocol.ts";
 import * as Worker from "../worker/worker.ts";
@@ -195,6 +197,7 @@ function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Physic
 
   return Effect.succeed({
     physicalCallId,
+    reportConsumption: true,
     attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
@@ -221,8 +224,9 @@ function makeInvoker<R extends Rpc.Any>(
 
     const call = client(rpc._tag, input).pipe(
       Effect.flatMap(Schema.decodeEffect(rpc.successSchema)),
+      Effect.map(unpack),
       Effect.filterOrFail(
-        (replies) => replies.length === input.inputs.length,
+        ({ replies }) => replies.length === input.inputs.length,
         () => Rejected.make({ reason: "WrongResultCount" }),
       ),
       // A dropped response body is uncertain. Malformed RPC data is a protocol error.
@@ -251,7 +255,7 @@ function makeInvoker<R extends Rpc.Any>(
 
     return exit.value === undefined
       ? PhysicalCall.Outcome.Unknown()
-      : PhysicalCall.Outcome.Replied({ replies: exit.value });
+      : PhysicalCall.Outcome.Replied(exit.value);
   });
 }
 
@@ -261,6 +265,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const db = yield* Database;
   const observers = yield* Observers;
+  const consumptionObservers = yield* ConsumptionObservers;
 
   const assignments = yield* Assignments.make(
     new Map([...worker[Worker.Resources].values()].flat().map(({ key, schema }) => [key, schema])),
@@ -614,12 +619,12 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
             return yield* InvalidCompletion.make();
           }
-        } else if (reply.value.length !== physicalCall.calls.length) {
+        } else if (unpack(reply.value).replies.length !== physicalCall.calls.length) {
           return yield* InvalidCompletion.make();
         }
 
         const outcome = Exit.isSuccess(reply)
-          ? PhysicalCall.Outcome.Replied({ replies: reply.value })
+          ? PhysicalCall.Outcome.Replied(unpack(reply.value))
           : PhysicalCall.Outcome.Rejected({
               error: EngineError.make({ cause: Cause.squash(reply.cause) }),
             });
@@ -692,6 +697,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         db,
         assignments,
         observers,
+        consumptionObservers,
+        resources: worker[Worker.Resources],
         scope,
         exclusive,
         wake,

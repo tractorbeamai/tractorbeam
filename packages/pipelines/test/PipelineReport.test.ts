@@ -1,11 +1,97 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import {
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+  Resource,
+  View,
+} from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 import { Sql } from "./sqlite.ts";
+
+it.effect("queries each resource report once across retries and reopening", () =>
+  Effect.gen(function* () {
+    const model = Resource.make("Inference", {
+      demand: Schema.Struct({ estimate: Schema.Int }),
+      consumption: Schema.Struct({ tokens: Schema.Int, cached: Schema.NullOr(Schema.Int) }),
+    });
+
+    const ocr = Resource.make("OCR", { consumption: Schema.Struct({ pages: Schema.Int }) });
+    const documents = Inbox.make("Documents", { initial: [{ estimate: 20 }] });
+    let calls = 0;
+
+    const extract = Fn.make("Extract", {
+      input: documents.schema,
+      output: Schema.String,
+      error: Schema.String,
+      resources: [model, ocr],
+      retry: { maxAttempts: 2, initialDelay: 0 },
+      run: Effect.fnUntraced(function* () {
+        if (++calls === 1) {
+          yield* ocr.consume({ pages: 3 });
+          yield* model.consume({ tokens: 9, cached: null });
+          return yield* Effect.fail("invalid answer");
+        }
+
+        yield* model.consume({ tokens: 7, cached: 0 });
+        yield* model.consume({ tokens: 7, cached: 0 });
+        return "ok";
+      }),
+    });
+
+    const pipeline = Pipeline.make("Extracts", { inboxes: [documents], functions: [extract] });
+
+    const run = Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(Query.from(documents).select((d) => ({ text: extract.call(d) })));
+      const pages = yield* service.evaluate(Query.from(ocr.consumption).select((c) => c.amount));
+      expect(pages).toEqual([{ pages: 3 }]);
+      return yield* service.evaluate(
+        Query.from(model.consumption)
+          .join(extract.physicalCalls, (c, p) => Query.eq(c.physicalCallId, p.physicalCallId))
+          .unnest(({ right }) => ({ member: right.calls }))
+          .groupBy(({ member }) => ({ attempt: member.attempt }))
+          .aggregate(({ left }) => ({
+            tokens: Query.sum(left.amount.tokens),
+            cached: Query.sum(left.amount.cached),
+          })),
+      );
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([model.layer(), ocr.layer()])),
+      ),
+      Pipeline.withReport,
+    );
+
+    const initial = yield* run;
+
+    expect(initial.value.toSorted((a, b) => a.attempt - b.attempt)).toEqual([
+      { attempt: 1, tokens: 9, cached: null },
+      { attempt: 2, tokens: 14, cached: 0 },
+    ]);
+
+    expect(initial.report.consumption).toHaveLength(4);
+    const reopened = yield* run;
+    expect(reopened.value).toEqual(initial.value);
+    expect(reopened.report.consumption).toEqual([]);
+    expect(calls).toBe(2);
+    const inspection = yield* LocalPipelineEngine.inspect(pipeline);
+
+    expect(inspection.consumption).toContainEqual({
+      resource: "Inference",
+      field: "cached",
+      reports: 3,
+      measured: 2,
+      total: 0,
+    });
+  }).pipe(Effect.provide(Sql)),
+);
 
 it.effect("reports same-named functions separately across pipelines", () => {
   const inputs = Inbox.make("Inputs", { initial: [{ text: "hello" }] });

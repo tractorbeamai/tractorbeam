@@ -1,8 +1,9 @@
 import { expect, it } from "@effect/vitest";
-import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query } from "@tractorbeam/pipelines";
+import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query, Resource } from "@tractorbeam/pipelines";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Prompt from "effect/ai/Prompt";
+import * as Telemetry from "effect/ai/Telemetry";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -69,6 +70,150 @@ it.effect("two traces with the same text share one embedding", () =>
     expect(rows).toEqual([{ vector: [0.6, -0.8] }, { vector: [0.6, -0.8] }]);
     expect(inputs).toEqual(["timeout"]);
   }),
+);
+
+it("rejects ambiguous AI usage attribution", () => {
+  const a = Resource.make("A", { consumption: Ai.Usage });
+  const b = Resource.make("B", { consumption: Ai.Usage });
+
+  expect(() => Ai.embed("Embed", { resources: [Ai.track(a), Ai.track(b)] })).toThrow(
+    /one resource/,
+  );
+});
+
+it.effect("records a provider batch once, even when several rows reuse its vectors", () =>
+  Effect.gen(function* () {
+    const account = Resource.make("Account", { consumption: Ai.Usage });
+    const embed = Ai.embed("Embed", { resources: [Ai.track(account)] });
+    const search = Pipeline.make("Search", { inboxes: [Traces], functions: [embed] });
+    const sizes: number[] = [];
+
+    const model = yield* EmbeddingModel.make({
+      embedMany: ({ inputs }) =>
+        Effect.sync(() => {
+          sizes.push(inputs.length);
+          return {
+            results: inputs.map((text) => [text.length]),
+            usage: { inputTokens: sizes.length === 1 ? 17 : undefined },
+          };
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* search;
+
+      yield* service.evaluate(
+        Traces.insert(["a", "bbb", "a"].map((text, i) => ({ id: String(i), details: { text } }))),
+      );
+
+      const query = Query.from(Traces).select((t) => ({ vector: embed.call(t.details.text) }));
+      const vectors = yield* service.evaluate(query);
+      expect(vectors.map((v) => v.vector[0]).toSorted()).toEqual([1, 1, 3]);
+      yield* service.evaluate(Traces.insert([{ id: "new", details: { text: "more" } }]));
+      yield* service.evaluate(query);
+      const rows = yield* service.evaluate(Query.from(account.consumption).select((c) => c.amount));
+      expect(sizes).toEqual([2, 1]);
+      expect(rows).toMatchObject([{ inputTokens: 17, outputTokens: null, model: null }]);
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(search).pipe(Layer.provide([Sql, account.layer()])),
+      ),
+      Effect.provideService(EmbeddingModel.EmbeddingModel, model),
+    );
+  }),
+);
+
+it.effect("reports invalid answers and retries only to the bound resource", () =>
+  Effect.gen(function* () {
+    const account = Resource.make("Account", {
+      demand: Schema.Struct({ tokens: Schema.Int }),
+      consumption: Ai.Usage,
+    });
+
+    const other = Resource.make("Other", { consumption: Ai.Usage });
+
+    const docs = Inbox.make("Docs", {
+      schema: Schema.Struct({ text: Schema.String, estimate: Schema.Int }),
+      initial: [{ text: "timeout", estimate: 120 }],
+    });
+
+    const detect = Ai.generateObject("Detect", {
+      input: docs.schema,
+      output: Schema.Struct({ answer: Schema.Int }),
+      retry: { maxAttempts: 2 },
+      resources: [other, Ai.track(account.require({ tokens: "estimate" }))],
+      prompt: (d) => Ai.prompt`${d.text}`,
+    });
+
+    const pipeline = Pipeline.make("Review", { inboxes: [docs], functions: [detect] });
+    let calls = 0;
+    let spans = 0;
+
+    const model = yield* LanguageModel.make({
+      generateText: () =>
+        Effect.sync(() => [
+          { type: "response-metadata" as const, modelId: "test-model" },
+          { type: "text" as const, text: ++calls === 1 ? "{}" : '{"answer":1}' },
+          {
+            type: "finish" as const,
+            reason: "stop" as const,
+            usage: {
+              inputTokens: { total: 13, uncached: 9, cacheRead: 4, cacheWrite: 0 },
+              outputTokens: {
+                total: calls === 1 ? undefined : 5,
+                text: undefined,
+                reasoning: undefined,
+              },
+            },
+          },
+        ]),
+      streamText: () => Stream.empty,
+    });
+
+    const run = Effect.gen(function* () {
+      const service = yield* pipeline;
+
+      const results = yield* service.evaluate(
+        Query.from(docs).select((row) => ({ result: detect.call(row) })),
+      );
+
+      expect(results).toEqual([{ result: { answer: 1 } }]);
+
+      const untracked = yield* service.evaluate(
+        Query.from(other.consumption).select((c) => c.amount),
+      );
+
+      expect(untracked).toEqual([]);
+      return yield* service.evaluate(Query.from(account.consumption).select((c) => c.amount));
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(pipeline).pipe(
+          Layer.provide([account.layer(), other.layer()]),
+        ),
+      ),
+      Effect.provideService(LanguageModel.LanguageModel, model),
+      Effect.provideService(Telemetry.CurrentSpanTransformer, () => {
+        spans++;
+      }),
+      Pipeline.withReport,
+    );
+
+    const first = yield* run;
+    const reused = yield* run;
+    expect(calls).toBe(2);
+    expect(spans).toBe(2);
+    expect(first.report.consumption).toHaveLength(2);
+    expect(reused.report.consumption).toEqual([]);
+    expect(reused.value).toHaveLength(2);
+
+    expect(reused.value).toContainEqual(
+      expect.objectContaining({ model: "test-model", outputTokens: null, cacheWriteTokens: 0 }),
+    );
+
+    expect(reused.value).toContainEqual(
+      expect.objectContaining({ inputTokens: 13, cacheReadTokens: 4, outputTokens: 5 }),
+    );
+  }).pipe(Effect.provide(Sql)),
 );
 
 it.effect.prop(

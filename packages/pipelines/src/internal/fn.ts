@@ -6,7 +6,13 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution, logicalCallId, physicalCallId, physicalCalls } from "./execution/attempt.ts";
+import {
+  Execution,
+  logicalCallId,
+  type Measurement,
+  physicalCallId,
+  physicalCalls,
+} from "./execution/attempt.ts";
 import { type Retry, validateRetry } from "./execution/call.ts";
 import {
   type Evaluation,
@@ -15,10 +21,22 @@ import {
   Results,
   Suspended,
 } from "./execution/replay.ts";
-import { ExpressionTypeId, expression, type Expression, type KeyParts } from "./query/query.ts";
+import {
+  ExpressionTypeId,
+  expression,
+  type Expression,
+  type KeyParts,
+  from,
+  count,
+  eq,
+  gt,
+  sub,
+  when,
+  type Query,
+} from "./query/query.ts";
 import { project } from "./query/value.ts";
-import type { Requirement } from "./scheduling/resource.ts";
-import { batchRpc, type PhysicalRpc, Rejected } from "./worker/protocol.ts";
+import { ConsumptionObservers, type Requirement } from "./scheduling/resource.ts";
+import { batchRpc, type PhysicalRpc, Rejected, response } from "./worker/protocol.ts";
 import * as Worker from "./worker/worker.ts";
 
 export { all } from "./execution/replay.ts";
@@ -131,14 +149,82 @@ function historyTables<
   } as const;
 }
 
+type Batches<O extends Schema.Top, E extends Schema.Top> = Query<
+  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "calls">
+>;
+
+// A parent can resume in another physical call without spending another attempt.
+function byAttempt<O extends Schema.Top, E extends Schema.Top>(batches: Batches<O, E>) {
+  return from(batches)
+    .unnest((batch) => ({ member: batch.calls }))
+    .groupBy(({ member }) => ({ logicalCallId: member.logicalCallId, attempt: member.attempt }))
+    .aggregate(() => ({ physicalCalls: count() }));
+}
+
+/** One row per logical call and attempt number, including attempts still in progress. */
+export function attempts<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+>(fn: Fn<N, I, O, E>) {
+  return byAttempt(from(fn.physicalCalls).select(({ calls }) => ({ calls })));
+}
+
+/** One row of cumulative execution counts. */
+export function profile<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+>(fn: Fn<N, I, O, E>) {
+  return summarize(
+    from(fn.logicalCalls).select(({ status }) => ({ tag: status._tag })),
+    from(fn.physicalCalls).select(({ calls }) => ({ calls })),
+  );
+}
+
+export function summarize<O extends Schema.Top, E extends Schema.Top>(
+  outcomes: Query<{ tag: Schema.Schema<string> }>,
+  batches: Batches<O, E>,
+) {
+  const logical = from(outcomes).aggregate(({ tag }) => ({
+    calls: count(),
+    succeeded: count(when(eq(tag, "Succeeded"), 1).otherwise(null)),
+    failed: count(when(eq(tag, "Failed"), 1).otherwise(null)),
+  }));
+
+  const totals = from(byAttempt(batches)).aggregate(({ attempt }) => ({
+    attempts: count(),
+    retries: count(when(gt(attempt, 1), 1).otherwise(null)),
+  }));
+
+  const starts = from(batches).aggregate(() => ({ physicalCalls: count() }));
+
+  return from(logical)
+    .crossJoin(starts)
+    .crossJoin(totals)
+    .select(({ left, right }) => ({
+      calls: left.left.calls,
+      succeeded: left.left.succeeded,
+      failed: left.left.failed,
+      other: sub(sub(left.left.calls, left.left.succeeded), left.left.failed),
+      physicalCalls: left.right.physicalCalls,
+      attempts: right.attempts,
+      retries: right.retries,
+    }));
+}
+
 function single<N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
+  measurement: Schema.Codec<Measurement> = Schema.Never,
 ) {
   const rpc = batchRpc(name, fn);
+  const replies = Schema.Array(Schema.Union([rpc.successSchema.members[0].value, Suspended]));
   return rpc
     .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
-    .setSuccess(Schema.Array(Schema.Union([rpc.successSchema.value, Suspended])));
+    .setSuccess(response(replies, measurement));
 }
 
 interface Contract<
@@ -349,8 +435,19 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       validateRetry(name, retry);
     }
 
+    const measurement = Schema.toType(
+      Schema.Union(
+        (resources ?? []).map(({ name, consumption }) =>
+          Schema.Struct({
+            resource: Schema.Literal(name),
+            amount: consumption.schema.fields.amount,
+          }),
+        ),
+      ),
+    );
+
     const rpc: PhysicalRpc<N, S, O["Type"], E> = (
-      batch ? batchRpc(name, logical) : definition[Worker.RpcId]
+      batch ? batchRpc(name, logical, measurement) : single(name, logical, measurement)
     ).annotate(Requirements, {
       deterministic,
       batch,
@@ -359,8 +456,33 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       retry: retry ?? defaultRetry,
     });
 
-    return Worker.handlerLayer(definition, rpc, resources ?? [], (assignment) =>
-      Effect.scoped(executeBatch(handler, assignment)),
+    return Worker.handlerLayer(
+      definition,
+      rpc,
+      resources ?? [],
+      ({ reportConsumption, ...assignment }) => {
+        const execute = Effect.scoped(executeBatch(handler, assignment));
+
+        if (!reportConsumption || !resources?.length) {
+          return execute;
+        }
+
+        const consumption: Measurement[] = [];
+        return execute.pipe(
+          Effect.updateService(ConsumptionObservers, (listeners) => [
+            (entry) => {
+              if (resources.some((r) => r.name === entry.resource)) {
+                consumption.push({ resource: entry.resource, amount: entry.amount });
+              } else {
+                for (const observe of listeners) {
+                  observe(entry);
+                }
+              }
+            },
+          ]),
+          Effect.map((replies) => (consumption.length ? { replies, consumption } : replies)),
+        );
+      },
     );
   }
 

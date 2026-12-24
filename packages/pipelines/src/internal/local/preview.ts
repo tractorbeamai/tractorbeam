@@ -1,10 +1,12 @@
 import type * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
+import { summarize } from "../fn.ts";
 import {
   count,
   eq,
@@ -115,7 +117,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   const sql = yield* SqlClient.SqlClient;
   const logical = Pipeline.plan(pipeline.id, pipeline);
   const requirements = Worker.from(pipeline)[Worker.Resources];
-  const planned = yield* Effect.fromResult(PipelinePlan.make(logical));
+  const planned = yield* Effect.fromResult(PipelinePlan.make(logical, requirements));
   const { order, histories, views, tables } = planned;
 
   if (query) {
@@ -179,12 +181,29 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);
 });
 
+function numeric(ast: SchemaAST.AST): boolean {
+  return (
+    SchemaAST.isNumber(ast) ||
+    (SchemaAST.isUnion(ast) && ast.types.every((t) => SchemaAST.isNull(t) || numeric(t)))
+  );
+}
+
 /** Inspect stored outcomes without activating workers or recovering interrupted calls. */
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
 
-  const { histories, tables } = yield* Effect.fromResult(
-    PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline)),
+  const resources = new Map<string, readonly Requirement<never>[]>();
+
+  for (const fn of pipeline.functions) {
+    const layer = "definition" in fn ? fn : fn.Live;
+
+    if (layer) {
+      resources.set(layer.definition.id, layer[Worker.Resources]);
+    }
+  }
+
+  const { histories, tables, consumption } = yield* Effect.fromResult(
+    PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline), resources),
   );
 
   return yield* sql
@@ -194,31 +213,36 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const functions = [];
 
         for (const [name, { logicalCalls, physicalCalls }] of histories) {
-          const [outcomes] = yield* db.rows(
-            from(logicalCalls).aggregate(({ status }) => ({
-              total: count(),
-              succeeded: having(eq(status._tag, "Succeeded")),
-              failed: having(eq(status._tag, "Failed")),
-            })),
+          const [profile] = yield* db.rows(
+            summarize(
+              from(logicalCalls).select(({ status }) => ({ tag: status._tag })),
+              physicalCalls,
+            ),
           );
 
-          const [starts] = yield* db.rows(
-            from(physicalCalls).aggregate(() => ({ total: count() })),
-          );
-
-          const { total, succeeded, failed } = outcomes!;
-
-          functions.push({
-            name,
-            calls: total,
-            succeeded,
-            failed,
-            other: total - succeeded - failed,
-            physicalCalls: starts!.total,
-          });
+          functions.push({ name, ...profile! });
         }
 
-        return { pipeline: pipeline.id, functions };
+        const totals = [];
+
+        for (const [resource, rows] of consumption) {
+          for (const [field, schema] of Object.entries(rows.schema.fields.amount.fields)) {
+            if (!numeric(schema.ast)) {
+              continue;
+            }
+
+            const [result] = yield* db.rows(
+              from(rows).aggregate(({ amount }) => {
+                const value = amount[field] as Expression<number | null, string>;
+                return { reports: count(), measured: count(value), total: sum(value) };
+              }),
+            );
+
+            totals.push({ resource, field, ...result! });
+          }
+        }
+
+        return { pipeline: pipeline.id, functions, consumption: totals };
       }),
     )
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);

@@ -464,6 +464,19 @@ export function suite<E>(name: string, engine: Engine<E>) {
       // Three logical calls; the two "bad" rows share one key.
       expect(new Set(attempts.map((c) => c.logicalCallId)).size).toBe(3);
       expect(batches.every((batch) => batch.length <= 3)).toBe(true);
+      const profile = yield* service.evaluate(Fn.profile(score));
+
+      expect(profile).toEqual([
+        {
+          calls: 3,
+          succeeded: 2,
+          failed: 1,
+          other: 0,
+          physicalCalls: batches.length,
+          attempts: 5,
+          retries: 2,
+        },
+      ]);
     }).pipe(Effect.provide(layer(pipeline)));
   });
 
@@ -1117,6 +1130,10 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(sizes).toEqual([{ size: 5 }]);
       expect(doubles).toEqual([{ double: 10 }]);
       expect(runs).toBe(1);
+      const attempts = yield* service.evaluate(Fn.attempts(double));
+      expect(attempts).toMatchObject([{ attempt: 1, physicalCalls: 2 }]);
+      const profile = yield* service.evaluate(Fn.profile(double));
+      expect(profile).toMatchObject([{ calls: 1, attempts: 1, retries: 0 }]);
     }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))))));
   });
 

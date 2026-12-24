@@ -377,8 +377,26 @@ it("separates JSON verification reports from program output", () => {
     report: { physicalCallsStarted: 5, successReplies: 5, failureReplies: 0 },
   });
 
-  expect(read("inspect", "--json").functions).toContainEqual(
-    expect.objectContaining({ name: "ReadPage", succeeded: 3 }),
+  const inspection = read("inspect", "--json");
+
+  expect(inspection.consumption).toContainEqual({
+    resource: "OpenAI",
+    field: "inputTokens",
+    reports: 2,
+    measured: 2,
+    total: 2,
+  });
+
+  expect(inspection.consumption).toContainEqual({
+    resource: "OpenAI",
+    field: "cacheReadTokens",
+    reports: 2,
+    measured: 2,
+    total: 0,
+  });
+
+  expect(inspection.functions).toContainEqual(
+    expect.objectContaining({ name: "ReadPage", succeeded: 3, attempts: 3, retries: 0 }),
   );
 
   const args = ["lookup", "--name", "Solar Turbines"];

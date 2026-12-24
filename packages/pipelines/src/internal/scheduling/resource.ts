@@ -6,7 +6,7 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { named } from "../engine.ts";
-import { Execution } from "../execution/attempt.ts";
+import { Execution, type Measurement, physicalCallId } from "../execution/attempt.ts";
 import { calledFunctions, type Fields, inputs, type Query } from "../query/query.ts";
 import { Build, type Policy, policyTables, type Tables } from "./policy.ts";
 
@@ -48,18 +48,34 @@ export function decision(rows: readonly unknown[]): Decision {
   return row;
 }
 
-export type Consumption = {
+export type Consumption = Measurement & {
   readonly physicalCallId: string;
-  readonly resource: string;
-  readonly amount: unknown;
 };
 export const ConsumptionObservers = Context.Reference<readonly ((entry: Consumption) => void)[]>(
   "@tractorbeam/pipelines/ConsumptionObservers",
   { defaultValue: () => [] },
 );
 
-export type Requirement<I, Id = string> = {
+function consumptionTable<S extends Schema.Top>(name: string, amount: S) {
+  return {
+    kind: "table" as const,
+    id: `@tractorbeam/pipelines/Resource/${name}/consumption`,
+    schema: Schema.Struct({
+      physicalCallId,
+      functionId: Schema.String,
+      sequence: Schema.Int,
+      amount,
+    }),
+  };
+}
+
+export type Requirement<
+  I,
+  Id = string,
+  Amount extends Schema.Struct<Fields> = Schema.Struct<Fields>,
+> = {
   readonly name: string;
+  readonly consumption: ReturnType<typeof consumptionTable<Amount>>;
   readonly project: (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
   readonly key: string;
   readonly schema: Schema.Schema<unknown>;
@@ -73,9 +89,9 @@ export type Requirement<I, Id = string> = {
   readonly accepts?: (input: I) => void;
 };
 
-export function make<N extends string, F extends Fields = {}>(
+export function make<N extends string, F extends Fields = {}, C extends Fields = F>(
   name: N,
-  options?: { readonly demand: Schema.Struct<F> },
+  options?: { readonly demand?: Schema.Struct<F>; readonly consumption?: Schema.Struct<C> },
 ) {
   type D = Schema.Struct<F>["Type"];
   type Id = `Resource/${N}`;
@@ -89,7 +105,28 @@ export function make<N extends string, F extends Fields = {}>(
   const stored = demand.annotate({ parseOptions: { onExcessProperty: "error" } });
   const decode = Schema.decodeUnknownEffect(demand);
 
-  function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
+  const amountSchema: Schema.Struct<NoInfer<C>> =
+    options?.consumption ?? (schema as unknown as Schema.Struct<C>);
+
+  const consumption = consumptionTable(name, amountSchema);
+  const validate = Schema.decodeUnknownEffect(Schema.toType(amountSchema));
+
+  const consume = Effect.fnUntraced(function* (amount: typeof amountSchema.Type) {
+    const { physicalCallId } = yield* Execution;
+    const validated = yield* validate(amount).pipe(Effect.orDie);
+
+    for (const observe of yield* ConsumptionObservers) {
+      observe({ physicalCallId, resource: name, amount: validated });
+    }
+  });
+
+  function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<
+    I,
+    Id,
+    typeof amountSchema
+  > & {
+    readonly consume: typeof consume;
+  } {
     const columns = Object.entries(fields);
 
     const project = (input: unknown) =>
@@ -104,6 +141,8 @@ export function make<N extends string, F extends Fields = {}>(
 
     return {
       name,
+      consume,
+      consumption,
       project,
       key,
       schema: stored,
@@ -142,14 +181,6 @@ export function make<N extends string, F extends Fields = {}>(
 
   return {
     demand: schema,
-    consume: Effect.fnUntraced(function* (amount: D) {
-      const { physicalCallId } = yield* Execution;
-      const validated = yield* decode(amount).pipe(Effect.orDie);
-
-      for (const observe of yield* ConsumptionObservers) {
-        observe({ physicalCallId, resource: name, amount: validated });
-      }
-    }),
     layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
     require: <const M extends { [K in keyof D]: string }>(mapping: M) =>
