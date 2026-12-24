@@ -88,11 +88,12 @@ export function maxRequests(limit: number, window: Duration.Input): Policy {
         first: Q.min(left.at),
       }));
 
-    return Q.from(recent).select((r) => ({
-      readyAt: Q.when(Q.lt(r.requests, limit), 0).otherwise(
-        Q.ceil(Q.add(Q.coalesce(r.first, 0), ms)),
-      ),
-    }));
+    // Empty unless the window is full.
+    const full = Q.from(recent)
+      .where((r) => Q.gt(r.requests, limit - 1))
+      .aggregate((r) => ({ until: Q.min(Q.add(Q.coalesce(r.first, 0), ms)) }));
+
+    return Q.from(full).select((r) => ({ readyAt: Q.ceil(Q.coalesce(r.until, 0)) }));
   });
 }
 

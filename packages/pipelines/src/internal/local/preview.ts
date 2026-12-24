@@ -5,7 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
-import { count, eq, type Fields, from, or, type Query, sum, when, view } from "../query/query.ts";
+import { count, eq, type Fields, from, type Query, sum, view } from "../query/query.ts";
 import * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
 import type { Requirement } from "../scheduling/resource.ts";
@@ -34,13 +34,8 @@ const progress = Effect.fnUntraced(function* (
     "recorded",
     from(calls)
       .semiJoin(demanded, (call, use) => eq(call.memoKey, use.key))
-      .aggregate(({ status }) => ({
-        total: count(),
-        answered: count(when(eq(status._tag, "Succeeded"), 1).otherwise(null)),
-        unsuccessful: count(
-          when(or(eq(status._tag, "Failed"), eq(status._tag, "Indeterminate")), 1).otherwise(null),
-        ),
-      })),
+      .groupBy(({ status }) => ({ status: status._tag }))
+      .aggregate(() => ({ calls: count() })),
   );
 
   const missing = view(
@@ -50,11 +45,20 @@ const progress = Effect.fnUntraced(function* (
       .select(({ input }) => ({ input })),
   );
 
-  const [found] = yield* db.rows(recorded);
-  const { total, answered, unsuccessful } = found!;
+  const counts = { answered: 0, unsuccessful: 0, pending: 0 };
+
+  for (const { status, calls } of yield* db.rows(recorded)) {
+    if (status === "Succeeded") {
+      counts.answered += calls;
+    } else if (status === "Failed" || status === "Indeterminate") {
+      counts.unsuccessful += calls;
+    } else {
+      counts.pending += calls;
+    }
+  }
 
   return {
-    counts: { answered, unsuccessful, pending: total - answered - unsuccessful },
+    counts,
     missing: yield* db.rows(missing),
   };
 });
@@ -181,19 +185,19 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const functions = [];
 
         for (const [name, { logicalCalls, physicalCalls }] of histories) {
-          const [outcomes] = yield* db.rows(
-            from(logicalCalls).aggregate(({ status }) => ({
-              total: count(),
-              succeeded: count(when(eq(status._tag, "Succeeded"), 1).otherwise(null)),
-              failed: count(when(eq(status._tag, "Failed"), 1).otherwise(null)),
-            })),
+          const outcomes = yield* db.rows(
+            from(logicalCalls)
+              .groupBy(({ status }) => ({ status: status._tag }))
+              .aggregate(() => ({ calls: count() })),
           );
 
           const [starts] = yield* db.rows(
             from(physicalCalls).aggregate(() => ({ total: count() })),
           );
 
-          const { total, succeeded, failed } = outcomes!;
+          const total = outcomes.reduce((sum, { calls }) => sum + calls, 0);
+          const succeeded = outcomes.find(({ status }) => status === "Succeeded")?.calls ?? 0;
+          const failed = outcomes.find(({ status }) => status === "Failed")?.calls ?? 0;
 
           functions.push({
             name,

@@ -644,12 +644,12 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
   }
 
   it.effect.prop(
-    `${name}: only the selected branch creates demand, with or without an installed view`,
+    `${name}: only a fallback that is read creates demand, with or without an installed view`,
     { selected: flags, installed: Schema.Boolean },
     ({ selected, installed }) =>
       Effect.gen(function* () {
         const source = Inbox.make("Source", {
-          schema: Schema.Struct({ id: Schema.Int, selected: Schema.Boolean }),
+          schema: Schema.Struct({ id: Schema.Int, known: Schema.NullOr(Schema.Int) }),
         });
 
         const calls: number[] = [];
@@ -665,7 +665,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         });
 
         const query = Query.from(source).select((r) => ({
-          score: Query.when(r.selected, score.call(r.id)).otherwise(-1),
+          score: Query.coalesce(r.known, score.call(r.id)),
         }));
 
         const Scores = View.make("Scores", { query });
@@ -677,8 +677,8 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           outboxes: [],
         });
 
-        const inputs = selected.map((selected, id) => ({ id, selected }));
-        const expected = inputs.filter((r) => r.selected).map((r) => r.id);
+        const inputs = selected.map((selected, id) => ({ id, known: selected ? null : -1 }));
+        const expected = inputs.filter((r) => r.known === null).map((r) => r.id);
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
@@ -701,9 +701,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(multiset(calls)).toEqual(multiset(installed ? expected : []));
           const rows = yield* service.evaluate(query);
 
-          expect(multiset(rows)).toEqual(
-            multiset(inputs.map((r) => ({ score: r.selected ? r.id : -1 }))),
-          );
+          expect(multiset(rows)).toEqual(multiset(inputs.map((r) => ({ score: r.known ?? r.id }))));
 
           expect(multiset(calls)).toEqual(multiset(expected));
         }).pipe(Effect.provide(engine(pipeline)));

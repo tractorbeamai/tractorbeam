@@ -15,7 +15,6 @@ import {
   min,
   mul,
   or,
-  when,
   view,
   type Lookup,
   type View,
@@ -46,6 +45,14 @@ const Key = Schema.Struct({ key: Schema.String });
 const At = Schema.Struct({ at: Schema.Finite });
 
 const Attempt = Schema.Struct({ id: Schema.String, attempt: Schema.Int });
+
+// How one attempt at a call ended. The highest rank is the latest.
+const Ending = Schema.Struct({
+  id: Schema.String,
+  status: PhysicalCall.Stored.fields.status,
+  result: PhysicalCall.Stored.fields.calls.value.fields.result,
+  rank: Schema.Int,
+});
 
 /** One pipeline's work, as relations that the database keeps current. */
 export type Work = Omit<ReturnType<typeof make>, "definitions">;
@@ -371,12 +378,18 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
 
   const blocked = { id: "blocked", schema: Id, union: works.map(({ blocked }) => blocked) };
 
+  const fresh = from(unsettled)
+    .where((call) => or(eq(call.status, "Queued"), eq(call.status, "Retrying")))
+    .select((call) => ({ ...call, attempt: add(call.attempt, 1) }));
+
+  // A suspended attempt runs again under the same number.
+  const resumed = from(unsettled)
+    .where((call) => eq(call.status, "Suspended"))
+    .select((call) => call);
+
   return view(
     "queue",
-    from(unsettled)
-      .where((call) =>
-        or(eq(call.status, "Queued"), eq(call.status, "Retrying"), eq(call.status, "Suspended")),
-      )
+    from({ id: "startable", schema: Call, union: [fresh, resumed] })
       .antiJoin(
         from(idle)
           .antiJoin(
@@ -400,8 +413,7 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
         logicalCallId: call.logicalCallId,
         sequence: call.sequence,
         first: call.first,
-        // A suspended attempt runs again under the same number.
-        attempt: add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1)),
+        attempt: call.attempt,
         readyAt: call.readyAt,
         trace: call.trace,
         input: call.input,
@@ -442,10 +454,16 @@ export function still(
   const values = attempts.map(({ logicalCallId: id, attempt }) => ({ id, attempt }));
   const candidates = { id: "attempts", schema: Attempt, values };
 
-  const startable = from(unsettled)
-    .where((call) =>
-      or(eq(call.status, "Queued"), eq(call.status, "Retrying"), eq(call.status, "Suspended")),
-    )
+  const fresh = from(unsettled)
+    .where((call) => or(eq(call.status, "Queued"), eq(call.status, "Retrying")))
+    .select((call) => ({ id: call.logicalCallId, attempt: add(call.attempt, 1) }));
+
+  // A suspended attempt runs again under the same number.
+  const resumed = from(unsettled)
+    .where((call) => eq(call.status, "Suspended"))
+    .select((call) => ({ id: call.logicalCallId, attempt: call.attempt }));
+
+  const startable = from({ id: "startable", schema: Attempt, union: [fresh, resumed] })
     .antiJoin(
       from(idle)
         .antiJoin(
@@ -453,13 +471,10 @@ export function still(
           (call, { id }) => eq(call.id, id),
         )
         .select((call) => call),
-      (call, { id }) => eq(call.logicalCallId, id),
+      (call, { id }) => eq(call.id, id),
     )
-    .antiJoin(blocked, (call, { id }) => eq(call.logicalCallId, id))
-    .select((call) => ({
-      id: call.logicalCallId,
-      attempt: add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1)),
-    }));
+    .antiJoin(blocked, (call, { id }) => eq(call.id, id))
+    .select((call) => call);
 
   return view(
     "still",
@@ -537,23 +552,35 @@ export const interrupted = (
 
 /** The calls that a restart decides again, each with the end of its last physical call. */
 export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { unsettled }: Work) {
-  // A suspended attempt runs again under the same number, so any other reply to
-  // that attempt came later.
-  const endings = from(physicalCalls)
+  // An answer, or the loss of one, ends an attempt.
+  const ended = from(physicalCalls)
     .unnest(() => ({
       member: expression(Schema.Array(PhysicalCall.Stored.fields.calls.value), { path: ["calls"] }),
     }))
-    .where((call) => or(eq(call.status, "completed"), eq(call.status, "indeterminate")))
+    .where((call) => or(eq(call.status, "indeterminate"), isSome(call.member.result)))
     .select(({ member, status }) => ({
       id: member.logicalCallId,
       status,
       result: member.result,
-      rank: add(
-        mul(member.attempt, 2),
-        when(eq(status, "completed"), when(isSome(member.result), 1).otherwise(0)).otherwise(1),
-      ),
+      rank: add(mul(member.attempt, 2), 1),
+    }));
+
+  // A suspended attempt runs again under the same number, so its end came later. It can
+  // suspend several times.
+  const suspended = from(physicalCalls)
+    .unnest(() => ({
+      member: expression(Schema.Array(PhysicalCall.Stored.fields.calls.value), { path: ["calls"] }),
+    }))
+    .where((call) => and(eq(call.status, "completed"), eq(isSome(call.member.result), false)))
+    .select(({ member, status }) => ({
+      id: member.logicalCallId,
+      status,
+      result: member.result,
+      rank: mul(member.attempt, 2),
     }))
     .distinct();
+
+  const endings = { id: "endings", schema: Ending, union: [ended, suspended] };
 
   const last = from(endings)
     .latestBy(

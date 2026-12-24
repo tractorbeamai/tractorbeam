@@ -246,11 +246,7 @@ it("runs long predicates and arithmetic under Durable Object SQL limits", () => 
     const terms = Array.from({ length: 12 }, (_, i) => Query.gt(r.id, i));
     const sum = terms.reduce((total) => Query.add(total, 1), Query.add(r.id, 1));
 
-    return {
-      result: Query.when(Query.and(r.flag, ...terms), sum).otherwise(
-        Query.when(r.flag, Query.mul(r.x, 2)).otherwise(0),
-      ),
-    };
+    return { every: Query.and(r.flag, ...terms), sum };
   });
 
   expect(
@@ -261,7 +257,11 @@ it("runs long predicates and arithmetic under Durable Object SQL limits", () => 
         { id: 12, flag: false, x: huge },
       ],
     }),
-  ).toEqual([{ result: 0 }, { result: 25 }, { result: 6 }]);
+  ).toEqual([
+    { every: false, sum: 24 },
+    { every: false, sum: 25 },
+    { every: true, sum: 25 },
+  ]);
 });
 
 // Rows with 40 more columns, which their type leaves out.
@@ -280,8 +280,8 @@ const queries: Record<string, Query.Query<any>> = {
     greatest: Query.greatest(r.x, r.y),
     coalesce: Query.coalesce(r.n, r.x),
   })),
-  "an overflow only on the branch taken": q().select((r) => ({
-    v: Query.when(Query.lt(r.x, 1), Query.mul(r.x, 1e300)).otherwise(null),
+  "an overflow only in a fallback that is read": q().select((r) => ({
+    v: Query.coalesce(r.n, Query.mul(r.x, 1e300)),
   })),
   predicates: q().select((r) => ({
     lt: Query.lt(r.x, r.y),
@@ -333,20 +333,20 @@ const queries: Record<string, Query.Query<any>> = {
     id: r.id,
     ids: Query.arrayAgg(r.id).over({ orderBy: r.big }),
   })),
-  "a window with ties, on any branch": q().select((r) => ({
-    v: Query.when(Query.gt(r.id, 1), Query.count().over({ orderBy: r.x })).otherwise(0),
+  "a window with ties, even in an unread fallback": q().select((r) => ({
+    v: Query.coalesce(r.n, Query.count().over({ orderBy: r.x })),
   })),
-  "a window that overflows, on any branch": q().select((r) => ({
-    v: Query.when(
-      r.flag,
+  "a window that overflows, even in an unread fallback": q().select((r) => ({
+    v: Query.coalesce(
+      r.n,
       Query.coalesce(Query.sum(Query.mul(r.x, 10)).over({ orderBy: r.id }), 0),
-    ).otherwise(0),
+    ),
   })),
-  "a window inside a window, on any branch": q().select((r) => ({
-    v: Query.when(
-      Query.isNull(r.n),
+  "a window inside a window, even in an unread fallback": q().select((r) => ({
+    v: Query.coalesce(
+      r.n,
       Query.count(Query.count().over({ orderBy: r.y })).over({ orderBy: r.id }),
-    ).otherwise(0),
+    ),
   })),
   "windows over absent values": q().select((r) => ({
     sum: Query.sum(r.gap).over({ orderBy: r.id }),

@@ -287,28 +287,6 @@ export function coalesce<R extends string>(
   });
 }
 
-export function when<R extends string>(
-  test: Expression<boolean, R>,
-  yes: number | Expression<number, NoInfer<R>>,
-) {
-  return {
-    otherwise: <A extends number | Expression<number, R> | null>(no: A) => {
-      const schema = (no === null ? Schema.NullOr(Schema.Finite) : Schema.Finite) as Schema.Schema<
-        number | Extract<A, null>
-      >;
-
-      return expression<typeof schema, R>(schema, {
-        op: "when",
-        args: [
-          test[ExpressionTypeId].node,
-          operand(yes),
-          no === null ? { literal: null } : operand(no),
-        ],
-      });
-    },
-  };
-}
-
 function predicate<A>() {
   return <T extends Test>(op: T) =>
     <E extends Expression<A, string>>(value: E) =>
@@ -323,18 +301,6 @@ export const isNull = predicate<unknown>()("isNull");
 export const isSome = predicate<Option.Option<unknown>>()("isSome");
 export const isSuccess = predicate<Result.Result<unknown, unknown>>()("isSuccess");
 export const isFailure = predicate<Result.Result<unknown, unknown>>()("isFailure");
-
-/** `when` for values of any one schema. */
-export const choose = <S extends Schema.Schema<unknown>, R extends string>(
-  schema: S,
-  test: Expression<boolean, R>,
-  yes: Expression<S["Type"], R>,
-  no: Expression<S["Type"], R>,
-) =>
-  expression<S, R>(schema, {
-    op: "when",
-    args: [test, yes, no].map(operand),
-  });
 
 type AllFacts<Args> = Args extends [infer A, ...infer Rest]
   ? [...(A extends Proof<infer F extends unknown[]> ? F : []), ...AllFacts<Rest>]

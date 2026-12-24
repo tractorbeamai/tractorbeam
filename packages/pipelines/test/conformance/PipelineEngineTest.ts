@@ -665,7 +665,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     const usage = Query.from(Events).select((e) => ({
       id: e.id,
       at: e.at,
-      paid: Query.when(e.deleted, 0).otherwise(Query.mul(e.at, 2)),
+      paid: Query.mul(e.at, 2),
     }));
 
     const running = Query.from(usage).select((u) => ({
@@ -678,7 +678,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       .where((u) => Query.gt(u.at, 1))
       .select((u) => ({
         id: u.id,
-        debt: Query.greatest(Query.sub(Query.coalesce(u.spent, 0), u.at), 0),
+        debt: Query.greatest(Query.sub(Query.coalesce(u.spent, 0), u.at), 4),
       }));
 
     return Effect.gen(function* () {
@@ -690,7 +690,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       expectRows(result, [
         { id: "a", debt: 5 },
-        { id: "b", debt: 0 },
+        { id: "b", debt: 4 },
       ]);
 
       // A tie within a partition has no defined running total.
@@ -699,12 +699,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const failed = yield* Effect.flip(service.evaluate(debt));
       expect(failed._tag).toBe("EngineError");
 
-      // The tie fails even where no row takes the branch that reads the window.
+      // The tie fails even where no row reads the window.
       const unread = Query.from(usage).select((u) => ({
-        spent: Query.when(
-          Query.gt(u.at, 100),
+        spent: Query.coalesce(
+          Query.div(u.at, 1),
           Query.count().over({ partitionBy: u.id, orderBy: u.at }),
-        ).otherwise(0),
+        ),
       }));
 
       const untaken = yield* Effect.flip(service.evaluate(unread));

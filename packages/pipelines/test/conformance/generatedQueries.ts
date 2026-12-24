@@ -201,12 +201,16 @@ class Terms {
   // Never a bare literal: the SDK only accepts literals as right operands.
   num(depth: number): Term {
     const columns = this.columns("num", false);
-    const option = depth <= 0 ? 0 : this.c.pick(9);
+    const option = depth <= 0 ? 0 : this.c.pick(8);
 
+    if (option === 0 && columns.length) {
+      return column(this.c.item(columns));
+    }
+
+    // Every stage has a number, though it may be nullable.
     if (option === 0) {
-      return columns.length
-        ? column(this.c.item(columns))
-        : this.when(this.isNotNull(), literal(1), literal(0));
+      const x = column(this.c.item(this.columns("num", true)));
+      return call("num", "coalesce", [x, literal(0)], Query.coalesce, `COALESCE(${x.sql}, 0)`);
     }
 
     const a = () => this.num(depth - 1);
@@ -237,8 +241,6 @@ class Terms {
         const [x, y] = [this.nullable(depth - 1), b()];
         return call("num", "coalesce", [x, y], Query.coalesce, `COALESCE(${x.sql}, ${y.sql})`);
       }
-      case 7:
-        return this.when(this.bool(depth - 1), b(), b());
       default: {
         const x = a();
         return call("num", "Double.call", [x], Double.call, `(${x.sql} * 2)`);
@@ -257,25 +259,8 @@ class Terms {
       return column(this.c.item(columns));
     }
 
-    if (this.c.pick(2)) {
-      const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
-      return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`, true);
-    }
-
-    return this.when(this.bool(depth - 1), this.operand(depth - 1), null);
-  }
-
-  when(test: Term, yes: Term, no: Term | null): Term {
-    const otherwise = no?.sql ?? "NULL";
-
-    return {
-      kind: "num",
-      nullable: no === null,
-      unique: false,
-      sdk: (root) => Query.when(test.sdk(root), yes.sdk(root)).otherwise(no?.sdk(root) ?? null),
-      sql: `(CASE WHEN ${test.sql} THEN ${yes.sql} ELSE ${otherwise} END)`,
-      text: `when(${test.text}, ${yes.text}).otherwise(${no?.text ?? "null"})`,
-    };
+    const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
+    return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`, true);
   }
 
   isNotNull(): Term {
@@ -584,6 +569,10 @@ export function generate(values: readonly number[]): Generated {
         name: `c${stage}_${i}`,
         term: unique.length && c.pick(4) === 3 ? terms.window(unique[0]!) : terms.any(2),
       }));
+
+      if (!outputs.some(({ term }) => term.kind === "num")) {
+        outputs.push({ name: `c${stage}_n`, term: terms.num(0) });
+      }
 
       const selected = rows.select((row: any) =>
         Object.fromEntries(outputs.map(({ name, term }) => [name, term.sdk(row)])),

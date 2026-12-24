@@ -38,7 +38,6 @@ export {
   or,
   sub,
   sum,
-  when,
 } from "./Query.ts";
 export * as Inbox from "./Inbox.ts";
 export * as Outbox from "./Outbox.ts";

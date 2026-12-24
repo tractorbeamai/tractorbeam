@@ -46,7 +46,6 @@ export {
   or,
   sub,
   sum,
-  when,
   type Columns,
   type Expression,
   type Fields,

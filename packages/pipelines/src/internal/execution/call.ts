@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import type { EngineError } from "../engine.ts";
 import {
   add,
-  choose,
+  and,
   coalesce,
   eq,
   expression,
@@ -14,9 +14,7 @@ import {
   isSome,
   mul,
   object,
-  or,
   view,
-  when,
   type Query,
 } from "../query/query.ts";
 import {
@@ -245,41 +243,48 @@ export function derive({
     status: object(Status, { [tag]: "Queued" }),
   }));
 
-  // Read each physical call once. A failure or a lost reply leaves a decision instead.
   const replies = from(physicalCalls)
     .unnest(() => ({
       member: expression(Schema.Array(Physical.fields.calls.value), { path: ["calls"] }),
     }))
-    .where((call) => or(eq(call.status, "running"), eq(call.status, "completed")))
     .select((call) => ({
       id: call.member.logicalCallId,
       attempt: call.member.attempt,
-      running: eq(call.status, "running"),
+      physical: call.status,
       answered: isSome(call.member.result),
       reply: expression(Schema.String, { path: ["member", "result", "value", "_tag"] }),
       value: expression(Schema.Json, { path: ["member", "result", "value", "success"] }),
     }));
 
-  // One attempt can suspend several times, which leaves equal rows.
-  const replied = from(replies)
-    .where((call) => or(eq(call.answered, false), eq(call.reply, "Success")))
+  const running = from(replies)
+    .where((call) => eq(call.physical, "running"))
     .select((call) => ({
       id: call.id,
       attempt: call.attempt,
-      order: when(call.running, 2).otherwise(when(call.answered, 1).otherwise(0)),
-      status: choose(
-        Status,
-        call.running,
-        object(Status, { [tag]: "Running" }),
-        choose(
-          Status,
-          call.answered,
-          object(Status, { [tag]: "Succeeded", value: call.value }),
-          object(Status, { [tag]: "Suspended" }),
-        ),
-      ),
+      order: expression(Schema.Int, { literal: 2 }),
+      status: object(Status, { [tag]: "Running" }),
+    }));
+
+  // One attempt can suspend several times.
+  const suspended = from(replies)
+    .where((call) => and(eq(call.physical, "completed"), eq(call.answered, false)))
+    .select((call) => ({
+      id: call.id,
+      attempt: call.attempt,
+      order: expression(Schema.Int, { literal: 0 }),
+      status: object(Status, { [tag]: "Suspended" }),
     }))
     .distinct();
+
+  // A failure or a lost reply leaves a decision instead.
+  const succeeded = from(replies)
+    .where((call) => and(eq(call.physical, "completed"), eq(call.reply, "Success")))
+    .select((call) => ({
+      id: call.id,
+      attempt: call.attempt,
+      order: expression(Schema.Int, { literal: 1 }),
+      status: object(Status, { [tag]: "Succeeded", value: call.value }),
+    }));
 
   const decided = from(decisions).select((decision) => ({
     id: decision.logicalCallId,
@@ -288,7 +293,11 @@ export function derive({
     status: decision.status,
   }));
 
-  const events = { id: "events", schema: Event, union: [queued, replied, decided] };
+  const events = {
+    id: "events",
+    schema: Event,
+    union: [queued, running, suspended, succeeded, decided],
+  };
 
   const latest = from(events)
     .latestBy(
