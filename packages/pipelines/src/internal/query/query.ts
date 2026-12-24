@@ -591,8 +591,9 @@ export type Source =
   // One row for each `key` among the views: the first one listed, taking the views in turn.
   // A view lists its rows here in the order that `rows` and `changes` return them.
   | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
-  // Each distinct `id` among the seeds, and every one that a chain of edges leads to.
-  | { readonly seeds: Source; readonly edges: Source };
+  // Each distinct `id` in `from`, and every one that rows of `join` lead to, from their
+  // `parent` to their `child`.
+  | { readonly withRecursive: { readonly from: Source; readonly join: Source } };
 
 // What a call in a query reads: at most one value for each key.
 export type Lookup = {
@@ -609,13 +610,13 @@ export interface View<A, F extends Fields = Fields> {
   readonly query: Query<F>;
   readonly sources: ReadonlyMap<string, Source>;
   readonly lookups: ReadonlyMap<string, Lookup>;
-  // Which versions of a defined view the database keeps. Every transaction that writes
-  // to a table defined together with the view makes a new one. With `every`, a cursor can
-  // name a version, and the view has no rows before the first. `committed` drops all but the
-  // last of those, which is enough to tell what a transaction changes. With `latest`, many
-  // reads share one computation, even within a transaction, until a table that the view
-  // reads changes. A view that keeps none is computed when read.
-  readonly keeps: "none" | "latest" | "committed" | "every";
+  // Whether the database stores a defined view's rows. If not, each read computes them. With
+  // `true`, many reads share one computation, even within a transaction, until a table that
+  // the view reads changes. The others store versions: every transaction that writes to a
+  // table defined together with the view makes a new one. With `every`, a cursor can name a
+  // version, and the view has no rows before the first. `committed` drops all but the last,
+  // which is enough to tell what a transaction changes.
+  readonly materialized: boolean | "committed" | "every";
 }
 
 export function view<F extends Fields>(
@@ -624,10 +625,10 @@ export function view<F extends Fields>(
   {
     sources = bindings(query[Plan]),
     lookups = new Map(),
-    keeps = "none",
+    materialized = false,
   }: Partial<View<unknown>> = {},
 ): View<Schema.Struct.Type<F>, F> {
-  return { id, schema: Schema.toType(query.schema), query, sources, lookups, keeps };
+  return { id, schema: Schema.toType(query.schema), query, sources, lookups, materialized };
 }
 
 // Application plans name their inputs. Engine queries can also bind them directly,
@@ -847,7 +848,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     input: Input<string, F>,
     test?: On<R, C, F>,
   ) {
-    const fields = ("keeps" in input ? input.query.schema : input.schema).fields;
+    const fields = ("materialized" in input ? input.query.schema : input.schema).fields;
 
     const right: Plan =
       Plan in input
@@ -993,7 +994,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 }
 
 export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
-  const schema = "keeps" in input ? input.query.schema : input.schema;
+  const schema = "materialized" in input ? input.query.schema : input.schema;
   // An empty path denotes the original input row, independent of later extensions.
   const scope: Scope = {};
   const row = column<R, typeof schema>(schema, [], scope);

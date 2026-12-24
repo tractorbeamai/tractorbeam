@@ -308,7 +308,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   const calling = (
     id: string,
     query: Query<Fields>,
-    options: Pick<View<unknown>, "sources" | "keeps">,
+    options: Pick<View<unknown>, "sources" | "materialized">,
   ): Calling => {
     const uses = demand(query[Plan]).map(({ functionId, level, uses }, index) => {
       const schema = Schema.Struct({ key: Schema.String, input: functions.get(functionId)!.input });
@@ -323,7 +323,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
             ...options,
             lookups,
             // Only a view's own rows have cursors.
-            keeps: options.keeps === "every" ? "committed" : options.keeps,
+            materialized: options.materialized === "every" ? "committed" : options.materialized,
           },
         ),
       };
@@ -340,7 +340,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   const install = (kind: string, { id, query }: { id: string; query: Query<Fields> }) =>
     calling(name(kind, id, encode(query[Plan])), query, {
       sources,
-      keeps: kind === "outbox" ? "committed" : "every",
+      materialized: kind === "outbox" ? "committed" : "every",
     });
 
   const views = new Map(pipeline.views.map((item) => [item.id, install("view", item)]));
@@ -378,7 +378,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   const current = (query: Query<Fields>) => [
     ...upstream(query).values(),
-    calling("current", query, { sources, keeps: "none" }),
+    calling("current", query, { sources, materialized: false }),
   ];
 
   const inputsThrough = (position: number) =>
@@ -393,10 +393,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     }
 
     for (const [name, { view }] of upstream(target.query)) {
-      sources.set(name, { ...view, sources, keeps: "none" });
+      sources.set(name, { ...view, sources, materialized: false });
     }
 
-    return { ...target, sources, keeps: "none" };
+    return { ...target, sources, materialized: false };
   };
 
   const finite = (query: Query<Fields>, position: number) => {
@@ -417,7 +417,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
         }
       });
 
-      return { ...calling(id, reader, { sources, keeps: "none" }), pin };
+      return { ...calling(id, reader, { sources, materialized: false }), pin };
     };
 
     const steps = Array.from(upstream(query), ([name, { view }]) => {

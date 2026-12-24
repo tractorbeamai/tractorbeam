@@ -81,7 +81,7 @@ export function make(
       .where((call) => eq(call.status, "running"))
       .whereExists(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select((call) => ({ id: call.physicalCallId })),
-    { keeps: "latest" },
+    { materialized: true },
   );
 
   // The calls and deliveries without an outcome.
@@ -113,7 +113,7 @@ export function make(
         input: call.input,
         status: call.status._tag,
       })),
-    { keeps: "latest" },
+    { materialized: true },
   );
 
   // Those whose outcome will never be known.
@@ -135,7 +135,7 @@ export function make(
         physicalCallId: edge.physicalCallId,
         child: edge.childLogicalCallId,
       })),
-    { keeps: "latest" },
+    { materialized: true },
   );
 
   const suspended = from(unsettled)
@@ -187,7 +187,7 @@ export function make(
         (call) => mul(call.sequence, -1),
       )
       .select((call) => ({ id: call.logicalCallId })),
-    { keeps: delivers ? "latest" : "none" },
+    { materialized: delivers },
   );
 
   const answered = from(waits)
@@ -200,7 +200,7 @@ export function make(
     from(suspended)
       .whereNotExists(answered, (call, { id }) => eq(call.id, id))
       .select((call) => call),
-    { keeps: "latest" },
+    { materialized: true },
   );
 
   const demanded = {
@@ -219,7 +219,7 @@ export function make(
       .whereNotExists(requests, (call, edge) => eq(call.logicalCallId, edge.child))
       .whereNotExists(oldest, (call, { id }) => eq(call.logicalCallId, id))
       .select((call) => ({ id: call.logicalCallId })),
-    { keeps: "latest" },
+    { materialized: true },
   );
 
   return {
@@ -281,8 +281,10 @@ export function make(
       const reached = {
         id: "reached",
         schema: Id,
-        seeds: { schema: Id, values: waiting.map((id) => ({ id })) },
-        edges: waits,
+        withRecursive: {
+          from: { schema: Id, values: waiting.map((id) => ({ id })) },
+          join: waits,
+        },
       };
 
       return view(
@@ -300,8 +302,10 @@ export function make(
       const reached = {
         id: "reached",
         schema: Id,
-        seeds: { schema: Id, values: children.map((id) => ({ id })) },
-        edges: requests,
+        withRecursive: {
+          from: { schema: Id, values: children.map((id) => ({ id })) },
+          join: requests,
+        },
       };
 
       const origin = { id: "origin", schema: Id, values: [{ id: parent }] };
@@ -321,11 +325,13 @@ export function make(
           {
             id: "reached",
             schema: Id,
-            seeds: lost,
-            edges: view(
-              "waiters",
-              from(waits).select((wait) => ({ parent: wait.child, child: wait.parent })),
-            ),
+            withRecursive: {
+              from: lost,
+              join: view(
+                "waiters",
+                from(waits).select((wait) => ({ parent: wait.child, child: wait.parent })),
+              ),
+            },
           },
           (call, { id }) => eq(call.logicalCallId, id),
         )

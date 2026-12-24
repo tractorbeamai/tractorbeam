@@ -318,6 +318,6 @@ export function derive({
         ...left,
         readyAt: coalesce(right.readyAt, left.readyAt),
       })),
-    { keeps: "latest" },
+    { materialized: true },
   );
 }
