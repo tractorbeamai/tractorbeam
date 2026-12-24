@@ -1,4 +1,4 @@
-import type { Change } from "@tractorbeam/pipelines/Query";
+import type * as Query from "@tractorbeam/pipelines/Query";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -26,7 +26,7 @@ export const encode = (value: unknown) => Result.getOrThrow(json(sortKeys(value)
 
 export const multiset = (rows: readonly unknown[]) => rows.map(encode).toSorted();
 
-export function apply<A>(rows: readonly A[], changes: readonly Change<A>[]) {
+export function apply<A>(rows: readonly A[], changes: readonly Query.Change<A>[]) {
   const result = [...rows];
 
   for (const change of changes) {

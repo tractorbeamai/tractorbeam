@@ -1,6 +1,7 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import * as PromiseSimulation from "@tractorbeam/engine-test/PromiseSimulation";
 import { LocalPipelineEngine } from "@tractorbeam/pipelines";
+
+import * as PromiseSimulation from "./conformance/PromiseSimulation.ts";
 
 PromiseSimulation.suite(
   "sqlite",

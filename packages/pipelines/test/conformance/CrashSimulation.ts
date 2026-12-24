@@ -3,8 +3,6 @@ import { DatabaseSync } from "node:sqlite";
 import type { SchedStrategy } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
 import { Fn, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
-import type { Change } from "@tractorbeam/pipelines/Query";
-import { sometimes } from "@tractorbeam/testing/Sometimes";
 import * as Arbitrary from "effect/Arbitrary";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -18,7 +16,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
-import { delivered } from "./internal/delivered.ts";
+import { sometimes } from "../support/sometimes.ts";
+import { delivered } from "./delivered.ts";
 import {
   between,
   Choices,
@@ -32,10 +31,10 @@ import {
   rows,
   splitBatches,
   sqlite,
-} from "./internal/generatedQueries.ts";
-import type { Engine } from "./internal/properties.ts";
-import { apply, encode, multiset } from "./internal/rows.ts";
-import { simulate } from "./internal/simulate.ts";
+} from "./generatedQueries.ts";
+import type { Engine } from "./properties.ts";
+import { apply, encode, multiset } from "./rows.ts";
+import { simulate } from "./simulate.ts";
 
 // Each crash can cost a running call or delivery one attempt, and handlers
 // fail at most `faults` times per input, so every call can still succeed.
@@ -225,7 +224,11 @@ export function suite<E, SE>(
 
         // The destination applies each delivery ID once, in one transaction
         // with the ID, as the recovery guide recommends.
-        const applied = new Map<string, { changes: readonly Change<unknown>[]; life: number }>();
+        const applied = new Map<
+          string,
+          { changes: readonly Query.Change<unknown>[]; life: number }
+        >();
+
         const order: string[] = [];
         const refused = new Map<string, number>();
         let redelivered = false;

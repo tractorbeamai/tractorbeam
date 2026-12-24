@@ -61,13 +61,13 @@ For design precedents and source implementations, see [REFERENCES.md](REFERENCES
 # Engine implementations
 
 - Make programs portable across supported engines. Expose the choices applications make and the results they can inspect. Keep plan representations, registration, scheduling policies and worker protocols private to the SDK. A local engine or a test that needs them belongs beside the implementation, not behind a public adapter contract.
-- Resolve disagreements against [ENGINE.md](ENGINE.md). Test portable behavior through `PipelineEngine` in `packages/engine-test`. Keep storage and scheduling details in the implementation's own tests.
+- Resolve disagreements against [ENGINE.md](ENGINE.md). Test portable behavior through `PipelineEngine` in `packages/pipelines/test/conformance`. Keep storage and scheduling details in the implementation's own tests.
 - Favor clarity in [LocalPipelineEngine](LOCAL_PIPELINE_ENGINE.md). SQLite provides local persistence. Choose the obvious way to get the right answer over a faster one.
 
 # Tests
 
 - Prefer `@effect/vitest` property tests for behavior. For schema, AST, parser and narrowing changes, generate the structures as well as the values. Keep compile-time fixtures for inference and rejected programs.
-- While editing, run the affected test file. Narrow it by name when useful: `pnpm -C packages/engine-test test PipelineEngineProperties.test.ts -t 'nested calls share'`. Check that tests actually ran: Vitest can exit successfully with every test skipped.
+- While editing, run the affected test file. Narrow it by name when useful: `pnpm -C packages/pipelines test PipelineEngineProperties.test.ts -t 'nested calls share'`. Check that tests actually ran: Vitest can exit successfully with every test skipped.
 - Run the relevant simulation when changing the behavior it covers. Leave extended fuzzing (`FUZZ=1`) to the nightly job unless the user asks for it.
 - For shared changes, run `pnpm run ci` once the focused tests and affected packages' checks and lint pass. On failure, rerun the failing check first. Let GitHub run full CI for isolated changes.
 - Run tests directly and wait on the command's process handle. Avoid tmux, sleeps and log polling for test runs.

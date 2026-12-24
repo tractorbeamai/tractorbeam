@@ -1,7 +1,6 @@
 import type { SchedStrategy } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
 import { Fn, Inbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
-import { sometimes } from "@tractorbeam/testing/Sometimes";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -10,10 +9,11 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import { between, Choices } from "./internal/generatedQueries.ts";
-import type { Engine } from "./internal/properties.ts";
-import { multiset } from "./internal/rows.ts";
-import { simulate } from "./internal/simulate.ts";
+import { sometimes } from "../support/sometimes.ts";
+import { between, Choices } from "./generatedQueries.ts";
+import type { Engine } from "./properties.ts";
+import { multiset } from "./rows.ts";
+import { simulate } from "./simulate.ts";
 
 const maxAttempts = 2;
 const parents = 4;

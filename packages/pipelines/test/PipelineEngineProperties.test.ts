@@ -1,9 +1,10 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { PipelineEngineTest } from "@tractorbeam/engine-test";
-import * as LocalPipelineEngineTest from "@tractorbeam/engine-test/LocalPipelineEngineTest";
-import * as SqliteComparison from "@tractorbeam/engine-test/SqliteComparison";
 import { LocalPipelineEngine } from "@tractorbeam/pipelines";
 import * as Layer from "effect/Layer";
+
+import * as LocalPipelineEngineTest from "./conformance/LocalPipelineEngineTest.ts";
+import * as PipelineEngineTest from "./conformance/PipelineEngineTest.ts";
+import * as SqliteComparison from "./conformance/SqliteComparison.ts";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
 

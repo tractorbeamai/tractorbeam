@@ -1,6 +1,5 @@
 import { expect, it } from "@effect/vitest";
 import { Fn, type Pipeline, Resource, Worker } from "@tractorbeam/pipelines";
-import { sometimes } from "@tractorbeam/testing/Sometimes";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -18,6 +17,7 @@ import { Rejected, exitCodec } from "../src/internal/worker/protocol.ts";
 import { RpcId } from "../src/internal/worker/worker.ts";
 import * as Assignments from "./assignments.ts";
 import { Inference } from "./scheduling.ts";
+import { sometimes } from "./support/sometimes.ts";
 
 const Item = Schema.Struct({ id: Schema.Int, tokens: Schema.Finite, group: Schema.String });
 const maxAttempts = 2;

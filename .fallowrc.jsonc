@@ -32,7 +32,7 @@
   "duplicates": { "ignore": ["examples/**"], "threshold": 0.01 },
   "health": {
     // Simulations and reference evaluators are long by design.
-    "ignore": ["packages/*/test/**", "packages/engine-test/**"],
+    "ignore": ["packages/*/test/**"],
     // The functions over the default limits (20 cyclomatic, 15 cognitive), held
     // at their current complexity. Lower a ceiling, or remove it, as its
     // function gets simpler.
@@ -58,10 +58,7 @@
   "overrides": [
     // Its imports of private modules must fail to resolve.
     {
-      "files": [
-        "packages/engine-test/test/Pipelines.types.ts",
-        "scripts/test/fixtures/Inference.ts",
-      ],
+      "files": ["packages/pipelines/test/Pipelines.types.ts", "scripts/test/fixtures/Inference.ts"],
       "rules": { "unresolved-imports": "off" },
     },
   ],
@@ -70,6 +67,8 @@
   "boundaries": {
     // First match wins. Keep the SDK's private zones ahead of the package fallback.
     "zones": [
+      { "name": "test-support", "patterns": ["packages/pipelines/test/support/**"] },
+      { "name": "conformance", "patterns": ["packages/pipelines/test/conformance/**"] },
       { "name": "pipelines-tests", "patterns": ["packages/pipelines/test/**"] },
       { "name": "tests", "patterns": ["packages/*/test/**"] },
       {
@@ -103,9 +102,7 @@
         ],
       },
       { "name": "pipelines-internal", "patterns": ["packages/pipelines/src/internal/**"] },
-      { "name": "pipelines", "patterns": ["packages/pipelines/**"] },
-      { "name": "testing", "patterns": ["packages/testing/**"] },
-      { "name": "engine-test", "patterns": ["packages/engine-test/**"] },
+      { "name": "pipelines", "patterns": ["packages/pipelines/src/**"] },
       { "name": "connectors", "patterns": ["packages/connect-*/**"] },
       { "name": "examples", "patterns": ["examples/**"] },
     ],
@@ -131,26 +128,22 @@
         "allow": ["pipelines-internal", "execution", "local-engine"],
         "allowTypeOnly": ["worker-protocol"],
       },
-      { "from": "testing", "allow": [] },
-      // Fallow follows named re-exports to their definitions, including query
-      // operators in execution and PipelineEngine types in pipelines-internal.
-      {
-        "from": "engine-test",
-        "allow": ["pipelines", "execution", "testing"],
-        "allowTypeOnly": ["pipelines-internal"],
-      },
+      { "from": "test-support", "allow": [] },
+      // Fallow follows named re-exports into SDK internals. Use public module
+      // namespaces in conformance suites so direct internal imports stay forbidden.
+      { "from": "conformance", "allow": ["pipelines", "test-support"] },
       { "from": "connectors", "allow": ["pipelines", "execution"] },
       { "from": "examples", "allow": ["pipelines", "execution", "connectors"] },
       {
         "from": "tests",
-        "allow": ["pipelines", "execution", "testing", "engine-test", "connectors", "examples"],
+        "allow": ["pipelines", "execution", "connectors", "examples"],
       },
       {
         "from": "pipelines-tests",
         "allow": [
           "pipelines",
-          "testing",
-          "engine-test",
+          "test-support",
+          "conformance",
           "connectors",
           "examples",
           "pipelines-internal",

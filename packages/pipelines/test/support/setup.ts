@@ -4,7 +4,7 @@
 import * as Arbitrary from "effect/Arbitrary";
 import { vi } from "vitest";
 
-import { maxSize, withRegressions } from "./internal/regressions.ts";
+import { maxSize, withRegressions } from "./regressions.ts";
 
 // Outside simulations, CI tries a few new inputs per property. The nightly
 // fuzz job searches far more of them. Runs grow from size 0 to `size`, which

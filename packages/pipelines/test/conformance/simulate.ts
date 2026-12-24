@@ -36,9 +36,7 @@ export function simulate(seed: number, strategy: SchedStrategy) {
 
         if (rt.pendingWork().runnableTasks > 0) {
           yield* Effect.promise(() => rt.settleStep(picker));
-        } else if (next !== null) {
-          yield* Effect.promise(() => rt.drain(next));
-        } else {
+        } else if (next === null) {
           // A fiber waiting on a promise resumes once microtasks run.
           yield* Effect.promise(() => rt.settleStep(picker));
 
@@ -47,6 +45,8 @@ export function simulate(seed: number, strategy: SchedStrategy) {
               new Error("Every fiber waits on something that never happens"),
             );
           }
+        } else {
+          yield* Effect.promise(() => rt.drain(next));
         }
       }
     });

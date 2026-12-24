@@ -14,8 +14,8 @@ import {
   normalize,
   R,
   sqlite,
-} from "./internal/generatedQueries.ts";
-import type { Engine } from "./internal/properties.ts";
+} from "./generatedQueries.ts";
+import type { Engine } from "./properties.ts";
 
 export function suite<E>(name: string, engine: Engine<never, E>) {
   // SQLite is a second, independent implementation of the same queries. A

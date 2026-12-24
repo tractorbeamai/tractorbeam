@@ -5,12 +5,11 @@ export default defineConfig({
   resolve: {
     alias: {
       "@tractorbeam/pipelines": `${import.meta.dirname}/packages/pipelines/src`,
-      "@tractorbeam/testing": `${import.meta.dirname}/packages/testing/src`,
     },
   },
   test: {
-    setupFiles: ["./packages/testing/src/setup.ts"],
-    include: ["packages/{pipelines,engine-test}/test/*.test.ts"],
+    setupFiles: ["./packages/pipelines/test/support/setup.ts"],
+    include: ["packages/pipelines/test/**/*.test.ts"],
     // Child processes can't see the mutation Vitest activates in its worker.
     exclude: ["**/Placements.test.ts"],
   },

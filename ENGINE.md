@@ -226,7 +226,7 @@ For example, passing `Date.now()` to a child on each replay can create a fresh m
 
 ## Check conformance at the pipeline boundary
 
-Run [PipelineEngineTest.suite](packages/engine-test/src/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/engine-test/src/internal/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and insert wait boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
+Run [PipelineEngineTest.suite](packages/pipelines/test/conformance/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/pipelines/test/conformance/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and insert wait boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
 
 For example, the shared suite appends a draft, a replacement, a late revision and a deletion. The event history contains four rows. The current relation ends empty. The replacement produces one removal and one insertion in the same delivery.
 
@@ -234,9 +234,9 @@ Register additional checks for the guarantees or comparisons you need:
 
 | Registration | What it checks |
 | --- | --- |
-| [PipelineEngineTest.durability](packages/engine-test/src/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
-| [LocalPipelineEngineTest.properties](packages/engine-test/src/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention, reopening its storage during a run. |
-| [NestedCallSimulation.suite](packages/engine-test/src/NestedCallSimulation.ts) | Run generated graphs of nested calls under seeded fiber orders while leaves fail, time out and retry. Every call must reach the outcome its graph determines. |
-| [SqliteComparison.suite](packages/engine-test/src/SqliteComparison.ts) | Compare generated queries in the common SQL subset against SQL generated separately from the engine's compiler. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
+| [PipelineEngineTest.durability](packages/pipelines/test/conformance/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
+| [LocalPipelineEngineTest.properties](packages/pipelines/test/conformance/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention, reopening its storage during a run. |
+| [NestedCallSimulation.suite](packages/pipelines/test/conformance/NestedCallSimulation.ts) | Run generated graphs of nested calls under seeded fiber orders while leaves fail, time out and retry. Every call must reach the outcome its graph determines. |
+| [SqliteComparison.suite](packages/pipelines/test/conformance/SqliteComparison.ts) | Compare generated queries in the common SQL subset against SQL generated separately from the engine's compiler. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 
-The [LocalPipelineEngine registrations](packages/engine-test/test/PipelineEngineProperties.test.ts) run every suite over in-memory SQLite. Both sides of the SQL comparison run in SQLite, so the SDK also [compares the compiler with a TypeScript evaluator](packages/pipelines/test/SqlQuery.test.ts). The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.
+The [LocalPipelineEngine registrations](packages/pipelines/test/PipelineEngineProperties.test.ts) run every suite over in-memory SQLite. Both sides of the SQL comparison run in SQLite, so the SDK also [compares the compiler with a TypeScript evaluator](packages/pipelines/test/SqlQuery.test.ts). The portable properties check distinct window aggregates against TypeScript sets because SQLite cannot express them directly.

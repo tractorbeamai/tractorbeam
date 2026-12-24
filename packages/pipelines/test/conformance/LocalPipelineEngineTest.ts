@@ -1,6 +1,5 @@
 import { expect, it } from "@effect/vitest";
 import { Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
-import type { Change } from "@tractorbeam/pipelines/Query";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -11,7 +10,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { delivered } from "./internal/delivered.ts";
+import { delivered } from "./delivered.ts";
 import {
   between,
   choices,
@@ -24,9 +23,9 @@ import {
   R,
   splitBatches,
   sqlite,
-} from "./internal/generatedQueries.ts";
-import type { Engine } from "./internal/properties.ts";
-import { apply, multiset } from "./internal/rows.ts";
+} from "./generatedQueries.ts";
+import type { Engine } from "./properties.ts";
+import { apply, multiset } from "./rows.ts";
 
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 
@@ -242,7 +241,7 @@ export function properties<E, R, SE>(
         const context = `${generated.text}\n\n${generated.sql}`;
         const { calls, Double } = doubling();
 
-        const attempts: { deliveryId: string; changes: readonly Change<unknown>[] }[] = [];
+        const attempts: { deliveryId: string; changes: readonly Query.Change<unknown>[] }[] = [];
         let failure = 0;
 
         const Out = Outbox.make("Out", {
@@ -345,7 +344,7 @@ export function properties<E, R, SE>(
         // A retried delivery keeps its ID and payload. Distinct deliveries, in
         // order, rebuild the materialized result from nothing, so a destination
         // that deduplicates by ID converges.
-        const received = new Map<string, readonly Change<unknown>[]>();
+        const received = new Map<string, readonly Query.Change<unknown>[]>();
 
         for (const { deliveryId, changes } of attempts) {
           const previous = received.get(deliveryId);

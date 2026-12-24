@@ -2,9 +2,9 @@ import { DatabaseSync } from "node:sqlite";
 
 import type { SchedStrategy } from "@anomaly/tear/host/effect";
 import { expect, it } from "@effect/vitest";
-import { Execution, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
-import type { EngineError } from "@tractorbeam/pipelines/PipelineEngine";
-import { sometimes } from "@tractorbeam/testing/Sometimes";
+import * as SDK from "@tractorbeam/pipelines";
+import { Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import type * as PipelineEngine from "@tractorbeam/pipelines/PipelineEngine";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -17,10 +17,11 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
-import { between, Choices, splitBatches } from "./internal/generatedQueries.ts";
-import type { Engine } from "./internal/properties.ts";
-import { apply, encode, multiset } from "./internal/rows.ts";
-import { simulate } from "./internal/simulate.ts";
+import { sometimes } from "../support/sometimes.ts";
+import { between, Choices, splitBatches } from "./generatedQueries.ts";
+import type { Engine } from "./properties.ts";
+import { apply, encode, multiset } from "./rows.ts";
+import { simulate } from "./simulate.ts";
 
 // A fault fires at about one opportunity in `n`, and never at 0. Each run
 // draws its own rates, so some runs have only one kind of fault.
@@ -198,7 +199,7 @@ export function suite<E, SE>(
         // Every way a handler can end, apart from returning its answer.
         const work = <A, Err, R>(label: string, answer: Effect.Effect<A, Err, R>) =>
           Effect.gen(function* () {
-            const { physicalCallId } = yield* Execution;
+            const { physicalCallId } = yield* SDK.Execution;
             log.push(`    ${label} starts`);
             yield* Effect.sleep([0, 500, 3000][c.pick(3)]!);
 
@@ -277,7 +278,7 @@ export function suite<E, SE>(
                     ),
                   );
 
-                  const { physicalCallId } = yield* Execution;
+                  const { physicalCallId } = yield* SDK.Execution;
 
                   if (chance("miscounted")) {
                     log.push("    Embed leaves out a result");
@@ -666,7 +667,7 @@ export function suite<E, SE>(
   );
 }
 
-function failed(cause: Cause.Cause<EngineError>) {
+function failed(cause: Cause.Cause<PipelineEngine.EngineError>) {
   const [reason] = cause.reasons;
 
   return cause.reasons.length === 1 && Cause.isFailReason(reason!) ? reason.error : undefined;

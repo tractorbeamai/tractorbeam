@@ -1,23 +1,7 @@
 import { expect, it } from "@effect/vitest";
-import {
-  Execution,
-  Fn,
-  Inbox,
-  Outbox,
-  Pipeline,
-  Query,
-  Resource,
-  View,
-  Worker,
-  asc,
-  count,
-  desc,
-  distinct,
-  eq,
-  gt,
-  or,
-} from "@tractorbeam/pipelines";
-import type { EngineError, Frame, PipelineEngine } from "@tractorbeam/pipelines/PipelineEngine";
+import * as SDK from "@tractorbeam/pipelines";
+import { Fn, Inbox, Outbox, Pipeline, Query, Resource, View, Worker } from "@tractorbeam/pipelines";
+import type * as PipelineEngine from "@tractorbeam/pipelines/PipelineEngine";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -35,17 +19,17 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { delivered } from "./internal/delivered.ts";
-import type { Engine as PipelineLayer, Implemented } from "./internal/properties.ts";
-import { apply, encode as canonical } from "./internal/rows.ts";
+import { delivered } from "./delivered.ts";
+import type { Engine as PipelineLayer, Implemented } from "./properties.ts";
+import { apply, encode as canonical } from "./rows.ts";
 
-export { properties } from "./internal/properties.ts";
+export { properties } from "./properties.ts";
 
 /** Builds a fresh engine for a worker, with backend dependencies supplied. */
 export interface Engine<Error> {
   <E, Services, Resources extends string>(
     worker: Worker.Worker<E, Services, Resources>,
-  ): Layer.Layer<PipelineEngine, Error | E, Services | Resources>;
+  ): Layer.Layer<PipelineEngine.PipelineEngine, Error | E, Services | Resources>;
 }
 
 // A snapshot has no implicit order. Compare rows as multisets.
@@ -88,7 +72,7 @@ type Replica<A> = ReturnType<typeof replica<A>>;
 
 // Waits until the frames reach the last committed state. Frames may arrive
 // in any grouping, so callers commit each state they want to observe.
-const follow = <A, E>(view: Replica<A>, frames: Stream.Stream<Frame<A>, E>) =>
+const follow = <A, E>(view: Replica<A>, frames: Stream.Stream<PipelineEngine.Frame<A>, E>) =>
   view.current()
     ? Effect.void
     : frames.pipe(
@@ -159,7 +143,7 @@ const current = Query.from(Events)
     (r) => r.id,
     (r) => r.at,
   )
-  .where((r) => eq(r.deleted, false));
+  .where((r) => Query.eq(r.deleted, false));
 
 /**
  * Registers example-based contract tests for an engine. Each test builds a
@@ -168,7 +152,9 @@ const current = Query.from(Events)
  */
 export function suite<E>(name: string, engine: Engine<E>) {
   function layer<P extends Implemented, Id>(
-    pipeline: P & { layer: Layer.Layer<Id, EngineError, PipelineEngine> },
+    pipeline: P & {
+      layer: Layer.Layer<Id, PipelineEngine.EngineError, PipelineEngine.PipelineEngine>;
+    },
   ) {
     return pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))));
   }
@@ -185,11 +171,14 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const totals = Query.from(findings)
         .unnest((r) => ({ item: r.items }))
-        .where((r) => or(gt(r.item.score, 5), eq(r.item.name, "b")))
+        .where((r) => Query.or(Query.gt(r.item.score, 5), Query.eq(r.item.name, "b")))
         .groupBy((r) => ({ name: r.item.name }))
-        .aggregate((r) => ({ occurrences: count(), traces: count(distinct(r.id)) }));
+        .aggregate((r) => ({
+          occurrences: Query.count(),
+          traces: Query.count(Query.distinct(r.id)),
+        }));
 
-      const ranked = Query.from(totals).orderBy((r) => [desc(r.traces), asc(r.name)]);
+      const ranked = Query.from(totals).orderBy((r) => [Query.desc(r.traces), Query.asc(r.name)]);
       const leader = ranked.limit(1).select((r) => r);
       const board = destination<{ name: string; occurrences: number; traces: number }>();
 
@@ -219,7 +208,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         yield* board.follow(first);
 
         const ambiguous = Query.from(totals)
-          .orderBy((r) => [desc(r.traces)])
+          .orderBy((r) => [Query.desc(r.traces)])
           .limit(1)
           .select((r) => r);
 
@@ -240,7 +229,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
   );
 
   it.effect(`${name}: only failed calls retry, no sooner than their capped delays`, () => {
-    const seen: { text: string; at: number; execution: Execution["Service"] }[] = [];
+    const seen: { text: string; at: number; execution: SDK.Execution["Service"] }[] = [];
 
     const score = Fn.make("Score", {
       input: Schema.String,
@@ -249,7 +238,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       retry: { maxAttempts: 4, initialDelay: 10, multiplier: 3, maxDelay: 25 },
       run: (text) =>
         Effect.gen(function* () {
-          const execution = yield* Execution;
+          const execution = yield* SDK.Execution;
           const at = yield* Clock.currentTimeMillis;
           seen.push({ text, at, execution });
 
@@ -316,7 +305,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         retry: { maxAttempts: 2 },
         run: () =>
           Effect.gen(function* () {
-            const execution = yield* Execution;
+            const execution = yield* SDK.Execution;
             attempts.push(execution.attempts[0].attempt);
             yield* Queue.offer(started, execution.attempts[0].attempt);
             return attempts.length > 2 ? 42 : yield* Effect.never;
@@ -366,7 +355,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       retry: { maxAttempts: 2 },
       batch: { maxSize: 3, maxWait: 0 },
       run: (inputs) =>
-        Effect.map(Execution, ({ attempts }) => {
+        Effect.map(SDK.Execution, ({ attempts }) => {
           batches.push([...inputs]);
           return inputs.map((text, i) =>
             text === "bad" || (text === "slow" && attempts[i]!.attempt === 1)
@@ -377,7 +366,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     });
 
     const errors = Query.from(score.logicalCalls)
-      .where((c) => eq(c.status._tag, "Failed"))
+      .where((c) => Query.eq(c.status._tag, "Failed"))
       .select((c) => ({ key: c.memoKey, input: c.input, error: c.status.error }));
 
     const values = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
@@ -422,7 +411,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(failures.rows()).toEqual(rejected.rows);
 
       const missing = Query.from(Requests)
-        .join(failed, (r, c) => eq(score.memoKey(r.text), c.key))
+        .join(failed, (r, c) => Query.eq(score.memoKey(r.text), c.key))
         .select(({ left, right }) => ({ id: left.id, error: right.error }));
 
       const affected = yield* service.evaluate(missing);
@@ -537,7 +526,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       .groupBy((r) => ({ group: r.group }))
       .aggregate((r) => ({
         values: Query.arrayAgg(r.vector),
-        unique: Query.arrayAgg(distinct(r.vector)),
+        unique: Query.arrayAgg(Query.distinct(r.vector)),
       }));
 
     const groups = Query.from(grouped).select((g) => ({
@@ -595,7 +584,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     });
 
     const joined = Query.from(Requests)
-      .leftJoin(history, (r, h) => eq(r.id, h.id))
+      .leftJoin(history, (r, h) => Query.eq(r.id, h.id))
       .select(({ left, right }) => ({ request: left.id, cost: right.cost }));
 
     const summary = Query.from(joined).aggregate((j) => ({
@@ -636,7 +625,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const matches = yield* service.evaluate(
         Query.from(Requests)
-          .join(history, (r, h) => eq(r.id, h.id))
+          .join(history, (r, h) => Query.eq(r.id, h.id))
           .select(({ right }) => ({ cost: right.cost })),
       );
 
@@ -644,13 +633,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const present = yield* service.evaluate(
         Query.from(Requests)
-          .semiJoin(history, (r, h) => eq(r.id, h.id))
+          .semiJoin(history, (r, h) => Query.eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
       );
 
       const missing = yield* service.evaluate(
         Query.from(Requests)
-          .antiJoin(history, (r, h) => eq(r.id, h.id))
+          .antiJoin(history, (r, h) => Query.eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
       );
 
@@ -686,7 +675,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }));
 
     const debt = Query.from(running)
-      .where((u) => gt(u.at, 1))
+      .where((u) => Query.gt(u.at, 1))
       .select((u) => ({
         id: u.id,
         debt: Query.greatest(Query.sub(Query.coalesce(u.spent, 0), u.at), 0),
@@ -713,7 +702,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       // The tie fails even where no row takes the branch that reads the window.
       const unread = Query.from(usage).select((u) => ({
         spent: Query.when(
-          gt(u.at, 100),
+          Query.gt(u.at, 100),
           Query.count().over({ partitionBy: u.id, orderBy: u.at }),
         ).otherwise(0),
       }));
@@ -1175,13 +1164,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const Children = View.make("Children", {
         query: Query.from(Requests)
-          .where((r) => eq(r.id, "a"))
+          .where((r) => Query.eq(r.id, "a"))
           .select((r) => ({ text: child.call(r.text) })),
       });
 
       const Parents = View.make("Parents", {
         query: Query.from(Requests)
-          .where((r) => eq(r.id, "b"))
+          .where((r) => Query.eq(r.id, "b"))
           .select((r) => ({ text: parent.call(r.text) })),
       });
 
@@ -1327,7 +1316,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       // A finite query needs its calls even though no view does.
       const read = yield* service.evaluate(
         Query.from(Events)
-          .where((r) => eq(r.value, "read"))
+          .where((r) => Query.eq(r.value, "read"))
           .select((r) => ({ value: Slow.call(r.value) })),
         { wait: false },
       );

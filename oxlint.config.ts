@@ -10,17 +10,7 @@ export default defineConfig({
     { files: ["packages/**"], rules: { "landmines/package-exports": "off" } },
     // Each it.effect is a runtime entry point that provides the layers under test.
     {
-      files: [
-        "**/test/*.test.ts",
-        "packages/engine-test/src/PipelineEngineTest.ts",
-        "packages/engine-test/src/LocalPipelineEngineTest.ts",
-        "packages/engine-test/src/SqliteComparison.ts",
-        "packages/engine-test/src/CrashSimulation.ts",
-        "packages/engine-test/src/NestedCallSimulation.ts",
-        "packages/engine-test/src/PromiseSimulation.ts",
-        "packages/engine-test/src/internal/simulate.ts",
-        "packages/engine-test/src/internal/properties.ts",
-      ],
+      files: ["**/test/*.test.ts", "packages/pipelines/test/conformance/*.ts"],
       rules: { "effecttsgo/strict-effect-provide": "off" },
     },
     // Vitest registers tests synchronously while it collects a file, so the
@@ -28,7 +18,10 @@ export default defineConfig({
     // there instead of through an Effect runtime. It runs test bodies, whose
     // errors it can't name, and `vi.mock` takes an async factory.
     {
-      files: ["packages/testing/src/setup.ts", "packages/testing/src/internal/regressions.ts"],
+      files: [
+        "packages/pipelines/test/support/setup.ts",
+        "packages/pipelines/test/support/regressions.ts",
+      ],
       rules: {
         "effecttsgo/any-unknown-in-error-context": "off",
         "effecttsgo/async-function": "off",

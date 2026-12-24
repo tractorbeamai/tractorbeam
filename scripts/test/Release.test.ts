@@ -169,12 +169,12 @@ describe("a release commit", () => {
     execFileSync("git", ["clone", "--quiet", origin, checkout], { stdio: "pipe" });
     git(checkout, "checkout", "--quiet", "-B", "main");
     fs.mkdirSync(path.join(checkout, "packages/pipelines"), { recursive: true });
-    fs.mkdirSync(path.join(checkout, "packages/testing"));
+    fs.mkdirSync(path.join(checkout, "packages/connect-github"));
     fs.writeFileSync(path.join(checkout, "pnpm-lock.yaml"), "");
 
     for (const [dir, manifest] of [
       ["pipelines", { name: "@tractorbeam/pipelines", version: "0.0.0" }],
-      ["testing", { name: "@tractorbeam/testing", version: "0.0.0", private: true }],
+      ["connect-github", { name: "@tractorbeam/connect-github", version: "0.0.0", private: true }],
     ] as const) {
       const file = path.join(checkout, "packages", dir, "package.json");
       fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`);
@@ -189,7 +189,7 @@ describe("a release commit", () => {
 
     const read = (file: string) => git(origin, "show", `main:${file}`);
     expect(JSON.parse(read("packages/pipelines/package.json")).version).toBe("0.1.0-beta.1");
-    expect(JSON.parse(read("packages/testing/package.json")).version).toBe("0.0.0");
+    expect(JSON.parse(read("packages/connect-github/package.json")).version).toBe("0.0.0");
     expect(read("CHANGELOG.md")).toContain("The first public release.");
     expect(read("CHANGELOG.md")).not.toContain("codename");
     expect(git(origin, "log", "-1", "--format=%s", "main")).toBe("chore(release): 0.1.0-beta.1");
@@ -247,8 +247,13 @@ describe("a release commit", () => {
   });
 
   it("refuses to run when a second package would be published", async () => {
-    const file = path.join(checkout, "packages/testing/package.json");
-    fs.writeFileSync(file, JSON.stringify({ name: "@tractorbeam/testing", version: "0.0.0" }));
+    const file = path.join(checkout, "packages/connect-github/package.json");
+
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ name: "@tractorbeam/connect-github", version: "0.0.0" }),
+    );
+
     const { status, stderr } = await prepare("0.1.0-beta.1");
     expect(status).toBe(1);
     expect(stderr).toContain("Expected to publish only @tractorbeam/pipelines");
