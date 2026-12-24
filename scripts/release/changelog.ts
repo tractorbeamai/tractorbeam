@@ -75,7 +75,7 @@ export function parseCommit(hash: string, message: string, authors: string[]) {
   const source = `${by}${pull} ([${hash.slice(0, 7)}](${repository}/commit/${hash}))`.trim();
   return notes
     .filter((note) => sections.some(([type]) => type === note.type))
-    .map((note) => ({ ...note, source }));
+    .map((note) => ({ ...note, text: `${note.text} · ${source}` }));
 }
 
 function grouped(notes: Note[], depth = 0): string[] {
@@ -101,24 +101,12 @@ function grouped(notes: Note[], depth = 0): string[] {
   return lines;
 }
 
-export function render(notes: (Note & { source: string })[]): string {
-  // A single squash can account for the whole release. Credit it once.
-  const shared = notes.length > 1 && notes.every((note) => note.source === notes[0]!.source);
-
+export function render(notes: Note[]): string {
   const groups = sections.flatMap(([type, title]) => {
-    const items = notes
-      .filter((note) => note.type === type)
-      .map((note) => ({
-        ...note,
-        text: shared ? note.text : `${note.text} · ${note.source}`,
-      }));
+    const items = notes.filter((note) => note.type === type);
 
     return items.length ? [`### ${title}\n\n${grouped(items).join("\n")}`] : [];
   });
-
-  if (shared) {
-    groups.push(notes[0]!.source.replace(/^by /, "By "));
-  }
 
   return groups.join("\n\n") || "No changes to the package's behavior.";
 }

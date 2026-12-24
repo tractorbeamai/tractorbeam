@@ -5,16 +5,14 @@
 ### 🚀 Features
 
 - **cli**:
-  - Run `npx @tractorbeam/pipelines guide` before installing the SDK or creating a pipeline.
-  - Add `--json` to `plan`, `query` and `inspect` to check planned work, result rows and execution history from a script.
-  - Use `run --json` to send the execution report to stderr while keeping application output on stdout.
+  - Run `npx @tractorbeam/pipelines guide` before installing the SDK or creating a pipeline. · by **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
+  - Add `--json` to `plan`, `query` and `inspect` to check planned work, result rows and execution history from a script. · by **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
+  - Use `run --json` to send the execution report to stderr while keeping application output on stdout. · by **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
 - **agents**:
-  - Check that a restart makes no new provider requests and an overlapping batch processes only new inputs. The guide shows how to catch duplicate requests even when the result rows look right.
-  - Read the [guides and API reference](https://github.com/tractorbeamai/tractorbeam/tree/v0.1.0-beta.2/docs) in the installed package's `docs/` directory, alongside the matching source and declarations.
+  - Check that a restart makes no new provider requests and an overlapping batch processes only new inputs. The guide shows how to catch duplicate requests even when the result rows look right. · by **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
+  - Read the [guides and API reference](https://github.com/tractorbeamai/tractorbeam/tree/v0.1.0-beta.2/docs) in the installed package's `docs/` directory, alongside the matching source and declarations. · by **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
 - **examples**:
-  - Copy any of the [11 standalone projects](https://github.com/tractorbeamai/tractorbeam/tree/v0.1.0-beta.2/examples) and run `npm install` and `npm run dev`. Try [trace mining](https://github.com/tractorbeamai/tractorbeam/tree/v0.1.0-beta.2/examples/trace-mining) without API keys.
-
-By **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
+  - Copy any of the [11 standalone projects](https://github.com/tractorbeamai/tractorbeam/tree/v0.1.0-beta.2/examples) and run `npm install` and `npm run dev`. Try [trace mining](https://github.com/tractorbeamai/tractorbeam/tree/v0.1.0-beta.2/examples/trace-mining) without API keys. · by **Wade Fletcher** in [#17](https://github.com/tractorbeamai/tractorbeam/pull/17) ([0ab529b](https://github.com/tractorbeamai/tractorbeam/commit/0ab529bb320282b490df12f03974e5c59322b458))
 
 [View changes on GitHub](https://github.com/tractorbeamai/tractorbeam/compare/v0.1.0-beta.1...v0.1.0-beta.2)
 

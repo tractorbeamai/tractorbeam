@@ -125,9 +125,10 @@ describe("release notes", () => {
     );
 
     const output = render(notes);
-    expect(output).toContain("Use start instead.");
-    expect(output).toContain("add plan\n\nBy **Ada** in [#4]");
-    expect(output.match(/\/pull\/4/g)).toHaveLength(1);
+    const repo = "https://github.com/tractorbeamai/tractorbeam";
+    const source = `· by **Ada** in [#4](${repo}/pull/4) ([abc1234](${repo}/commit/abc1234))`;
+    expect(output).toContain(`Use start instead. ${source}`);
+    expect(output).toContain(`add plan ${source}`);
     expect(output).not.toMatch(/rename run|Signed-off/);
   });
 
