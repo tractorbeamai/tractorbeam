@@ -183,6 +183,29 @@ The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `
 - `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
 - `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.
 
+### Count attempts and retries
+
+If three messages travel in one batch and one needs a retry, the worker receives two batches. The classifier has three logical calls and four attempts. To check those counts across the stored history, evaluate `Fn.profile(Classify)` or use it in a query:
+
+```ts
+const retried = Query.from(Fn.profile(Classify))
+  .where((p) => Query.gt(p.retries, 0))
+  .select((p) => ({ calls: p.calls, attempts: p.attempts, retries: p.retries }));
+```
+
+The profile returns one row, with zeros before the first call. `calls` counts logical calls, including those still waiting for a first attempt. `succeeded` and `failed` count final outcomes. `other` counts every remaining status, including `Indeterminate`. `physicalCalls` counts batches, including those still running. `attempts` counts distinct pairs of logical call ID and attempt number. `retries` counts the pairs with an attempt number above one.
+
+To find the messages that needed another try, join `Fn.attempts(Classify)` to the inputs:
+
+```ts
+const retries = Query.from(Fn.attempts(Classify))
+  .where((a) => Query.gt(a.attempt, 1))
+  .join(Classify.logicalCalls, (a, c) => eq(a.logicalCallId, c.logicalCallId))
+  .select(({ left, right }) => ({ message: right.input, attempt: left.attempt }));
+```
+
+Each attempt row also counts the `physicalCalls` that included that attempt. A parent can resume after a child answers, so one attempt can span several physical calls. Several attempts can also share a batch. Summing this column across rows would count that batch more than once.
+
 ### See what happened to each input
 
 Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `calls`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.

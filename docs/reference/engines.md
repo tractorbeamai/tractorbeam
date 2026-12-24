@@ -73,7 +73,9 @@ npx tractorbeam inspect
 
 `query` lists names without opening storage. `query lookup` evaluates the same query as `library.evaluate(lookup({ name: "Solar Turbines" }))`. `Query.makeParametric` takes a record of Effect schemas and a function that builds the query. Each field becomes a required string flag. Use `Schema.NumberFromString` to decode a numeric flag.
 
-`plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. Values that aren't numbers, such as the string `"12"`, never count. A total that overflows fails the plan. `inspect` shows stored outcomes and physical call counts across runs.
+`plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. Values that aren't numbers, such as the string `"12"`, never count. A total that overflows fails the plan.
+
+`inspect` shows the [execution profile](fn.md#count-attempts-and-retries) for each function and outbox across runs. Check `retries` even when `failed` is zero: a later attempt can succeed. A handler can send several provider requests or none, so these counts alone can't tell you what the provider billed.
 
 Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
 

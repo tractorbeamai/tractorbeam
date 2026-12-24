@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
+import { summarize } from "../fn.ts";
 import { count, eq, type Fields, from, type Query, sum, view } from "../query/query.ts";
 import * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
@@ -178,28 +179,14 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const functions = [];
 
         for (const [name, { logicalCalls, physicalCalls }] of histories) {
-          const outcomes = yield* db.rows(
-            from(logicalCalls)
-              .groupBy(({ status }) => ({ status: status._tag }))
-              .aggregate(() => ({ calls: count() })),
+          const [profile] = yield* db.rows(
+            summarize(
+              from(logicalCalls).select(({ status }) => ({ tag: status._tag })),
+              physicalCalls,
+            ),
           );
 
-          const [starts] = yield* db.rows(
-            from(physicalCalls).aggregate(() => ({ total: count() })),
-          );
-
-          const total = outcomes.reduce((sum, { calls }) => sum + calls, 0);
-          const succeeded = outcomes.find(({ status }) => status === "Succeeded")?.calls ?? 0;
-          const failed = outcomes.find(({ status }) => status === "Failed")?.calls ?? 0;
-
-          functions.push({
-            name,
-            calls: total,
-            succeeded,
-            failed,
-            other: total - succeeded - failed,
-            physicalCalls: starts!.total,
-          });
+          functions.push({ name, ...profile! });
         }
 
         return { pipeline: pipeline.id, functions };
