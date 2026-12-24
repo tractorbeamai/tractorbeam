@@ -16,6 +16,7 @@ import {
   type View,
   calledFunctions,
   Change,
+  inputs,
   view as makeView,
   Plan,
   type Query,
@@ -197,6 +198,14 @@ function readsOf(source: Exclude<Source, Query<any>>): readonly Source[] {
 
   return "seeds" in source ? [source.seeds, source.edges] : [];
 }
+
+// Every table that a view reads, directly or through other views.
+const tablesOf = (view: View<unknown>) =>
+  new Set(
+    [...upstream(view)].flatMap(({ query, sources }) =>
+      [...inputs(query)].filter((name) => !sources.has(name)),
+    ),
+  );
 
 // A source's rows as one JSON array.
 const collected = ({ sql, columns }: Statement, order: readonly string[] = []) => {
@@ -863,7 +872,10 @@ function make(existing?: ReadonlySet<string>) {
 
         kept.add(view);
 
-        for (const { id } of sources) {
+        // Rows kept in place change only with the tables they come from.
+        const written = view.keeps === "latest" ? tablesOf(view) : sources.map(({ id }) => id);
+
+        for (const id of written) {
           const views = installed.get(id) ?? new Set<View<unknown>>();
           views.add(view);
           installed.set(id, views);

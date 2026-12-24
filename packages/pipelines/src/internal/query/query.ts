@@ -647,7 +647,8 @@ export interface View<A, F extends Fields = Fields> {
   // to a table defined together with the view makes a new one. With `every`, a cursor can
   // name a version, and the view has no rows before the first. `committed` drops all but the
   // last of those, which is enough to tell what a transaction changes. With `latest`, many
-  // reads share one computation, even within a transaction. A view that keeps none is
+  // reads share one computation, even within a transaction, until a table that the view
+  // reads changes. A view that keeps none is
   // computed when read.
   readonly keeps: "none" | "latest" | "committed" | "every";
 }

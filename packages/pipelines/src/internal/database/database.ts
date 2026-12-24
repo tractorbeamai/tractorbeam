@@ -73,7 +73,8 @@ export class Database extends Context.Service<
   Reads & {
     // Fails if the database already holds a table with other columns.
     readonly defineTable: (table: Table<any>) => Effect.Effect<void, DatabaseError>;
-    // Define views after their sources. A write to any listed table invalidates the view.
+    // Define views after their sources. A write to any listed table invalidates the view,
+    // except that one keeping only its latest rows depends on just the tables it reads.
     readonly defineView: (
       view: View<unknown>,
       tables: readonly Table<any>[],
