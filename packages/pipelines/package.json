@@ -1,6 +1,6 @@
 {
   "name": "@tractorbeam/pipelines",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "description": "Continuous computation over unstructured data: SQL-shaped queries, durable function calls and shared model answers in TypeScript.",
   "keywords": [
     "ai",
