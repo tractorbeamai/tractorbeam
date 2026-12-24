@@ -2,7 +2,7 @@
 
 Use these sources to compare designs. [ENGINE.md](ENGINE.md) defines the behavior a Tractorbeam engine must preserve.
 
-For full source trees, browse the pinned revisions of [Alchemy](https://github.com/alchemy-run/alchemy/tree/f741542a99bf78c23c1453086a4bd6001bf6935c), [Daft](https://github.com/Eventual-Inc/Daft/tree/865feff8cc479360afa5deed1645cd1338c07e29), [Effect](https://github.com/Effect-TS/effect/tree/c57469400116baa814bac49ef92ca894a71ecd6b) and [Foldkit](https://github.com/foldkit/foldkit/tree/fc919b58e85de5603ca20d15ef7900eb43572d5e). Keep any local copies under `.agents/references/` so Git ignores them.
+To read source locally, run `.agents/clone-references effect alchemy` with Git 2.49 or newer. Choose any combination of `alchemy`, `daft`, `effect` and `foldkit`. The [script](.agents/clone-references) clones only the pinned revisions into `.agents/references/`, skips nested submodules and leaves existing checkouts alone.
 
 ## How much of a computation can the engine see?
 

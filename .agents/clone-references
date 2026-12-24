@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+if (( $# == 0 )); then
+  echo 'Usage: .agents/clone-references <alchemy|daft|effect|foldkit> ...' >&2
+  exit 2
+fi
+
+for name in "$@"; do
+  case "$name" in
+    alchemy) repo=alchemy-run/alchemy; revision=f741542a99bf78c23c1453086a4bd6001bf6935c ;;
+    daft) repo=Eventual-Inc/Daft; revision=865feff8cc479360afa5deed1645cd1338c07e29 ;;
+    effect) repo=Effect-TS/effect; revision=c57469400116baa814bac49ef92ca894a71ecd6b ;;
+    foldkit) repo=foldkit/foldkit; revision=fc919b58e85de5603ca20d15ef7900eb43572d5e ;;
+    *) echo "Unknown reference: $name" >&2; exit 2 ;;
+  esac
+
+  path=".agents/references/$name"
+  if [[ -e "$path/.git" ]]; then
+    echo "Keeping existing checkout at $path"
+    continue
+  fi
+  git -c advice.detachedHead=false clone --depth=1 --revision="$revision" \
+    --no-recurse-submodules "https://github.com/$repo" "$path"
+done
