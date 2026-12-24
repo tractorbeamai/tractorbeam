@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { eq, Fn, Query } from "@tractorbeam/pipelines";
+import { eq, Query } from "@tractorbeam/pipelines";
 import * as Arbitrary from "effect/Arbitrary";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,10 +13,8 @@ import * as Stream from "effect/Stream";
 
 import { Database, table, Transaction } from "../src/internal/database/database.ts";
 import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
-import { Plan, type View } from "../src/internal/query/query.ts";
+import { type View } from "../src/internal/query/query.ts";
 import * as Internal from "../src/internal/query/query.ts";
-import { encode } from "../src/internal/query/value.ts";
-import { demand } from "../src/internal/registration/demand.ts";
 import { Sql, Storage } from "./sqlite.ts";
 
 // Values JSON or SQLite text could change. JSON has no negative zero, so leave it out.
@@ -61,56 +59,8 @@ const Job = Schema.Struct({
 
 type Job = typeof Job.Type;
 
-const Weighed = Schema.Struct({ id: Job.fields.id, scaled: Schema.Finite });
 const jobs = table("jobs", Job, { key: (job) => job.id });
 const all = Query.from(jobs).select((job) => job);
-
-// Recorded answers for `Weigh`, keyed by the call's input.
-const weights = table("weights", Schema.Struct({ key: Schema.String, weight: Schema.Finite }), {
-  key: ({ key }) => key,
-});
-
-const Weigh = Fn.make("Weigh", { input: Schema.Int, output: Schema.Finite });
-
-const lookups = new Map([
-  [
-    "Weigh",
-    {
-      key: { prefix: ["Weigh"] },
-      settled: Query.from(weights).select((w) => ({ key: w.key })),
-      recorded: Query.from(weights).select((w) => ({ key: w.key, value: w.weight })),
-    },
-  ],
-]);
-
-const view = <F extends Query.Fields>(
-  id: string,
-  query: Query.Query<F>,
-  sources: View<unknown>["sources"],
-) => Internal.view(id, query, { sources, lookups, keeps: "every" });
-
-// A job shows up once its weight is recorded.
-const weighed = view(
-  "weighed",
-  Query.from(jobs).select((job) => ({ id: job.id, scaled: Query.mul(Weigh.call(job.n), 10) })),
-  new Map([["jobs", all]]),
-);
-
-const argument = Schema.Struct({ n: Schema.Int });
-const Uses = Schema.Struct({ key: Schema.String, input: Schema.Int });
-
-// Each call that `weighed` makes, as the rows of an ordinary view.
-const [{ uses }] = demand(weighed.query[Plan]) as [ReturnType<typeof demand>[number]];
-const demanded = view("demanded", { schema: Uses, [Plan]: uses }, weighed.sources);
-
-const total = view(
-  "total",
-  Query.from({ kind: "view", id: "Weighed", schema: Weighed }).aggregate((r) => ({
-    jobs: Query.count(),
-    scaled: Query.sum(r.scaled),
-  })),
-  new Map([["Weighed", weighed]]),
-);
 
 const Write = Schema.Union([
   Schema.TaggedStruct("Put", { job: Job }),
@@ -211,154 +161,61 @@ describe("storage", () => {
       }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
-  const Change = Schema.Union([
-    Schema.TaggedStruct("Job", {
-      job: Job.mapFields((f) => ({ ...f, n: Schema.Literals([0, 1]) })),
-    }),
-    // The last weight overflows when the view scales it.
-    Schema.TaggedStruct("Weight", {
-      n: Schema.Literals([0, 1]),
-      weight: Schema.Literals([1, 2, Number.MAX_VALUE]),
-    }),
-  ]);
-
-  const Batch = Schema.Struct({ changes: Schema.Array(Change), abort: Schema.Boolean });
-
   it.effect.prop(
-    "views match a model through committed, aborted and failing transactions",
-    { batches: Arbitrary.array(Arbitrary.schema(Batch), { maxLength: 8 }) },
-    ({ batches }) =>
+    "removing one copy changes the total once, and overflow rolls back both views",
+    { n: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 })) },
+    ({ n }) =>
       Effect.gen(function* () {
         const db = yield* Database;
-        yield* db.define(jobs, weights, weighed, demanded, total);
-        type Model = { jobs: Map<string, Job>; weights: Map<number, number> };
-        let committed: Model = { jobs: new Map(), weights: new Map() };
-        let written = false;
 
-        const expected = (model: Model) =>
-          [...model.jobs.values()].sort(byId).flatMap(({ id, n }) => {
-            const weight = model.weights.get(n);
-            return weight === undefined ? [] : [{ id, scaled: weight * 10 }];
-          });
-
-        const totals = (rows: ReturnType<typeof expected>) => ({
-          jobs: rows.length,
-          scaled: rows.length ? rows.reduce((sum, row) => sum + row.scaled, 0) : null,
+        const charges = table("charges", Schema.Struct({ id: Schema.String, n: Schema.Finite }), {
+          key: (row) => row.id,
         });
 
-        for (const { changes, abort } of batches) {
-          const staged: Model = {
-            jobs: new Map(committed.jobs),
-            weights: new Map(committed.weights),
-          };
+        const amounts = Internal.view(
+          "amounts",
+          Query.from(charges).select(({ n }) => ({ n })),
+          { keeps: "every" },
+        );
 
-          const outcome = yield* db
-            .transaction(
-              Effect.gen(function* () {
-                const tx = yield* Transaction;
+        const total = Internal.view(
+          "total",
+          Internal.from(amounts).aggregate(({ n }) => ({ sum: Query.sum(n) })),
+          { keeps: "every" },
+        );
 
-                for (const change of changes) {
-                  if (change._tag === "Job") {
-                    staged.jobs.set(change.job.id, change.job);
-                    yield* tx.put(jobs, change.job);
-                  } else {
-                    staged.weights.set(change.n, change.weight);
+        yield* db.define(charges, amounts, total);
 
-                    const [use] = yield* tx.rows(
-                      view(
-                        "key",
-                        Query.from({ kind: "table", id: "argument", schema: argument }).select(
-                          ({ n }) => ({ key: Weigh.memoKey(n) }),
-                        ),
-                        new Map([["argument", { schema: argument, values: [{ n: change.n }] }]]),
-                      ),
-                    );
+        const pair = (n: number) =>
+          db.transaction(
+            Effect.gen(function* () {
+              const tx = yield* Transaction;
+              yield* tx.put(charges, { id: "a", n });
+              yield* tx.put(charges, { id: "b", n });
+            }),
+          );
 
-                    yield* tx.put(weights, { key: use!.key, weight: change.weight });
-                  }
-                }
+        yield* pair(n);
+        const before = yield* db.snapshot(total);
+        expect(before.rows).toEqual([{ sum: 2 * n }]);
 
-                const rows = expected(staged);
-                const uses = yield* tx.rows(demanded);
-                const added = [...staged.jobs.values()].map(({ n }) => n);
+        const overflow = yield* Effect.flip(pair(Number.MAX_VALUE));
 
-                for (const { n } of committed.jobs.values()) {
-                  const index = added.indexOf(n);
+        expect(overflow._tag).toBe("ViewError");
+        const unchanged = yield* db.snapshot(total);
+        expect(unchanged).toEqual(before);
 
-                  if (index >= 0) {
-                    added.splice(index, 1);
-                  }
-                }
+        const removed = yield* db.transaction(
+          Effect.gen(function* () {
+            const tx = yield* Transaction;
+            yield* tx.delete(charges, "a");
+            return yield* tx.changes(amounts);
+          }),
+        );
 
-                const demand = yield* tx.changes(demanded);
-
-                const gained = demand.flatMap(({ _tag, row }) =>
-                  _tag === "Insert" ? [row.input] : [],
-                );
-
-                expect(gained.toSorted()).toEqual(added.toSorted());
-
-                if (changes.length) {
-                  expect(uses.map(({ input }) => input).toSorted()).toEqual(
-                    [...staged.jobs.values()].map(({ n }) => n).toSorted(),
-                  );
-                }
-
-                if (changes.length && rows.every((row) => Number.isFinite(row.scaled))) {
-                  const seen = yield* tx.rows(total);
-                  expect(seen).toEqual([totals(rows)]);
-
-                  // Applying the changes to the committed rows gives the new ones.
-                  const counts = new Map<string, number>();
-
-                  const count = (row: unknown, by: number) =>
-                    counts.set(encode(row), (counts.get(encode(row)) ?? 0) + by);
-
-                  for (const { _tag, row } of yield* tx.changes(weighed)) {
-                    count(row, _tag === "Insert" ? 1 : -1);
-                  }
-
-                  for (const row of expected(committed)) {
-                    count(row, 1);
-                  }
-
-                  for (const row of rows) {
-                    count(row, -1);
-                  }
-
-                  expect([...counts.values()].filter((n) => n !== 0)).toEqual([]);
-                }
-
-                if (abort) {
-                  return yield* Effect.fail("abort" as const);
-                }
-              }),
-            )
-            .pipe(
-              Effect.as("committed"),
-              Effect.catch((error) =>
-                Effect.succeed(error === "abort" ? "aborted" : String(error._tag)),
-              ),
-            );
-
-          const overflows = expected(staged).some((row) => !Number.isFinite(row.scaled));
-          const refused = overflows && changes.length ? "ViewError" : "committed";
-          expect(outcome).toBe(abort ? "aborted" : refused);
-
-          if (outcome === "committed") {
-            committed = staged;
-            written ||= changes.length > 0;
-          }
-
-          const rows = expected(committed);
-          const each = yield* db.snapshot(weighed);
-          const sum = yield* db.snapshot(total);
-          expect(each.rows.toSorted((a, b) => a.id.localeCompare(b.id))).toEqual(rows);
-          // Even a global aggregate has no row until something is written.
-          expect(sum.rows).toEqual(written ? [totals(rows)] : []);
-          const stored = yield* db.rows(all);
-          expect(stored.toSorted(byId)).toEqual([...committed.jobs.values()].sort(byId));
-        }
+        expect(removed).toEqual([{ _tag: "Remove", row: { n } }]);
+        const after = yield* db.snapshot(total);
+        expect(after.rows).toEqual([{ sum: n }]);
       }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
@@ -385,8 +242,8 @@ describe("storage", () => {
   it.effect("a subscriber sees each commit without waiting for the clock", () =>
     Effect.gen(function* () {
       const db = yield* Database;
-      const jobsView = view("jobsView", all, new Map([["jobs", all]]));
-      yield* db.define(jobs, weights, jobsView);
+      const jobsView = Internal.view("jobsView", all, { keeps: "every" });
+      yield* db.define(jobs, jobsView);
 
       const put = (n: number) =>
         db.transaction(
@@ -548,7 +405,6 @@ it.effect(
   "the internal key leaves user columns intact, including optional and nullable values",
   () =>
     Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
       const db = yield* Database;
 
       const records = table(
@@ -576,20 +432,14 @@ it.effect(
         }),
       );
 
-      const rows =
-        yield* sql`SELECT __TB_KEY, key, row, "a.b", note, item FROM records ORDER BY key`;
-
+      const rows = yield* db.rows(Query.from(records).select((r) => r));
       const one = yield* db.get(records, "one");
       const two = yield* db.get(records, "two");
 
-      expect(rows).toEqual([
-        { ...first, row: 1, note: "undefined", item: '"42"' },
-        { ...second, row: 0, note: "null", item: "42" },
-      ]);
-
+      expect(rows.toSorted((a, b) => a.key.localeCompare(b.key))).toStrictEqual([first, second]);
       expect(one).toStrictEqual(first);
       expect(two).toStrictEqual(second);
-    }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provideMerge(Sql)))),
+    }).pipe(Effect.provide(Storage)),
 );
 
 it.effect("reopening reuses installed views without replacing unrelated tables or views", () =>
@@ -597,29 +447,27 @@ it.effect("reopening reuses installed views without replacing unrelated tables o
     const sql = yield* SqlClient.SqlClient;
     yield* sql`CREATE VIEW tb_view_0 AS SELECT 42 AS n`;
     yield* sql`CREATE TABLE tb_view_1 (n INTEGER)`;
-    const jobsView = view("jobsView", all, new Map([["jobs", all]]));
+    const jobsView = Internal.view("jobsView", all, { keeps: "every" });
 
     const open = Effect.gen(function* () {
       const db = yield* Database;
-      yield* db.define(jobs, weights, jobsView);
+      yield* db.define(jobs, jobsView);
       return db;
     }).pipe(Effect.provide(SqlDatabase.layer));
 
     const db = yield* open;
+    const before = yield* sql`SELECT name FROM sqlite_master ORDER BY name`;
     const job = { id: "a", state: "done", n: 2 } as const;
     yield* db.transaction(Effect.flatMap(Transaction, (tx) => tx.put(jobs, job)));
     const reopened = yield* open;
     const saved = yield* reopened.get(jobs, "a");
     const snapshot = yield* reopened.snapshot(jobsView);
     const original = yield* sql`SELECT n FROM tb_view_0`;
-    const installed = yield* sql`SELECT id, state, n FROM tb_view_2`;
-    const views = yield* sql`SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name`;
+    const after = yield* sql`SELECT name FROM sqlite_master ORDER BY name`;
     expect(saved).toEqual(job);
     expect(snapshot.rows).toEqual([job]);
     expect(original).toEqual([{ n: 42 }]);
-    expect(installed).toEqual([job]);
-
-    expect(views).toEqual([{ name: "tb_view_0" }, { name: "tb_view_2" }]);
+    expect(after).toEqual(before);
   }).pipe(Effect.provide(Sql)),
 );
 

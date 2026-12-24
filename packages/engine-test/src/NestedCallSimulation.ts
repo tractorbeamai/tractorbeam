@@ -10,13 +10,10 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import { Choices } from "./internal/generatedQueries.ts";
+import { between, Choices } from "./internal/generatedQueries.ts";
 import type { Engine } from "./internal/properties.ts";
 import { multiset } from "./internal/rows.ts";
 import { simulate } from "./internal/simulate.ts";
-
-const between = (minimum: number, maximum: number) =>
-  Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 
 const maxAttempts = 2;
 const parents = 4;

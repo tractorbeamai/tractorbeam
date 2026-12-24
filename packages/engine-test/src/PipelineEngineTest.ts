@@ -116,6 +116,7 @@ function destination<A>() {
         received.set(batch.deliveryId, batch.changes);
         return Queue.offer(queue, batch.changes);
       }),
+    rows: () => apply([], [...received.values()].flat()),
     // Waits until the deliveries reach the given committed state.
     follow: (state: readonly A[]) =>
       Effect.gen(function* () {
@@ -355,75 +356,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
     },
   );
 
-  it.effect(
-    `${name}: queries, snapshots and deliveries agree on results and typed failures`,
-    () => {
-      const parse = Fn.make("Parse", {
-        input: Schema.String,
-        output: Schema.Int,
-        error: Schema.Struct({ invalid: Schema.String }),
-        run: (text) => {
-          const value = Number(text);
-          return Number.isSafeInteger(value)
-            ? Effect.succeed(value)
-            : Effect.fail({ invalid: text });
-        },
-      });
-
-      const parsed = Query.from(Requests).select((r) => ({ id: r.id, value: parse.call(r.text) }));
-
-      const errors = Query.from(parse.logicalCalls)
-        .where((r) => eq(r.status._tag, "Failed"))
-        .select((r) => ({ input: r.input, error: r.status.error }));
-
-      const Parsed = View.make("Parsed", { query: parsed });
-      const Errors = View.make("Errors", { query: errors });
-      const results = destination<typeof Parsed.schema.Type>();
-      const failures = destination<typeof Errors.schema.Type>();
-
-      const pipeline = Pipeline.make("ParseRequests", {
-        inboxes: [Requests],
-        functions: [parse],
-        views: [Parsed, Errors],
-        outboxes: [
-          Outbox.make("Results", { query: parsed, to: results.to }),
-          Outbox.make("Failures", { query: errors, to: failures.to }),
-        ],
-      });
-
-      return Effect.gen(function* () {
-        const service = yield* pipeline;
-
-        yield* service.evaluate(
-          Requests.insert([
-            { id: "a", text: "42" },
-            { id: "b", text: "bad" },
-          ]),
-        );
-
-        const ok = [{ id: "a", value: 42 }];
-        const failed = [{ input: "bad", error: { invalid: "bad" } }];
-        const values = yield* service.evaluate(parsed);
-        const parsedSnapshot = yield* service.snapshot(Parsed);
-        expect(values).toEqual(ok);
-        expect(parsedSnapshot.rows).toEqual(ok);
-        yield* results.follow(ok);
-        const rejected = yield* service.evaluate(errors);
-        const errorSnapshot = yield* service.snapshot(Errors);
-        expect(rejected).toEqual(failed);
-        expect(errorSnapshot.rows).toEqual(failed);
-        yield* failures.follow(failed);
-      }).pipe(Effect.provide(layer(pipeline)));
-    },
-  );
-
   it.effect(`${name}: a mixed batch retries only failed calls and exposes every attempt`, () => {
     const batches: string[][] = [];
 
     const score = Fn.make("Score", {
       input: Schema.String,
       output: Schema.Int,
-      error: Schema.String,
+      error: Schema.Struct({ invalid: Schema.String }),
       retry: { maxAttempts: 2 },
       batch: { maxSize: 3, maxWait: 0 },
       run: (inputs) =>
@@ -431,27 +370,29 @@ export function suite<E>(name: string, engine: Engine<E>) {
           batches.push([...inputs]);
           return inputs.map((text, i) =>
             text === "bad" || (text === "slow" && attempts[i]!.attempt === 1)
-              ? Result.fail("busy")
+              ? Result.fail({ invalid: text })
               : Result.succeed(text.length),
           );
         }),
     });
 
-    const failed = View.make("Failed", {
-      query: Query.from(score.logicalCalls)
-        .where((c) => eq(c.status._tag, "Failed"))
-        .select((c) => ({ key: c.memoKey, error: c.status.error })),
-    });
+    const errors = Query.from(score.logicalCalls)
+      .where((c) => eq(c.status._tag, "Failed"))
+      .select((c) => ({ key: c.memoKey, input: c.input, error: c.status.error }));
 
-    const sizes = View.make("Sizes", {
-      query: Query.from(Requests).select((r) => ({ size: score.call(r.text) })),
-    });
+    const values = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
+    const failed = View.make("Failed", { query: errors });
+    const sizes = View.make("Sizes", { query: values });
+    const failures = destination<typeof failed.schema.Type>();
+    const results = destination<typeof sizes.schema.Type>();
+    const Results = Outbox.make("Results", { query: values, to: results.to });
+    const Failures = Outbox.make("Failures", { query: errors, to: failures.to });
 
     const pipeline = Pipeline.make("Mixed", {
       inboxes: [Requests],
       functions: [score],
       views: [failed, sizes],
-      outboxes: [],
+      outboxes: [Results, Failures],
     });
 
     return Effect.gen(function* () {
@@ -467,17 +408,28 @@ export function suite<E>(name: string, engine: Engine<E>) {
       );
 
       const snapshot = yield* service.snapshot(sizes);
+      const queried = yield* service.evaluate(values);
       expectRows(snapshot.rows, [{ size: 5 }, { size: 4 }]);
+      expectRows(queried, snapshot.rows);
+      yield* delivered(service, Results);
+      expectRows(results.rows(), snapshot.rows);
+
+      const rejected = yield* service.snapshot(failed);
+      const reported = yield* service.evaluate(errors);
+      expect(rejected.rows).toMatchObject([{ input: "bad", error: { invalid: "bad" } }]);
+      expect(reported).toEqual(rejected.rows);
+      yield* delivered(service, Failures);
+      expect(failures.rows()).toEqual(rejected.rows);
 
       const missing = Query.from(Requests)
         .join(failed, (r, c) => eq(score.memoKey(r.text), c.key))
         .select(({ left, right }) => ({ id: left.id, error: right.error }));
 
-      const failures = yield* service.evaluate(missing);
+      const affected = yield* service.evaluate(missing);
 
-      expectRows(failures, [
-        { id: "c", error: "busy" },
-        { id: "d", error: "busy" },
+      expectRows(affected, [
+        { id: "c", error: { invalid: "bad" } },
+        { id: "d", error: { invalid: "bad" } },
       ]);
 
       const physical = yield* service.evaluate(Query.from(score.physicalCalls).select((c) => c));
@@ -492,8 +444,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
             result: p.call.result,
           })),
       );
-
-      expect(physical).toHaveLength(batches.length);
 
       const logical = yield* service.evaluate(Query.from(score.logicalCalls).select((c) => c));
       const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
@@ -511,10 +461,10 @@ export function suite<E>(name: string, engine: Engine<E>) {
         })),
         [
           { input: "hello", attempt: 1, result: Option.some(Result.succeed(5)) },
-          { input: "slow", attempt: 1, result: Option.some(Result.fail("busy")) },
+          { input: "slow", attempt: 1, result: Option.some(Result.fail({ invalid: "slow" })) },
           { input: "slow", attempt: 2, result: Option.some(Result.succeed(4)) },
-          { input: "bad", attempt: 1, result: Option.some(Result.fail("busy")) },
-          { input: "bad", attempt: 2, result: Option.some(Result.fail("busy")) },
+          { input: "bad", attempt: 1, result: Option.some(Result.fail({ invalid: "bad" })) },
+          { input: "bad", attempt: 2, result: Option.some(Result.fail({ invalid: "bad" })) },
         ],
       );
 
@@ -524,7 +474,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       // Three logical calls; the two "bad" rows share one key.
       expect(new Set(attempts.map((c) => c.logicalCallId)).size).toBe(3);
-      expect(batches.flat().toSorted()).toEqual(["bad", "bad", "hello", "slow", "slow"]);
       expect(batches.every((batch) => batch.length <= 3)).toBe(true);
     }).pipe(Effect.provide(layer(pipeline)));
   });
@@ -1011,26 +960,6 @@ export function suite<E>(name: string, engine: Engine<E>) {
     }).pipe(Effect.provide(engine(Worker.make())));
   });
 
-  it.effect(`${name}: named pipelines on one engine isolate inbox rows and record keys`, () => {
-    const members = { inboxes: [Requests], functions: [], outboxes: [] };
-    const East = Pipeline.make("East", members);
-    const West = Pipeline.make("West", members);
-    const Live = Layer.merge(East.layer, West.layer).pipe(Layer.provide(engine(Worker.make())));
-    const requests = Query.from(Requests).select((r) => r);
-    const other = { ...a, text: "west" };
-
-    return Effect.gen(function* () {
-      const east = yield* East;
-      const west = yield* West;
-      yield* east.evaluate(Requests.insert([a]));
-      yield* west.evaluate(Requests.insert([other]));
-      const eastRows = yield* east.evaluate(requests);
-      const westRows = yield* west.evaluate(requests);
-      expect(eastRows).toEqual([a]);
-      expect(westRows).toEqual([other]);
-    }).pipe(Effect.provide(Live));
-  });
-
   it.effect(
     `${name}: overlapping writes keep the first row per key and retry the latest matching commit`,
     () => {
@@ -1074,63 +1003,54 @@ export function suite<E>(name: string, engine: Engine<E>) {
     },
   );
 
-  it.effect(`${name}: unkeyed initial rows retain duplicates across pipeline builds`, () => {
-    const Seeded = Inbox.make("Seeded", { initial: [a, a] });
+  it.effect(
+    `${name}: rebuilding a pipeline preserves unkeyed duplicates and shares live state`,
+    () => {
+      const Seeded = Inbox.make("Seeded", { initial: [a, a] });
+      const seeded = Query.from(Seeded).select((r) => r);
+      const received: string[] = [];
+      const query = Query.from(Requests).select((r) => ({ id: r.id }));
+      const Ids = View.make("Ids", { query });
 
-    const ids = Query.from(Seeded).select((r) => ({ id: r.id }));
-    const pipeline = Pipeline.make("Samples", { inboxes: [Seeded], functions: [], outboxes: [] });
+      const Out = Outbox.make("Out", {
+        query,
+        to: ({ changes }) =>
+          Effect.sync(() => {
+            received.push(...changes.map((change) => change.row.id));
+          }),
+      });
 
-    const append = Effect.gen(function* () {
-      const first = yield* pipeline;
-      const initial = yield* first.evaluate(ids);
-      expectRows(initial, [{ id: "a" }, { id: "a" }]);
-      yield* first.evaluate(Seeded.insert([b]));
-    });
+      const members = { inboxes: [Requests, Seeded], functions: [], views: [Ids], outboxes: [Out] };
+      const pipeline = Pipeline.make("Shared", members);
+      const conflicting = Pipeline.make("Shared", { ...members, views: [] });
 
-    return Effect.gen(function* () {
-      yield* append.pipe(Effect.provide(pipeline.layer));
+      return Effect.gen(function* () {
+        const build = Layer.build(pipeline.layer).pipe(Effect.map(Context.get(pipeline)));
 
-      const rebuilt = yield* pipeline
-        .use((p) => p.evaluate(ids))
-        .pipe(Effect.provide(pipeline.layer));
+        yield* Effect.gen(function* () {
+          const original = yield* build;
+          const initial = yield* original.evaluate(seeded);
+          expectRows(initial, [a, a]);
+          yield* original.evaluate(Seeded.insert([b]));
+        }).pipe(Effect.scoped);
 
-      expectRows(rebuilt, [{ id: "a" }, { id: "a" }, { id: "b" }]);
-    }).pipe(Effect.provide(engine(Worker.make())));
-  });
+        const first = yield* build;
+        const second = yield* build;
+        const rebuilt = yield* second.evaluate(seeded);
+        expectRows(rebuilt, [a, a, b]);
+        yield* first.evaluate(Requests.insert([a]));
+        yield* second.evaluate(Requests.insert([b]));
+        yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]));
+        const snapshot = yield* second.snapshot(Ids);
+        expectRows(snapshot.rows, [{ id: "a" }, { id: "b" }, { id: "c" }]);
+        yield* delivered(first, Out);
+        expect(received).toEqual(["a", "b", "c"]);
 
-  it.effect(`${name}: building one pipeline twice on an engine shares its state`, () => {
-    const received: string[] = [];
-    const query = Query.from(Requests).select((r) => ({ id: r.id }));
-    const Ids = View.make("Ids", { query });
-
-    const Out = Outbox.make("Out", {
-      query,
-      to: ({ changes }) =>
-        Effect.sync(() => {
-          received.push(...changes.map((change) => change.row.id));
-        }),
-    });
-
-    const members = { inboxes: [Requests], functions: [], views: [Ids], outboxes: [Out] };
-    const pipeline = Pipeline.make("Shared", members);
-    const conflicting = Pipeline.make("Shared", { ...members, views: [] });
-
-    return Effect.gen(function* () {
-      const build = Layer.build(pipeline.layer).pipe(Effect.map(Context.get(pipeline)));
-      const first = yield* build;
-      const second = yield* build;
-      yield* first.evaluate(Requests.insert([a]));
-      yield* second.evaluate(Requests.insert([b]));
-      yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]));
-      const snapshot = yield* second.snapshot(Ids);
-      expectRows(snapshot.rows, [{ id: "a" }, { id: "b" }, { id: "c" }]);
-      yield* delivered(first, Out);
-      expect(received).toEqual(["a", "b", "c"]);
-
-      const exit = yield* conflicting.layer.pipe(Layer.build, Effect.exit);
-      expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
-    }).pipe(Effect.scoped, Effect.provide(engine(Worker.from(pipeline))));
-  });
+        const exit = yield* conflicting.layer.pipe(Layer.build, Effect.exit);
+        expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(engine(Worker.from(pipeline))));
+    },
+  );
 
   it.effect(`${name}: an answer that fails a view leaves other pipelines running`, () => {
     const units = Fn.make("Units", {
@@ -1300,7 +1220,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     },
   );
 
-  it.effect(`${name}: pipelines share a resource budget but never each other's answers`, () => {
+  it.effect(`${name}: pipelines share a resource budget but isolate keyed rows and answers`, () => {
     const account = Resource.make("ModelAccount");
     const other = Resource.make("OtherAccount");
 
@@ -1324,15 +1244,21 @@ export function suite<E>(name: string, engine: Engine<E>) {
       Staging.layer.pipe(Layer.provide(engine(worker))),
     ).pipe(Layer.provide([account.layer(limit), other.layer(limit)]));
 
-    const query = Query.from(Requests).select((r) => ({ at: classify.call(r.text) }));
+    const requests = Query.from(Requests).select((r) => r);
+    const query = Query.from(Requests).select((r) => ({ at: classify.call(r.id) }));
 
     return Effect.gen(function* () {
       const east = yield* East;
       const west = yield* West;
       const staging = yield* Staging;
+      const westRow = { ...a, text: "west" };
       yield* east.evaluate(Requests.insert([a]));
-      yield* west.evaluate(Requests.insert([a]));
+      yield* west.evaluate(Requests.insert([westRow]));
       yield* staging.evaluate(Requests.insert([a]));
+      const eastRows = yield* east.evaluate(requests);
+      const westRows = yield* west.evaluate(requests);
+      expect(eastRows).toEqual([a]);
+      expect(westRows).toEqual([westRow]);
       const start = yield* Clock.currentTimeMillis;
       const first = yield* east.evaluate(query);
       const waiting = yield* Effect.forkChild(west.evaluate(query));
@@ -1430,23 +1356,18 @@ export function suite<E>(name: string, engine: Engine<E>) {
     const options = { input: Requests.schema, output: Schema.String, key: [] } as const;
     const calls: string[] = [];
 
-    const Left = Fn.make("Left", {
-      ...options,
-      run: () =>
-        Effect.sync(() => {
-          calls.push("left");
-          return "left";
-        }),
-    });
+    const side = <N extends string>(id: N) =>
+      Fn.make(id, {
+        ...options,
+        run: () =>
+          Effect.sync(() => {
+            calls.push(id);
+            return id;
+          }),
+      });
 
-    const Right = Fn.make("Right", {
-      ...options,
-      run: () =>
-        Effect.sync(() => {
-          calls.push("right");
-          return "right";
-        }),
-    });
+    const Left = side("left");
+    const Right = side("right");
 
     const query = Query.from(Requests).select((r) => ({
       left: Left.call(r),

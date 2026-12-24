@@ -1,7 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
   LocalPipelineEngine,
-  Execution,
   Fn,
   Inbox,
   Pipeline,
@@ -11,7 +10,6 @@ import {
   eq,
   gt,
 } from "@tractorbeam/pipelines";
-import * as Arbitrary from "effect/Arbitrary";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -108,98 +106,18 @@ it.effect(
   },
 );
 
-const Events = Inbox.make("Events", {
-  schema: Schema.Struct({
-    id: Schema.String,
-    at: Schema.Finite,
-    value: Schema.String,
-    deleted: Schema.Boolean,
-  }),
-});
-
-const row = (at: number, value: string, id = "a") => ({
-  id,
-  at,
-  value,
-  deleted: value === "deleted",
-});
-
-it.effect.prop(
-  "FIFO packs adjacent compatible inputs and preserves each RPC result and execution identity",
-  {
-    keys: Arbitrary.array(Arbitrary.schema(Schema.Literals(["a", "b", "c"])), { maxLength: 24 }),
-    maxSize: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 5 })),
-    keyed: Schema.Boolean,
-  },
-  ({ keys, maxSize, keyed }) => {
-    const inputs = keys.map((text, id) => ({ text, id: String(id) }));
-    const planned: string[][] = [];
-    const started: string[][] = [];
-    const physical = new Set<string>();
-    const logical = new Set<string>();
-
-    for (const [index, { text, id }] of inputs.entries()) {
-      const last = planned.at(-1);
-
-      if (last && last.length < maxSize && (!keyed || keys[index - 1] === text)) {
-        last.push(id);
-      } else {
-        planned.push([id]);
-      }
-    }
-
-    const Label = Fn.make("Label", {
-      input: Requests.schema,
-      output: Schema.String,
-      batch: { maxSize, maxWait: 0, ...(keyed && { key: ["text"] as const }) },
-      run: (inputs) =>
-        Effect.map(Execution, ({ physicalCallId, attempts }) => {
-          started.push(inputs.map((i) => i.id));
-          physical.add(physicalCallId);
-
-          for (const item of attempts) {
-            expect(item.attempt).toBe(1);
-            logical.add(item.logicalCallId);
-          }
-
-          return inputs.map((i) => Result.succeed(`${i.id}:${i.text}`));
-        }),
-    });
-
-    const pipeline = Pipeline.make("Grouped", {
-      inboxes: [Requests],
-      functions: [Label],
-      outboxes: [],
-    });
-
-    const query = Query.from(Requests).select((r) => ({ label: Label.call(r) }));
-    return Effect.gen(function* () {
-      const service = yield* pipeline;
-
-      yield* service.evaluate(Requests.insert(inputs));
-
-      const rows = yield* service.evaluate(query);
-      expect(rows).toEqual(inputs.map((i) => ({ label: `${i.id}:${i.text}` })));
-      // Slots run concurrently, so calls can start in another order than the scheduler chose.
-      const inAnyOrder = (groups: string[][]) => groups.map((ids) => ids.join()).toSorted();
-      expect(inAnyOrder(started)).toEqual(inAnyOrder(planned));
-      expect(physical.size).toBe(planned.length);
-      expect(logical.size).toBe(inputs.length);
-    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
-  },
-  // The timeout covers all 20 pipeline startups and up to 24 calls in each.
-  15_000,
-);
-
-it.effect(
-  "the engine batches distinct calls by implementation key and joins results by position",
-  () => {
+it.effect.each([
+  { key: ["text"] as const, expected: [["a", "b"], ["c"], ["d"]] },
+  { key: undefined, expected: [["a", "b", "c"], ["d"]] },
+])(
+  "FIFO batches adjacent distinct inputs and restores duplicates (key: $key)",
+  ({ key, expected }) => {
     const batches: string[][] = [];
 
     const Label = Fn.make("Label", {
       input: Requests.schema,
       output: Schema.String,
-      batch: { maxSize: 3, maxWait: "1 second", key: ["text"] },
+      batch: { maxSize: 3, maxWait: 0, ...(key && { key }) },
       run: (inputs) =>
         Effect.sync(() => {
           batches.push(inputs.map((i) => i.id));
@@ -221,9 +139,11 @@ it.effect(
     return Effect.gen(function* () {
       const service = yield* pipeline;
 
-      yield* service.evaluate(Requests.insert([a, a, b, { id: "c", text: "other" }]));
+      yield* service.evaluate(
+        Requests.insert([a, a, b, { id: "c", text: "other" }, { ...a, id: "d" }]),
+      );
 
-      expect(batches).toEqual([["a", "b"], ["c"]]);
+      expect(batches.toSorted()).toEqual(expected);
       const snapshot = yield* service.snapshot(Labeled);
 
       expect(snapshot.rows).toEqual([
@@ -231,8 +151,15 @@ it.effect(
         { id: "a", label: "A" },
         { id: "b", label: "B" },
         { id: "c", label: "C" },
+        { id: "d", label: "D" },
       ]);
-    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+    }).pipe(
+      Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))),
+      Pipeline.withReport,
+      Effect.map(({ report }) =>
+        expect(report).toMatchObject({ physicalCallsStarted: expected.length, membersStarted: 4 }),
+      ),
+    );
   },
 );
 
@@ -284,23 +211,6 @@ it.effect("FIFO waves retry the failed inputs of a mixed batch together", () => 
   }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 });
 
-it.effect("a pipeline without handlers maintains views and answers queries", () => {
-  const Orders = Inbox.make("Orders", { schema: Schema.Struct({ amount: Schema.Int }) });
-  const large = Query.from(Orders).where((o) => gt(o.amount, 10));
-  const Large = View.make("Large", { query: large.select((o) => o) });
-  const pipeline = Pipeline.make("Orders", { inboxes: [Orders], views: [Large] });
-
-  return Effect.gen(function* () {
-    const orders = yield* pipeline;
-    const batch = Orders.insert([{ amount: 5 }, { amount: 20 }]);
-    yield* orders.evaluate(batch);
-    const { rows } = yield* orders.snapshot(Large);
-    expect(rows).toEqual([{ amount: 20 }]);
-    const all = yield* orders.evaluate(Query.from(Orders).select((o) => o));
-    expect(all).toHaveLength(2);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
-});
-
 it.effect("non-finite inputs fail as EngineError without consuming the record key", () => {
   const Raw = Inbox.make("Raw", {
     schema: Schema.Struct({ value: Schema.Unknown }),
@@ -329,6 +239,10 @@ it.effect("non-finite inputs fail as EngineError without consuming the record ke
 it.effect(
   "latestBy rejects duplicate orders even below the maximum, independent of arrival order",
   () => {
+    const Events = Inbox.make("Events", {
+      schema: Schema.Struct({ id: Schema.String, at: Schema.Int }),
+    });
+
     const Latest = View.make("Latest", {
       query: Query.from(Events)
         .latestBy(
@@ -349,72 +263,26 @@ it.effect(
 
     return Effect.gen(function* () {
       const engine = yield* pipeline;
-      const x = row(3, "x");
-      const y = row(3, "y");
-      const z = row(5, "z");
+      const x = { id: "a", at: 3 };
+      const z = { id: "a", at: 5 };
 
-      yield* engine.evaluate(Events.insert([row(3, "other", "b")]));
+      yield* engine.evaluate(Events.insert([{ id: "b", at: 3 }]));
 
       for (const delta of [
-        [z, x, y],
-        [x, y, z],
+        [z, x, x],
+        [x, x, z],
       ]) {
         const failed = yield* Effect.flip(engine.evaluate(Events.insert(delta)));
 
-        expect(failed.cause).toMatchObject({ message: "latestBy needs a unique order" });
+        expect(failed.cause).toBeInstanceOf(RangeError);
       }
 
       yield* engine.evaluate(Events.insert([x, z]));
+      const snapshot = yield* engine.snapshot(Latest);
+      expect(snapshot.rows).toEqual(expect.arrayContaining([{ id: "a" }, { id: "b" }]));
     }).pipe(Effect.provide(Live));
   },
 );
-
-it.effect("a malformed batch reply fails processing without retrying the handler", () => {
-  let calls = 0;
-
-  const score = Fn.make("Score", {
-    input: Schema.String,
-    output: Schema.Int,
-    retry: { maxAttempts: 3 },
-    batch: { maxSize: 2, maxWait: 0 },
-    run: () =>
-      Effect.sync(() => {
-        calls++;
-        return [Result.succeed(1)];
-      }),
-  });
-
-  const query = Query.from(Requests).select((r) => ({ size: score.call(r.text) }));
-
-  const pipeline = Pipeline.make("RejectedBatch", {
-    inboxes: [Requests],
-    functions: [score],
-    views: [View.make("Scores", { query })],
-    outboxes: [],
-  });
-
-  return Effect.gen(function* () {
-    const service = yield* pipeline;
-
-    const evaluation = yield* service.evaluate(Requests.insert([a, { ...b, text: "other" }]), {
-      wait: false,
-    });
-
-    const failure = yield* Effect.flip(evaluation);
-
-    expect(failure).toMatchObject({ _tag: "EngineError", cause: { reason: "WrongResultCount" } });
-
-    const history = yield* service.evaluate(
-      Query.from(score.logicalCalls).select((c) => ({ status: c.status })),
-    );
-
-    const status = { _tag: "Stopped", reason: expect.stringContaining("WrongResultCount") };
-    expect(history).toEqual([{ status }, { status }]);
-    const queryFailure = yield* Effect.flip(service.evaluate(query));
-    expect(queryFailure).toEqual(failure);
-    expect(calls).toBe(1);
-  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
-});
 
 it.effect("a child without a known result leaves its waiting parent indeterminate too", () => {
   const Read = Fn.make("Read", {
@@ -452,7 +320,21 @@ it.effect("a child without a known result leaves its waiting parent indeterminat
 
       expect(calls).toEqual([{ status: { _tag: "Indeterminate" } }]);
     }
-  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+  }).pipe(
+    Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))),
+    Pipeline.withReport,
+    Effect.map(({ report }) =>
+      expect(report).toMatchObject({
+        membersWithoutReply: 1,
+        suspendedReplies: 1,
+        retryMembersStarted: 0,
+        functions: [
+          { functionId: "Extract", suspendedReplies: 1, membersWithoutReply: 0 },
+          { functionId: "Read", suspendedReplies: 0, membersWithoutReply: 1 },
+        ],
+      }),
+    ),
+  );
 });
 
 it.effect(

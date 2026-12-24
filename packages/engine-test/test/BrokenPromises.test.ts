@@ -9,7 +9,6 @@ import {
   Inbox,
   isNotNull,
   LocalPipelineEngine,
-  or,
   Outbox,
   Pipeline,
   Query,
@@ -19,9 +18,11 @@ import {
 import { EngineError } from "@tractorbeam/pipelines/PipelineEngine";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import { describe } from "vitest";
 
 const Sql = SqliteClient.layer({ filename: ":memory:" });
@@ -30,10 +31,22 @@ const Sql = SqliteClient.layer({ filename: ":memory:" });
 const Jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.String }) });
 const jobs = Query.from(Jobs).select((job) => ({ id: job.id }));
 
+// The insert must still be waiting when the upstream result is visible.
+const finishDownstream = Effect.fnUntraced(function* (
+  insert: Effect.Effect<void, EngineError>,
+  release: Deferred.Deferred<void>,
+) {
+  const waiting = yield* Effect.forkChild(insert);
+  yield* TestClock.adjust(1);
+  expect(waiting.pollUnsafe()).toBeUndefined();
+  yield* Deferred.succeed(release, undefined);
+  return yield* Fiber.join(waiting);
+});
+
 describe("broken promises", () => {
   // ENGINE.md: an insert's wait "returns `void` after outstanding work through
   // that input finishes, including downstream calls it unlocks".
-  it.live("an insert waits for its embedding when a stale revision asked for it first", () =>
+  it.effect("an insert waits for its embedding when a stale revision asked for it first", () =>
     Effect.gen(function* () {
       const Docs = Inbox.make("Docs", {
         schema: Schema.Struct({ key: Schema.String, revision: Schema.Int, text: Schema.String }),
@@ -99,13 +112,11 @@ describe("broken promises", () => {
         yield* Deferred.await(embedding);
         yield* Deferred.succeed(newestRead, undefined);
 
-        // Lets the embedding finish only after the wait has had time to end.
-        yield* Deferred.succeed(embedded, undefined).pipe(
-          Effect.delay("200 millis"),
-          Effect.forkChild,
-        );
+        yield* service
+          .snapshot(Texts)
+          .pipe(Effect.repeat({ until: ({ rows }) => rows.length === 2 }));
 
-        yield* newest;
+        yield* finishDownstream(newest, embedded);
         const { rows } = yield* service.snapshot(Current);
         expect(rows).toEqual([{ revision: 2, vector: "<hello>" }]);
         yield* stale;
@@ -114,7 +125,7 @@ describe("broken promises", () => {
   );
 
   // The count changes when "b" arrives, but "a" alone already needs the label.
-  it.live("an insert waits for a call that uses part of a changed aggregate", () =>
+  it.effect("an insert waits for a call that uses part of a changed aggregate", () =>
     Effect.gen(function* () {
       const read = yield* Deferred.make<void>();
       const labelling = yield* Deferred.make<void>();
@@ -162,13 +173,11 @@ describe("broken promises", () => {
         yield* Deferred.await(labelling);
         yield* Deferred.succeed(read, undefined);
 
-        // Lets the label finish only after the wait has had time to end.
-        yield* Deferred.succeed(labelled, undefined).pipe(
-          Effect.delay("200 millis"),
-          Effect.forkChild,
-        );
+        yield* service
+          .snapshot(Counts)
+          .pipe(Effect.repeat({ until: ({ rows }) => rows[0]?.jobs === 2 }));
 
-        yield* a;
+        yield* finishDownstream(a, labelled);
         const { rows } = yield* service.snapshot(Labels);
         expect(rows).toEqual([{ label: "some" }]);
         yield* b;
@@ -232,101 +241,65 @@ describe("broken promises", () => {
   // docs/reference/fn.md: "Handler defects and protocol errors stop the
   // affected calls". docs/reference/outbox.md, `Succeeded`: "Tractorbeam
   // recorded the acknowledgement."
-  it.live("a handler defect leaves another handler's finished write recorded", () =>
-    Effect.gen(function* () {
-      const writing = yield* Deferred.make<void>();
-      const crashed = yield* Deferred.make<void>();
-      const applied = yield* Deferred.make<string>();
+  it.live(
+    "a handler defect fails the insert with EngineError but preserves an independent write",
+    () =>
+      Effect.gen(function* () {
+        const writing = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const applied = yield* Deferred.make<string>();
 
-      const Broken = Fn.make("Broken", {
-        input: Schema.String,
-        output: Schema.String,
-        run: () =>
-          Deferred.await(writing).pipe(
-            Effect.andThen(Deferred.succeed(crashed, undefined)),
-            Effect.andThen(Effect.die(new Error("bug"))),
-          ),
-      });
+        const Broken = Fn.make("Broken", {
+          input: Schema.String,
+          output: Schema.String,
+          run: () => Deferred.await(writing).pipe(Effect.andThen(Effect.die(new Error("bug")))),
+        });
 
-      const Out = Outbox.make("Out", {
-        query: jobs,
-        to: ({ changes }) =>
-          Deferred.succeed(writing, undefined).pipe(
-            Effect.andThen(Deferred.await(crashed)),
-            Effect.andThen(Effect.sleep("100 millis")),
-            Effect.andThen(Deferred.succeed(applied, changes[0]!.row.id)),
-            Effect.asVoid,
-          ),
-      });
+        const Out = Outbox.make("Out", {
+          query: jobs,
+          to: ({ changes }) =>
+            Deferred.succeed(writing, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Deferred.succeed(applied, changes[0]!.row.id)),
+              Effect.asVoid,
+            ),
+        });
 
-      const pipeline = Pipeline.make("Isolation", {
-        inboxes: [Jobs],
-        functions: [Broken],
-        views: [
-          View.make("Results", {
-            query: Query.from(Jobs).select((job) => ({ value: Broken.call(job.id) })),
-          }),
-        ],
-        outboxes: [Out],
-      });
+        const pipeline = Pipeline.make("Isolation", {
+          inboxes: [Jobs],
+          functions: [Broken],
+          views: [
+            View.make("Results", {
+              query: Query.from(Jobs).select((job) => ({ value: Broken.call(job.id) })),
+            }),
+          ],
+          outboxes: [Out],
+        });
 
-      yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        yield* Effect.exit(service.evaluate(Jobs.insert([{ id: "a" }])));
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const failure = yield* Effect.flip(service.evaluate(Jobs.insert([{ id: "a" }])));
+          expect(failure).toBeInstanceOf(EngineError);
 
-        const written = yield* Deferred.await(applied);
-        expect(written).toBe("a");
+          yield* Deferred.succeed(release, undefined);
+          const written = yield* Deferred.await(applied);
+          expect(written).toBe("a");
 
-        const deliveries = yield* service
-          .evaluate(Query.from(Out.deliveries).select((d) => ({ status: d.status })))
-          .pipe(
-            Effect.delay("10 millis"),
-            Effect.repeat({ until: ([delivery]) => delivery?.status._tag !== "Running" }),
-          );
+          const deliveries = yield* service
+            .evaluate(Query.from(Out.deliveries).select((d) => ({ status: d.status })))
+            .pipe(
+              Effect.delay("10 millis"),
+              Effect.repeat({ until: ([delivery]) => delivery?.status._tag !== "Running" }),
+            );
 
-        expect(deliveries).toEqual([{ status: { _tag: "Succeeded" } }]);
-      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
-    }),
-  );
-
-  // docs/reference/pipeline.md: `evaluate` fails with `EngineError`, whose
-  // "`cause` holds the detail".
-  it.live("a handler defect fails the insert with an EngineError", () =>
-    Effect.gen(function* () {
-      const Broken = Fn.make("Broken", {
-        input: Schema.String,
-        output: Schema.String,
-        run: () => Effect.die(new Error("bug")),
-      });
-
-      const pipeline = Pipeline.make("Crashing", {
-        inboxes: [Jobs],
-        functions: [Broken],
-        views: [
-          View.make("Results", {
-            query: Query.from(Jobs).select((job) => ({ value: Broken.call(job.id) })),
-          }),
-        ],
-        outboxes: [],
-      });
-
-      const exit = yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
-      }).pipe(
-        Effect.catchDefect((defect) => Effect.succeed({ defect })),
-        Effect.flip,
-        Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))),
-        Effect.catch(Effect.succeed),
-      );
-
-      expect(exit).toBeInstanceOf(EngineError);
-    }),
+          expect(deliveries).toEqual([{ status: { _tag: "Succeeded" } }]);
+        }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+      }),
   );
 
   // docs/reference/outbox.md, `Retrying`: "The last attempt failed. [...]
   // Tractorbeam will retry automatically."
-  it.live("a delivery that nothing will retry is not Retrying", () =>
+  it.live("a destination defect leaves the delivery Stopped", () =>
     Effect.gen(function* () {
       const Out = Outbox.make("Out", { query: jobs, to: () => Effect.die(new Error("bug")) });
 
@@ -348,7 +321,7 @@ describe("broken promises", () => {
           );
       }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
 
-      expect(deliveries).not.toEqual([{ tag: "Retrying" }]);
+      expect(deliveries).toEqual([{ tag: "Stopped" }]);
     }),
   );
 
@@ -402,44 +375,6 @@ describe("broken promises", () => {
       const calls = yield* deploys.pipe(Effect.provide(Sql));
 
       expect(calls).toEqual([{ status: { _tag: "Failed", error: "invalid document" } }]);
-    }),
-  );
-
-  // docs/reference/query.md, `or`: "At least one argument is true."
-  it.live("or keeps a row that one argument proves, wherever the failed call stands", () =>
-    Effect.gen(function* () {
-      const Check = Fn.make("Check", {
-        input: Schema.String,
-        output: Schema.Boolean,
-        error: Schema.String,
-        run: () => Effect.fail("offline"),
-      });
-
-      const pipeline = Pipeline.make("Either", {
-        inboxes: [Jobs],
-        functions: [Check],
-        outboxes: [],
-      });
-
-      yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        yield* service.evaluate(Jobs.insert([{ id: "a" }]));
-
-        const last = yield* service.evaluate(
-          Query.from(Jobs)
-            .where((job) => or(eq(job.id, "a"), Check.call(job.id)))
-            .select((job) => ({ id: job.id })),
-        );
-
-        const first = yield* service.evaluate(
-          Query.from(Jobs)
-            .where((job) => or(Check.call(job.id), eq(job.id, "a")))
-            .select((job) => ({ id: job.id })),
-        );
-
-        expect(last).toEqual([{ id: "a" }]);
-        expect(first).toEqual(last);
-      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),
   );
 

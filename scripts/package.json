@@ -13,6 +13,7 @@
     "@tractorbeam/pipelines": "workspace:*",
     "@types/node": "catalog:",
     "effect": "catalog:",
+    "testcontainers": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

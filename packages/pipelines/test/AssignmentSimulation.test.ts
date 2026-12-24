@@ -9,13 +9,12 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Result from "effect/Result";
-import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import type { ReadError } from "../src/internal/engine.ts";
 import { Unschedulable } from "../src/internal/local/engine.ts";
-import { Rejected, Control, exitCodec } from "../src/internal/worker/protocol.ts";
+import { Rejected, exitCodec } from "../src/internal/worker/protocol.ts";
 import { RpcId } from "../src/internal/worker/worker.ts";
 import * as Assignments from "./assignments.ts";
 import { Inference } from "./scheduling.ts";
@@ -102,7 +101,7 @@ it.effect.prop(
         ),
       );
 
-      const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
+      const engine = queue.client;
 
       const now = Clock.currentTimeMillis;
 

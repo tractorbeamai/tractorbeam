@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query } from "@tractorbeam/pipelines";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
+import * as Prompt from "effect/ai/Prompt";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -80,21 +81,12 @@ it.effect.prop(
   },
   ({ trace, question, key, reverse }) =>
     Effect.gen(function* () {
-      const prompts: string[] = [];
+      const prompts: Prompt.Prompt[] = [];
 
       const model = yield* LanguageModel.make({
         generateText: ({ prompt }) =>
           Effect.sync(() => {
-            for (const message of prompt.content) {
-              if (message.role === "user") {
-                for (const part of message.content) {
-                  if (part.type === "text") {
-                    prompts.push(part.text);
-                  }
-                }
-              }
-            }
-
+            prompts.push(prompt);
             return [{ type: "text" as const, text: `{"answer":${prompts.length}}` }];
           }),
         streamText: () => Stream.empty,
@@ -138,6 +130,9 @@ it.effect.prop(
       const left = yield* quote(reverse ? trace.id : trace.details.text);
       const right = yield* quote(trace.details.text);
       const first = `${left}:${right} ${question}`;
-      expect(prompts).toEqual(key === "default" ? [first, `${first}!`] : [first]);
+
+      expect(prompts).toEqual(
+        key === "default" ? [Prompt.make(first), Prompt.make(`${first}!`)] : [Prompt.make(first)],
+      );
     }).pipe(Effect.provide(Sql)),
 );

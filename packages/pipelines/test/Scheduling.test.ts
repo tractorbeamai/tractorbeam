@@ -2,14 +2,14 @@ import { expect, it } from "@effect/vitest";
 import { Fn, Query, Resource, Worker } from "@tractorbeam/pipelines";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
-import * as RpcTest from "effect/rpc/RpcTest";
+import * as Fiber from "effect/Fiber";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import { combine } from "../src/internal/scheduling/resource.ts";
-import { Control } from "../src/internal/worker/protocol.ts";
 import { makeQueue } from "./assignments.ts";
 
-it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =>
+it.effect("at the eligibility deadline, earlier preferences dominate and FIFO breaks ties", () =>
   Effect.gen(function* () {
     const scores = { priority: Schema.Int, affinity: Schema.Int };
     const gpu = Resource.make("GPU", { demand: Schema.Struct(scores) });
@@ -24,6 +24,9 @@ it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =
     const queue = yield* makeQueue(Worker.make(render)).pipe(
       Effect.provide(
         gpu.layer(
+          Resource.policy(({ clock }) =>
+            Query.from(clock).select(({ now }) => ({ readyAt: Query.greatest(now, 713) })),
+          ),
           Resource.policy(({ candidate }) =>
             Query.from(candidate).select(({ demand }) => ({ score: demand.priority })),
           ),
@@ -34,8 +37,6 @@ it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =
       ),
     );
 
-    const engine = yield* RpcTest.makeClient(Control).pipe(Effect.provide(queue.layer));
-
     yield* queue.submit(render, [
       { id: "a", priority: 1, affinity: 100 },
       { id: "b", priority: 2, affinity: 0 },
@@ -43,7 +44,11 @@ it.effect("earlier preferences dominate later ones, then FIFO breaks ties", () =
       { id: "d", priority: 2, affinity: 1 },
     ]);
 
-    const grant = yield* engine.Acquire();
+    const waiting = yield* queue.client.Acquire().pipe(Effect.forkChild);
+    yield* TestClock.adjust(712);
+    expect(waiting.pollUnsafe()).toBeUndefined();
+    yield* TestClock.adjust(1);
+    const grant = yield* Fiber.join(waiting);
     expect(grant.payload).toMatchObject({ inputs: [{ id: "c" }] });
   }),
 );

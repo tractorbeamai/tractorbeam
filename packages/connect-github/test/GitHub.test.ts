@@ -26,17 +26,13 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
     expect(deliveries.map((d) => d.id)).toEqual(["ignore", "first", "edit", "delete"]);
     expect(reads).toEqual([]);
 
-    const snapshots = yield* Effect.forEach(
-      deliveries,
-      (event) =>
-        Effect.gen(function* () {
-          yield* triage.evaluate(Events.insert([event]));
+    const snapshots = [];
 
-          const { rows } = yield* triage.snapshot(github.Issues);
-          return rows;
-        }),
-      { concurrency: 1 },
-    );
+    for (const event of deliveries) {
+      yield* triage.evaluate(Events.insert([event]));
+      const { rows } = yield* triage.snapshot(github.Issues);
+      snapshots.push(rows);
+    }
 
     expect(snapshots).toEqual([
       [],
@@ -60,14 +56,12 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
 
     expect(reads).toEqual(["I_7", "I_7"]);
   }).pipe(
-    Effect.provide(
-      Layer.merge(
-        Triage.inboxes[0].Live,
-        LocalPipelineEngine.layerSql(Triage).pipe(
-          Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
-        ),
+    Effect.provide([
+      Triage.inboxes[0].Live,
+      LocalPipelineEngine.layerSql(Triage).pipe(
+        Layer.provide(SqliteClient.layer({ filename: ":memory:" })),
       ),
-    ),
+    ]),
     Effect.provideService(Work, {
       deliveries: Stream.make(
         { ...delivery("ignore", 0n, ""), event: "ping", body: new Uint8Array() },

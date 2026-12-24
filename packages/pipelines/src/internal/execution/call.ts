@@ -78,10 +78,6 @@ export type Dependency = typeof Dependency.Type;
 export const queued = Status.cases.Queued.make({});
 const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
 
-export function settled({ status }: LogicalCall) {
-  return terminal(status);
-}
-
 // The delay after this many attempts. Growth can overflow a number, so cap it.
 const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: number) =>
   Math.min(
@@ -108,7 +104,7 @@ export function demand(
     return fresh();
   }
 
-  return settled(existing) || (existing.since ?? Infinity) <= (since ?? Infinity)
+  return terminal(existing.status) || (existing.since ?? Infinity) <= (since ?? Infinity)
     ? existing
     : { ...existing, since };
 }

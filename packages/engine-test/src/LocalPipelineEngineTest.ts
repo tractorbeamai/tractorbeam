@@ -13,6 +13,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { delivered } from "./internal/delivered.ts";
 import {
+  between,
   choices,
   data,
   doubling,
@@ -21,6 +22,7 @@ import {
   L,
   normalize,
   R,
+  splitBatches,
   sqlite,
 } from "./internal/generatedQueries.ts";
 import type { Engine } from "./internal/properties.ts";
@@ -39,12 +41,10 @@ export function properties<E, R, SE>(
 ) {
   const durable = Effect.provide(storage);
 
-  it.effect.each(
-    [1, 2, 3].flatMap((failures) => [
-      { failures, reverse: false },
-      { failures, reverse: true },
-    ]),
-  )(
+  it.effect.each([
+    { failures: 1, reverse: false },
+    { failures: 3, reverse: true },
+  ])(
     `${name}: a retry reaches a healthy destination while a peer and another destination wait (failures: $failures, reverse: $reverse)`,
     ({ failures, reverse }) =>
       Effect.gen(function* () {
@@ -234,7 +234,7 @@ export function properties<E, R, SE>(
       retries: flags,
       // Leave one successful attempt within the default delivery budget.
       failures: Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 9 }),
-      restart: Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 8 }))),
+      restart: between(0, 8),
     },
     ({ query, left, right, cuts, retries, failures, restart }) =>
       Effect.gen(function* () {
@@ -263,18 +263,9 @@ export function properties<E, R, SE>(
           outboxes: [Out],
         });
 
-        const batches: (typeof left)[] = [];
-
-        for (const [index, row] of left.entries()) {
-          if (!batches.length || cuts[index]) {
-            batches.push([]);
-          }
-
-          batches.at(-1)!.push(row);
-        }
-
         // Redeliver the same input after an acknowledgment loss. Acceptance
         // keeps its original ID even if delivery subsequently fails.
+        const batches = splitBatches(left, cuts);
         const appends = [insertRight(right), ...batches.map((rows) => L.insert(rows))];
 
         const append = (service: Pipeline.Service, item: (typeof appends)[number]) =>

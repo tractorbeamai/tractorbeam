@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 
 import { delivered } from "./internal/delivered.ts";
 import {
+  between,
   Choices,
   choices,
   Double,
@@ -29,14 +30,12 @@ import {
   normalize,
   R,
   rows,
+  splitBatches,
   sqlite,
 } from "./internal/generatedQueries.ts";
 import type { Engine } from "./internal/properties.ts";
 import { apply, encode, multiset } from "./internal/rows.ts";
 import { simulate } from "./internal/simulate.ts";
-
-const between = (minimum: number, maximum: number) =>
-  Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 
 // Each crash can cost a running call or delivery one attempt, and handlers
 // fail at most `faults` times per input, so every call can still succeed.
@@ -287,15 +286,7 @@ export function suite<E, SE>(
           outboxes: [Out],
         });
 
-        const groups: (typeof left)[] = [];
-
-        for (const [index, row] of left.entries()) {
-          if (index === 0 || cuts[index]) {
-            groups.push([]);
-          }
-
-          groups.at(-1)!.push(row);
-        }
+        const groups = splitBatches(left, cuts);
 
         const batches = [
           { id: "right", insert: insertRight(right) },

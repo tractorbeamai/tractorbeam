@@ -11,8 +11,22 @@ import * as Schema from "effect/Schema";
 
 import { encode } from "./rows.ts";
 
-const between = (minimum: number, maximum: number) =>
+export const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
+
+export function splitBatches<A>(rows: readonly A[], cuts: readonly boolean[]) {
+  const batches: A[][] = [];
+
+  for (const [index, row] of rows.entries()) {
+    if (index === 0 || cuts[index]) {
+      batches.push([]);
+    }
+
+    batches.at(-1)!.push(row);
+  }
+
+  return batches;
+}
 
 export const L = Inbox.make("L", {
   key: (row) => String(row.id),

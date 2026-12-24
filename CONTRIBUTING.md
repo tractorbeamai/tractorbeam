@@ -2,7 +2,7 @@
 
 ## Set up
 
-Use Node.js 26.15.1 and pnpm 12.28.0. The submodules under `.agents/references` are optional reading and nothing builds from them.
+Use Node.js 26.15.1 and pnpm 12.28.0. Start Docker before running the full suite. Testcontainers installs the packed CLI in a clean Node 24 container to check the oldest supported runtime. The submodules under `.agents/references` are optional reading and nothing builds from them.
 
 ```sh
 pnpm install

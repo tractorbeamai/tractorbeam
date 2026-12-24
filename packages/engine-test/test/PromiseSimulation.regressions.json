@@ -1,5 +1,5 @@
 {
-  "sqlite: a finished insert has no unfinished work behind it": [
+  "sqlite: inserts, calls and deliveries agree through handler failures and restarts": [
     {
       "seed": 0,
       "docs": [
@@ -33,9 +33,7 @@
         "hung": 8,
         "miscounted": 8
       }
-    }
-  ],
-  "sqlite: a failed insert reports an EngineError": [
+    },
     {
       "seed": 0,
       "docs": [
@@ -59,9 +57,7 @@
         "hung": 2,
         "miscounted": 0
       }
-    }
-  ],
-  "sqlite: a status that promises progress is followed by progress": [
+    },
     {
       "seed": 0,
       "docs": [
@@ -86,9 +82,7 @@
         "hung": 0,
         "miscounted": 0
       }
-    }
-  ],
-  "sqlite: a finished call reports how its last attempt ended": [
+    },
     {
       "seed": 0,
       "docs": [
@@ -112,9 +106,7 @@
         "hung": 0,
         "miscounted": 4
       }
-    }
-  ],
-  "sqlite: an answer that a handler returned is recorded": [
+    },
     {
       "seed": 0,
       "docs": [

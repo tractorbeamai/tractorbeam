@@ -3,10 +3,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Rpc from "effect/rpc/Rpc";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 
 import { layerAssignments } from "../src/internal/local/engine.ts";
-import type { Procedure } from "../src/internal/worker/protocol.ts";
+import { Control, type Procedure } from "../src/internal/worker/protocol.ts";
 import type { Worker } from "../src/internal/worker/worker.ts";
 import { Storage } from "./sqlite.ts";
 
@@ -60,5 +61,6 @@ export const makeQueue = Effect.fnUntraced(function* <R extends Procedure, Id ex
       return { done };
     });
 
-  return { layer: Layer.succeedContext(host), submit };
+  const client = yield* RpcTest.makeClient(Control).pipe(Effect.provideContext(host));
+  return { client, submit };
 });

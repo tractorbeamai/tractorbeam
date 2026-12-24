@@ -17,13 +17,10 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
-import { Choices } from "./internal/generatedQueries.ts";
+import { between, Choices, splitBatches } from "./internal/generatedQueries.ts";
 import type { Engine } from "./internal/properties.ts";
 import { apply, encode, multiset } from "./internal/rows.ts";
 import { simulate } from "./internal/simulate.ts";
-
-const between = (minimum: number, maximum: number) =>
-  Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 
 // A fault fires at about one opportunity in `n`, and never at 0. Each run
 // draws its own rates, so some runs have only one kind of fault.
@@ -32,10 +29,6 @@ const odds = Arbitrary.schema(Schema.Literals([0, 0, 0, 2, 4, 8]));
 // A delivery needs two calls to succeed first, so refusals need better odds.
 const refusals = Arbitrary.schema(Schema.Literals([0, 2, 2, 4]));
 
-/**
- * What the documentation promises someone running a pipeline. Each promise is
- * a property of its own, so breaking one doesn't hide the others.
- */
 const promises = {
   // ENGINE.md: "returns `void` after outstanding work through that input
   // finishes, including downstream calls it unlocks".
@@ -114,7 +107,7 @@ const unfinished = Predicate.or(
 /**
  * Runs a document index the way an application would, against handlers that
  * fail in every way a handler can, across restarts that change the retry
- * budget. Then checks one promise using only the SDK's public results.
+ * budget. Check every promise against the same public observations.
  */
 export function suite<E, SE>(
   name: string,
@@ -122,64 +115,45 @@ export function suite<E, SE>(
   open: (filename: string) => Layer.Layer<SqlClient.SqlClient, SE>,
   strategy: SchedStrategy,
 ) {
-  for (const promise of Object.keys(promises) as Promised[]) {
-    it.effect.prop(
-      `${name}: ${promises[promise]}`,
-      {
-        // Picks the next fiber at every yield, so a failure records the order.
-        seed: between(0, 2 ** 31 - 1),
-        docs: Arbitrary.array(
-          Arbitrary.all({
-            key: between(0, 1),
-            text: Arbitrary.schema(Schema.Literals(["a", "b"])),
-          }),
-          { minLength: 1, maxLength: 6 },
-        ),
-        // Orders the documents by revision, independently of arrival.
-        revisions: Arbitrary.array(between(0, 99), { minLength: 6, maxLength: 6 }),
-        cuts: Arbitrary.array(Arbitrary.schema(Schema.Boolean), { minLength: 6, maxLength: 6 }),
-        // Drives the application, the handlers and the restarts. The default
-        // size caps arrays at 30, which would run out before most deliveries.
-        script: Arbitrary.array(between(0, 65535), { minLength: 60, maxLength: 200 }),
-        lives: Arbitrary.array(between(1, 3), { minLength: 1, maxLength: 3 }),
-        swarm: Arbitrary.all({
-          declined: odds,
-          refused: refusals,
-          defect: odds,
-          lost: odds,
-          hung: odds,
-          miscounted: odds,
+  it.effect.prop(
+    `${name}: inserts, calls and deliveries agree through handler failures and restarts`,
+    {
+      // Picks the next fiber at every yield, so a failure records the order.
+      seed: between(0, 2 ** 31 - 1),
+      docs: Arbitrary.array(
+        Arbitrary.all({
+          key: between(0, 1),
+          text: Arbitrary.schema(Schema.Literals(["a", "b"])),
         }),
-      },
-      ({ seed, docs, revisions, cuts, script, lives, swarm }) =>
-        run({ seed, docs, revisions, cuts, script, lives, swarm }).pipe(simulate(seed, strategy)),
-      60_000,
-    );
-
-    type Input = {
-      readonly seed: number;
-      readonly docs: readonly { readonly key: number; readonly text: string }[];
-      readonly revisions: readonly number[];
-      readonly cuts: readonly boolean[];
-      readonly script: readonly number[];
-      readonly lives: readonly number[];
-      readonly swarm: Record<
-        "declined" | "refused" | "defect" | "lost" | "hung" | "miscounted",
-        number
-      >;
-    };
-
-    const run = ({ docs, revisions, cuts, script, lives, swarm }: Input) =>
+        { minLength: 1, maxLength: 6 },
+      ),
+      // Orders the documents by revision, independently of arrival.
+      revisions: Arbitrary.array(between(0, 99), { minLength: 6, maxLength: 6 }),
+      cuts: Arbitrary.array(Arbitrary.schema(Schema.Boolean), { minLength: 6, maxLength: 6 }),
+      // Drives the application, the handlers and the restarts. The default
+      // size caps arrays at 30, which would run out before most deliveries.
+      script: Arbitrary.array(between(0, 65535), { minLength: 60, maxLength: 200 }),
+      lives: Arbitrary.array(between(1, 3), { minLength: 1, maxLength: 3 }),
+      swarm: Arbitrary.all({
+        declined: odds,
+        refused: refusals,
+        defect: odds,
+        lost: odds,
+        hung: odds,
+        miscounted: odds,
+      }),
+    },
+    ({ seed, docs, revisions, cuts, script, lives, swarm }) =>
       Effect.gen(function* () {
         const c = new Choices(script);
         const log: string[] = [];
-        let broken: string | undefined;
+        const broken = new Map<Promised, string>();
 
-        // Checks run in fibers that nothing joins, so the first broken promise
-        // is kept with the history that led to it and reported at the end.
+        // Some checks run in unjoined fibers. Report the first failure of
+        // each promise alongside the shared trace when the simulation ends.
         const check = (checked: Promised, condition: boolean, message: () => string) => {
-          if (checked === promise && !condition) {
-            broken ??= `${message()}\n\nSimulation:\n${log.join("\n")}`;
+          if (!condition && !broken.has(checked)) {
+            broken.set(checked, `${promises[checked]}: ${message()}`);
           }
         };
 
@@ -193,15 +167,7 @@ export function suite<E, SE>(
           .toSorted((a, b) => revisions[a]! - revisions[b]! || a - b);
 
         const facts: Doc[] = docs.map((doc, id) => ({ ...doc, id, at: ranked.indexOf(id) }));
-        const batches: Doc[][] = [];
-
-        for (const [index, doc] of facts.entries()) {
-          if (index === 0 || cuts[index]) {
-            batches.push([]);
-          }
-
-          batches.at(-1)!.push(doc);
-        }
+        const batches = splitBatches(facts, cuts);
 
         // Physical calls whose handler returned a valid answer in this process.
         const answered = new Map<string, string>();
@@ -688,15 +654,16 @@ export function suite<E, SE>(
           }).pipe(Effect.scoped),
         );
 
-        if (broken !== undefined) {
-          expect.fail(broken);
+        if (broken.size > 0) {
+          expect.fail(`${[...broken.values()].join("\n")}\n\nSimulation:\n${log.join("\n")}`);
         }
 
         for (const [state, held] of Object.entries(seen)) {
           sometimes(held, state);
         }
-      });
-  }
+      }).pipe(simulate(seed, strategy)),
+    60_000,
+  );
 }
 
 function failed(cause: Cause.Cause<EngineError>) {

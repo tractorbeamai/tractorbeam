@@ -2,6 +2,8 @@ import * as Arbitrary from "effect/Arbitrary";
 import * as Schema from "effect/Schema";
 
 import type { AggregateNode, Node, Plan } from "../src/internal/query/query.ts";
+import { pending, unavailable } from "./evaluate.ts";
+
 export const between = (minimum: number, maximum: number) =>
   Arbitrary.schema(Schema.Int.check(Schema.isBetween({ minimum, maximum })));
 
@@ -208,6 +210,32 @@ export function generate(choices: readonly number[]) {
 
 export const choices = Arbitrary.array(between(0, 839), { minLength: 30, maxLength: 120 });
 export const rows = Arbitrary.array(between(-2, 3), { maxLength: 5 });
+
+export const partial = {
+  choices,
+  left: rows,
+  right: rows,
+  unanswered: Arbitrary.array(between(0, 6), { maxLength: 4 }),
+  ended: Arbitrary.array(between(0, 6), { maxLength: 4 }),
+};
+
+// Choose by key so repeated calls agree even when a result is missing.
+export function partialAnswers(
+  memoKey: (name: string, value: unknown) => string,
+  unanswered: readonly number[],
+  ended: readonly number[],
+) {
+  return (name: string, value: unknown) => {
+    const key = memoKey(name, value);
+    const bucket = [...key].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7;
+
+    if (unanswered.includes(bucket)) {
+      return pending;
+    }
+
+    return ended.includes(bucket) ? unavailable : functions[name]!(value);
+  };
+}
 
 export const tables = (left: readonly number[], right: readonly number[]) => {
   const table = (values: readonly number[]) => values.map((n, id) => ({ id, n }));

@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
@@ -74,10 +75,35 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
 
     const grant = yield* client.Acquire();
     yield* Fiber.interrupt(waiter);
+
+    const { physicalCallId, attempts } = yield* Schema.decodeEffect(
+      Schema.toCodecJson(echo.Live[RpcId].payloadSchema),
+    )(grant.payload);
+
+    const running = yield* service.evaluate(physicalCalls);
+
+    expect(running).toMatchObject([
+      {
+        physicalCallId,
+        status: "running",
+        calls: [{ ...attempts[0], result: Option.none() }],
+      },
+    ]);
+
     yield* TestClock.adjust(10_000);
     yield* client.Renew(grant);
     yield* TestClock.adjust(20_000);
     yield* client.Complete({ token: grant.token, exit: yield* reply(7) });
+    const completed = yield* service.evaluate(physicalCalls);
+
+    expect(completed).toMatchObject([
+      {
+        physicalCallId,
+        status: "completed",
+        calls: [{ ...attempts[0], result: Option.some(Result.succeed(7)) }],
+      },
+    ]);
+
     const snapshot = yield* service.snapshot(results);
     expect(snapshot.rows).toEqual([{ id: 7 }]);
     const stale = yield* Effect.flip(client.Renew(grant));
@@ -161,7 +187,7 @@ it.effect("a start that storage can't even record as stopped fails the wait", ()
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
-it.effect("a failed receipt commit leaves the grant live and the reply unpublished", () =>
+it.effect("after receipt rollback and restart only the committed reply can replay", () =>
   Effect.gen(function* () {
     const grant = yield* acquire;
     const completion = { token: grant.token, exit: yield* reply(7) };
@@ -180,11 +206,26 @@ it.effect("a failed receipt commit leaves the grant live and the reply unpublish
       yield* sql`DROP TRIGGER reject_receipt`;
     }).pipe(Effect.scoped);
 
+    yield* Effect.gen(function* () {
+      const { service, client } = yield* open;
+      yield* client.Renew(grant);
+      yield* TestClock.adjust(21_000);
+      yield* client.Complete(completion);
+      yield* service.evaluate(jobs.insert([{ id: 7 }]));
+    }).pipe(Effect.scoped);
+
     const { service, client } = yield* open;
-    yield* client.Renew(grant);
-    yield* client.Complete(completion);
+    yield* client.Complete(structuredClone(completion));
+
+    const conflict = yield* Effect.flip(
+      client.Complete({ token: grant.token, exit: yield* reply(8) }),
+    );
+
+    expect(conflict).toEqual(StaleAssignment.make());
     const after = yield* service.snapshot(results);
     expect(after.rows).toEqual([{ id: 7 }]);
+    const calls = yield* service.evaluate(physicalCalls);
+    expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -243,37 +284,6 @@ it.effect(
       yield* TestClock.adjust(80_000);
       const history = yield* service.evaluate(physicalCalls);
       expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
-    }).pipe(Effect.scoped, Effect.provide(Sql)),
-);
-
-it.effect(
-  "a worker renews across restart and can replay only the accepted completion after another restart",
-  () =>
-    Effect.gen(function* () {
-      const grant = yield* acquire;
-      const completion = { token: grant.token, exit: yield* reply(7) };
-
-      yield* Effect.gen(function* () {
-        const { service, client } = yield* open;
-        yield* client.Renew(grant);
-        yield* TestClock.adjust(21_000);
-        yield* client.Complete(completion);
-        yield* service.evaluate(jobs.insert([{ id: 7 }]));
-      }).pipe(Effect.scoped);
-
-      const { service, client } = yield* open;
-      yield* client.Complete(structuredClone(completion));
-
-      const conflict = yield* Effect.flip(
-        client.Complete({ token: grant.token, exit: yield* reply(8) }),
-      );
-
-      expect(conflict).toEqual(StaleAssignment.make());
-      const snapshot = yield* service.snapshot(results);
-      const calls = yield* service.evaluate(physicalCalls);
-      expect(snapshot.rows).toEqual([{ id: 7 }]);
-
-      expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 

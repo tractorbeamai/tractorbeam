@@ -48,6 +48,7 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
       }).pipe(
         Effect.provide(LocalPipelineEngine.layerSql(pipeline)),
         Pipeline.onEvent((event) => Effect.sync(() => events.push(event))),
+        Pipeline.onEvent(() => Effect.die("unavailable telemetry sink")),
         Pipeline.withReport,
       );
 

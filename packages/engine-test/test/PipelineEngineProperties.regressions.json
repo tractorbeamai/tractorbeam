@@ -1,4 +1,8 @@
 {
+  "local: and/or keep a row whenever their arguments prove it, in any order": [
+    { "rows": [{ "n": 1 }], "test": { "all": false, "left": "present", "right": "call" } },
+    { "rows": [{ "n": 1 }], "test": { "all": false, "left": "call", "right": "present" } }
+  ],
   "local: batches, retries, failed deliveries and restarts preserve every observation": [
     {
       "query": [

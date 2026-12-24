@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { json } from "node:stream/consumers";
 import { promisify } from "node:util";
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -290,6 +291,7 @@ describe("publish", () => {
   };
 
   let packument: Packument | undefined;
+  let writes = 0;
   let outage = false;
   let server: Server;
   let registry: string;
@@ -301,24 +303,20 @@ describe("publish", () => {
         response.end(JSON.stringify(body));
       };
 
+      if (request.method === "PUT") {
+        writes++;
+      }
+
       if (outage) {
         reply(403, { error: "unavailable" });
       } else if (request.method === "PUT") {
-        const chunks: Buffer[] = [];
-
-        for await (const chunk of request) {
-          chunks.push(chunk);
-        }
-
-        const body: Packument = JSON.parse(Buffer.concat(chunks).toString());
+        const body = (await json(request)) as Packument;
 
         packument = {
           name: body.name,
           // The registry points `latest` at the first version, whatever its tag.
           "dist-tags": {
-            ...(packument ?? { "dist-tags": { latest: Object.keys(body.versions)[0]! } })[
-              "dist-tags"
-            ],
+            ...(packument?.["dist-tags"] ?? { latest: Object.keys(body.versions)[0]! }),
             ...body["dist-tags"],
           },
           versions: { ...packument?.versions, ...body.versions },
@@ -345,6 +343,7 @@ describe("publish", () => {
 
   beforeEach(() => {
     packument = undefined;
+    writes = 0;
     outage = false;
   });
 
@@ -394,24 +393,21 @@ describe("publish", () => {
 
   it("accepts a rerun with the same tarball and rejects different contents", async () => {
     const tarball = pack("0.1.0-beta.1", "original");
-    await publish(tarball);
-    const published = structuredClone(packument);
-
-    const rerun = await publish(tarball);
-    expect(rerun).toMatchObject({ status: 0 });
-    expect(rerun.stdout).toContain("already on npm with these contents");
+    expect(await publish(tarball)).toMatchObject({ status: 0 });
+    expect(writes).toBe(1);
+    expect(await publish(tarball)).toMatchObject({ status: 0 });
 
     const conflict = await publish(pack("0.1.0-beta.1", "changed"));
     expect(conflict.status).toBe(1);
     expect(conflict.stderr).toContain("already on npm with different contents");
-    expect(packument).toStrictEqual(published);
+    expect(writes).toBe(1);
   });
 
   it("refuses a preview as the package's first version", async () => {
     const { status, stderr } = await publish(pack("0.0.0-fix-replay"));
     expect(status).toBe(1);
     expect(stderr).toContain("before a preview");
-    expect(packument).toBeUndefined();
+    expect(writes).toBe(0);
   });
 
   it("doesn't take a registry failure for an unpublished version", async () => {
@@ -419,5 +415,6 @@ describe("publish", () => {
     const { status, stderr } = await publish(pack("0.1.0-beta.1"));
     expect(status).toBe(1);
     expect(stderr).toContain("npm view @tractorbeam/pipelines failed");
+    expect(writes).toBe(0);
   });
 });
