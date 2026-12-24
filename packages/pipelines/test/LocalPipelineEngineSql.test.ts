@@ -1183,7 +1183,8 @@ it.effect("runs a program that owns its storage and providers", () => {
 });
 
 // SQLite limits how many subqueries one statement opens, so a query over every function
-// of a pipeline can work for two of them and fail for ten.
+// of a pipeline can work for two of them and fail for twenty. The statements depend on the
+// functions a pipeline declares, so only one needs any calls.
 it.effect("work over many functions and pipelines fits in Durable Object SQL limits", () =>
   Effect.gen(function* () {
     const Increment = Fn.make("Increment", {
@@ -1194,7 +1195,7 @@ it.effect("work over many functions and pipelines fits in Durable Object SQL lim
 
     const Numbers = Inbox.make("Numbers", { schema: Schema.Struct({ n: Schema.Int }) });
 
-    const scales = Array.from({ length: 8 }, (_, index) =>
+    const scales = Array.from({ length: 20 }, (_, index) =>
       Fn.make(`Scale${index}`, {
         input: Schema.Int,
         output: Schema.Int,
@@ -1202,9 +1203,11 @@ it.effect("work over many functions and pipelines fits in Durable Object SQL lim
       }),
     );
 
-    const views = scales.map((scale) =>
+    const views = scales.map((scale, index) =>
       View.make(`${scale.id}View`, {
-        query: Query.from(Numbers).select(({ n }) => ({ n, scaled: scale.call(n) })),
+        query: Query.from(Numbers)
+          .where(({ n }) => eq(n, index))
+          .select(({ n }) => ({ n, scaled: scale.call(n) })),
       }),
     );
 
@@ -1237,8 +1240,8 @@ it.effect("work over many functions and pipelines fits in Durable Object SQL lim
 
         for (const [index, view] of views.entries()) {
           const { rows } = yield* pipeline.snapshot(view);
-          const row = { n: 1, scaled: 2 * index };
-          expect(rows).toEqual([row, row]);
+          const row = { n: 1, scaled: 2 };
+          expect(rows).toEqual(index === 1 ? [row, row] : []);
         }
       }
     }).pipe(
