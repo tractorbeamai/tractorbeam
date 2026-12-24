@@ -1,0 +1,10 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "mutate": ["packages/pipelines/src/**/*.ts", "!packages/pipelines/src/internal/cli.ts"],
+  "ignorePatterns": [".agents", ".amp", ".turbo", ".fallow", "lib", "reports"],
+  "plugins": ["@stryker-mutator/vitest-runner"],
+  "testRunner": "vitest",
+  "vitest": { "configFile": "vitest.mutation.config.ts", "related": false },
+  "ignoreStatic": true,
+  "reporters": ["progress", "clear-text", "html", "json"]
+}

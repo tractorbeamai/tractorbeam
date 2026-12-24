@@ -7,6 +7,17 @@ import * as Stream from "effect/Stream";
 
 import * as PipelineEngine from "../src/internal/engine.ts";
 
+it("rejects a zero retry multiplier when declaring a function", () => {
+  expect(() =>
+    Fn.make("Read", {
+      input: Schema.Int,
+      output: Schema.Int,
+      run: Effect.succeed,
+      retry: { maxAttempts: 2, multiplier: 0 },
+    }),
+  ).toThrow(RangeError);
+});
+
 it.prop(
   "query sources and procedures have separate namespaces",
   { id: Arbitrary.schema(Schema.String) },

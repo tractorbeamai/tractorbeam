@@ -2,7 +2,38 @@ import { SqliteClient } from "@effect/sql-sqlite-node";
 import { expect, it } from "@effect/vitest";
 import { Fn, Inbox, LocalPipelineEngine, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+
+import { Sql } from "./sqlite.ts";
+
+it.effect("reports same-named functions separately across pipelines", () => {
+  const inputs = Inbox.make("Inputs", { initial: [{ text: "hello" }] });
+
+  const size = Fn.make("Size", {
+    input: Schema.String,
+    output: Schema.Int,
+    run: (text) => Effect.succeed(text.length),
+  });
+
+  const query = Query.from(inputs).select((r) => ({ size: size.call(r.text) }));
+
+  const run = (name: string) => {
+    const pipeline = Pipeline.make(name, { inboxes: [inputs], functions: [size] });
+    return Effect.flatMap(pipeline, (service) => service.evaluate(query)).pipe(
+      Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))),
+    );
+  };
+
+  return Effect.gen(function* () {
+    const { report } = yield* Pipeline.withReport(Effect.andThen(run("East"), run("West")));
+
+    expect(report.functions).toMatchObject([
+      { pipeline: "East", functionId: "Size", physicalCallsStarted: 1 },
+      { pipeline: "West", functionId: "Size", physicalCallsStarted: 1 },
+    ]);
+  });
+});
 
 it.effect("reports a shared call and its retry live but not a reused answer after reopening", () =>
   Effect.gen(function* () {

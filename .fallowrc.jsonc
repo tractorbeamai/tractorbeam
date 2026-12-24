@@ -2,6 +2,8 @@
   "$schema": "./node_modules/fallow/schema.json",
   "minimumVersion": "3.59.1",
   "supportEntry": [
+    // Stryker loads its own Vitest config outside the normal test run.
+    "vitest.mutation.config.ts",
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
     // The CLI loads these examples by convention.
@@ -19,6 +21,7 @@
   // export their definitions for readers.
   "includeEntryExports": true,
   "ignoreExports": [
+    { "file": "vitest.mutation.config.ts", "exports": ["default"] },
     { "file": "packages/*/src/*.ts", "exports": ["*"] },
     { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
     { "file": "examples/**", "exports": ["*"] },

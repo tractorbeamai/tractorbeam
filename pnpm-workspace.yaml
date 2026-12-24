@@ -17,6 +17,8 @@ catalog:
   "@effect/sql-sqlite-node": 4.2.1
   "@effect/tsgo": 0.70.0
   "@effect/vitest": 4.2.1
+  "@stryker-mutator/core": 10.2.0
+  "@stryker-mutator/vitest-runner": 10.2.0
   "@tractorbeam/oxfmt-config": 0.3.0
   "@tractorbeam/oxlint-config": 0.13.0
   "@tractorbeam/typescript-config": 0.8.0

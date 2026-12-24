@@ -21,6 +21,16 @@ import { Sql } from "./sqlite.ts";
 const GPU = Resource.make("GPU");
 const jobs = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
 
+it("rejects a token bucket with a zero refill window", () => {
+  expect(() =>
+    Resource.tokenBucket<{ tokens: typeof Schema.Finite }>({
+      limit: 2,
+      window: 0,
+      tokens: (demand) => demand.tokens,
+    }),
+  ).toThrow(RangeError);
+});
+
 it.effect.each(["policy", "function"])("rejects a second GPU declaration in a %s", (source) =>
   Effect.gen(function* () {
     const other = Resource.make("GPU");

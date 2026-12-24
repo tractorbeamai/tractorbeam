@@ -25,6 +25,29 @@ const Requests = Inbox.make("Requests", {
 const a = { id: "a", text: "hello" };
 const b = { id: "b", text: "hello" };
 
+it.effect("inbox positions never overwrite user columns", () => {
+  const rows = [{ tb_since: 97, tb__index: 52 }] as const;
+  const events = Inbox.make("Events", { initial: rows });
+  const pipeline = Pipeline.make("Positions", { inboxes: [events] });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    const stored = yield* service.evaluate(Query.from(events).select((r) => r));
+    expect(stored).toEqual(rows);
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+});
+
+it.effect("an inline inbox infers a nullable number even when the first value is null", () => {
+  const readings = Inbox.make("Readings", { initial: [{ n: null }, { n: 8 }] });
+  const pipeline = Pipeline.make("Meter", { inboxes: [readings] });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    const rows = yield* service.evaluate(Query.from(readings).select((r) => r));
+    expect(rows).toEqual([{ n: null }, { n: 8 }]);
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+});
+
 it.effect("only keyed inboxes discard repeats across initial rows and later inserts", () => {
   const changed = { ...a, text: "changed" };
   const initial = [a, changed] as const;

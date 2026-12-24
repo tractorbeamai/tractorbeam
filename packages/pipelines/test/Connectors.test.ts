@@ -1,5 +1,12 @@
 import { expect, it } from "@effect/vitest";
-import { eq, LocalPipelineEngine, Pipeline, Query } from "@tractorbeam/pipelines";
+import {
+  Connection,
+  eq,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  Query,
+} from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -11,6 +18,27 @@ import {
   Traces,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Sql } from "./sqlite.ts";
+
+it.effect("two accounts on the same provider receive only their own webhooks", () => {
+  const east = Connection.make("East", Inbox.Webhooks);
+  const west = Connection.make("West", Inbox.Webhooks);
+  const first = Inbox.webhook("First", east);
+  const second = Inbox.webhook("Second", west);
+  const event = { endpoint: "issues", offset: 1n, event: "edit", body: new Uint8Array() };
+  const a = { ...event, id: "a" };
+  const b = { ...event, id: "b" };
+
+  return Effect.gen(function* () {
+    const left = yield* Effect.flatMap(first, Stream.runCollect);
+    const right = yield* Effect.flatMap(second, Stream.runCollect);
+    expect(left).toEqual([a]);
+    expect(right).toEqual([b]);
+  }).pipe(
+    Effect.provide([first.Live, second.Live]),
+    Effect.provideService(east, { deliveries: Stream.make(a) }),
+    Effect.provideService(west, { deliveries: Stream.make(b) }),
+  );
+});
 
 const Ingest = Pipeline.make("Ingest", {
   inboxes: [Deliveries],
