@@ -1,6 +1,7 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import {
   Connection,
+  desc,
   eq,
   Fn,
   Inbox,
@@ -49,9 +50,9 @@ const Backlog = View.make("Backlog", {
   query: Query.from(Deliveries)
     .where((d) => eq(d.event, "issues"))
     .extend((d) => ({ issue: DecodeIssue.call(d) }))
-    .latestBy(
+    .distinctOn(
       (d) => d.issue.id,
-      (d) => d.offset,
+      (d) => [desc(d.offset)],
     )
     .where((d) => eq(d.issue.open, true))
     .select((d) => ({ id: d.issue.id, title: d.issue.title })),

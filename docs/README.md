@@ -144,7 +144,7 @@ Tractorbeam is in beta. Run the engine in one Node.js process or a [Cloudflare D
 | Capability | Status |
 | --- | --- |
 | Declaring inboxes, functions, views, outboxes and named pipelines | Works |
-| Queries: filters, projections, joins, groups, aggregates, `latestBy`, running windows | Supported by both local storage options |
+| Queries: filters, projections, joins, groups, aggregates, `distinctOn`, running windows | Supported by both local storage options |
 | [Inbox deduplication by record key](reference/inbox.md#identify-a-record) and shared function calls | Last as long as you keep the pipeline's history |
 | `evaluate`, `snapshot` and `subscribe` | Supported by both local storage options |
 | [Outbox delivery](reference/outbox.md) | Retries with a stable ID. Each delivery gets 10 attempts by default. Exhausting them stops that outbox. |

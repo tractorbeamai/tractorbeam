@@ -428,15 +428,17 @@ export function generate(values: readonly number[]): Generated {
         const group = c.pick(2) ? terms.columns("str", false)[0] : undefined;
         const key = group ? column({ ...group, ref: `t.${quote(group.name)}` }) : terms.num(1);
         const order = column(scope(unique, "t")[0]!);
+        const direction = c.item(["desc", "asc"] as const);
+        const ordered = direction === "desc" ? Query.desc : Query.asc;
 
-        rows = rows.latestBy(
+        rows = rows.distinctOn(
           (row: any) => key.sdk(row),
-          (row: any) => order.sdk(row),
+          (row: any) => [ordered(order.sdk(row))],
         );
 
         const names = cols.map((col) => quote(col.name)).join(", ");
-        sql = `SELECT ${names} FROM (SELECT t.*, ROW_NUMBER() OVER (PARTITION BY ${key.sql} ORDER BY ${order.sql} DESC) AS "rn" FROM (${sql}) AS t) WHERE "rn" = 1`;
-        text += `\n  .latestBy((r) => ${key.text}, (r) => ${order.text})`;
+        sql = `SELECT ${names} FROM (SELECT t.*, ROW_NUMBER() OVER (PARTITION BY ${key.sql} ORDER BY ${order.sql} ${direction.toUpperCase()}) AS "rn" FROM (${sql}) AS t) WHERE "rn" = 1`;
+        text += `\n  .distinctOn((r) => ${key.text}, (r) => [${direction}(${order.text})])`;
       } else if (kind >= 1 && kind <= 5 && joins < 2) {
         joins++;
 

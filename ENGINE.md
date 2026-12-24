@@ -62,9 +62,9 @@ CDC belongs to the connector. For example, [@tractorbeam/connect-github](package
 
 ```ts
 const current = Query.from(Events)
-  .latestBy(
+  .distinctOn(
     (event) => event.id,
-    (event) => event.at,
+    (event) => [desc(event.at)],
   )
   .where((event) => eq(event.deleted, false))
   .select((event) => ({ value: event.value }));

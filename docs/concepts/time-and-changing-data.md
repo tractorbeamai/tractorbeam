@@ -6,7 +6,7 @@ An inbox keeps every revision you send. Your query decides which revision repres
 
 ## Let the source define the order
 
-If the source numbers its revisions, use [`latestBy`](../reference/query.md#latestby) to select the highest revision for each ID. A late edit still belongs in the history, but it won't replace a newer one. Use unique revision numbers within each ID. A tie fails the query, even if both revisions are old.
+If the source numbers its revisions, use [`distinctOn`](../reference/query.md#distincton) to select the highest revision for each ID. A late edit still belongs in the history, but it won't replace a newer one. Use unique revision numbers within each ID. A tie fails the query, even if both revisions are old.
 
 What happens when someone deletes a document? The inbox still contains the earlier revisions. You need a record that tells you they're no longer current, so send the deletion as another revision.
 

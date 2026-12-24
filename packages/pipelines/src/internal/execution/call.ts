@@ -5,14 +5,13 @@ import * as Schema from "effect/Schema";
 
 import type { EngineError } from "../engine.ts";
 import {
-  add,
   and,
   coalesce,
+  desc,
   eq,
   expression,
   from,
   isSome,
-  mul,
   object,
   view,
   type Query,
@@ -300,9 +299,9 @@ export function derive({
   };
 
   const latest = from(events)
-    .latestBy(
+    .distinctOn(
       (event) => event.id,
-      (event) => add(mul(event.attempt, 3), event.order),
+      (event) => [desc(event.attempt), desc(event.order)],
     )
     .select((event) => ({ id: event.id, attempt: event.attempt, status: event.status }));
 

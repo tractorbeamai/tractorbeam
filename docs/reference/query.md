@@ -72,7 +72,7 @@ type LargeOrder = typeof large.schema.Type;
 
 You can add more steps before choosing your output:
 
-- `where`, `extend`, `unnest`, the joins, `latestBy` and `orderBy(...).limit(...)` return a builder you can keep extending.
+- `where`, `extend`, `unnest`, the joins, `distinctOn` and `orderBy(...).limit(...)` return a builder you can keep extending.
 - `select`, `aggregate` and `groupBy(...).aggregate` finish the query. Only a finished query can be read, named by a view or delivered by an outbox.
 
 ### where
@@ -233,22 +233,22 @@ const quiet = Query.from(Customers)
 
 The right side accepts the same inputs as `Query.from`. `crossJoin` takes only that input and pairs every left row with every right row, keeping both schemas under `left` and `right`.
 
-### latestBy
+### distinctOn
 
-To keep each customer's most recent order, tell `latestBy` which rows belong together and which value determines recency. Here it keeps the row with the largest `at` for each `customerId`:
+To keep each customer's most recent order, use `distinctOn`. Like SQL's `DISTINCT ON`, it groups rows by its first argument and keeps the first row of each group in the order you give. Here `desc` puts the largest `at` first for each `customerId`:
 
 ```ts
 const lastOrder = Query.from(Orders)
-  .latestBy(
+  .distinctOn(
     (o) => o.customerId,
-    (o) => o.at,
+    (o) => [desc(o.at)],
   )
   .select((o) => ({ customerId: o.customerId, at: o.at }));
 ```
 
-Use a string, number or boolean as the group key. The order must be a number or `bigint`, unique within each group. Don't mix the two: `1` and `1n` can't be ranked, so evaluation fails. If two orders from one customer can have the same timestamp, use a unique sequence number instead. Even a tie below the maximum fails evaluation.
+Use a string, number or boolean as the group key. The order takes the same list of `asc` and `desc` columns as `orderBy`, and together they must be unique within each group. Don't mix numbers and `bigint` in one column: `1` and `1n` can't be ranked, so evaluation fails. If two orders from one customer can have the same timestamp, add the order's `id` to the list to break the tie. Even a tie between rows that `distinctOn` would drop fails evaluation.
 
-Filter after `latestBy` when the latest event can be a deletion. Filtering first would bring back an earlier version. See [Changing results](../changes.md) for a cancellation that removes a booking from a review queue.
+Filter after `distinctOn` when the latest event can be a deletion. Filtering first would bring back an earlier version. See [Changing results](../changes.md) for a cancellation that removes a booking from a review queue.
 
 ### Running windows
 

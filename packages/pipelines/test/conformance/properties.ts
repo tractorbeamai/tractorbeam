@@ -140,7 +140,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
   );
 
   it.effect.prop(
-    `${name}: latestBy picks the greatest order and rejects ties or mixed types in either arrival order`,
+    `${name}: distinctOn picks the greatest order and rejects ties or mixed types in either arrival order`,
     {
       orders: Arbitrary.array(Arbitrary.schema(Schema.Literals([0, 1, 2, 0n, 1n, 2n])), {
         minLength: 1,
@@ -164,9 +164,9 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         });
 
         const query = Query.from(Versions)
-          .latestBy(
+          .distinctOn(
             (r) => r.key,
-            (r) => r.at,
+            (r) => [Query.desc(r.at)],
           )
           .select((r) => ({ id: r.id }));
 
@@ -799,9 +799,9 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
         const results = View.make("Results", {
           query: Query.from(events)
-            .latestBy(
+            .distinctOn(
               (e) => e.id,
-              (e) => e.at,
+              (e) => [Query.desc(e.at)],
             )
             .where((e) => e.active)
             .select((e) => ({ answer: read.call(e) })),

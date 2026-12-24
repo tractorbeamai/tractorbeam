@@ -5,6 +5,7 @@ import {
   and,
   asc,
   count,
+  desc,
   eq,
   expression,
   from,
@@ -144,9 +145,9 @@ export function make(
 
   const latest = from(requests)
     .whereExists(suspended, (edge, call) => eq(edge.parent, call.id))
-    .latestBy(
+    .distinctOn(
       (edge) => edge.parent,
-      (edge) => edge.sequence,
+      (edge) => [desc(edge.sequence)],
     )
     .select((edge) => ({ parent: edge.parent, physicalCallId: edge.physicalCallId }));
 
@@ -182,9 +183,9 @@ export function make(
           eq(call.status._tag, "Indeterminate"),
         ),
       )
-      .latestBy(
+      .distinctOn(
         (call) => call.functionId,
-        (call) => mul(call.sequence, -1),
+        (call) => [asc(call.sequence)],
       )
       .select((call) => ({ id: call.logicalCallId })),
     { materialized: delivers },
@@ -589,9 +590,9 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
   const endings = { id: "endings", schema: Ending, unionAll: [ended, suspended] };
 
   const last = from(endings)
-    .latestBy(
+    .distinctOn(
       (ending) => ending.id,
-      (ending) => ending.rank,
+      (ending) => [desc(ending.rank)],
     )
     .select((ending) => ending);
 

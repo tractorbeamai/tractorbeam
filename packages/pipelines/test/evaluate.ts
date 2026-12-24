@@ -454,16 +454,18 @@ export function evaluate(
         const row = { ...key, ...result };
         return { row, original: row };
       });
-    } else if ("latestBy" in step) {
+    } else if ("distinctOn" in step) {
       const candidates = rows.flatMap((item) => {
-        const key = read(step.latestBy, item.row, item.original);
-        const order = read(step.orderBy, item.row, item.original);
-        return missing([key, order]) ? [] : [{ item, key, order: [order] as Order }];
+        const key = read(step.distinctOn, item.row, item.original);
+        const order = step.orderBy.map(({ node }) => read(node, item.row, item.original));
+        return missing([key, ...order]) ? [] : [{ item, key, order: order as Order[number][] }];
       });
+
+      const descending = step.orderBy.map(({ direction }) => direction === "desc");
 
       rows = Array.from(
         Map.groupBy(candidates, ({ key }) => encode(key)).values(),
-        (group) => rank("latestBy", group).at(-1)!.item,
+        (group) => rank("distinctOn", group, descending)[0]!.item,
       );
     } else {
       const fields = "extend" in step ? step.extend : step.select;

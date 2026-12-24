@@ -1,4 +1,4 @@
-import { Connection, eq, Fn, Query, Inbox, View } from "@tractorbeam/pipelines";
+import { Connection, desc, eq, Fn, Query, Inbox, View } from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -76,9 +76,9 @@ export function issues<N extends string>(connection: ReturnType<typeof make<N>>)
     query: Query.from(Events)
       .where((e) => eq(e.event, "issues"))
       .extend((e) => ({ change: Decode.call(e) }))
-      .latestBy(
+      .distinctOn(
         (e) => e.change.nodeId,
-        (e) => e.offset,
+        (e) => [desc(e.offset)],
       )
       .where((e) => eq(e.change.deleted, false))
       .extend((e) => ({ issue: Fetch.call(e.change.refresh) }))

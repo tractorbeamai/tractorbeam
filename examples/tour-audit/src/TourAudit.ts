@@ -1,4 +1,4 @@
-import { and, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import { and, desc, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -76,9 +76,9 @@ export const Promises = View.make("Promises", {
 
 // Compare source revisions because booking updates can arrive out of order.
 const latest = Query.from(Tours)
-  .latestBy(
+  .distinctOn(
     (t) => t.id,
-    (t) => t.revision,
+    (t) => [desc(t.revision)],
   )
   .select((t) => t);
 

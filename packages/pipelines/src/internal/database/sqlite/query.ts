@@ -686,13 +686,8 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       }
     }
 
-    function ranked(step: Extract<Step, { limit: number } | { latestBy: Node }>) {
-      const latest = "latestBy" in step;
-
-      const orderBy = latest
-        ? [{ node: step.orderBy, direction: "desc", type: "number" } as const]
-        : step.orderBy;
-
+    function ranked(step: Extract<Step, { limit: number } | { distinctOn: Node }>) {
+      const grouped = "distinctOn" in step;
       const inputs = fields();
 
       const key = (node: Node) => {
@@ -702,8 +697,8 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         return { ...v, sql };
       };
 
-      const partition = latest ? [key(step.latestBy)] : [];
-      const keys = orderBy.map(({ node }) => key(node));
+      const partition = grouped ? [key(step.distinctOn)] : [];
+      const keys = step.orderBy.map(({ node }) => key(node));
       store(read(inputs));
       const all = [...partition, ...keys];
 
@@ -719,15 +714,15 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         return `min(${string}) ${over} <> max(${string}) ${over}`;
       });
 
-      const by = orderBy
+      const by = step.orderBy
         .map(({ direction, type }, i) => order(keys[i]!, direction, type))
         .join(", ");
 
-      const op = latest ? "latestBy" : "orderBy";
+      const op = grouped ? "distinctOn" : "orderBy";
       const valid = temp();
       const place = temp();
 
-      const rank = latest
+      const rank = grouped
         ? `, row_number() OVER (PARTITION BY ${partition[0]!.sql} ORDER BY ${by}) AS ${place}`
         : "";
 
@@ -736,7 +731,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         FROM ${source}${known ? ` WHERE ${known}` : ""}`);
 
       store(
-        `${read(fields())} WHERE ${valid} ${latest ? `AND ${place} = 1` : `ORDER BY ${by} LIMIT ${step.limit}`}`,
+        `${read(fields())} WHERE ${valid} ${grouped ? `AND ${place} = 1` : `ORDER BY ${by} LIMIT ${step.limit}`}`,
       );
     }
 
@@ -864,7 +859,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         }
 
         store(sql);
-      } else if ("latestBy" in step || "limit" in step) {
+      } else if ("distinctOn" in step || "limit" in step) {
         ranked(step);
       } else {
         project(step, false);

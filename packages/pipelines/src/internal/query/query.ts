@@ -329,6 +329,8 @@ type Order<R extends string> = {
   readonly direction: "asc" | "desc";
 };
 
+type Orders<R extends string> = readonly [Order<R>, ...Order<R>[]];
+
 export function asc<R extends string>(value: Order<R>["value"]): Order<R> {
   return { value, direction: "asc" };
 }
@@ -553,16 +555,15 @@ export type Step =
   | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, AggregateNode>> }
   | { readonly extend: Projection }
   | { readonly unnest: Node; readonly as: string }
-  | {
-      readonly orderBy: readonly {
-        readonly node: Node;
-        readonly direction: "asc" | "desc";
-        // Storage writes a bigint as text, which would otherwise sort as a string.
-        readonly type: "string" | "number" | "bigint";
-      }[];
-      readonly limit: number;
-    }
-  | { readonly latestBy: Node; readonly orderBy: Node };
+  | { readonly orderBy: readonly OrderNode[]; readonly limit: number }
+  | { readonly distinctOn: Node; readonly orderBy: readonly OrderNode[] };
+
+export type OrderNode = {
+  readonly node: Node;
+  readonly direction: "asc" | "desc";
+  // Storage writes a bigint as text, which would otherwise sort as a string.
+  readonly type: "string" | "number" | "bigint";
+};
 
 // Every callback's result passes through here before it joins the plan.
 function resolve(value: Expression<unknown, string>, scope: Scope) {
@@ -706,8 +707,8 @@ export function expressions(step: Step): readonly Node[] {
     return step.orderBy.map(({ node }) => node);
   }
 
-  if ("latestBy" in step) {
-    return [step.latestBy, step.orderBy];
+  if ("distinctOn" in step) {
+    return [step.distinctOn, ...step.orderBy.map(({ node }) => node)];
   }
 
   if ("groupBy" in step) {
@@ -824,13 +825,17 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     );
   }
 
-  // Ordering chooses which rows survive the limit, not their presentation order.
-  orderBy(build: (row: C) => readonly [Order<R>, ...Order<R>[]]) {
-    const orderBy = build(this.#row).map(({ value, direction }) => ({
+  #ordered(build: (row: C) => Orders<R>): readonly OrderNode[] {
+    return build(this.#row).map(({ value, direction }) => ({
       node: resolve(value, this.#scope),
       direction,
       type: orderType(value[ExpressionTypeId].schema.ast),
     }));
+  }
+
+  // Ordering chooses which rows survive the limit, not their presentation order.
+  orderBy(build: (row: C) => Orders<R>) {
+    const orderBy = this.#ordered(build);
 
     return {
       limit: (limit: number) => {
@@ -937,16 +942,14 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     return this.groupBy(() => ({})).aggregate(build);
   }
 
+  // The first row of each group in this order.
   // TODO: Lower to per-group top-1 with retractions. Require a total order within
   // each group so replay and physical completion order cannot change the winner.
-  latestBy(
-    group: (row: C) => Expression<Scalar, R>,
-    order: (row: C) => Expression<number | bigint, R>,
-  ) {
-    const latestBy = resolve(group(this.#row), this.#scope);
-    const orderBy = resolve(order(this.#row), this.#scope);
+  distinctOn(group: (row: C) => Expression<Scalar, R>, order: (row: C) => Orders<R>) {
+    const distinctOn = resolve(group(this.#row), this.#scope);
+    const orderBy = this.#ordered(order);
 
-    return new Rows(this.#from, this.#row, [...this.#steps, { latestBy, orderBy }], this.#scope);
+    return new Rows(this.#from, this.#row, [...this.#steps, { distinctOn, orderBy }], this.#scope);
   }
 
   extend<const P extends Selection<R>>(build: (row: C) => P & Partial<Record<keyof C, never>>) {

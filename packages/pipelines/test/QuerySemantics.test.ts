@@ -306,9 +306,9 @@ it("columns of another row are rejected wherever they appear in a callback", () 
     () => other.aggregate(() => ({ n: total() })),
     () => other.orderBy(() => [Query.asc(Query.coalesce(outer.a, 0))]),
     () =>
-      other.latestBy(
+      other.distinctOn(
         (r) => Query.coalesce(r.a, 0),
-        () => Query.coalesce(outer.b, 0),
+        () => [Query.desc(Query.coalesce(outer.b, 0))],
       ),
     () => joined.where(() => isNull(outer.a)),
   ]) {

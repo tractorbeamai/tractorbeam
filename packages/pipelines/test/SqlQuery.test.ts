@@ -324,9 +324,9 @@ const queries: Record<string, Query.Query<any>> = {
     .limit(3)
     .select((r) => ({ id: r.id })),
   "latest bigint, if unique": q()
-    .latestBy(
+    .distinctOn(
       (r) => r.flag,
-      (r) => r.big,
+      (r) => [Query.desc(r.big)],
     )
     .select((r) => ({ id: r.id })),
   "windows by bigint, if unique": q().select((r) => ({
@@ -357,9 +357,9 @@ const queries: Record<string, Query.Query<any>> = {
     .limit(2)
     .select((r) => ({ id: r.id })),
   "latest number or bigint": q()
-    .latestBy(
+    .distinctOn(
       (r) => Query.eq(r.id, r.id),
-      (r) => r.either,
+      (r) => [Query.desc(r.either)],
     )
     .select((r) => ({ id: r.id })),
   "windows by numbers or bigints": q().select((r) => ({

@@ -139,9 +139,9 @@ const row = (at: number, value: string, id = "a") => ({
 });
 
 const current = Query.from(Events)
-  .latestBy(
+  .distinctOn(
     (r) => r.id,
-    (r) => r.at,
+    (r) => [Query.desc(r.at)],
   )
   .where((r) => Query.eq(r.deleted, false));
 

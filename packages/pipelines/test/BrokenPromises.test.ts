@@ -83,9 +83,9 @@ describe("broken promises", () => {
 
       const Current = View.make("Current", {
         query: Query.from(Texts)
-          .latestBy(
+          .distinctOn(
             (doc) => doc.key,
-            (doc) => doc.revision,
+            (doc) => [Query.desc(doc.revision)],
           )
           .select((doc) => ({ revision: doc.revision, vector: Embed.call(doc.text) })),
       });

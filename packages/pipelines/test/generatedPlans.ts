@@ -188,11 +188,10 @@ export function generate(choices: readonly number[]) {
           const by = order(columns);
 
           if (by) {
-            steps.push(
-              pick(2)
-                ? { latestBy: num(columns, 2), orderBy: by }
-                : { orderBy: [{ node: by, direction: "desc", type: "number" }], limit: 2 },
-            );
+            const grouped = pick(2);
+            const direction = item(["desc", "asc"] as const);
+            const orderBy = [{ node: by, direction, type: "number" } as const];
+            steps.push(grouped ? { distinctOn: num(columns, 2), orderBy } : { orderBy, limit: 2 });
           }
 
           break;
