@@ -4,16 +4,13 @@ Caterpillar expected sales to fall in 2025. Did they? Start with one page from i
 
 ## Start with the forecast
 
-Use Node.js 24 or later. Download both starters, install their dependencies and open the `predictions` directory:
+Use Node.js 24 or later. Copy the `predictions` directory and run this inside it:
 
 ```sh
-mkdir forecasts && cd forecasts &&
-  curl -fsSL https://github.com/tractorbeamai/tractorbeam/archive/main.tar.gz |
-  tar -xz --strip-components=2 tractorbeam-main/starters &&
-  npm install && cd predictions
+npm install
 ```
 
-Put your [Reducto](https://reducto.ai) and [OpenAI](https://platform.openai.com) keys in `predictions/.env`:
+Put your [Reducto](https://reducto.ai) and [OpenAI](https://platform.openai.com) keys in `.env` and keep it out of version control:
 
 ```sh
 REDUCTO_API_KEY=...

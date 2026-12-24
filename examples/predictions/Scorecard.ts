@@ -1,9 +1,12 @@
 import { Ai, and, eq, Inbox, Pipeline, Query } from "@tractorbeam/pipelines";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { ReadPage } from "../shared/Pages.ts";
+import { ReadPage } from "./src/Pages.ts";
 
 const Kind = Schema.Literals(["forecast", "result"]);
+const reportKey = Schema.encodeResult(Schema.fromJsonString(Schema.Unknown));
+
 export const Reports = Inbox.make("Reports", {
   schema: Schema.Struct({
     company: Schema.String,
@@ -12,7 +15,8 @@ export const Reports = Inbox.make("Reports", {
     url: Schema.String,
     page: Schema.Int,
   }),
-  key: ({ company, year, kind, url, page }) => JSON.stringify([company, year, kind, url, page]),
+  key: ({ company, year, kind, url, page }) =>
+    Result.getOrThrow(reportKey([company, year, kind, url, page])),
 });
 
 const Statement = Schema.Struct({

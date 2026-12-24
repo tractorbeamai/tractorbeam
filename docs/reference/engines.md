@@ -61,7 +61,7 @@ A failed function call doesn't fail the program, because the pipeline [records i
 
 ### Plan a change and run one query
 
-The [context starter](../../starters/context/tractorbeam.run.ts) passes `queries: { directory, lookup }` to `LocalPipelineEngine.run`. The names and flag schemas stay in the CLI. The database receives only the query you choose to evaluate. Adding a name creates no continuous work and requires no change to `Pipeline.make`.
+The [context example](../../examples/context/tractorbeam.run.ts) passes `queries: { directory, lookup }` to `LocalPipelineEngine.run`. The names and flag schemas stay in the CLI. The database receives only the query you choose to evaluate. Adding a name creates no continuous work and requires no change to `Pipeline.make`.
 
 ```sh
 npx tractorbeam query
@@ -76,6 +76,20 @@ npx tractorbeam inspect
 `plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. `inspect` shows stored outcomes and physical call counts across runs.
 
 Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
+
+### Check work from a script or coding agent
+
+`npx @tractorbeam/pipelines guide` prints the guide without loading your application. It uses the SDK installed in your project or fetches it from npm if you haven't installed it yet. For a repeatable check, compare the plan before a change with the work the engine reports afterward:
+
+```sh
+npx tractorbeam plan lookup --name "Solar Turbines" --json
+npx tractorbeam query lookup --name "Solar Turbines" --json
+npx tractorbeam inspect --json
+```
+
+`plan` prints JSON on stdout. `includesFutureInserts` is false. When `downstreamInputsMayChange` is true, more inputs may appear as calls finish. `query` prints `rows` and a report for this execution. `inspect` prints cumulative counts across executions. Check the rows and compare `report.physicalCallsStarted` for the same query in a second process. Zero starts alone could mean a stored failure.
+
+`npx tractorbeam run --json` preserves application output on stdout and writes the execution report to stderr. Application logs and errors can also appear on stderr. Use `Pipeline.withReport` when the caller needs the report as a value.
 
 ### Observe a local run
 

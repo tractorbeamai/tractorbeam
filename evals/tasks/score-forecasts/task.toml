@@ -1,0 +1,20 @@
+schema_version = "1.4"
+
+[task]
+name = "tractorbeam/score-forecasts"
+description = "Score forecasts across restarts, paying for each distinct text once."
+
+[agent]
+timeout_sec = 1800.0
+
+[verifier]
+timeout_sec = 300.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 4096
+storage_mb = 10240
+
+[solution.env]
+SOLVE_WRONG = "${SOLVE_WRONG:-}"

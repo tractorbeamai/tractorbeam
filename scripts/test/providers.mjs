@@ -1,4 +1,4 @@
-// Preloaded into the starter's process in place of the network. Answers the
+// Preloaded into the example's process in place of the network. Answers the
 // two paid APIs and appends one line to $PROVIDER_LOG for each request, so a
 // test can count what a real run would pay for.
 import { appendFileSync } from "node:fs";

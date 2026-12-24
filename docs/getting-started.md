@@ -199,4 +199,4 @@ Run `npx tractorbeam run` a second time. The second run prints the same totals *
 
 ## Next steps
 
-Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/src/Failures.ts) also delivers changes to an outbox. To run it, clone the repository, then run `pnpm install` and `pnpm --filter @tractorbeam/example-failures dev`. To index real PDFs, copy the [context library starter](../starters/context/README.md).
+Learn how [continuous computation](concepts/continuous-computation.md) works, or [connect your own classifier](models.md). The [full dashboard example](../examples/failures/src/Failures.ts) also delivers changes to an outbox. Run `npm install` and `npm run dev` inside a copy of `examples/failures`. To index real PDFs, copy the [context library](../examples/context/README.md).

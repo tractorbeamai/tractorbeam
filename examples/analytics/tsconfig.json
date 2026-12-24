@@ -1,8 +1,14 @@
 {
-  "extends": [
-    "@tractorbeam/typescript-config/node-bundler",
-    "@tractorbeam/typescript-config/effect",
-    "@tractorbeam/typescript-config/strictest"
-  ],
+  "compilerOptions": {
+    "target": "es2025",
+    "allowImportingTsExtensions": true,
+    "module": "preserve",
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true
+  },
   "include": ["src"]
 }

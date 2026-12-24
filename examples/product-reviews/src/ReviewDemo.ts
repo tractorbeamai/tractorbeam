@@ -18,9 +18,7 @@ import {
   Themes,
 } from "./ProductReviews";
 
-const directory = Config.String("REVIEWS_DIRECTORY").pipe(
-  Config.withDefault("customer review data"),
-);
+const directory = Config.String("REVIEWS_DIRECTORY").pipe(Config.withDefault("sample"));
 
 const reviewsPerProduct = 4;
 

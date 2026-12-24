@@ -5,20 +5,22 @@
   "description": "Deploys a Tractorbeam pipeline to a Cloudflare Durable Object with Alchemy.",
   "type": "module",
   "scripts": {
+    "dev": "alchemy dev",
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
-    "@effect/sql-sqlite-do": "catalog:",
-    "@tractorbeam/pipelines": "workspace:*",
+    "@effect/sql-sqlite-do": "4.2.1",
+    "@tractorbeam/pipelines": "0.1.0-beta.1",
     "alchemy": "2.0.0-beta.88",
-    "effect": "catalog:"
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",
-    "@effect/platform-node": "catalog:",
-    "@types/node": "catalog:",
-    "typescript": "catalog:"
+    "@effect/platform-node": "4.2.1",
+    "@tractorbeam/typescript-config": "0.8.0",
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2"
   }
 }

@@ -14,10 +14,11 @@ The [example](../examples/search/src/Search.ts) uses SQLite full-text search so 
 
 ## Search after each edit
 
-After `pnpm install`, run this from the repository root with Node.js 26.15.1:
+Run this inside a copy of `examples/search` with Node.js 24 or later:
 
 ```sh
-pnpm --filter @tractorbeam/example-search dev
+npm install
+npm run dev
 ```
 
 The program inserts one revision at a time. An insert finishes once its changes are in the outbox, which can be a moment before the index has them. So before each search, the program [waits for the deliveries to succeed](reference/outbox.md#wait-for-the-destination).

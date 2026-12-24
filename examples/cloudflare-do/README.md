@@ -14,25 +14,30 @@ client ──HTTP──▶ Worker (Api) ──RPC──▶ Durable Object "triag
 The arrows show who opens each connection.
 
 - **One Durable Object runs the pipeline.** It opens `LocalPipelineEngine` over its own SQLite database. Cloudflare runs at most one instance of a named object at a time, which gives the engine the single writer it requires.
-- **The object calls Workers AI through a binding.** There are no API keys to manage. `Ai.generateObject` sends the output schema through Workers AI's [JSON mode](https://developers.cloudflare.com/workers-ai/features/json-mode/), which asks the model to answer with one of the five causes. Alchemy 2.0.0-beta.88 drops the schema, so the workspace patches it in [`patches/`](../../patches) to send it in the shape each model expects. If the model can't satisfy the schema, the attempt fails and is retried.
+- **The object calls Workers AI through a binding.** There are no model API keys to manage. The object sends the classifier's output schema through Workers AI's [JSON mode](https://developers.cloudflare.com/workers-ai/features/json-mode/). `Ai.generateObject` checks that the answer names one of the five causes. An invalid answer fails the attempt.
 - **The Worker routes HTTP.** It decodes requests and calls the object.
+
+## Run it locally
+
+Use Node.js 24.11.1 or newer on the 24.x line, or Node.js 25.1 or later. Run these commands in this example's directory. You don't need a Cloudflare account to install or typecheck it.
+
+```sh
+npm install
+npm run check
+```
+
+To run the example, you need a Cloudflare account on the Workers Paid plan for Thinking Machines' Inkling 2 Small. The Worker and Durable Object run locally, but Workers AI calls go to Cloudflare and can incur charges.
+
+```sh
+npx alchemy profile edit --add Cloudflare
+npm run dev
+```
+
+In a second terminal, set `URL` to the local API address Alchemy prints. If you already set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, you can skip the profile command.
 
 ## Deploy it
 
-You need a Cloudflare account on the Workers Paid plan for Thinking Machines' Inkling 2 Small. The example API accepts unauthenticated requests that can incur model charges. Restrict access before exposing it to other callers.
-
-From the workspace root:
-
-```sh
-pnpm install
-cd examples/cloudflare-do
-pnpm alchemy profile edit --add Cloudflare   # sign in once
-pnpm alchemy deploy
-```
-
-Alchemy prints the Worker's `url`. It records what it deployed in the account's Alchemy state store, so later deploys and `pnpm alchemy destroy` work from any checkout.
-
-To run it locally instead, use `pnpm alchemy dev`. The Worker and the Durable Object run in workerd on port 1337, while Workers AI calls still go to Cloudflare. Alchemy reads `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` from the environment when both are set, so CI and agents need no profile.
+The API accepts unauthenticated requests that can incur model charges. Restrict access before exposing it to other callers. Run `npx alchemy deploy` and set `URL` to the Worker's deployed URL. Run `npx alchemy destroy` to remove the stack.
 
 ## Try it
 

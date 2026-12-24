@@ -4,9 +4,9 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 
-import { Pages, ReadPage } from "../shared/Pages.ts";
-import { Providers } from "../shared/Providers.ts";
 import { directory, Extract, Library, lookup } from "./src/Library.ts";
+import { Pages, ReadPage } from "./src/Pages.ts";
+import { Providers } from "./src/Providers.ts";
 
 const documents = [
   { url: "https://s7d2.scene7.com/is/content/Caterpillar/CM20250506-c118a-5d3cb", pages: [9, 61] },
