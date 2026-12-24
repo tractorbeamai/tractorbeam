@@ -10,6 +10,7 @@ import {
   expression,
   from,
   gt,
+  inArray,
   isNotNull,
   isSome,
   lte,
@@ -90,13 +91,7 @@ export function make(
     name("work", "unsettled"),
     from(logicalCalls)
       .where((call) =>
-        or(
-          eq(call.status._tag, "Queued"),
-          eq(call.status._tag, "Running"),
-          eq(call.status._tag, "Retrying"),
-          eq(call.status._tag, "Suspended"),
-          eq(call.status._tag, "Stopped"),
-        ),
+        inArray(call.status._tag, ["Queued", "Running", "Retrying", "Suspended", "Stopped"]),
       )
       .join(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select(({ left: call, right: procedure }) => ({
@@ -173,15 +168,15 @@ export function make(
         and(eq(call.functionId, procedure.id), eq(procedure.outbox, true)),
       )
       .where((call) =>
-        or(
-          eq(call.status._tag, "Queued"),
-          eq(call.status._tag, "Running"),
-          eq(call.status._tag, "Retrying"),
-          eq(call.status._tag, "Suspended"),
-          eq(call.status._tag, "Stopped"),
-          eq(call.status._tag, "Failed"),
-          eq(call.status._tag, "Indeterminate"),
-        ),
+        inArray(call.status._tag, [
+          "Queued",
+          "Running",
+          "Retrying",
+          "Suspended",
+          "Stopped",
+          "Failed",
+          "Indeterminate",
+        ]),
       )
       .distinctOn(
         (call) => call.functionId,
@@ -349,7 +344,7 @@ export function make(
       const origin = { id: "origin", schema: Id, values: [{ id: parent }] };
 
       const outcomes = from(logicalCalls)
-        .where((call) => or(eq(call.status._tag, "Succeeded"), eq(call.status._tag, "Failed")))
+        .where((call) => inArray(call.status._tag, ["Succeeded", "Failed"]))
         .select((call) => ({
           id: call.logicalCallId,
           status: expression(Schema.Json, { path: ["status"] }),
@@ -386,7 +381,7 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
   const blocked = { id: "blocked", schema: Id, unionAll: works.map(({ blocked }) => blocked) };
 
   const fresh = from(unsettled)
-    .where((call) => or(eq(call.status, "Queued"), eq(call.status, "Retrying")))
+    .where((call) => inArray(call.status, ["Queued", "Retrying"]))
     .select((call) => ({ ...call, attempt: add(call.attempt, 1) }));
 
   // A suspended attempt runs again under the same number.
@@ -466,7 +461,7 @@ export function still(
   const candidates = { id: "attempts", schema: Attempt, values };
 
   const fresh = from(unsettled)
-    .where((call) => or(eq(call.status, "Queued"), eq(call.status, "Retrying")))
+    .where((call) => inArray(call.status, ["Queued", "Retrying"]))
     .select((call) => ({ id: call.logicalCallId, attempt: add(call.attempt, 1) }));
 
   // A suspended attempt runs again under the same number.
@@ -603,7 +598,7 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
   return view(
     "recoverable",
     from(logicalCalls)
-      .where((call) => or(eq(call.status._tag, "Retrying"), eq(call.status._tag, "Stopped")))
+      .where((call) => inArray(call.status._tag, ["Retrying", "Stopped"]))
       .whereExists(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
       .leftJoin(last, (call, ending) => eq(call.logicalCallId, ending.id))
       .select(({ left, right }) => ({ call: left, status: right.status, result: right.result })),

@@ -41,7 +41,9 @@ export type Node =
         | "ceil"
         | "cosineSimilarity"
         | "coalesce"
-        | "when";
+        | "caseWhen"
+        // Every argument after the first is a literal.
+        | "inArray";
       readonly args: readonly Node[];
     }
   | { readonly op: "object"; readonly keys: readonly string[]; readonly args: readonly Node[] }
@@ -236,6 +238,17 @@ export function eq<
     (V extends Scalar ? Proves<E, { eq: V }> : unknown);
 }
 
+/** `IN`: whether a value equals one in the list. An empty list has no match. */
+export function inArray<
+  E extends Expression<Scalar | null, string>,
+  const V extends E[typeof ExpressionTypeId]["schema"]["Type"] & Scalar,
+>(value: E, values: readonly V[]) {
+  return expression<typeof Schema.Boolean, From<E>>(Schema.Boolean, {
+    op: "inArray",
+    args: [value[ExpressionTypeId].node, ...values.map(operand)],
+  });
+}
+
 function binary<S extends Schema.Schema<unknown>>(
   op: "gt" | "lt" | "lte" | "add" | "sub" | "mul" | "div" | "greatest",
   schema: S,
@@ -285,6 +298,41 @@ export function coalesce<R extends string>(
     op: "coalesce",
     args: [value[ExpressionTypeId].node, operand(fallback)],
   });
+}
+
+type Case<R extends string> = Scalar | null | Expression<Scalar | null, R>;
+type CaseType<C> = C extends Expression<infer A, string> ? A : C;
+
+function schemaOfCase(value: Case<string>): Schema.Schema<Scalar | null> {
+  if (value === null) {
+    return Schema.Null;
+  }
+
+  return typeof value === "object" ? value[ExpressionTypeId].schema : Schema.Literal(value);
+}
+
+/** `CASE WHEN test THEN value ELSE other END`. A test that isn't true takes `else`. */
+export function caseWhen<R extends string, const A extends Case<R>>(
+  test: Expression<boolean, R>,
+  value: A,
+) {
+  return {
+    else: <const B extends Case<R>>(other: B) => {
+      const schema = Schema.Union([
+        schemaOfCase(value),
+        schemaOfCase(other),
+      ]) as Schema.Schema<unknown> as Schema.Schema<CaseType<A> | CaseType<B>>;
+
+      return expression<typeof schema, R>(schema, {
+        op: "caseWhen",
+        args: [
+          test[ExpressionTypeId].node,
+          value === null ? { literal: null } : operand(value),
+          other === null ? { literal: null } : operand(other),
+        ],
+      });
+    },
+  };
 }
 
 function predicate<A>() {

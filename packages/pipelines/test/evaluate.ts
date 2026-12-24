@@ -195,7 +195,7 @@ export function evaluate(
       return windows.get(node)!.get(row);
     }
 
-    if (node.op === "when" || node.op === "coalesce") {
+    if (node.op === "caseWhen" || node.op === "coalesce") {
       const first = read(node.args[0]!, row, original);
 
       if (withheld(first)) {
@@ -245,6 +245,8 @@ export function evaluate(
     switch (node.op) {
       case "eq":
         return a === b;
+      case "inArray":
+        return args.slice(1).includes(a);
       case "gt":
         return a > b;
       case "lt":

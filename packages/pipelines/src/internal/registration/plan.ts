@@ -16,9 +16,9 @@ import {
   type Expression,
   expression,
   from,
+  inArray,
   inputs,
   lte,
-  or,
   Plan,
   type Fields,
   type Query,
@@ -221,13 +221,7 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
     // Every function's success has a value.
     recorded: recorded as Lookup["recorded"],
     settled: from(logicalCalls)
-      .where(({ status }) =>
-        or(
-          eq(status._tag, "Succeeded"),
-          eq(status._tag, "Failed"),
-          eq(status._tag, "Indeterminate"),
-        ),
-      )
+      .where(({ status }) => inArray(status._tag, ["Succeeded", "Failed", "Indeterminate"]))
       .select((call) => ({ key: call.memoKey })),
   };
 }

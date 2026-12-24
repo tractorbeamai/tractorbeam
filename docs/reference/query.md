@@ -23,6 +23,7 @@ import {
   arrayAgg,
   asc,
   avg,
+  caseWhen,
   count,
   desc,
   distinct,
@@ -123,7 +124,7 @@ const failures = Query.from(AnalyzeTrace.logicalCalls)
 
 Filtering with `eq(c.status._tag, "Succeeded")` lets you select `c.status.value` instead. See [Analytics](../../examples/analytics/src/Analytics.ts) for `AnalyzeTrace`.
 
-Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. To narrow a computed value, [name it in a subquery](#use-a-computed-column-in-a-later-step) before testing it.
+Successive filters and `and` combine what each test proves. `or`, `inArray`, comparisons between columns and tests on computed expressions don't narrow the input columns. To narrow a computed value, [name it in a subquery](#use-a-computed-column-in-a-later-step) before testing it.
 
 ### Use a computed column in a later step
 
@@ -269,7 +270,7 @@ If one customer spends 30 and then 20, the two orders have `spent` values of 30 
 
 Call `.over` on any aggregate to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. If two rows in a partition tie, evaluation fails. A windowed `arrayAgg` follows this explicit order. With `distinct`, it keeps the first occurrence of each value.
 
-A window reads every row, even inside a `coalesce` fallback that no row needs. Its ties still fail evaluation, and any function you call inside `.over(...)` or the aggregate still runs and costs money. To leave rows out of a window, remove them with `where` first.
+A window reads every row, even inside a `caseWhen` branch or `coalesce` fallback that no row needs. Its ties still fail evaluation, and any function you call inside `.over(...)` or the aggregate still runs and costs money. To leave rows out of a window, remove them with `where` first.
 
 If you want to match orders using a running total, compute `spent` before the join. Otherwise, an order that matches several rows could count toward the total several times. Start the join with `Query.from(running)` and refer to `spent` like any other column. Tractorbeam rejects `.over(...)` inside a join condition when you build the query.
 
@@ -291,29 +292,43 @@ const bigSpenders = Query.from(spend)
 
 Import these from `@tractorbeam/pipelines`. This is the complete set.
 
-| Operator                            | Result                                                 |
-| ----------------------------------- | ------------------------------------------------------ |
-| `eq(a, b)`                          | `a` equals `b`. Both are strings, numbers or booleans. |
-| `gt(a, b)`, `lt(a, b)`, `lte(a, b)` | Numeric comparison.                                    |
-| `and(a, ...rest)`                   | All arguments are true.                                |
-| `or(a, ...rest)`                    | At least one argument is true.                         |
-| `isNotNull(a)`                      | `a` is not `null`.                                     |
-| `isNull(a)`                         | `a` is `null`.                                         |
-| `isSome(a)`                         | The `Option` contains a value.                         |
-| `isSuccess(a)`                      | The `Result` is a success.                             |
-| `isFailure(a)`                      | The `Result` is a failure.                             |
-| `add`, `sub`, `mul`                 | Arithmetic on numbers.                                 |
-| `div(a, b)`                         | `a` divided by `b`, or `null` when `b` is zero.        |
-| `greatest(a, b)`                    | The larger number.                                     |
-| `ceil(a)`                           | Rounds up.                                             |
-| `cosineSimilarity(a, b)`            | Cosine of the angle between two numeric vectors.       |
-| `coalesce(a, fallback)`             | A nullable number, with a numeric fallback for `null`. |
+| Operator | Result |
+| --- | --- |
+| `eq(a, b)` | `a` equals `b`. Both are strings, numbers or booleans. |
+| `gt(a, b)`, `lt(a, b)`, `lte(a, b)` | Numeric comparison. |
+| `and(a, ...rest)` | All arguments are true. |
+| `or(a, ...rest)` | At least one argument is true. |
+| `inArray(a, [b, c])` | `a` equals one of the literals, like `IN`. An empty list has no match. |
+| `isNotNull(a)` | `a` is not `null`. |
+| `isNull(a)` | `a` is `null`. |
+| `isSome(a)` | The `Option` contains a value. |
+| `isSuccess(a)` | The `Result` is a success. |
+| `isFailure(a)` | The `Result` is a failure. |
+| `add`, `sub`, `mul` | Arithmetic on numbers. |
+| `div(a, b)` | `a` divided by `b`, or `null` when `b` is zero. |
+| `greatest(a, b)` | The larger number. |
+| `ceil(a)` | Rounds up. |
+| `cosineSimilarity(a, b)` | Cosine of the angle between two numeric vectors. |
+| `coalesce(a, fallback)` | A nullable number, with a numeric fallback for `null`. |
+| `caseWhen(test, a).else(b)` | `a` if `test` is true, otherwise `b`, like `CASE WHEN`. |
 
 `and` and `or` check their arguments from left to right and wait for a function call to answer before requesting a later one. Put the cheap check first: in `and(Cheap.call(r.id), Expensive.call(r.id))`, a row that fails the cheap check never pays for the expensive one.
 
 A call that finishes without a value, because it is `Failed` or `Indeterminate`, is neither true nor false. `or` still keeps the row if another argument is true. A `where` or join condition using `and` drops the row without requesting later arguments.
 
 The second argument of a comparison or arithmetic operator can be a literal or an expression. A [Fn](fn.md) call is also an expression.
+
+Each branch of `caseWhen` is a string, number, boolean or `null`, either a literal or an expression. A row requests only the function calls in the branch it takes. Nest another `caseWhen` in `else` for more cases:
+
+```ts
+const sizes = Query.from(Orders).select((o) => ({
+  id: o.id,
+  size: caseWhen(gt(o.amount, 100), "large").else(
+    caseWhen(gt(o.amount, 20), "medium").else("small"),
+  ),
+}));
+// size: "large" | "medium" | "small"
+```
 
 Division by zero returns `null`, as it does in SQLite. If a row can have zero units, decide what price to show for that row. `Query.div(r.amount, r.units)` leaves the price empty. `Query.coalesce(Query.div(r.amount, r.units), 0)` returns zero instead. For an amount of 7 and two units, both return 3.5. The result type includes `null` even when you know the divisor is never zero, so use `coalesce` before passing the quotient to an operator that needs a number.
 

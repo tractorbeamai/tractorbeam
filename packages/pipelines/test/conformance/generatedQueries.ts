@@ -201,7 +201,7 @@ class Terms {
   // Never a bare literal: the SDK only accepts literals as right operands.
   num(depth: number): Term {
     const columns = this.columns("num", false);
-    const option = depth <= 0 ? 0 : this.c.pick(8);
+    const option = depth <= 0 ? 0 : this.c.pick(9);
 
     if (option === 0 && columns.length) {
       return column(this.c.item(columns));
@@ -241,6 +241,8 @@ class Terms {
         const [x, y] = [this.nullable(depth - 1), b()];
         return call("num", "coalesce", [x, y], Query.coalesce, `COALESCE(${x.sql}, ${y.sql})`);
       }
+      case 7:
+        return this.caseWhen(this.bool(depth - 1), b(), b());
       default: {
         const x = a();
         return call("num", "Double.call", [x], Double.call, `(${x.sql} * 2)`);
@@ -259,8 +261,38 @@ class Terms {
       return column(this.c.item(columns));
     }
 
+    if (this.c.pick(2)) {
+      return this.caseWhen(this.bool(depth - 1), this.operand(depth - 1), null);
+    }
+
     const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
     return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`, true);
+  }
+
+  caseWhen(test: Term, value: Term, other: Term | null): Term {
+    return {
+      kind: "num",
+      nullable: other === null,
+      unique: false,
+      sdk: (root) => Query.caseWhen(test.sdk(root), value.sdk(root)).else(other?.sdk(root) ?? null),
+      sql: `(CASE WHEN ${test.sql} THEN ${value.sql} ELSE ${other?.sql ?? "NULL"} END)`,
+      text: `caseWhen(${test.text}, ${value.text}).else(${other?.text ?? "null"})`,
+    };
+  }
+
+  // SQL gives null for a null outside the list, where the SDK gives false.
+  inArray(depth: number): Term {
+    const x = this.c.pick(2) ? this.nullable(depth) : this.num(depth);
+    const values = Array.from({ length: this.c.pick(4) }, () => this.c.pick(6) - 2);
+
+    return {
+      kind: "bool",
+      nullable: false,
+      unique: false,
+      sdk: (root) => Query.inArray(x.sdk(root), values),
+      sql: `COALESCE(${x.sql} IN (${values.join(", ")}), 0)`,
+      text: `inArray(${x.text}, [${values.join(", ")}])`,
+    };
   }
 
   isNotNull(): Term {
@@ -271,7 +303,7 @@ class Terms {
   bool(depth: number): Term {
     const flags = this.columns("bool", false);
     const strings = this.columns("str", false);
-    const option = depth <= 0 ? 0 : this.c.pick(8);
+    const option = depth <= 0 ? 0 : this.c.pick(9);
 
     const compare = (name: string, op: string, fn: (a: any, b: any) => any) => {
       const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
@@ -306,6 +338,8 @@ class Terms {
         const [x, y] = [this.bool(depth - 1), this.bool(depth - 1)];
         return call("bool", "and", [x, y], Query.and, `(${x.sql} AND ${y.sql})`);
       }
+      case 7:
+        return this.inArray(depth - 1);
       default:
         return this.isNotNull();
     }

@@ -200,6 +200,12 @@ function pathOf(
   return path.length ? { sql: field(sql, path), kind: "json" } : { sql, kind };
 }
 
+// Values of different kinds compare as JSON.
+function comparable(values: readonly Value[]) {
+  const same = values.every(({ kind }) => kind === values[0]!.kind);
+  return values.map((v) => (same ? v.sql : json(v)));
+}
+
 function cosine(a: string, b: string) {
   const scaled = (vector: string) =>
     `SELECT key, value / (max(abs(value)) OVER () + 0.0) AS n FROM json_each(${vector})`;
@@ -480,7 +486,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
 
       const a = read(node.args[0]!, guard);
 
-      if (node.op === "when") {
+      if (node.op === "caseWhen") {
         return choose(a, node.args, branch);
       }
 
@@ -509,7 +515,12 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
 
     switch (op) {
       case "eq":
-        return bool(a.kind === b.kind ? `${a.sql} IS ${b.sql}` : `${json(a)} IS ${json(b)}`);
+        return bool(comparable(args).join(" IS "));
+      case "inArray": {
+        const [value, ...list] = comparable(args);
+        // Null is in no list, but SQL gives null instead of false.
+        return bool(`coalesce(${value} IN (${list.join(", ")}), 0)`);
+      }
       case "gt":
         return bool(`${x} > ${plain(b)}`);
       case "lt":
@@ -939,7 +950,7 @@ function simplePredicate(node: Node) {
   return (
     "path" in node ||
     ("op" in node &&
-      ["eq", "gt", "lt", "lte"].includes(node.op) &&
+      ["eq", "inArray", "gt", "lt", "lte"].includes(node.op) &&
       node.args.every((arg) => "literal" in arg || "path" in arg))
   );
 }

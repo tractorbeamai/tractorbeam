@@ -44,7 +44,7 @@ export function generate(choices: readonly number[]) {
       case 4:
         return { op: "coalesce", args: [inner(), inner()] };
       case 5:
-        return { op: "when", args: [bool(columns, depth - 1), inner(), inner()] };
+        return { op: "caseWhen", args: [bool(columns, depth - 1), inner(), inner()] };
       case 6:
         return window(columns, depth) ?? column();
       case 7:
@@ -60,7 +60,7 @@ export function generate(choices: readonly number[]) {
       args: [number(num(columns, depth - 1)), number(num(columns, depth - 1))],
     });
 
-    switch (depth > 0 ? pick(5) : 0) {
+    switch (depth > 0 ? pick(6) : 0) {
       case 1:
         return { call: "Even", argument: num(columns, depth - 1) };
       case 2:
@@ -71,6 +71,14 @@ export function generate(choices: readonly number[]) {
         };
       case 4:
         return { op: "isNotNull", args: [num(columns, depth - 1)] };
+      case 5:
+        return {
+          op: "inArray",
+          args: [
+            num(columns, depth - 1),
+            ...Array.from({ length: pick(3) }, () => ({ literal: pick(4) - 1 })),
+          ],
+        };
       default:
         return compared();
     }

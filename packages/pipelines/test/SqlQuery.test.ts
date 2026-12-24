@@ -294,6 +294,23 @@ const queries: Record<string, Query.Query<any>> = {
     isNull: Query.isNull(r.n),
     present: Query.isNotNull(r.maybe),
   })),
+  lists: q().select((r) => ({
+    numbers: Query.inArray(r.n, [0, 1, 2]),
+    text: Query.inArray(r.s, ["10", "a"]),
+    flag: Query.inArray(r.flag, [true]),
+    none: Query.inArray(r.x, []),
+  })),
+  cases: q().select((r) => ({
+    text: Query.caseWhen(r.flag, "yes").else(r.s),
+    number: Query.caseWhen(Query.gt(r.x, 0), r.x).else(null),
+    nested: Query.caseWhen(r.flag, true).else(Query.caseWhen(Query.isNull(r.n), "none").else(r.n)),
+  })),
+  "an overflow only in the branch taken": q().select((r) => ({
+    v: Query.caseWhen(Query.lt(r.x, 1), Query.mul(r.x, 1e300)).else(null),
+  })),
+  "a window that overflows, in either branch": q().select((r) => ({
+    v: Query.caseWhen(r.flag, 0).else(Query.sum(Query.mul(r.x, 10)).over({ orderBy: r.id })),
+  })),
   option: q()
     .where((r) => Query.isSome(r.option))
     .select((r) => ({ v: r.option.value, option: r.option })),
