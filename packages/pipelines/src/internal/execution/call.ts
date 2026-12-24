@@ -5,7 +5,7 @@ import * as Schema from "effect/Schema";
 
 import type { EngineError } from "../engine.ts";
 import { eq, from, type Query } from "../query/query.ts";
-import { type Ended, ParentSpan } from "./attempt.ts";
+import { type Ended, logicalCallId, ParentSpan, physicalCallId } from "./attempt.ts";
 import { Call } from "./replay.ts";
 
 // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
@@ -44,7 +44,7 @@ export const Status = Schema.TaggedUnion({
 
 // One call to a function or one delivery to an outbox. An outbox calls its writer
 // like a function without an answer, and its deliveries never wait for calls.
-export function LogicalCall(input: Schema.Top, status: Schema.Top) {
+export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) {
   return Schema.Struct({
     // The function or outbox.
     functionId: Schema.String,
@@ -53,7 +53,7 @@ export function LogicalCall(input: Schema.Top, status: Schema.Top) {
     input,
     memoKey: Schema.String,
     since: Schema.UndefinedOr(Schema.Int),
-    logicalCallId: Schema.String,
+    logicalCallId,
     attempt: Schema.Int,
     // When its next attempt can start, in milliseconds. Orders the queue.
     readyAt: Schema.Finite,
@@ -64,13 +64,14 @@ export function LogicalCall(input: Schema.Top, status: Schema.Top) {
 }
 
 export type LogicalCall = ReturnType<typeof LogicalCall>["Type"];
+export const Stored = LogicalCall(Schema.Json, Status);
 
 export const Dependency = Schema.Struct({
-  parentLogicalCallId: Schema.String,
+  parentLogicalCallId: logicalCallId,
   // The request's position among its parent's.
   sequence: Schema.Int,
-  physicalCallId: Schema.String,
-  childLogicalCallId: Schema.String,
+  physicalCallId,
+  childLogicalCallId: logicalCallId,
   request: Call,
 });
 export type Dependency = typeof Dependency.Type;

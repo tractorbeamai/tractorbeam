@@ -17,26 +17,26 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-it.effect("rejects per-procedure storage before opening empty shared histories", () =>
+it.effect("rejects unprefixed storage before opening empty histories", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    yield* sql`CREATE TABLE "Library/clock" ("__tb_key" TEXT PRIMARY KEY NOT NULL, "position" REAL, "sequence" REAL)`;
-    yield* sql`INSERT INTO "Library/clock" VALUES ('""', 1, 1)`;
+    yield* sql`CREATE TABLE "tb_versions" (view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision))`;
+    const before = yield* sql`SELECT * FROM sqlite_master`;
     const library = Pipeline.make("Library", {});
 
     const failure = {
-      cause: { cause: "Incompatible SQLite schema for Library/clock; use a fresh database" },
+      cause: { cause: "Incompatible SQLite schema for tb_versions; use a fresh database" },
     };
 
     const inspection = yield* Effect.flip(LocalPipelineEngine.inspect(library));
     const preview = yield* Effect.flip(LocalPipelineEngine.plan(library));
     const opening = library.pipe(Effect.provide(LocalPipelineEngine.layerSql(library)));
     const registration = yield* Effect.flip(opening);
-    const tables = yield* sql`SELECT name FROM sqlite_master WHERE name = 'Library/calls'`;
+    const after = yield* sql`SELECT * FROM sqlite_master`;
     expect(inspection).toMatchObject(failure);
     expect(preview).toMatchObject(failure);
     expect(registration).toMatchObject(failure);
-    expect(tables).toEqual([]);
+    expect(after).toEqual(before);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
 

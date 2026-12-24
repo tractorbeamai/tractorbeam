@@ -29,9 +29,8 @@ import {
   type View,
 } from "../query/query.ts";
 import type { History, PipelinePlan, Use, Uses } from "../registration/plan.ts";
-import { ParentSpan } from "./attempt.ts";
-import type * as PhysicalCall from "./attempt.ts";
-import { startableStatuses, Status } from "./call.ts";
+import * as PhysicalCall from "./attempt.ts";
+import { startableStatuses, Status, Stored } from "./call.ts";
 
 // Which work is needed, which can start and which is finished. These are queries for
 // the database to run, so nothing here reads a row.
@@ -45,15 +44,8 @@ const Call = Schema.Struct({
   place: Schema.Int,
   // Names the function or outbox, and its pipeline.
   lane: Schema.String,
-  functionId: Schema.String,
-  logicalCallId: Schema.String,
-  memoKey: Schema.String,
-  sequence: Schema.Int,
+  ...Stored.fields,
   since: Schema.NullOr(Schema.Int),
-  attempt: Schema.Int,
-  readyAt: Schema.Finite,
-  trace: Schema.UndefinedOr(ParentSpan),
-  input: Schema.Json,
   status: Schema.Literals(Object.keys(Status.cases) as (keyof typeof Status.cases)[]),
 });
 
@@ -88,7 +80,7 @@ export type Work = Omit<ReturnType<typeof make>, "definitions">;
  * those it reads.
  */
 export function make(
-  { id: pipeline, name, calls, physicalCalls, dependencies, histories, order }: PipelinePlan,
+  { id: pipeline, name, logicalCalls, physicalCalls, dependencies, histories, order }: PipelinePlan,
   place: number,
 ) {
   const definitions: View<unknown>[] = [];
@@ -119,7 +111,7 @@ export function make(
   // The calls and deliveries without an outcome.
   const unsettled = keep(
     "unsettled",
-    from(calls)
+    from(logicalCalls)
       .where((c) => among(c.status._tag, "Queued", "Running", "Retrying", "Suspended", "Stopped"))
       .join(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select(({ left: call, right: procedure }) => ({
@@ -142,7 +134,7 @@ export function make(
   // Those whose outcome will never be known.
   const lost = view(
     "lost",
-    from(calls)
+    from(logicalCalls)
       .where((call) => eq(call.status._tag, "Indeterminate"))
       .select((call) => ({ id: call.logicalCallId })),
   );
@@ -187,7 +179,7 @@ export function make(
   // delivery, even one with no attempts left.
   const oldest = (values.some(({ outbox }) => outbox) ? keep : view)(
     "oldest",
-    from(calls)
+    from(logicalCalls)
       .semiJoin(procedures, (call, procedure) =>
         and(eq(call.functionId, procedure.id), eq(procedure.outbox, true)),
       )
@@ -306,7 +298,7 @@ export function make(
     results: (parent: string) => {
       const origin = ids("origin", [parent]);
 
-      const outcomes = from(calls)
+      const outcomes = from(logicalCalls)
         .where((call) => among(call.status._tag, "Succeeded", "Failed"))
         .select((call) => ({
           id: call.logicalCallId,
@@ -442,21 +434,21 @@ export function requested(dependencies: PipelinePlan["dependencies"], parent: st
 }
 
 /** These calls to one function, numbered from 0 in the order given. */
-export function members({ calls }: History, ids: readonly string[]) {
+export function members({ logicalCalls }: History, ids: readonly string[]) {
   const schema = Schema.Struct({ index: Schema.Int, id: Schema.String });
   const values = ids.map((id, index) => ({ index, id }));
   const members = relation("members", schema, { schema, values });
 
   return view(
-    "calls",
+    "logicalCalls",
     from(members)
-      .join(calls, (member, call) => eq(member.id, call.logicalCallId))
+      .join(logicalCalls, (member, call) => eq(member.id, call.logicalCallId))
       .select(({ left, right }) => ({ index: left.index, call: right })),
   );
 }
 
 /** The uses that a finite query still waits for, each with its call if one exists. */
-export function pending({ view: usage }: Uses, { calls }: History, { settled }: Lookup) {
+export function pending({ view: usage }: Uses, { logicalCalls }: History, { settled }: Lookup) {
   const uses = relation(usage.id, usage.query.schema as Schema.Struct<UseFields>, usage);
 
   return view(
@@ -464,7 +456,7 @@ export function pending({ view: usage }: Uses, { calls }: History, { settled }: 
     from(uses)
       .antiJoin(settled, (use, done) => eq(use.key, done.key))
       .leftJoin(
-        from(calls).select((call) => ({ key: call.memoKey, id: call.logicalCallId })),
+        from(logicalCalls).select((call) => ({ key: call.memoKey, id: call.logicalCallId })),
         (use, call) => eq(use.key, call.key),
       )
       .select(({ left, right }) => ({ key: left.key, input: left.input, id: right.id })),
@@ -482,7 +474,7 @@ export const interrupted = (
   leases: {
     kind: "table";
     id: string;
-    schema: Schema.Struct<{ physicalCallId: typeof Schema.String }>;
+    schema: Schema.Struct<{ physicalCallId: typeof PhysicalCall.physicalCallId }>;
   },
 ) =>
   view(
@@ -494,9 +486,9 @@ export const interrupted = (
   );
 
 /** The calls a restart left between attempts, each with the end of its last physical call. */
-export function recoverable({ calls, physicalCalls }: PipelinePlan, { unsettled }: Work) {
+export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { unsettled }: Work) {
   const members = from(physicalCalls).unnest(() => ({
-    member: expression(Schema.Array(physicalCalls.schema.fields.calls.value), { path: ["calls"] }),
+    member: expression(Schema.Array(PhysicalCall.Stored.fields.calls.value), { path: ["calls"] }),
   }));
 
   const running = members
@@ -526,7 +518,7 @@ export function recoverable({ calls, physicalCalls }: PipelinePlan, { unsettled 
 
   return view(
     "recoverable",
-    from(calls)
+    from(logicalCalls)
       .where((call) => among(call.status._tag, "Running", "Retrying", "Stopped"))
       .semiJoin(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
       .antiJoin(running, (call, member) => eq(call.logicalCallId, member.id))

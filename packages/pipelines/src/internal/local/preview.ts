@@ -26,7 +26,7 @@ import * as Worker from "../worker/worker.ts";
 type Definition = { readonly id: string } & Required<Pipeline.Members>;
 
 type Preview = Effect.Success<ReturnType<typeof preview>>;
-type Calls = PipelinePlan.History["calls"];
+type Calls = PipelinePlan.History["logicalCalls"];
 
 const having = <R extends string>(test: Expression<boolean, R>) =>
   count(when(test, 1).otherwise(null));
@@ -143,7 +143,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
         const changes = [];
 
         for (const name of histories.keys()) {
-          if (!db.tables.has(planned.calls.id) && (!query || demanded.has(name))) {
+          if (!db.tables.has(planned.logicalCalls.id) && (!query || demanded.has(name))) {
             changes.push({ kind: "New call history", name });
           }
         }
@@ -155,8 +155,8 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
         }
 
         for (const [name, [first, ...rest]] of demanded) {
-          const { calls } = histories.get(name)!;
-          const { counts, missing } = yield* progress(db, [first!, ...rest], calls);
+          const { logicalCalls } = histories.get(name)!;
+          const { counts, missing } = yield* progress(db, [first!, ...rest], logicalCalls);
           work.push({ name, ...counts, required: missing.length });
 
           if (!missing.length) {
@@ -193,9 +193,9 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const db = yield* preview(tables);
         const functions = [];
 
-        for (const [name, { calls, physicalCalls }] of histories) {
+        for (const [name, { logicalCalls, physicalCalls }] of histories) {
           const [outcomes] = yield* db.rows(
-            from(calls).aggregate(({ status }) => ({
+            from(logicalCalls).aggregate(({ status }) => ({
               total: count(),
               succeeded: having(eq(status._tag, "Succeeded")),
               failed: having(eq(status._tag, "Failed")),

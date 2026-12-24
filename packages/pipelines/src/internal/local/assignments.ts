@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 
 import { Database, table, Transaction } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
+import { physicalCallId } from "../execution/attempt.ts";
 import { type Ids, ids, union, type Work } from "../execution/work.ts";
 import { bound, eq, from, lte, max, min, relation, view } from "../query/query.ts";
 import { encode } from "../query/value.ts";
@@ -13,7 +14,7 @@ import { StaleAssignment } from "../worker/protocol.ts";
 const Lease = Schema.Struct({
   token: Schema.String,
   pipeline: Schema.String,
-  physicalCallId: Schema.String,
+  physicalCallId,
   grant: Schema.Int,
   expires: Schema.Finite,
   limit: Schema.NullOr(Schema.Finite),
@@ -47,20 +48,20 @@ const extend = (lease: Lease, now: number): Lease => ({
 });
 
 /** The right of each outbound worker to report one physical call. */
-export const leases = table("assignments/leases", Lease, { key: (lease) => lease.token });
+export const leases = table("tb_assignments/leases", Lease, { key: (lease) => lease.token });
 
 const receipts = table(
-  "assignments/receipts",
+  "tb_assignments/receipts",
   Schema.Struct({ token: Schema.String, exit: Schema.Json }),
   { key: (receipt) => receipt.token },
 );
 
 const ledger = (resource: string, demand: Schema.Schema<unknown>) =>
   table(
-    `assignments/charges/${resource}`,
+    `tb_assignments/charges/${resource}`,
     Schema.Struct({
       pipeline: Schema.String,
-      physicalCallId: Schema.String,
+      physicalCallId,
       grant: Schema.Int,
       // The input's position in its batch.
       member: Schema.Int,
@@ -137,7 +138,9 @@ export const make = Effect.fnUntraced(function* (
     Array.from(demands, ([resource, demand]) => [resource, ledger(resource, demand)]),
   );
 
-  yield* db.define(leases, receipts, ...ledgers.values());
+  for (const table of [leases, receipts, ...ledgers.values()]) {
+    yield* db.defineTable(table);
+  }
 
   const Grants = Schema.Struct({ grant: Schema.Int });
 

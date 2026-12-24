@@ -1093,7 +1093,7 @@ it.effect(
 
     return Effect.gen(function* () {
       const db = yield* Database;
-      yield* db.define(rows);
+      yield* db.defineTable(rows);
       fault = "lost reply";
       yield* db.transaction(put(a));
       const landed = yield* db.rows(all);

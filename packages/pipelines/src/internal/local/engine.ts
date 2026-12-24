@@ -47,7 +47,7 @@ import * as Preview from "./preview.ts";
 
 export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/pipelines/internal/assignments/Unschedulable",
-)("Unschedulable", { tag: Schema.String, logicalCallId: Schema.String }) {}
+)("Unschedulable", { tag: Schema.String, logicalCallId: PhysicalCall.logicalCallId }) {}
 
 const DatabaseLayer = SqlDatabase.layer.pipe(
   Layer.catchTag("DatabaseError", (cause) =>

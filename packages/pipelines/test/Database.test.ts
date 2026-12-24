@@ -96,7 +96,7 @@ describe("storage", () => {
     ({ steps }) =>
       Effect.gen(function* () {
         const db = yield* Database;
-        yield* db.define(jobs);
+        yield* db.defineTable(jobs);
         let committed = new Map<string, Job>();
 
         const matches = Effect.fnUntraced(function* (
@@ -184,7 +184,9 @@ describe("storage", () => {
           { keeps: "every" },
         );
 
-        yield* db.define(charges, amounts, total);
+        yield* db.defineTable(charges);
+        yield* db.defineView(amounts, [charges]);
+        yield* db.defineView(total, [charges]);
 
         const pair = (n: number) =>
           db.transaction(
@@ -222,7 +224,7 @@ describe("storage", () => {
   it.effect("concurrent transactions don't lose each other's writes", () =>
     Effect.gen(function* () {
       const db = yield* Database;
-      yield* db.define(jobs);
+      yield* db.defineTable(jobs);
 
       const increment = db.transaction(
         Effect.gen(function* () {
@@ -243,7 +245,8 @@ describe("storage", () => {
     Effect.gen(function* () {
       const db = yield* Database;
       const jobsView = Internal.view("jobsView", all, { keeps: "every" });
-      yield* db.define(jobs, jobsView);
+      yield* db.defineTable(jobs);
+      yield* db.defineView(jobsView, [jobs]);
 
       const put = (n: number) =>
         db.transaction(
@@ -293,7 +296,7 @@ describe("storage", () => {
         };
 
         const db = yield* Database;
-        yield* db.define(odd);
+        yield* db.defineTable(odd);
         const put = Effect.flatMap(Transaction, (tx) => tx.put(odd, row));
         const saved = yield* db.transaction(put);
         const found = yield* db.get(odd, row.id);
@@ -338,7 +341,8 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
 
     const open = Effect.fnUntraced(function* (kept: View<unknown>) {
       const db = yield* Database;
-      yield* db.define(jobs, kept);
+      yield* db.defineTable(jobs);
+      yield* db.defineView(kept, [jobs]);
       return db;
     }, Effect.provide(SqlDatabase.layer));
 
@@ -381,7 +385,7 @@ it.effect("storage exposes typed columns and rejects incompatible layouts and na
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const db = yield* Database;
-    yield* db.define(jobs);
+    yield* db.defineTable(jobs);
     const put = Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n: 2 }));
     yield* db.transaction(put);
     const rows = yield* sql`SELECT state, typeof(n) AS storage FROM jobs WHERE n > 1`;
@@ -391,12 +395,12 @@ it.effect("storage exposes typed columns and rejects incompatible layouts and na
       key: (job) => job.id,
     });
 
-    const mismatch = yield* Effect.flip(db.define(changed));
+    const mismatch = yield* Effect.flip(db.defineTable(changed));
     const saved = yield* db.get(jobs, "a");
     expect(String(mismatch.cause)).toMatch(/Incompatible/);
     expect(saved).toEqual({ id: "a", state: "done", n: 2 });
     const cased = table("Jobs", Job, { key: (job) => job.id });
-    const error = yield* Effect.flip(db.define(cased));
+    const error = yield* Effect.flip(db.defineTable(cased));
     expect(String(error.cause)).toMatch(/only by case/);
   }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provideMerge(Sql)))),
 );
@@ -420,7 +424,7 @@ it.effect(
         { key: (record) => record.key },
       );
 
-      yield* db.define(records);
+      yield* db.defineTable(records);
       const first = { __TB_KEY: "user", key: "one", row: true, "a.b": null, item: "42" };
       const second = { ...first, key: "two", row: false, "a.b": 3, note: null, item: 42 };
 
@@ -451,7 +455,8 @@ it.effect("reopening reuses installed views without replacing unrelated tables o
 
     const open = Effect.gen(function* () {
       const db = yield* Database;
-      yield* db.define(jobs, jobsView);
+      yield* db.defineTable(jobs);
+      yield* db.defineView(jobsView, [jobs]);
       return db;
     }).pipe(Effect.provide(SqlDatabase.layer));
 

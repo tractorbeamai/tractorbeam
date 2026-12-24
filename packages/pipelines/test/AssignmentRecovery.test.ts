@@ -149,7 +149,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`assignments/charges/${quota.key}`)}
+      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`tb_assignments/charges/${quota.key}`)}
         BEGIN SELECT RAISE(ABORT, 'start failed'); END`;
 
       const waiting = yield* client.Acquire().pipe(Effect.forkChild);
@@ -196,7 +196,7 @@ it.effect("after receipt rollback and restart only the committed reply can repla
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("assignments/receipts")}
+      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("tb_assignments/receipts")}
         BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`;
 
       const attempt = yield* Effect.exit(client.Complete(completion));

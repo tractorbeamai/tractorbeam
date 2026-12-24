@@ -129,23 +129,21 @@ type Procedure = {
   status: Schema.Top;
 };
 
-function execution(name: Name) {
+function execution(name: (kind: string) => string) {
   // Memo keys include the function ID. Deliveries use their UUID instead.
-  const calls = table(name("calls"), LogicalCall.LogicalCall(Schema.Json, LogicalCall.Status), {
+  const logicalCalls = table(name("logicalCalls"), LogicalCall.Stored, {
     key: (call) => call.memoKey,
   });
 
-  const physicalCalls = table(
-    name("physicalCalls"),
-    PhysicalCall.PhysicalCall({ output: Schema.Json, error: Schema.Json }),
-    { key: (call) => call.physicalCallId },
-  );
+  const physicalCalls = table(name("physicalCalls"), PhysicalCall.Stored, {
+    key: (call) => call.physicalCallId,
+  });
 
   const dependencies = table(name("dependencies"), LogicalCall.Dependency, {
     key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
   });
 
-  return { calls, physicalCalls, dependencies };
+  return { logicalCalls, physicalCalls, dependencies };
 }
 
 // Only a single procedure's rows can use its codecs. Writes know the procedure;
@@ -155,14 +153,14 @@ function history(
   outbox: boolean,
   { id, input, output, error, status }: Procedure,
 ) {
-  const logical = { ...tables.calls, schema: LogicalCall.LogicalCall(input, status) };
+  const logical = { ...tables.logicalCalls, schema: LogicalCall.LogicalCall(input, status) };
 
   const physical = {
     ...tables.physicalCalls,
     schema: PhysicalCall.PhysicalCall({ output, error }),
   };
 
-  const calls = from(logical)
+  const logicalCalls = from(logical)
     .where((call) => eq(call.functionId, id))
     .select((call) => call);
 
@@ -181,12 +179,12 @@ function history(
     ),
   );
 
-  return { id, outbox, logical, physical, calls, physicalCalls, decodeInput, decodeResult };
+  return { id, outbox, logical, physical, logicalCalls, physicalCalls, decodeInput, decodeResult };
 }
 
 // Where a query finds the recorded outcomes of a function's calls.
-function answers(fn: Fn.Logical, { calls }: History): Lookup {
-  const recorded = from(calls)
+function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
+  const recorded = from(logicalCalls)
     .where((call) => eq(call.status._tag, "Succeeded"))
     .select((call) => ({ key: call.memoKey, value: call.status.value }));
 
@@ -194,7 +192,7 @@ function answers(fn: Fn.Logical, { calls }: History): Lookup {
     key: Fn.keyParts(fn),
     // Every function's success has a value.
     recorded: recorded as Lookup["recorded"],
-    settled: from(calls)
+    settled: from(logicalCalls)
       .where(({ status }) =>
         or(
           eq(status._tag, "Succeeded"),
@@ -212,21 +210,21 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   // Deployment revisions must not reset receipts or pending deliveries.
   const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
 
-  // Define this first. The old per-procedure layout used `sequence`, so the
-  // database rejects its clock before it can open empty shared histories.
+  const system = (kind: string) => `tb_${kind}/${escape(pipeline.name)}`;
+
   const clock = table(
-    name("clock"),
+    system("clock"),
     Schema.Struct({ position: Schema.Int, nextSequence: Schema.Int }),
     { key: () => "" },
   );
 
-  const receipts = table(name("records"), Receipt, {
+  const receipts = table(system("receipts"), Receipt, {
     key: ({ inbox, key }) => encode([inbox, key]),
   });
 
   const inboxes = new Map(pipeline.inboxes.map((item) => [item.id, inbox(name, item)]));
   const functions = new Map(pipeline.functions.map((fn) => [fn.id, fn]));
-  const tables = execution(name);
+  const tables = execution(system);
 
   const histories = new Map(
     [
@@ -254,20 +252,20 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   const historyReads = new Map<string, Query<Fields>>();
 
   for (const fn of pipeline.functions) {
-    const { calls, physicalCalls } = histories.get(fn.id)!;
-    historyReads.set(fn.logicalCalls.id, LogicalCall.visible(calls));
+    const { logicalCalls, physicalCalls } = histories.get(fn.id)!;
+    historyReads.set(fn.logicalCalls.id, LogicalCall.visible(logicalCalls));
 
     historyReads.set(
       fn.dependencies.id,
-      LogicalCall.visibleDependencies(tables.dependencies, calls),
+      LogicalCall.visibleDependencies(tables.dependencies, logicalCalls),
     );
 
     historyReads.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));
   }
 
   for (const outbox of pipeline.outboxes) {
-    const { calls, physicalCalls } = histories.get(outbox.id)!;
-    historyReads.set(outbox.deliveries.id, Outbox.visible(calls));
+    const { logicalCalls, physicalCalls } = histories.get(outbox.id)!;
+    historyReads.set(outbox.deliveries.id, Outbox.visible(logicalCalls));
     historyReads.set(outbox.physicalCalls.id, PhysicalCall.visible(physicalCalls));
   }
 

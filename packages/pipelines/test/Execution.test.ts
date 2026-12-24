@@ -29,7 +29,7 @@ it.effect("the database allows only the attempt number that a call would start w
 
     const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
     const work = Work.make(plan, 0);
-    const { calls, dependencies } = plan;
+    const { logicalCalls, dependencies } = plan;
 
     const statuses: readonly LogicalCall.LogicalCall["status"][] = [
       { _tag: "Queued" },
@@ -56,14 +56,21 @@ it.effect("the database allows only the attempt number that a call would start w
     }));
 
     const db = yield* Database;
-    yield* db.define(...plan.tables, ...work.definitions);
+
+    for (const table of plan.tables) {
+      yield* db.defineTable(table);
+    }
+
+    for (const view of work.definitions) {
+      yield* db.defineView(view, plan.tables);
+    }
 
     yield* db.transaction(
       Effect.gen(function* () {
         const tx = yield* Transaction;
 
         for (const [n, call] of stored.entries()) {
-          yield* tx.put(calls, call);
+          yield* tx.put(logicalCalls, call);
 
           // An answered request lets a suspended call resume.
           yield* tx.put(dependencies, {

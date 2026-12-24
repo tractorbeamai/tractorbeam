@@ -24,12 +24,13 @@ Each of those operations lands as one transaction. It writes the triggering fact
 
 Once an operation lands, the engine wakes waiters and free slots. Each free slot asks the database again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
 
-Each inbox has its own table. Each pipeline shares three execution tables across its functions and outboxes: `calls`, `physicalCalls` and `dependencies`. Filter by `functionId` to inspect one function or outbox. The engine rejects files with per-procedure histories. Use a fresh file for a new run and keep the original file if you need its history.
+Each inbox has its own table. System tables start with `tb_`. Each pipeline shares three execution tables across its functions and outboxes: `tb_logicalCalls/<pipeline>`, `tb_physicalCalls/<pipeline>` and `tb_dependencies/<pipeline>`. Filter either call table by `functionId` to inspect one function or outbox. The engine rejects files with unprefixed execution tables. Use a fresh file for a new run and keep the original file if you need its history.
 
 ```sql
 SELECT id, event FROM "AgentAnalytics/inbox/Deliveries";
-SELECT input, status ->> '$._tag' FROM "AgentAnalytics/calls" WHERE functionId = 'AnalyzeTrace';
-SELECT input ->> '$.changes', status ->> '$._tag' FROM "AgentAnalytics/calls" WHERE functionId = 'Investigations';
+SELECT input, status ->> '$._tag' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
+SELECT physicalCallId, status FROM "tb_physicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
+SELECT input ->> '$.changes', status ->> '$._tag' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'Investigations';
 SELECT name, sql FROM sqlite_master WHERE type = 'view';
 ```
 

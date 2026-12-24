@@ -10,12 +10,13 @@ import type { EngineError } from "../engine.ts";
 import { from, type Query } from "../query/query.ts";
 import type { Results, Suspended } from "./replay.ts";
 
-const CallId = Schema.String.check(Schema.isUUID(4));
+export const logicalCallId = Schema.String.check(Schema.isUUID(4));
+export const physicalCallId = Schema.String.check(Schema.isUUID(4));
 export const executionFields = {
-  physicalCallId: CallId,
+  physicalCallId,
   attempts: Schema.NonEmptyArray(
     Schema.Struct({
-      logicalCallId: CallId,
+      logicalCallId,
       attempt: Schema.Int.check(Schema.isGreaterThan(0)),
     }),
   ),
@@ -37,9 +38,6 @@ export class Execution extends Context.Service<
   // @effect-diagnostics-next-line deterministicKeys:off
   "@tractorbeam/pipelines/Execution",
 ) {}
-
-export const logicalCallId = Schema.String.check(Schema.isUUID(4));
-export const physicalCallId = Schema.String.check(Schema.isUUID(4));
 
 export function physicalCalls<const Id extends string, O extends Schema.Top, E extends Schema.Top>(
   id: Id,
@@ -96,6 +94,7 @@ export function PhysicalCall({ output, error }: { output: Schema.Top; error: Sch
 }
 
 export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
+export const Stored = PhysicalCall({ output: Schema.Json, error: Schema.Json });
 export type Running = PhysicalCall & { readonly status: "running" };
 
 // How a physical call ended for one of its members. Undefined if nobody knows.

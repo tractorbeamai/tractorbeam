@@ -312,10 +312,9 @@ function make(existing?: ReadonlySet<string>) {
         : Effect.fail(DatabaseError.make({ cause: `Unknown table: ${id}` }));
     };
 
-    // The views to keep that were defined together with each table, and each other
-    // view's name in SQLite.
-    const installed = new Map<string, readonly View<unknown>[]>();
-    const kept = new Set<Source>();
+    // Keep registration order even when a transaction writes tables in a different order.
+    const installed = new Map<string, Set<View<unknown>>>();
+    const kept = new Set<View<unknown>>();
     const current = new Map<View<unknown>, Statement>();
 
     // Only open tables with the layout we would create. Check the format marker
@@ -341,9 +340,10 @@ function make(existing?: ReadonlySet<string>) {
       }
     });
 
+    // The constraint name versions the whole layout, including system table names.
     yield* ensureTable(
       "tb_versions",
-      "view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision)",
+      "view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, CONSTRAINT tb_format_2 PRIMARY KEY (view_id, revision)",
     );
 
     // The latest transaction, so a commit whose reply was lost can be looked up.
@@ -411,7 +411,7 @@ function make(existing?: ReadonlySet<string>) {
     const bind = ({ values }: Run, json: string) => `?1, '$[${values.push(json) - 1}]'`;
 
     const isKept = (source: Source, { stale }: Run): source is View<unknown> =>
-      kept.has(source) && "query" in source && !stale.has(source);
+      "query" in source && kept.has(source) && !stale.has(source);
 
     // The latest version of each view. One statement can read any number of them,
     // since SQLite limits how many subqueries a statement opens.
@@ -753,33 +753,30 @@ function make(existing?: ReadonlySet<string>) {
       );
     });
 
-    // Creates a SQLite view for each of these. A view id can include an entire plan.
+    // A view id can include an entire plan.
     // Keep names short and only reuse a name when the existing view has the same
     // definition.
-    const install = Effect.fnUntraced(function* (views: readonly View<any>[]) {
+    const install = Effect.fnUntraced(function* (view: View<unknown>) {
       let index = current.size;
+      const statement = yield* compileView(view);
 
-      for (const view of views) {
-        const statement = yield* compileView(view);
+      while (true) {
+        const name = `tb_view_${index++}`;
+        const ddl = `CREATE VIEW ${quoted(name)} AS ${statement.sql}`;
 
-        while (true) {
-          const name = `tb_view_${index++}`;
-          const ddl = `CREATE VIEW ${quoted(name)} AS ${statement.sql}`;
+        const [found] = yield* sql<{ sql: string }>`SELECT sql FROM sqlite_master
+          WHERE type IN ('table', 'view', 'index') AND name = ${name} COLLATE NOCASE`;
 
-          const [found] = yield* sql<{ sql: string }>`SELECT sql FROM sqlite_master
-            WHERE type IN ('table', 'view', 'index') AND name = ${name} COLLATE NOCASE`;
-
-          if (found && found.sql !== ddl) {
-            continue;
-          }
-
-          if (!found) {
-            yield* sql.unsafe(ddl);
-          }
-
-          current.set(view, { sql: quoted(name), columns: statement.columns });
-          break;
+        if (found && found.sql !== ddl) {
+          continue;
         }
+
+        if (!found) {
+          yield* sql.unsafe(ddl);
+        }
+
+        current.set(view, { sql: quoted(name), columns: statement.columns });
+        break;
       }
     });
 
@@ -824,60 +821,50 @@ function make(existing?: ReadonlySet<string>) {
             );
           }),
         ),
-      define: Effect.fnUntraced(function* (...definitions) {
-        const views = definitions.filter((definition) => "query" in definition);
-        const keeping = views.filter((view) => view.keeps !== "none");
+      defineTable: Effect.fnUntraced(function* ({ id, schema }) {
+        const columns = columnsOf(schema);
+        const key = primaryKey(columns);
+        const fields = Array.from(columns, ([name, kind]) => `${quoted(name)} ${types[kind]}`);
 
-        for (const definition of definitions) {
-          if ("query" in definition) {
-            continue;
-          }
+        yield* ensureTable(id, [`${quoted(key)} TEXT PRIMARY KEY NOT NULL`, ...fields].join(", "));
 
-          const { id } = definition;
-
-          const columns = columnsOf(definition.schema);
-          const key = primaryKey(columns);
-          const fields = Array.from(columns, ([name, kind]) => `${quoted(name)} ${types[kind]}`);
-
-          yield* ensureTable(
-            id,
-            [`${quoted(key)} TEXT PRIMARY KEY NOT NULL`, ...fields].join(", "),
-          );
-
-          const source = tableSource(id, columns, existing);
-          tables.set(id, { sql: source, columns, key, put: upsert(id, key, columns) });
-          installed.set(id, keeping);
+        const source = tableSource(id, columns, existing);
+        tables.set(id, { sql: source, columns, key, put: upsert(id, key, columns) });
+      }, DatabaseError.refail),
+      defineView: Effect.fnUntraced(function* (view, sources) {
+        if (view.keeps === "latest") {
+          // Recompute on reopen because the query may have changed.
+          yield* refresh(view, new Set([view]));
+        } else {
+          yield* install(view);
         }
 
-        for (const view of keeping) {
-          kept.add(view);
+        if (view.keeps === "none") {
+          return;
         }
 
-        yield* install(views.filter((view) => view.keeps !== "latest"));
+        kept.add(view);
 
-        // The definitions may have changed since the database last closed.
-        const stale = new Set(keeping.filter((view) => view.keeps === "latest"));
-
-        for (const view of stale) {
-          yield* refresh(view, stale);
+        for (const { id } of sources) {
+          const views = installed.get(id) ?? new Set<View<unknown>>();
+          views.add(view);
+          installed.set(id, views);
         }
       }, DatabaseError.refail),
       transaction: <A, E>(body: Effect.Effect<A, E, Transaction>) =>
         Effect.suspend(() => {
           const stale = new Set<View<unknown>>();
-          const touched = new Set<readonly View<unknown>[]>();
+          const touched = new Set<View<unknown>>();
 
           const touch = (table: string) => {
-            const views = installed.get(table) ?? [];
-            touched.add(views);
-
-            for (const view of views) {
+            for (const view of installed.get(table) ?? []) {
+              touched.add(view);
               stale.add(view);
             }
           };
 
           // The stale views, each after those it reads.
-          const outdated = () => [...touched].flat().filter((view) => stale.has(view));
+          const outdated = () => [...kept].filter((view) => stale.has(view));
           const current = readsWith(stale);
 
           const tx = Transaction.of({
@@ -941,7 +928,7 @@ function make(existing?: ReadonlySet<string>) {
           ).pipe(
             // Even a transaction that failed may have landed, and subscribers check.
             Effect.ensuring(
-              Effect.suspend(() => reactivity.invalidate([...touched].flat().map(({ id }) => id))),
+              Effect.suspend(() => reactivity.invalidate(Array.from(touched, ({ id }) => id))),
             ),
           );
         }),
@@ -956,7 +943,10 @@ export const preview = Effect.fnUntraced(function* (definitions: readonly Table<
   const rows = yield* sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`;
   const tables = new Set(rows.map(({ name }) => name));
   const db = yield* make(tables);
-  yield* db.define(...definitions);
+
+  for (const table of definitions) {
+    yield* db.defineTable(table);
+  }
 
   const hasSnapshot = Effect.fnUntraced(function* (id: string) {
     if (!tables.has("tb_versions")) {

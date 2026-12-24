@@ -404,7 +404,8 @@ describe("the database and the evaluator give the same rows, or fail for the sam
 
         return Effect.gen(function* () {
           const db = yield* Database;
-          yield* db.define(items, points);
+          yield* db.defineTable(items);
+          yield* db.defineTable(points);
 
           // The evaluator reads the rows as the database returns them.
           const sources = yield* db.transaction(

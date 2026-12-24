@@ -71,10 +71,12 @@ export class Transaction extends Context.Service<
 export class Database extends Context.Service<
   Database,
   Reads & {
-    // Creates the tables and installs the views over them, each after those it reads.
     // Fails if the database already holds a table with other columns.
-    readonly define: (
-      ...definitions: readonly (Table<any> | View<any>)[]
+    readonly defineTable: (table: Table<any>) => Effect.Effect<void, DatabaseError>;
+    // Define views after their sources. A write to any listed table invalidates the view.
+    readonly defineView: (
+      view: View<unknown>,
+      tables: readonly Table<any>[],
     ) => Effect.Effect<void, DatabaseError>;
     // Commits the writes together with the views they change.
     readonly transaction: <A, E>(

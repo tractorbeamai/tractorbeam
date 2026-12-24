@@ -123,11 +123,16 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const work = Work.make(plan, place);
   const { clock, receipts, histories, order } = plan;
 
-  yield* db.define(
-    ...plan.tables,
+  for (const table of plan.tables) {
+    yield* db.defineTable(table);
+  }
+
+  for (const view of [
     ...order.flatMap(({ view, levels }) => [view, ...levels.flat().map((uses) => uses.view)]),
     ...(histories.size ? work.definitions : []),
-  );
+  ]) {
+    yield* db.defineView(view, plan.tables);
+  }
 
   // Tells observers about a physical call that this pipeline started or finished.
   const report = (call: PhysicalCall.Running, outcome?: PhysicalCall.Outcome) =>
