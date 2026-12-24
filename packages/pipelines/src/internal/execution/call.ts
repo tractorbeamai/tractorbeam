@@ -4,8 +4,25 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type { EngineError } from "../engine.ts";
-import { eq, from, type Query } from "../query/query.ts";
-import { type Ended, logicalCallId, ParentSpan, physicalCallId } from "./attempt.ts";
+import {
+  and,
+  coalesce,
+  desc,
+  eq,
+  expression,
+  from,
+  isSome,
+  object,
+  view,
+  type Query,
+} from "../query/query.ts";
+import {
+  type Ended,
+  logicalCallId,
+  ParentSpan,
+  physicalCallId,
+  Stored as Physical,
+} from "./attempt.ts";
 import { Call } from "./replay.ts";
 
 // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
@@ -44,7 +61,7 @@ export const Status = Schema.TaggedUnion({
 
 // One call to a function or one delivery to an outbox. An outbox calls its writer
 // like a function without an answer, and its deliveries never wait for calls.
-export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) {
+export function Request<I extends Schema.Top>(input: I) {
   return Schema.Struct({
     // The function or outbox.
     functionId: Schema.String,
@@ -54,14 +71,35 @@ export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) 
     memoKey: Schema.String,
     since: Schema.UndefinedOr(Schema.Int),
     logicalCallId,
-    attempt: Schema.Int,
     // When its next attempt can start, in milliseconds. Orders the queue.
     readyAt: Schema.Finite,
     // The span that first needed it. A worker's own spans continue it.
     trace: Schema.UndefinedOr(ParentSpan),
+  });
+}
+
+export type Request = ReturnType<typeof Request>["Type"];
+
+// A request with what its physical calls and the engine's decisions say about it.
+export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) {
+  return Schema.Struct({
+    ...Request(input).fields,
+    attempt: Schema.Int,
     status: status as typeof Status,
   });
 }
+
+// What the engine chose for a call when nothing else on record implies it: to retry, to
+// give up or to stop. It holds until a later attempt ends.
+export const Decision = (status: Schema.Top) =>
+  Schema.Struct({
+    logicalCallId,
+    attempt: Schema.Int,
+    readyAt: Schema.Finite,
+    status: status as typeof Status,
+  });
+
+export type Decision = ReturnType<typeof Decision>["Type"];
 
 export type LogicalCall = ReturnType<typeof LogicalCall>["Type"];
 export const Stored = LogicalCall(Schema.Json, Status);
@@ -76,9 +114,6 @@ export const Dependency = Schema.Struct({
 });
 export type Dependency = typeof Dependency.Type;
 
-export const queued = Status.cases.Queued.make({});
-const terminal = Status.isAnyOf(["Succeeded", "Failed", "Indeterminate"]);
-
 // The delay after this many attempts. Growth can overflow a number, so cap it.
 const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: number) =>
   Math.min(
@@ -88,113 +123,68 @@ const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: 
     Number.MAX_SAFE_INTEGER,
   );
 
-export const startableStatuses = ["Queued", "Retrying", "Suspended"] as const;
-const canStart = Status.isAnyOf(startableStatuses);
-
 /**
  * What a use from this input position makes of the call for its key. The first use
- * creates it. One from an earlier position moves unfinished work there, so that
+ * creates it. One from an earlier position moves it there, so that
  * input waits for it.
  */
 export function demand(
-  existing: LogicalCall | undefined,
+  existing: Request | undefined,
   since: number | undefined,
-  fresh: () => LogicalCall,
-): LogicalCall {
+  fresh: () => Request,
+): Request {
   if (!existing) {
     return fresh();
   }
 
-  return terminal(existing.status) || (existing.since ?? Infinity) <= (since ?? Infinity)
-    ? existing
-    : { ...existing, since };
+  return (existing.since ?? Infinity) <= (since ?? Infinity) ? existing : { ...existing, since };
 }
 
-export function start(call: LogicalCall, attempt: number): LogicalCall {
-  if (!canStart(call.status)) {
-    throw new Error(`Cannot start ${call.status._tag}`);
-  }
+const decide = (
+  { logicalCallId, attempt, readyAt }: Pick<LogicalCall, "logicalCallId" | "attempt" | "readyAt">,
+  status: Decision["status"],
+  at = readyAt,
+): Decision => ({ logicalCallId, attempt, readyAt: at, status });
 
-  return { ...call, attempt, status: Status.cases.Running.make({}) };
-}
-
-// Decides what follows from how the last physical call ended, if there was one.
-// Nothing else compares attempts with the budget.
-function close(call: LogicalCall, last: Ended | undefined, retry: Retry, at: number): LogicalCall {
-  if (!last) {
-    return { ...call, status: queued };
-  }
-
-  const { reply } = last;
-
-  if (Predicate.isTagged(reply, "Suspended")) {
-    return { ...call, status: Status.cases.Suspended.make({}) };
+/**
+ * What the engine decides when a physical call ends without an answer. A suspension
+ * needs no decision, since its requests say what it waits for. Nothing else compares
+ * attempts with the budget.
+ */
+export function settle(
+  call: LogicalCall,
+  reply: Ended["reply"],
+  retry: Retry,
+  at: number,
+): Decision | undefined {
+  if (Predicate.isTagged(reply, "Success") || Predicate.isTagged(reply, "Suspended")) {
+    return undefined;
   }
 
   const failure = Predicate.isTagged(reply, "Failure") ? reply : undefined;
 
   if (call.attempt < retry.maxAttempts) {
     const error = failure ? failure.failure : "No acknowledgement";
-    const status = Status.cases.Retrying.make({ error });
-    return { ...call, status, readyAt: at + delay(retry, call.attempt) };
+    return decide(call, Status.cases.Retrying.make({ error }), at + delay(retry, call.attempt));
   }
 
-  const status = failure
-    ? Status.cases.Failed.make({ error: failure.failure })
-    : Status.cases.Indeterminate.make({});
-
-  return { ...call, status };
-}
-
-export function settle(
-  call: LogicalCall,
-  reply: Ended["reply"],
-  retry: Retry,
-  at: number,
-): LogicalCall {
-  if (!Status.guards.Running(call.status)) {
-    throw new Error(`Cannot settle ${call.status._tag}`);
-  }
-
-  if (Predicate.isTagged(reply, "Success")) {
-    return { ...call, status: Status.cases.Succeeded.make({ value: reply.success }) };
-  }
-
-  return close(call, { reply }, retry, at);
+  return decide(
+    call,
+    failure
+      ? Status.cases.Failed.make({ error: failure.failure })
+      : Status.cases.Indeterminate.make({}),
+  );
 }
 
 /** Holds unfinished work until the pipeline is reopened. */
-export function stop(call: LogicalCall, { cause }: EngineError): LogicalCall {
-  if (!Status.guards.Running(call.status) && !canStart(call.status)) {
-    throw new Error(`Cannot stop ${call.status._tag}`);
-  }
-
+export function stop(call: LogicalCall, { cause }: EngineError): Decision {
   const reason = Inspectable.toStringUnknown(cause, 0);
-  return { ...call, status: Status.cases.Stopped.make({ reason }) };
-}
-
-/** Applies the current retry policy to work that the previous process left behind. */
-export function recover(
-  call: LogicalCall,
-  last: Ended | undefined,
-  retry: Retry,
-  at: number,
-): LogicalCall {
-  const { Running, Retrying, Stopped } = Status.guards;
-
-  return Running(call.status) || Retrying(call.status) || Stopped(call.status)
-    ? close(call, last, retry, at)
-    : call;
+  return decide(call, Status.cases.Stopped.make({ reason }));
 }
 
 /** A suspended call can never finish once a child it needs has no known result. */
-export function abandon(call: LogicalCall): LogicalCall {
-  if (!Status.guards.Suspended(call.status)) {
-    throw new Error(`Cannot abandon ${call.status._tag}`);
-  }
-
-  return { ...call, status: Status.cases.Indeterminate.make({}) };
-}
+export const abandon = (call: Parameters<typeof decide>[0]): Decision =>
+  decide(call, Status.cases.Indeterminate.make({}));
 
 export type Calls = Query<Omit<ReturnType<typeof LogicalCall>["fields"], "functionId">>;
 type DependencyTable = { kind: "table"; id: string; schema: typeof Dependency };
@@ -210,10 +200,123 @@ export const visible = (calls: Calls) =>
 
 export const visibleDependencies = (edges: DependencyTable, parents: Calls) =>
   from(edges)
-    .semiJoin(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
+    .whereExists(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
     .select((edge) => ({
       parentLogicalCallId: edge.parentLogicalCallId,
       physicalCallId: edge.physicalCallId,
       childLogicalCallId: edge.childLogicalCallId,
       functionId: edge.request.functionId,
     }));
+
+// `_tag` is a column here, so a schema's `make` can't build it.
+const tag = "_tag";
+
+type Table<S> = { kind: "table"; id: string; schema: S };
+
+const Event = Schema.Struct({
+  id: Schema.String,
+  attempt: Schema.Int,
+  // Its place among the events of one attempt.
+  order: Schema.Int,
+  status: Status,
+});
+
+/**
+ * Every call, with its status: the latest thing on record about it. Within an attempt, a
+ * suspension comes first, since the attempt then runs again, and an answer or decision
+ * ends it.
+ */
+export function derive({
+  calls,
+  physicalCalls,
+  decisions,
+}: {
+  calls: Table<ReturnType<typeof Request<typeof Schema.Json>>>;
+  physicalCalls: Table<typeof Physical>;
+  decisions: Table<ReturnType<typeof Decision>>;
+}) {
+  const queued = from(calls).select((call) => ({
+    id: call.logicalCallId,
+    attempt: expression(Schema.Int, { literal: 0 }),
+    order: expression(Schema.Int, { literal: 0 }),
+    status: object(Status, { [tag]: "Queued" }),
+  }));
+
+  const replies = from(physicalCalls)
+    .unnest(() => ({
+      member: expression(Schema.Array(Physical.fields.calls.value), { path: ["calls"] }),
+    }))
+    .select((call) => ({
+      id: call.member.logicalCallId,
+      attempt: call.member.attempt,
+      physical: call.status,
+      answered: isSome(call.member.result),
+      reply: expression(Schema.String, { path: ["member", "result", "value", "_tag"] }),
+      value: expression(Schema.Json, { path: ["member", "result", "value", "success"] }),
+    }));
+
+  const running = from(replies)
+    .where((call) => eq(call.physical, "running"))
+    .select((call) => ({
+      id: call.id,
+      attempt: call.attempt,
+      order: expression(Schema.Int, { literal: 2 }),
+      status: object(Status, { [tag]: "Running" }),
+    }));
+
+  // One attempt can suspend several times.
+  const suspended = from(replies)
+    .where((call) => and(eq(call.physical, "completed"), eq(call.answered, false)))
+    .select((call) => ({
+      id: call.id,
+      attempt: call.attempt,
+      order: expression(Schema.Int, { literal: 0 }),
+      status: object(Status, { [tag]: "Suspended" }),
+    }))
+    .distinct();
+
+  // A failure or a lost reply leaves a decision instead.
+  const succeeded = from(replies)
+    .where((call) => and(eq(call.physical, "completed"), eq(call.reply, "Success")))
+    .select((call) => ({
+      id: call.id,
+      attempt: call.attempt,
+      order: expression(Schema.Int, { literal: 1 }),
+      status: object(Status, { [tag]: "Succeeded", value: call.value }),
+    }));
+
+  const decided = from(decisions).select((decision) => ({
+    id: decision.logicalCallId,
+    attempt: decision.attempt,
+    order: expression(Schema.Int, { literal: 1 }),
+    status: decision.status,
+  }));
+
+  const events = {
+    id: "events",
+    schema: Event,
+    unionAll: [queued, running, suspended, succeeded, decided],
+  };
+
+  const latest = from(events)
+    .distinctOn(
+      (event) => event.id,
+      (event) => [desc(event.attempt), desc(event.order)],
+    )
+    .select((event) => ({ id: event.id, attempt: event.attempt, status: event.status }));
+
+  const current = from(calls)
+    .join(latest, (call, event) => eq(call.logicalCallId, event.id))
+    .select(({ left, right }) => ({ ...left, attempt: right.attempt, status: right.status }));
+
+  return view(
+    `${calls.id}/status`,
+    from(current)
+      .leftJoin(decisions, (call, decision) => eq(call.logicalCallId, decision.logicalCallId))
+      .select(({ left, right }) => ({
+        ...left,
+        readyAt: coalesce(right.readyAt, left.readyAt),
+      })),
+    { materialized: true },
+  );
+}

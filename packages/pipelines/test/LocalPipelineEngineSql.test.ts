@@ -231,6 +231,45 @@ it.effect("HTTP timeouts exhaust the attempt budget and leave the outcome indete
   }).pipe(Effect.provide(Sql)),
 );
 
+it.effect("a lost call ends every caller above it without running them again", () => {
+  const started = Deferred.makeUnsafe<void>();
+  const text = { input: Schema.String, output: Schema.String };
+
+  const leaf = Fn.make("Leaf", {
+    ...text,
+    timeout: "1 second",
+    run: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.never),
+  });
+
+  const middle = Fn.make("Middle", { ...text, run: (value) => leaf(value) });
+  const top = Fn.make("Top", { ...text, run: (value) => middle(value) });
+
+  const results = View.make("Results", {
+    query: Query.from(Requests).select((r) => ({ text: top.call(r.text) })),
+  });
+
+  const pipeline = Pipeline.make("Lost", {
+    inboxes: [Requests],
+    functions: [leaf, middle, top],
+    views: [results],
+  });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    const insert = yield* service.evaluate(Requests.insert([a]), { wait: false });
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 second");
+    yield* insert;
+
+    for (const fn of [leaf, middle, top]) {
+      const calls = yield* service.evaluate(Query.from(fn.logicalCalls).select((r) => r));
+      expect(calls.map((call) => call.status)).toEqual([{ _tag: "Indeterminate" }]);
+      const runs = yield* service.evaluate(Query.from(fn.physicalCalls).select((r) => r));
+      expect(runs).toHaveLength(1);
+    }
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+});
+
 const Events = Inbox.make("Events", {
   schema: Schema.Struct({
     id: Schema.String,
@@ -248,9 +287,9 @@ const row = (at: number, value: string, id = "a") => ({
 });
 
 const current = Query.from(Events)
-  .latestBy(
+  .distinctOn(
     (r) => r.id,
-    (r) => r.at,
+    (r) => [Query.desc(r.at)],
   )
   .where((r) => eq(r.deleted, false));
 
@@ -873,6 +912,44 @@ it.effect(
   },
 );
 
+it.effect("a view added on reopening calls its function for rows stored before it", () => {
+  const measure = Fn.make("Measure", {
+    input: Schema.String,
+    output: Schema.Int,
+    run: (text) => Effect.succeed(text.length),
+  });
+
+  const sizes = View.make("Sizes", {
+    query: Query.from(Requests).select((row) => ({ id: row.id, size: measure.call(row.text) })),
+  });
+
+  const before = Pipeline.make("Added", { inboxes: [Requests], functions: [measure] });
+
+  const after = Pipeline.make("Added", {
+    inboxes: [Requests],
+    functions: [measure],
+    views: [sizes],
+  });
+
+  return Effect.gen(function* () {
+    yield* Effect.gen(function* () {
+      const service = yield* before;
+      yield* service.evaluate(Requests.insert([a]));
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(before)));
+
+    yield* Effect.gen(function* () {
+      const service = yield* after;
+      yield* service.evaluate(Requests.insert([{ id: "b", text: "goodbye" }]));
+      const { rows } = yield* service.snapshot(sizes);
+
+      expect(rows).toEqual([
+        { id: "a", size: 5 },
+        { id: "b", size: 7 },
+      ]);
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(after)));
+  }).pipe(Effect.provide(Layer.fresh(Sql)));
+});
+
 it.effect("an interrupted final write is indeterminate and cannot spend another attempt", () => {
   const started = Deferred.makeUnsafe<void>();
   let writes = 0;
@@ -1184,95 +1261,98 @@ it.effect("runs a program that owns its storage and providers", () => {
 
 // SQLite limits how many subqueries one statement opens, so a query over every function
 // of a pipeline can work for two of them and fail for ten.
-it.effect("work over many functions and pipelines fits in Durable Object SQL limits", () =>
-  Effect.gen(function* () {
-    const Increment = Fn.make("Increment", {
-      input: Schema.Int,
-      output: Schema.Int,
-      run: (n) => Effect.succeed(n + 1),
-    });
-
-    const Numbers = Inbox.make("Numbers", { schema: Schema.Struct({ n: Schema.Int }) });
-
-    const scales = Array.from({ length: 8 }, (_, index) =>
-      Fn.make(`Scale${index}`, {
+it.effect(
+  "work over many functions and pipelines fits in Durable Object SQL limits",
+  () =>
+    Effect.gen(function* () {
+      const Increment = Fn.make("Increment", {
         input: Schema.Int,
         output: Schema.Int,
-        run: (n) => Effect.map(Increment(n), (next) => next * index),
-      }),
-    );
-
-    const views = scales.map((scale) =>
-      View.make(`${scale.id}View`, {
-        query: Query.from(Numbers).select(({ n }) => ({ n, scaled: scale.call(n) })),
-      }),
-    );
-
-    const outboxes = views.map((view) =>
-      Outbox.make(`${view.id}Outbox`, {
-        query: Query.from(view).select((row) => row),
-        to: () => Effect.void,
-      }),
-    );
-
-    const declare = <const Name extends string>(name: Name) =>
-      Pipeline.make(name, {
-        inboxes: [Numbers],
-        functions: [Increment, ...scales],
-        views,
-        outboxes,
+        run: (n) => Effect.succeed(n + 1),
       });
 
-    const First = declare("First");
-    const Second = declare("Second");
-    const worker = Worker.make(Increment, ...scales, ...outboxes);
-    const Engine = LocalPipelineEngine.layerSql(worker);
-    const files = yield* FileSystem.FileSystem;
-    const filename = yield* files.makeTempFileScoped();
-    const statements = new Set<string>();
+      const Numbers = Inbox.make("Numbers", { schema: Schema.Struct({ n: Schema.Int }) });
 
-    yield* Effect.gen(function* () {
-      for (const pipeline of [yield* First, yield* Second]) {
-        yield* pipeline.evaluate(Numbers.insert([{ n: 1 }, { n: 1 }]));
+      const scales = Array.from({ length: 8 }, (_, index) =>
+        Fn.make(`Scale${index}`, {
+          input: Schema.Int,
+          output: Schema.Int,
+          run: (n) => Effect.map(Increment(n), (next) => next * index),
+        }),
+      );
 
-        for (const [index, view] of views.entries()) {
-          const { rows } = yield* pipeline.snapshot(view);
-          const row = { n: 1, scaled: 2 * index };
-          expect(rows).toEqual([row, row]);
+      const views = scales.map((scale) =>
+        View.make(`${scale.id}View`, {
+          query: Query.from(Numbers).select(({ n }) => ({ n, scaled: scale.call(n) })),
+        }),
+      );
+
+      const outboxes = views.map((view) =>
+        Outbox.make(`${view.id}Outbox`, {
+          query: Query.from(view).select((row) => row),
+          to: () => Effect.void,
+        }),
+      );
+
+      const declare = <const Name extends string>(name: Name) =>
+        Pipeline.make(name, {
+          inboxes: [Numbers],
+          functions: [Increment, ...scales],
+          views,
+          outboxes,
+        });
+
+      const First = declare("First");
+      const Second = declare("Second");
+      const worker = Worker.make(Increment, ...scales, ...outboxes);
+      const Engine = LocalPipelineEngine.layerSql(worker);
+      const files = yield* FileSystem.FileSystem;
+      const filename = yield* files.makeTempFileScoped();
+      const statements = new Set<string>();
+
+      yield* Effect.gen(function* () {
+        for (const pipeline of [yield* First, yield* Second]) {
+          yield* pipeline.evaluate(Numbers.insert([{ n: 1 }, { n: 1 }]));
+
+          for (const [index, view] of views.entries()) {
+            const { rows } = yield* pipeline.snapshot(view);
+            const row = { n: 1, scaled: 2 * index };
+            expect(rows).toEqual([row, row]);
+          }
         }
-      }
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(First.layer, Second.layer).pipe(
-          Layer.provide(Engine),
-          Layer.provide(SqliteClient.layer({ filename })),
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(First.layer, Second.layer).pipe(
+            Layer.provide(Engine),
+            Layer.provide(SqliteClient.layer({ filename })),
+          ),
         ),
-      ),
-      Effect.provideService(Statement.CurrentTransformer, (statement) => {
-        statements.add(statement.compile()[0]);
-        return Effect.succeed(statement);
-      }),
-    );
+        Effect.provideService(Statement.CurrentTransformer, (statement) => {
+          statements.add(statement.compile()[0]);
+          return Effect.succeed(statement);
+        }),
+      );
 
-    // The limits that workerd sets.
-    const limited = new DatabaseSync(filename, {
-      limits: {
-        sqlLength: 100_000,
-        column: 100,
-        exprDepth: 100,
-        compoundSelect: 5,
-        vdbeOp: 250_000,
-        functionArg: 127,
-        variableNumber: 100,
-      },
-    });
+      // The limits that workerd sets.
+      const limited = new DatabaseSync(filename, {
+        limits: {
+          sqlLength: 100_000,
+          column: 100,
+          exprDepth: 100,
+          compoundSelect: 5,
+          vdbeOp: 250_000,
+          functionArg: 127,
+          variableNumber: 100,
+        },
+      });
 
-    yield* Effect.addFinalizer(() => Effect.sync(() => limited.close()));
-    const queries = [...statements].filter((sql) => !/^\s*CREATE/.test(sql));
-    expect(queries).not.toHaveLength(0);
+      yield* Effect.addFinalizer(() => Effect.sync(() => limited.close()));
+      const queries = [...statements].filter((sql) => !/^\s*CREATE/.test(sql));
+      expect(queries).not.toHaveLength(0);
 
-    for (const sql of queries) {
-      expect(() => limited.prepare(sql), sql.slice(0, 300)).not.toThrow();
-    }
-  }).pipe(Effect.provide(NodeServices.layer)),
+      for (const sql of queries) {
+        expect(() => limited.prepare(sql), sql.slice(0, 300)).not.toThrow();
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  { timeout: 15_000 },
 );

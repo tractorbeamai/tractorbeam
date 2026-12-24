@@ -61,14 +61,18 @@ function concat(parts: readonly string[]): string {
 }
 
 export function row(columns: Columns, alias: string, nullable = false) {
-  if (!columns.size) {
+  return objectOf(references(columns, alias), nullable);
+}
+
+function objectOf(fields: Fields, nullable = false) {
+  if (!fields.size) {
     return "'{}'";
   }
 
-  const parts = [...columns]
+  const parts = [...fields]
     .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([name, kind]) => {
-      const value = encodeColumn(`${alias}.${quoted(name)}`, kind);
+    .map(([name, { sql, kind }]) => {
+      const value = encodeColumn(sql, kind);
       const prefix = text(`,${stringify(name)}:`);
 
       if (kind !== "json") {
@@ -142,18 +146,64 @@ function given(args: readonly Value[], kind: Kind, body: string): Value {
   return { sql, kind, waits: true };
 }
 
+// A join names each side's columns after the side, such as `left` and `id`, until a step
+// reads one. Packing a side into JSON would make every read parse its whole row.
+const separator = "\u001f";
+
+// workerd allows 100 columns in a result. A wider join packs its sides instead.
+const widest = 80;
+
+const sideOf = (columns: Columns, side: string): Columns =>
+  new Map(
+    [...columns]
+      .filter(([name]) => name.startsWith(side + separator))
+      .map(([name, kind]) => [name.slice(side.length + 1), kind]),
+  );
+
+function rowOf(columns: Columns, alias: string, prefix = ""): string {
+  const names = new Set(Array.from(columns.keys(), (name) => name.split(separator)[0]!));
+
+  return objectOf(
+    new Map(
+      Array.from(names, (name) => {
+        const kind = columns.get(name);
+
+        const sql = kind
+          ? `${alias}.${quoted(prefix + name)}`
+          : rowOf(sideOf(columns, name), alias, prefix + name + separator);
+
+        return [name, { sql, kind: kind ?? "json" }];
+      }),
+    ),
+  );
+}
+
 function pathOf(
   columns: Columns,
   alias: string,
   [name, ...path]: readonly string[],
   original = columns,
+  prefix = "",
 ): Value {
   if (name === undefined) {
-    return { sql: row(original, alias), kind: "json" };
+    return { sql: rowOf(original, alias, prefix), kind: "json" };
   }
 
-  const sql = `${alias}.${quoted(name)}`;
-  return path.length ? { sql: field(sql, path), kind: "json" } : { sql, kind: columns.get(name)! };
+  const kind = columns.get(name);
+
+  if (!kind) {
+    const side = sideOf(columns, name);
+    return pathOf(side, alias, path, side, prefix + name + separator);
+  }
+
+  const sql = `${alias}.${quoted(prefix + name)}`;
+  return path.length ? { sql: field(sql, path), kind: "json" } : { sql, kind };
+}
+
+// Values of different kinds compare as JSON.
+function comparable(values: readonly Value[]) {
+  const same = values.every(({ kind }) => kind === values[0]!.kind);
+  return values.map((v) => (same ? v.sql : json(v)));
 }
 
 function cosine(a: string, b: string) {
@@ -259,7 +309,7 @@ function columnsIn(nodes: readonly Node[], found = new Set<string>()): Wanted {
 }
 
 /**
- * The same plan without the columns that its reader, or a semi-join inside it, ignores.
+ * The same plan without the columns that its reader, or an `EXISTS` inside it, ignores.
  * Only plain columns go. An expression can fail or withhold a row.
  */
 export function prune(plan: Plan, wanted?: Wanted): Plan {
@@ -275,7 +325,7 @@ export function prune(plan: Plan, wanted?: Wanted): Plan {
         return step;
       }
 
-      const tests = step.join === "semi" || step.join === "anti";
+      const tests = step.join === "exists" || step.join === "notExists";
       return { ...step, right: prune(step.right, tests ? columnsIn([step.on]) : undefined) };
     }),
   };
@@ -312,6 +362,19 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
   const add = (sql: string) => {
     const name = fresh();
     steps.push(`${name} AS MATERIALIZED (${sql})`);
+    return name;
+  };
+
+  const recorded = new Map<string, string>();
+
+  // Collect a function's answers once, or SQLite would search its history for every key.
+  const answers = (functionId: string, includeFailures: boolean) => {
+    const id = encode([functionId, includeFailures]);
+
+    const name =
+      recorded.get(id) ?? add(`SELECT * FROM ${names.answers(functionId, includeFailures)}`);
+
+    recorded.set(id, name);
     return name;
   };
 
@@ -367,8 +430,13 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       }
 
       const k = bind(key, guard);
-      const answer = `coalesce((SELECT coalesce(value, ${ended}) FROM ${names.answers(id, true)} WHERE key = ${k.sql}), ${pending})`;
+      const answer = `coalesce((SELECT coalesce(value, ${ended}) FROM ${answers(id, true)} WHERE key = ${k.sql}), ${pending})`;
       return bind({ ...given([k], "json", answer), waits: true }, guard);
+    }
+
+    function object({ keys, args }: Extract<Node, { keys: unknown }>, guard?: string) {
+      const values = args.map((arg) => read(arg, guard));
+      return given(values, "json", objectOf(new Map(keys.map((key, i) => [key, values[i]!]))));
     }
 
     function choose(a: Value, args: readonly Node[], branch: (test: string) => string) {
@@ -412,9 +480,13 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         return logical(node.args, node.op === "and" ? 1 : 0, guard);
       }
 
+      if (node.op === "object") {
+        return object(node, guard);
+      }
+
       const a = read(node.args[0]!, guard);
 
-      if (node.op === "when") {
+      if (node.op === "caseWhen") {
         return choose(a, node.args, branch);
       }
 
@@ -443,7 +515,12 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
 
     switch (op) {
       case "eq":
-        return bool(a.kind === b.kind ? `${a.sql} IS ${b.sql}` : `${json(a)} IS ${json(b)}`);
+        return bool(comparable(args).join(" IS "));
+      case "inArray": {
+        const [value, ...list] = comparable(args);
+        // Null is in no list, but SQL gives null instead of false.
+        return bool(`coalesce(${value} IN (${list.join(", ")}), 0)`);
+      }
       case "gt":
         return bool(`${x} > ${plain(b)}`);
       case "lt":
@@ -572,8 +649,6 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
 
     function join(step: Extract<Step, { join: string }>) {
       const right = query(step.right);
-      const left = row(columns, "l");
-      const other = row(right.columns, "r", step.join === "left");
 
       const on = expr(
         step.on,
@@ -585,32 +660,45 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       // SQLite can only use an index for a comparison it sees directly.
       const predicate = on.kind === "boolean" && !on.waits ? on.sql : `${holds(on)} IS 1`;
 
-      if (step.join === "semi" || step.join === "anti") {
+      if (step.join === "exists" || step.join === "notExists") {
         // SQLite indexes a stored relation once, but scans a subquery for every left row.
         const matches = add(right.sql);
 
         store(
-          `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "anti" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${matches} AS r WHERE ${predicate})`,
+          `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "notExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${matches} AS r WHERE ${predicate})`,
         );
       } else {
+        const outer = step.join === "left";
+        const wide = columns.size + right.columns.size > widest;
+
+        const side = (name: string, from: Columns, alias: string, packed: string): Fields =>
+          wide || !from.size
+            ? new Map([[name, { kind: "json", sql: packed }]])
+            : new Map(
+                Array.from(from, ([column, kind]) => {
+                  const sql = `${alias}.${quoted(column)}`;
+                  const present = `coalesce(nullif(${sql}, ${absent}), 'null')`;
+                  const missable = outer && alias === "r" && kind === "json";
+                  return [name + separator + column, { kind, sql: missable ? present : sql }];
+                }),
+              );
+
+        // The left side can itself be a join, whose sides stay nested when packed.
+        const pair = new Map([
+          ...side("left", columns, "l", rowOf(columns, "l")),
+          ...side("right", right.columns, "r", row(right.columns, "r", outer)),
+        ]);
+
         store(
-          `SELECT ${left} AS "left", ${other} AS "right" FROM ${source} AS l ${step.join.toUpperCase()} JOIN (${right.sql}) AS r ON ${predicate}`,
+          `SELECT ${projection(pair)} FROM ${source} AS l ${step.join.toUpperCase()} JOIN (${right.sql}) AS r ON ${predicate}`,
         );
 
-        columns = original = new Map([
-          ["left", "json"],
-          ["right", "json"],
-        ]);
+        columns = original = columnsOf(pair);
       }
     }
 
-    function ranked(step: Extract<Step, { limit: number } | { latestBy: Node }>) {
-      const latest = "latestBy" in step;
-
-      const orderBy = latest
-        ? [{ node: step.orderBy, direction: "desc", type: "number" } as const]
-        : step.orderBy;
-
+    function ranked(step: Extract<Step, { limit: number } | { distinctOn: Node }>) {
+      const grouped = "distinctOn" in step;
       const inputs = fields();
 
       const key = (node: Node) => {
@@ -620,8 +708,8 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         return { ...v, sql };
       };
 
-      const partition = latest ? [key(step.latestBy)] : [];
-      const keys = orderBy.map(({ node }) => key(node));
+      const partition = grouped ? [key(step.distinctOn)] : [];
+      const keys = step.orderBy.map(({ node }) => key(node));
       store(read(inputs));
       const all = [...partition, ...keys];
 
@@ -637,15 +725,15 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         return `min(${string}) ${over} <> max(${string}) ${over}`;
       });
 
-      const by = orderBy
+      const by = step.orderBy
         .map(({ direction, type }, i) => order(keys[i]!, direction, type))
         .join(", ");
 
-      const op = latest ? "latestBy" : "orderBy";
+      const op = grouped ? "distinctOn" : "orderBy";
       const valid = temp();
       const place = temp();
 
-      const rank = latest
+      const rank = grouped
         ? `, row_number() OVER (PARTITION BY ${partition[0]!.sql} ORDER BY ${by}) AS ${place}`
         : "";
 
@@ -654,7 +742,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         FROM ${source}${known ? ` WHERE ${known}` : ""}`);
 
       store(
-        `${read(fields())} WHERE ${valid} ${latest ? `AND ${place} = 1` : `ORDER BY ${by} LIMIT ${step.limit}`}`,
+        `${read(fields())} WHERE ${valid} ${grouped ? `AND ${place} = 1` : `ORDER BY ${by} LIMIT ${step.limit}`}`,
       );
     }
 
@@ -696,14 +784,10 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       return sql;
     }
 
-    function project(
-      step: Extract<Step, { select: unknown } | { extend: unknown }>,
-      last: boolean,
-    ) {
-      const extend = "extend" in step;
-      const result: Fields = extend ? fields() : new Map();
+    function project(select: Plan["select"], last: boolean) {
+      const result: Fields = new Map();
       let joins = "";
-      const entries = Object.entries(extend ? step.extend : step.select);
+      const entries = Object.entries(select);
 
       const required = entries.every(
         ([, node]) => "path" in node || ("call" in node && "path" in node.argument),
@@ -715,7 +799,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         if (required && "call" in node) {
           const alias = fresh();
           const key = keyText(names.key(node.call), json(value(node.argument)));
-          joins += ` JOIN ${names.answers(node.call, false)} AS ${alias} ON ${alias}.key = ${key} AND ${alias}.value IS NOT NULL`;
+          joins += ` JOIN ${answers(node.call, false)} AS ${alias} ON ${alias}.key = ${key} AND ${alias}.value IS NOT NULL`;
           result.set(name, { kind: "json", sql: `${alias}.value` });
         } else {
           result.set(name, value(node));
@@ -723,11 +807,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       }
 
       const sql = read(result, joins);
-      columns = columnsOf(result);
-
-      if (!extend) {
-        original = columns;
-      }
+      columns = original = columnsOf(result);
 
       const waiting = [...result].filter(([, v]) => v.waits);
 
@@ -782,10 +862,10 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         }
 
         store(sql);
-      } else if ("latestBy" in step || "limit" in step) {
+      } else if ("distinctOn" in step || "limit" in step) {
         ranked(step);
       } else {
-        project(step, false);
+        project(step.select, false);
       }
     }
 
@@ -795,7 +875,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       window(node);
     }
 
-    const sql = project({ select }, true);
+    const sql = project(select, true);
     return { sql, columns };
   }
 
@@ -870,7 +950,7 @@ function simplePredicate(node: Node) {
   return (
     "path" in node ||
     ("op" in node &&
-      ["eq", "gt", "lt", "lte"].includes(node.op) &&
+      ["eq", "inArray", "gt", "lt", "lte"].includes(node.op) &&
       node.args.every((arg) => "literal" in arg || "path" in arg))
   );
 }

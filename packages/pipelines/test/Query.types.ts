@@ -25,7 +25,7 @@ import {
   Investigations,
   Model,
   Traces,
-  withAnalysis,
+  analyzed as analyzedTraces,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Suspicious } from "../../../examples/trace-mining/src/TraceMining.ts";
 
@@ -135,7 +135,7 @@ EmbedTrace.toLayer({
 
 // @ts-expect-error A scalar handler must return the full analysis.
 AnalyzeTrace.toLayer({ run: (text) => Effect.succeed(text) });
-const analyzed = FailedTraces.pipe(withAnalysis);
+const analyzed = Query.from(analyzedTraces);
 
 const totals = FailedTraces.groupBy((t) => ({ status: t.status })).aggregate((t) => ({
   requests: Query.count(),
@@ -155,6 +155,22 @@ Query.from(totals).select((t) => ({ id: t.id }));
 Query.from(totals).select((t) => ({ duration: Query.add(t.duration, 1) }));
 // @ts-expect-error DISTINCT modifies an aggregate input, not a projected value.
 FailedTraces.select((t) => ({ id: Query.distinct(t.id) }));
+
+const sized = FailedTraces.select((t) => ({
+  size: Query.caseWhen(gt(t.durationMs, 1000), "slow").else("fast"),
+  long: Query.caseWhen(gt(t.durationMs, 1000), t.durationMs).else(null),
+}));
+
+sized.schema satisfies Schema.Schema<{ size: "slow" | "fast"; long: number | null }>;
+// @ts-expect-error A missing branch is null, which can't be added.
+Query.from(sized).select((t) => ({ longer: Query.add(t.long, 1) }));
+// @ts-expect-error A condition must be boolean.
+FailedTraces.select((t) => ({ size: Query.caseWhen(t.durationMs, 1).else(0) }));
+FailedTraces.where((t) => Query.inArray(t.id, ["a", "b"]));
+// @ts-expect-error Status has a closed set of values.
+Query.from(Traces).where((t) => Query.inArray(t.status, ["failed", "failure"]));
+// @ts-expect-error Text is in no list of numbers.
+FailedTraces.where((t) => Query.inArray(t.id, [1]));
 const joined = Query.from(Traces).leftJoin(Embeddings, (t, e) => eq(t.id, e.traceId));
 // @ts-expect-error A left join may have no matching trace.
 joined.select(({ right }) => ({ text: AnalyzeTrace.call(right.traceId) }));
@@ -340,8 +356,6 @@ FailedTraces.where((t) => eq(t.status, "failure"));
 FailedTraces.where((t) => gt(t.messages, 1000));
 // @ts-expect-error Predicates must produce boolean expressions.
 FailedTraces.where((t) => t.messages);
-// @ts-expect-error Extensions cannot overwrite existing columns.
-FailedTraces.extend((t) => ({ id: t.messages }));
 // @ts-expect-error AnalyzeTrace requires text.
 Query.from(Embeddings).select((t) => ({ analysis: AnalyzeTrace.call(t.vector) }));
 // @ts-expect-error Writers receive the declared row, without the raw messages.

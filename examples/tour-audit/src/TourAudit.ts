@@ -1,4 +1,4 @@
-import { and, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import { and, desc, eq, Fn, Inbox, Outbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -60,10 +60,12 @@ ${window}`,
     ),
 });
 
+const claims = Query.from(Turns)
+  .where((t) => eq(eq(t.originalId, t.replacementId), false))
+  .select((t) => ({ ...t, claim: ReadPromise.call(t.conversation) }));
+
 export const Promises = View.make("Promises", {
-  query: Query.from(Turns)
-    .where((t) => eq(eq(t.originalId, t.replacementId), false))
-    .extend((t) => ({ claim: ReadPromise.call(t.conversation) }))
+  query: Query.from(claims)
     .where((t) => eq(t.claim.promise, "moved"))
     .select((t) => ({
       traceId: t.traceId,
@@ -76,9 +78,9 @@ export const Promises = View.make("Promises", {
 
 // Compare source revisions because booking updates can arrive out of order.
 const latest = Query.from(Tours)
-  .latestBy(
+  .distinctOn(
     (t) => t.id,
-    (t) => t.revision,
+    (t) => [desc(t.revision)],
   )
   .select((t) => t);
 
@@ -90,12 +92,12 @@ const booked = Query.from(latest)
 
 const withBothTours = (tours: typeof known) =>
   Query.from(Promises)
-    .semiJoin(tours, (p, t) => eq(p.originalId, t.id))
-    .semiJoin(tours, (p, t) => eq(p.replacementId, t.id))
+    .whereExists(tours, (p, t) => eq(p.originalId, t.id))
+    .whereExists(tours, (p, t) => eq(p.replacementId, t.id))
     .select((p) => p);
 
 export const AwaitingEvidence = Query.from(Promises)
-  .antiJoin(withBothTours(known), (p, c) => and(eq(p.traceId, c.traceId), eq(p.turn, c.turn)))
+  .whereNotExists(withBothTours(known), (p, c) => and(eq(p.traceId, c.traceId), eq(p.turn, c.turn)))
   .select((p) => ({ traceId: p.traceId, turn: p.turn }));
 
 export const DoubleBookings = Outbox.make("DoubleBookings", {

@@ -27,9 +27,13 @@
     { "file": "examples/**", "exports": ["*"] },
     { "file": "scripts/test/fixtures/*.ts", "exports": ["*"] },
   ],
-  // The packages have no duplicated code, so any clone fails. Each example
-  // stands alone, so examples repeat their setup.
-  "duplicates": { "ignore": ["examples/**"], "threshold": 0.01 },
+  // The packages have no other duplicated code, so any clone fails. Each example
+  // stands alone, so examples repeat their setup. The engine's work queries are each
+  // written out in full, so that one can be read without the others.
+  "duplicates": {
+    "ignore": ["examples/**", "packages/pipelines/src/internal/execution/work.ts"],
+    "threshold": 0.01,
+  },
   "health": {
     // Simulations and reference evaluators are long by design.
     "ignore": ["packages/*/test/**"],

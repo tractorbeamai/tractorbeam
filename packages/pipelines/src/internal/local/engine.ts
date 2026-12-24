@@ -275,11 +275,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       plan.functions.length || plan.outboxes.length ? [work] : [],
     );
 
-  const awaited = () =>
-    Work.ids(
-      "awaited",
-      [...pipelines.values()].flatMap((pipeline) => [...pipeline.awaited()]),
-    );
+  const awaited = () => [...pipelines.values()].flatMap((pipeline) => [...pipeline.awaited()]);
 
   const lookup = (tag: string): Effect.Effect<Procedure> => {
     const rpc = group.requests.get(tag);

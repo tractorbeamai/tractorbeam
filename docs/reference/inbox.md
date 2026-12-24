@@ -2,7 +2,7 @@
 
 An **inbox** stores the facts your application receives. Declare the shape of one row or let Tractorbeam infer it from [initial rows](#include-initial-rows). You can [insert more rows](pipeline.md#insert-a-batch) as they arrive.
 
-The history is append-only. For example, if an issue closes, you can keep both the notification that opened it and the one that closed it. To show only its [current state](../concepts/time-and-changing-data.md), use a query such as [`latestBy`](query.md#latestby).
+The history is append-only. For example, if an issue closes, you can keep both the notification that opened it and the one that closed it. To show only its [current state](../concepts/time-and-changing-data.md), use a query such as [`distinctOn`](query.md#distincton).
 
 ## Declare an inbox
 
@@ -131,6 +131,6 @@ The [triage example](../../examples/github-triage/src/Triage.ts) builds an open 
 
 Watch the backlog after each delivery. Two issues open, an edit replaces the first title, then a closure and a deletion leave the backlog empty. The inbox keeps all five deliveries.
 
-`Backlog` uses [`latestBy`](query.md#latestby) to choose the highest receipt offset for each issue **before** filtering for open issues. Filtering first would discard the closure and deletion, leaving both earlier issues visible.
+`Backlog` uses [`distinctOn`](query.md#distincton) to choose the highest receipt offset for each issue **before** filtering for open issues. Filtering first would discard the closure and deletion, leaving both earlier issues visible.
 
 The example reads each issue from the webhook body. If deliveries arrive out of order or go missing, the backlog can differ from GitHub's current state.

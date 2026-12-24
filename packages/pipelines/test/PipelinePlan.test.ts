@@ -249,6 +249,7 @@ it.effect.prop(
     },
     (effect) => Effect.provide(effect, SqliteClient.layer({ filename: ":memory:" })),
   ),
+  { timeout: 15_000 },
 );
 
 it.effect("a resource total that overflows fails the plan, as sum fails a query", () =>

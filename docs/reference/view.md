@@ -9,8 +9,12 @@ That choice affects [how much work you pay for](../concepts/when-queries-run.md)
 Pass a name and a query to `View.make`. For example, keep the sessions that timed out from [Getting started](../getting-started.md):
 
 ```ts
-const classified = Query.from(Failures).extend((f) => ({ reason: Classify.call(f.message) }));
-const timeouts = classified
+const classified = Query.from(Failures).select((f) => ({
+  traceId: f.traceId,
+  reason: Classify.call(f.message),
+}));
+
+const timeouts = Query.from(classified)
   .where((f) => eq(f.reason, "timeout"))
   .select((f) => ({ traceId: f.traceId, reason: f.reason }));
 
@@ -66,7 +70,7 @@ const timeoutCount = Query.from(Timeouts).aggregate(() => ({ timeouts: count() }
 
 ## Declare the published schema
 
-By default a view exposes exactly the schema the query infers. Here `extend` names the classification `reason` and the filter keeps only `"timeout"`. TypeScript knows a reader will never see another label:
+By default a view exposes exactly the schema the query infers. Here `classified` names the classification `reason` and the filter in `timeouts` keeps only `"timeout"`. TypeScript knows a reader will never see another label:
 
 ```ts
 type Timeout = typeof Timeouts.schema.Type;

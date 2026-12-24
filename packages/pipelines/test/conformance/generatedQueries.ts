@@ -203,10 +203,14 @@ class Terms {
     const columns = this.columns("num", false);
     const option = depth <= 0 ? 0 : this.c.pick(9);
 
+    if (option === 0 && columns.length) {
+      return column(this.c.item(columns));
+    }
+
+    // Every stage has a number, though it may be nullable.
     if (option === 0) {
-      return columns.length
-        ? column(this.c.item(columns))
-        : this.when(this.isNotNull(), literal(1), literal(0));
+      const x = column(this.c.item(this.columns("num", true)));
+      return call("num", "coalesce", [x, literal(0)], Query.coalesce, `COALESCE(${x.sql}, 0)`);
     }
 
     const a = () => this.num(depth - 1);
@@ -238,7 +242,7 @@ class Terms {
         return call("num", "coalesce", [x, y], Query.coalesce, `COALESCE(${x.sql}, ${y.sql})`);
       }
       case 7:
-        return this.when(this.bool(depth - 1), b(), b());
+        return this.caseWhen(this.bool(depth - 1), b(), b());
       default: {
         const x = a();
         return call("num", "Double.call", [x], Double.call, `(${x.sql} * 2)`);
@@ -258,23 +262,36 @@ class Terms {
     }
 
     if (this.c.pick(2)) {
-      const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
-      return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`, true);
+      return this.caseWhen(this.bool(depth - 1), this.operand(depth - 1), null);
     }
 
-    return this.when(this.bool(depth - 1), this.operand(depth - 1), null);
+    const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
+    return call("num", "div", [x, y], Query.div, `(CAST(${x.sql} AS REAL) / ${y.sql})`, true);
   }
 
-  when(test: Term, yes: Term, no: Term | null): Term {
-    const otherwise = no?.sql ?? "NULL";
-
+  caseWhen(test: Term, value: Term, other: Term | null): Term {
     return {
       kind: "num",
-      nullable: no === null,
+      nullable: other === null,
       unique: false,
-      sdk: (root) => Query.when(test.sdk(root), yes.sdk(root)).otherwise(no?.sdk(root) ?? null),
-      sql: `(CASE WHEN ${test.sql} THEN ${yes.sql} ELSE ${otherwise} END)`,
-      text: `when(${test.text}, ${yes.text}).otherwise(${no?.text ?? "null"})`,
+      sdk: (root) => Query.caseWhen(test.sdk(root), value.sdk(root)).else(other?.sdk(root) ?? null),
+      sql: `(CASE WHEN ${test.sql} THEN ${value.sql} ELSE ${other?.sql ?? "NULL"} END)`,
+      text: `caseWhen(${test.text}, ${value.text}).else(${other?.text ?? "null"})`,
+    };
+  }
+
+  // SQL gives null for a null outside the list, where the SDK gives false.
+  inArray(depth: number): Term {
+    const x = this.c.pick(2) ? this.nullable(depth) : this.num(depth);
+    const values = Array.from({ length: this.c.pick(4) }, () => this.c.pick(6) - 2);
+
+    return {
+      kind: "bool",
+      nullable: false,
+      unique: false,
+      sdk: (root) => Query.inArray(x.sdk(root), values),
+      sql: `COALESCE(${x.sql} IN (${values.join(", ")}), 0)`,
+      text: `inArray(${x.text}, [${values.join(", ")}])`,
     };
   }
 
@@ -286,7 +303,7 @@ class Terms {
   bool(depth: number): Term {
     const flags = this.columns("bool", false);
     const strings = this.columns("str", false);
-    const option = depth <= 0 ? 0 : this.c.pick(8);
+    const option = depth <= 0 ? 0 : this.c.pick(9);
 
     const compare = (name: string, op: string, fn: (a: any, b: any) => any) => {
       const [x, y] = [this.num(depth - 1), this.operand(depth - 1)];
@@ -321,6 +338,8 @@ class Terms {
         const [x, y] = [this.bool(depth - 1), this.bool(depth - 1)];
         return call("bool", "and", [x, y], Query.and, `(${x.sql} AND ${y.sql})`);
       }
+      case 7:
+        return this.inArray(depth - 1);
       default:
         return this.isNotNull();
     }
@@ -443,19 +462,21 @@ export function generate(values: readonly number[]): Generated {
         const group = c.pick(2) ? terms.columns("str", false)[0] : undefined;
         const key = group ? column({ ...group, ref: `t.${quote(group.name)}` }) : terms.num(1);
         const order = column(scope(unique, "t")[0]!);
+        const direction = c.item(["desc", "asc"] as const);
+        const ordered = direction === "desc" ? Query.desc : Query.asc;
 
-        rows = rows.latestBy(
+        rows = rows.distinctOn(
           (row: any) => key.sdk(row),
-          (row: any) => order.sdk(row),
+          (row: any) => [ordered(order.sdk(row))],
         );
 
         const names = cols.map((col) => quote(col.name)).join(", ");
-        sql = `SELECT ${names} FROM (SELECT t.*, ROW_NUMBER() OVER (PARTITION BY ${key.sql} ORDER BY ${order.sql} DESC) AS "rn" FROM (${sql}) AS t) WHERE "rn" = 1`;
-        text += `\n  .latestBy((r) => ${key.text}, (r) => ${order.text})`;
+        sql = `SELECT ${names} FROM (SELECT t.*, ROW_NUMBER() OVER (PARTITION BY ${key.sql} ORDER BY ${order.sql} ${direction.toUpperCase()}) AS "rn" FROM (${sql}) AS t) WHERE "rn" = 1`;
+        text += `\n  .distinctOn((r) => ${key.text}, (r) => [${direction}(${order.text})])`;
       } else if (kind >= 1 && kind <= 5 && joins < 2) {
         joins++;
 
-        const join = (["join", "leftJoin", "semiJoin", "antiJoin", "crossJoin"] as const)[
+        const join = (["join", "leftJoin", "whereExists", "whereNotExists", "crossJoin"] as const)[
           kind - 1
         ]!;
 
@@ -475,9 +496,9 @@ export function generate(values: readonly number[]): Generated {
         const condition = test.sql;
         const keep = scope(cols, "t");
 
-        if (join === "semiJoin" || join === "antiJoin") {
+        if (join === "whereExists" || join === "whereNotExists") {
           rows = rows[join](R, (l: any, r: any) => test.sdk({ left: l, right: r }));
-          sql = `SELECT * FROM (${sql}) AS t WHERE ${join === "antiJoin" ? "NOT " : ""}EXISTS (SELECT 1 FROM "R" AS r WHERE ${condition})`;
+          sql = `SELECT * FROM (${sql}) AS t WHERE ${join === "whereNotExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM "R" AS r WHERE ${condition})`;
           text += `\n  .${join}(R, (left, right) => ${test.text})`;
         } else {
           rows =
@@ -584,6 +605,10 @@ export function generate(values: readonly number[]): Generated {
         name: `c${stage}_${i}`,
         term: unique.length && c.pick(4) === 3 ? terms.window(unique[0]!) : terms.any(2),
       }));
+
+      if (!outputs.some(({ term }) => term.kind === "num")) {
+        outputs.push({ name: `c${stage}_n`, term: terms.num(0) });
+      }
 
       const selected = rows.select((row: any) =>
         Object.fromEntries(outputs.map(({ name, term }) => [name, term.sdk(row)])),

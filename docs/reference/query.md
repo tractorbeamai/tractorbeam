@@ -23,6 +23,7 @@ import {
   arrayAgg,
   asc,
   avg,
+  caseWhen,
   count,
   desc,
   distinct,
@@ -72,7 +73,7 @@ type LargeOrder = typeof large.schema.Type;
 
 You can add more steps before choosing your output:
 
-- `where`, `extend`, `unnest`, the joins, `latestBy` and `orderBy(...).limit(...)` return a builder you can keep extending.
+- `where`, `whereExists`, `whereNotExists`, `unnest`, the joins, `distinctOn` and `orderBy(...).limit(...)` return a builder that takes more steps.
 - `select`, `aggregate` and `groupBy(...).aggregate` finish the query. Only a finished query can be read, named by a view or delivered by an outbox.
 
 ### where
@@ -123,17 +124,21 @@ const failures = Query.from(AnalyzeTrace.logicalCalls)
 
 Filtering with `eq(c.status._tag, "Succeeded")` lets you select `c.status.value` instead. See [Analytics](../../examples/analytics/src/Analytics.ts) for `AnalyzeTrace`.
 
-Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. Use `extend` to name a computed value before testing it.
+Successive filters and `and` combine what each test proves. `or`, `inArray`, comparisons between columns and tests on computed expressions don't narrow the input columns. To narrow a computed value, [name it in a subquery](#use-a-computed-column-in-a-later-step) before testing it.
 
-### extend
+### Use a computed column in a later step
 
-Use `extend` to give a calculation a name you can refer to in later steps. Here `total` includes tax, and the original `amount` and `id` are still available. A new column cannot reuse an existing name.
+As in SQL, a later step can read a computed column only from a subquery. Name the calculation in `select`, then start the next query from the result. Spread the row to keep its other columns, like `SELECT *, amount * 1.2 AS total`. Here `total` includes tax, and `id` is still available:
 
 ```ts
-const taxed = Query.from(Orders)
-  .extend((o) => ({ total: mul(o.amount, 1.2) }))
+const taxed = Query.from(Orders).select((o) => ({ ...o, total: mul(o.amount, 1.2) }));
+
+const largeTotals = Query.from(taxed)
+  .where((o) => gt(o.total, 100))
   .select((o) => ({ id: o.id, total: o.total }));
 ```
+
+The database runs both as one query, and a function called in the subquery runs once for each distinct input. If you name a computed column after an existing one, it replaces that column.
 
 ### unnest
 
@@ -223,32 +228,32 @@ const named = Query.from(Orders)
 
 If an order arrives before its customer record, `join` leaves it out. Use `leftJoin` to keep it. Both sides retain their schemas under `left` and `right`, but `leftJoin` makes every right column nullable to allow for missing matches.
 
-If you only need to know whether a match exists, use `semiJoin` for at least one match or `antiJoin` for none. Both keep only the left columns and never multiply a left row by its number of matches. For example, find customers who haven't ordered:
+If you only need to know whether a match exists, use `whereExists` for at least one match or `whereNotExists` for none. Both keep only the left columns and never multiply a left row by its number of matches. For example, find customers who haven't ordered:
 
 ```ts
 const quiet = Query.from(Customers)
-  .antiJoin(Orders, (customer, order) => eq(customer.id, order.customerId))
+  .whereNotExists(Orders, (customer, order) => eq(customer.id, order.customerId))
   .select((c) => ({ id: c.id }));
 ```
 
 The right side accepts the same inputs as `Query.from`. `crossJoin` takes only that input and pairs every left row with every right row, keeping both schemas under `left` and `right`.
 
-### latestBy
+### distinctOn
 
-To keep each customer's most recent order, tell `latestBy` which rows belong together and which value determines recency. Here it keeps the row with the largest `at` for each `customerId`:
+To keep each customer's most recent order, use `distinctOn`. Like SQL's `DISTINCT ON`, it groups rows by its first argument and keeps the first row of each group in the order you give. Here `desc` puts the largest `at` first for each `customerId`:
 
 ```ts
 const lastOrder = Query.from(Orders)
-  .latestBy(
+  .distinctOn(
     (o) => o.customerId,
-    (o) => o.at,
+    (o) => [desc(o.at)],
   )
   .select((o) => ({ customerId: o.customerId, at: o.at }));
 ```
 
-Use a string, number or boolean as the group key. The order must be a number or `bigint`, unique within each group. Don't mix the two: `1` and `1n` can't be ranked, so evaluation fails. If two orders from one customer can have the same timestamp, use a unique sequence number instead. Even a tie below the maximum fails evaluation.
+Use a string, number or boolean as the group key. The order takes the same list of `asc` and `desc` columns as `orderBy`, and together they must be unique within each group. Don't mix numbers and `bigint` in one column: `1` and `1n` can't be ranked, so evaluation fails. If two orders from one customer can have the same timestamp, add the order's `id` to the list to break the tie. Even a tie between rows that `distinctOn` would drop fails evaluation.
 
-Filter after `latestBy` when the latest event can be a deletion. Filtering first would bring back an earlier version. See [Changing results](../changes.md) for a cancellation that removes a booking from a review queue.
+Filter after `distinctOn` when the latest event can be a deletion. Filtering first would bring back an earlier version. See [Changing results](../changes.md) for a cancellation that removes a booking from a review queue.
 
 ### Running windows
 
@@ -265,7 +270,7 @@ If one customer spends 30 and then 20, the two orders have `spent` values of 30 
 
 Call `.over` on any aggregate to include rows from the first through the current row. `orderBy` takes a number or `bigint` expression, unique within each partition. If two rows in a partition tie, evaluation fails. A windowed `arrayAgg` follows this explicit order. With `distinct`, it keeps the first occurrence of each value.
 
-A window reads every row, even inside a `when` branch that no row takes. Its ties still fail evaluation, and any function you call inside `.over(...)` or the aggregate still runs and costs money. To leave rows out of a window, remove them with `where` first.
+A window reads every row, even inside a `caseWhen` branch or `coalesce` fallback that no row needs. Its ties still fail evaluation, and any function you call inside `.over(...)` or the aggregate still runs and costs money. To leave rows out of a window, remove them with `where` first.
 
 If you want to match orders using a running total, compute `spent` before the join. Otherwise, an order that matches several rows could count toward the total several times. Start the join with `Query.from(running)` and refer to `spent` like any other column. Tractorbeam rejects `.over(...)` inside a join condition when you build the query.
 
@@ -287,30 +292,43 @@ const bigSpenders = Query.from(spend)
 
 Import these from `@tractorbeam/pipelines`. This is the complete set.
 
-| Operator                            | Result                                                 |
-| ----------------------------------- | ------------------------------------------------------ |
-| `eq(a, b)`                          | `a` equals `b`. Both are strings, numbers or booleans. |
-| `gt(a, b)`, `lt(a, b)`, `lte(a, b)` | Numeric comparison.                                    |
-| `and(a, ...rest)`                   | All arguments are true.                                |
-| `or(a, ...rest)`                    | At least one argument is true.                         |
-| `isNotNull(a)`                      | `a` is not `null`.                                     |
-| `isNull(a)`                         | `a` is `null`.                                         |
-| `isSome(a)`                         | The `Option` contains a value.                         |
-| `isSuccess(a)`                      | The `Result` is a success.                             |
-| `isFailure(a)`                      | The `Result` is a failure.                             |
-| `add`, `sub`, `mul`                 | Arithmetic on numbers.                                 |
-| `div(a, b)`                         | `a` divided by `b`, or `null` when `b` is zero.        |
-| `greatest(a, b)`                    | The larger number.                                     |
-| `ceil(a)`                           | Rounds up.                                             |
-| `cosineSimilarity(a, b)`            | Cosine of the angle between two numeric vectors.       |
-| `coalesce(a, fallback)`             | A nullable number, with a numeric fallback for `null`. |
-| `when(test, yes).otherwise(no)`     | Chooses between two numbers. `no` can also be `null`.  |
+| Operator | Result |
+| --- | --- |
+| `eq(a, b)` | `a` equals `b`. Both are strings, numbers or booleans. |
+| `gt(a, b)`, `lt(a, b)`, `lte(a, b)` | Numeric comparison. |
+| `and(a, ...rest)` | All arguments are true. |
+| `or(a, ...rest)` | At least one argument is true. |
+| `inArray(a, [b, c])` | `a` equals one of the literals, like `IN`. An empty list has no match. |
+| `isNotNull(a)` | `a` is not `null`. |
+| `isNull(a)` | `a` is `null`. |
+| `isSome(a)` | The `Option` contains a value. |
+| `isSuccess(a)` | The `Result` is a success. |
+| `isFailure(a)` | The `Result` is a failure. |
+| `add`, `sub`, `mul` | Arithmetic on numbers. |
+| `div(a, b)` | `a` divided by `b`, or `null` when `b` is zero. |
+| `greatest(a, b)` | The larger number. |
+| `ceil(a)` | Rounds up. |
+| `cosineSimilarity(a, b)` | Cosine of the angle between two numeric vectors. |
+| `coalesce(a, fallback)` | A nullable number, with a numeric fallback for `null`. |
+| `caseWhen(test, a).else(b)` | `a` if `test` is true, otherwise `b`, like `CASE WHEN`. |
 
 `and` and `or` check their arguments from left to right and wait for a function call to answer before requesting a later one. Put the cheap check first: in `and(Cheap.call(r.id), Expensive.call(r.id))`, a row that fails the cheap check never pays for the expensive one.
 
 A call that finishes without a value, because it is `Failed` or `Indeterminate`, is neither true nor false. `or` still keeps the row if another argument is true. A `where` or join condition using `and` drops the row without requesting later arguments.
 
 The second argument of a comparison or arithmetic operator can be a literal or an expression. A [Fn](fn.md) call is also an expression.
+
+Each branch of `caseWhen` is a string, number, boolean or `null`, either a literal or an expression. A row requests only the function calls in the branch it takes. Nest another `caseWhen` in `else` for more cases:
+
+```ts
+const sizes = Query.from(Orders).select((o) => ({
+  id: o.id,
+  size: caseWhen(gt(o.amount, 100), "large").else(
+    caseWhen(gt(o.amount, 20), "medium").else("small"),
+  ),
+}));
+// size: "large" | "medium" | "small"
+```
 
 Division by zero returns `null`, as it does in SQLite. If a row can have zero units, decide what price to show for that row. `Query.div(r.amount, r.units)` leaves the price empty. `Query.coalesce(Query.div(r.amount, r.units), 0)` returns zero instead. For an amount of 7 and two units, both return 3.5. The result type includes `null` even when you know the divisor is never zero, so use `coalesce` before passing the quotient to an operator that needs a number.
 

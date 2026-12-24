@@ -34,7 +34,7 @@ Put the TypeScript snippets below in `examples/tour-audit/src/Changes.ts` in ord
 
 ```ts
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { LocalPipelineEngine, Pipeline, Query, View, eq } from "@tractorbeam/pipelines";
+import { LocalPipelineEngine, Pipeline, Query, View, desc, eq } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
@@ -42,14 +42,14 @@ import * as Stream from "effect/Stream";
 import { Tours } from "./TourAudit.ts";
 
 const latest = Query.from(Tours)
-  .latestBy(
+  .distinctOn(
     (t) => t.id,
-    (t) => t.revision,
+    (t) => [desc(t.revision)],
   )
   .select((t) => t);
 ```
 
-[`latestBy`](reference/query.md#latestby) picks the largest revision for each ID, regardless of arrival order. Each revision must be unique within its ID.
+[`distinctOn`](reference/query.md#distincton) picks the largest revision for each ID, regardless of arrival order. Each revision must be unique within its ID.
 
 ## Filter after choosing the winner
 

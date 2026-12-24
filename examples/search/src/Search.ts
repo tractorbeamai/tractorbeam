@@ -1,7 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { eq, Inbox, LocalPipelineEngine, Outbox, Pipeline, Query } from "@tractorbeam/pipelines";
+import {
+  desc,
+  eq,
+  Inbox,
+  LocalPipelineEngine,
+  Outbox,
+  Pipeline,
+  Query,
+} from "@tractorbeam/pipelines";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,9 +27,9 @@ const Documents = Inbox.make("Documents", {
 });
 
 const current = Query.from(Documents)
-  .latestBy(
+  .distinctOn(
     (d) => d.id,
-    (d) => d.revision,
+    (d) => [desc(d.revision)],
   )
   .where((d) => eq(d.deleted, false))
   .select((d) => ({ id: d.id, text: d.text }));

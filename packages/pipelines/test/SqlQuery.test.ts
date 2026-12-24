@@ -246,11 +246,7 @@ it("runs long predicates and arithmetic under Durable Object SQL limits", () => 
     const terms = Array.from({ length: 12 }, (_, i) => Query.gt(r.id, i));
     const sum = terms.reduce((total) => Query.add(total, 1), Query.add(r.id, 1));
 
-    return {
-      result: Query.when(Query.and(r.flag, ...terms), sum).otherwise(
-        Query.when(r.flag, Query.mul(r.x, 2)).otherwise(0),
-      ),
-    };
+    return { every: Query.and(r.flag, ...terms), sum };
   });
 
   expect(
@@ -261,8 +257,21 @@ it("runs long predicates and arithmetic under Durable Object SQL limits", () => 
         { id: 12, flag: false, x: huge },
       ],
     }),
-  ).toEqual([{ result: 0 }, { result: 25 }, { result: 6 }]);
+  ).toEqual([
+    { every: false, sum: 24 },
+    { every: false, sum: 25 },
+    { every: true, sum: 25 },
+  ]);
 });
+
+// Rows with 40 more columns, which their type leaves out.
+const wide = () =>
+  Query.from(
+    q().select((r) => ({
+      ...r,
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`c${i}`, r.id])),
+    })),
+  ) as unknown as ReturnType<typeof q>;
 
 const queries: Record<string, Query.Query<any>> = {
   "whole rows": q().select((r) => ({ r })),
@@ -274,8 +283,8 @@ const queries: Record<string, Query.Query<any>> = {
     greatest: Query.greatest(r.x, r.y),
     coalesce: Query.coalesce(r.n, r.x),
   })),
-  "an overflow only on the branch taken": q().select((r) => ({
-    v: Query.when(Query.lt(r.x, 1), Query.mul(r.x, 1e300)).otherwise(null),
+  "an overflow only in a fallback that is read": q().select((r) => ({
+    v: Query.coalesce(r.n, Query.mul(r.x, 1e300)),
   })),
   predicates: q().select((r) => ({
     lt: Query.lt(r.x, r.y),
@@ -284,6 +293,23 @@ const queries: Record<string, Query.Query<any>> = {
     or: Query.or(r.flag, Query.gt(r.x, 0)),
     isNull: Query.isNull(r.n),
     present: Query.isNotNull(r.maybe),
+  })),
+  lists: q().select((r) => ({
+    numbers: Query.inArray(r.n, [0, 1, 2]),
+    text: Query.inArray(r.s, ["10", "a"]),
+    flag: Query.inArray(r.flag, [true]),
+    none: Query.inArray(r.x, []),
+  })),
+  cases: q().select((r) => ({
+    text: Query.caseWhen(r.flag, "yes").else(r.s),
+    number: Query.caseWhen(Query.gt(r.x, 0), r.x).else(null),
+    nested: Query.caseWhen(r.flag, true).else(Query.caseWhen(Query.isNull(r.n), "none").else(r.n)),
+  })),
+  "an overflow only in the branch taken": q().select((r) => ({
+    v: Query.caseWhen(Query.lt(r.x, 1), Query.mul(r.x, 1e300)).else(null),
+  })),
+  "a window that overflows, in either branch": q().select((r) => ({
+    v: Query.caseWhen(r.flag, 0).else(Query.sum(Query.mul(r.x, 10)).over({ orderBy: r.id })),
   })),
   option: q()
     .where((r) => Query.isSome(r.option))
@@ -318,29 +344,29 @@ const queries: Record<string, Query.Query<any>> = {
     .limit(3)
     .select((r) => ({ id: r.id })),
   "latest bigint, if unique": q()
-    .latestBy(
+    .distinctOn(
       (r) => r.flag,
-      (r) => r.big,
+      (r) => [Query.desc(r.big)],
     )
     .select((r) => ({ id: r.id })),
   "windows by bigint, if unique": q().select((r) => ({
     id: r.id,
     ids: Query.arrayAgg(r.id).over({ orderBy: r.big }),
   })),
-  "a window with ties, on any branch": q().select((r) => ({
-    v: Query.when(Query.gt(r.id, 1), Query.count().over({ orderBy: r.x })).otherwise(0),
+  "a window with ties, even in an unread fallback": q().select((r) => ({
+    v: Query.coalesce(r.n, Query.count().over({ orderBy: r.x })),
   })),
-  "a window that overflows, on any branch": q().select((r) => ({
-    v: Query.when(
-      r.flag,
+  "a window that overflows, even in an unread fallback": q().select((r) => ({
+    v: Query.coalesce(
+      r.n,
       Query.coalesce(Query.sum(Query.mul(r.x, 10)).over({ orderBy: r.id }), 0),
-    ).otherwise(0),
+    ),
   })),
-  "a window inside a window, on any branch": q().select((r) => ({
-    v: Query.when(
-      Query.isNull(r.n),
+  "a window inside a window, even in an unread fallback": q().select((r) => ({
+    v: Query.coalesce(
+      r.n,
       Query.count(Query.count().over({ orderBy: r.y })).over({ orderBy: r.id }),
-    ).otherwise(0),
+    ),
   })),
   "windows over absent values": q().select((r) => ({
     sum: Query.sum(r.gap).over({ orderBy: r.id }),
@@ -351,9 +377,9 @@ const queries: Record<string, Query.Query<any>> = {
     .limit(2)
     .select((r) => ({ id: r.id })),
   "latest number or bigint": q()
-    .latestBy(
+    .distinctOn(
       (r) => Query.eq(r.id, r.id),
-      (r) => r.either,
+      (r) => [Query.desc(r.either)],
     )
     .select((r) => ({ id: r.id })),
   "windows by numbers or bigints": q().select((r) => ({
@@ -366,9 +392,20 @@ const queries: Record<string, Query.Query<any>> = {
   "left join": q()
     .leftJoin(items, (a, b) => Query.and(Query.eq(a.s, b.s), Query.lt(a.id, b.id)))
     .select((r) => ({ a: r.left.id, b: r.right.id, maybe: r.right.maybe, big: r.right.big })),
-  "an absent field stays absent": q()
-    .extend((r) => ({ again: r.maybe, far2: r.far }))
-    .select((r) => r),
+  // Too wide to keep every column apart, so the compiler packs each side into one.
+  "a wide join of a join": wide()
+    .leftJoin(items, (a, b) => Query.eq(a.s, b.s))
+    .leftJoin(
+      wide().select((r) => r),
+      (pair, c) => Query.eq(pair.left.id, c.id),
+    )
+    .select((r) => ({
+      a: r.left.left.id,
+      b: r.left.right.id,
+      c: r.right.id,
+      big: r.left.right.big,
+    })),
+  "an absent field stays absent": q().select((r) => ({ ...r, again: r.maybe, far2: r.far })),
   vectors: Query.from(points)
     .crossJoin(points)
     .select((r) => ({ v: Query.cosineSimilarity(r.left.v, r.right.v) })),

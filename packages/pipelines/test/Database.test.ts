@@ -74,11 +74,13 @@ describe("storage", () => {
   it.effect("queries resolve bound sources through nested reads and joins", () =>
     Effect.gen(function* () {
       const db = yield* Database;
-      const value = Internal.from(Internal.bound(7)).select(({ at }) => ({ at }));
-      const nested = Internal.relation("nested", value.schema, value);
+      const At = Schema.Struct({ at: Schema.Finite });
+      const bound = { id: "bound", schema: At, values: [{ at: 7 }] };
+      const value = Internal.from(bound).select(({ at }) => ({ at }));
+      const nested = { kind: "view" as const, id: "nested", schema: At, source: value };
 
       const matching = Internal.from(nested)
-        .semiJoin(Internal.bound(7), (row, bound) => eq(row.at, bound.at))
+        .whereExists(bound, (row, bound) => eq(row.at, bound.at))
         .select((row) => row);
 
       const direct = yield* db.rows(value);
@@ -175,13 +177,13 @@ describe("storage", () => {
         const amounts = Internal.view(
           "amounts",
           Query.from(charges).select(({ n }) => ({ n })),
-          { keeps: "every" },
+          { materialized: "every" },
         );
 
         const total = Internal.view(
           "total",
           Internal.from(amounts).aggregate(({ n }) => ({ sum: Query.sum(n) })),
-          { keeps: "every" },
+          { materialized: "every" },
         );
 
         yield* db.defineTable(charges);
@@ -244,7 +246,7 @@ describe("storage", () => {
   it.effect("a subscriber sees each commit without waiting for the clock", () =>
     Effect.gen(function* () {
       const db = yield* Database;
-      const jobsView = Internal.view("jobsView", all, { keeps: "every" });
+      const jobsView = Internal.view("jobsView", all, { materialized: "every" });
       yield* db.defineTable(jobs);
       yield* db.defineView(jobsView, [jobs]);
 
@@ -319,17 +321,17 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
         Query.from(jobs)
           .where((job) => eq(job.state, state))
           .select(({ id }) => ({ id })),
-        { keeps: "latest" },
+        { materialized: true },
       );
 
     // A union reads kept and computed members together, with every duplicate.
     const twice = (kept: View<unknown>) => {
-      const source = {
+      const both = {
+        id: "both",
         schema: Id,
-        union: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
+        unionAll: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
       };
 
-      const both = Internal.relation("both", Id, source);
       return Internal.view(
         "twice",
         Query.from(both).select((row) => row),
@@ -451,7 +453,7 @@ it.effect("reopening reuses installed views without replacing unrelated tables o
     const sql = yield* SqlClient.SqlClient;
     yield* sql`CREATE VIEW tb_view_0 AS SELECT 42 AS n`;
     yield* sql`CREATE TABLE tb_view_1 (n INTEGER)`;
-    const jobsView = Internal.view("jobsView", all, { keeps: "every" });
+    const jobsView = Internal.view("jobsView", all, { materialized: "every" });
 
     const open = Effect.gen(function* () {
       const db = yield* Database;

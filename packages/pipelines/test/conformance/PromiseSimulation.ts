@@ -86,9 +86,9 @@ const Texts = View.make("Texts", {
 });
 
 const current = Query.from(Texts)
-  .latestBy(
+  .distinctOn(
     (t) => t.key,
-    (t) => t.at,
+    (t) => [Query.desc(t.at)],
   )
   .select((t) => ({ id: t.id, vector: Embed.call(t.text) }));
 
@@ -162,7 +162,7 @@ export function suite<E, SE>(
         const disk = new DatabaseSync(filename);
         yield* Effect.addFinalizer(() => Effect.sync(() => disk.close()));
 
-        // Revisions are unique, as `latestBy` requires.
+        // Revisions are unique, as `distinctOn` requires.
         const ranked = docs
           .map((_, id) => id)
           .toSorted((a, b) => revisions[a]! - revisions[b]! || a - b);

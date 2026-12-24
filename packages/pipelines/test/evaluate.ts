@@ -195,7 +195,7 @@ export function evaluate(
       return windows.get(node)!.get(row);
     }
 
-    if (node.op === "when" || node.op === "coalesce") {
+    if (node.op === "caseWhen" || node.op === "coalesce") {
       const first = read(node.args[0]!, row, original);
 
       if (withheld(first)) {
@@ -236,11 +236,17 @@ export function evaluate(
       return reason;
     }
 
+    if (node.op === "object") {
+      return Object.fromEntries(node.keys.map((key, index) => [key, args[index]]));
+    }
+
     const [a, b] = args as [number, number];
 
     switch (node.op) {
       case "eq":
         return a === b;
+      case "inArray":
+        return args.slice(1).includes(a);
       case "gt":
         return a > b;
       case "lt":
@@ -388,8 +394,8 @@ export function evaluate(
           }
         }
 
-        if (step.join === "semi" || step.join === "anti") {
-          return matches.length > 0 === (step.join === "semi") ? [item] : [];
+        if (step.join === "exists" || step.join === "notExists") {
+          return matches.length > 0 === (step.join === "exists") ? [item] : [];
         }
 
         if (step.join === "left" && !matches.length) {
@@ -450,31 +456,29 @@ export function evaluate(
         const row = { ...key, ...result };
         return { row, original: row };
       });
-    } else if ("latestBy" in step) {
+    } else if ("distinctOn" in step) {
       const candidates = rows.flatMap((item) => {
-        const key = read(step.latestBy, item.row, item.original);
-        const order = read(step.orderBy, item.row, item.original);
-        return missing([key, order]) ? [] : [{ item, key, order: [order] as Order }];
+        const key = read(step.distinctOn, item.row, item.original);
+        const order = step.orderBy.map(({ node }) => read(node, item.row, item.original));
+        return missing([key, ...order]) ? [] : [{ item, key, order: order as Order[number][] }];
       });
+
+      const descending = step.orderBy.map(({ direction }) => direction === "desc");
 
       rows = Array.from(
         Map.groupBy(candidates, ({ key }) => encode(key)).values(),
-        (group) => rank("latestBy", group).at(-1)!.item,
+        (group) => rank("distinctOn", group, descending)[0]!.item,
       );
     } else {
-      const fields = "extend" in step ? step.extend : step.select;
-
       rows = rows.flatMap((item) => {
-        const values = project(fields, item);
+        const values = project(step.select, item);
 
         if (values.some(([, v]) => withheld(v))) {
           return [];
         }
 
         const result = Object.fromEntries(values);
-        return "extend" in step
-          ? [{ ...item, row: { ...(item.row as object), ...result } }]
-          : [{ row: result, original: result }];
+        return [{ row: result, original: result }];
       });
     }
   }
