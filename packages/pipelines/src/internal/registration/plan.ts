@@ -3,11 +3,13 @@ import * as Graph from "effect/Graph";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 import { type Reads, table } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import * as PhysicalCall from "../execution/attempt.ts";
 import * as LogicalCall from "../execution/call.ts";
+import * as Usage from "../execution/usage.ts";
 import * as Fn from "../fn.ts";
 import * as Outbox from "../outbox.ts";
 import {
@@ -143,7 +145,8 @@ function execution(name: (kind: string) => string) {
     key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
   });
 
-  return { logicalCalls, physicalCalls, dependencies };
+  const usage = table(name("usage"), Usage.Stored, { key: (row) => row.physicalCallId });
+  return { logicalCalls, physicalCalls, dependencies, usage };
 }
 
 // Only a single procedure's rows can use its codecs. Writes know the procedure;
@@ -179,7 +182,21 @@ function history(
     ),
   );
 
-  return { id, outbox, logical, physical, logicalCalls, physicalCalls, decodeInput, decodeResult };
+  const usage = from(tables.usage)
+    .where((row) => eq(row.functionId, id))
+    .select((row) => Struct.omit(row, ["functionId"]));
+
+  return {
+    id,
+    outbox,
+    logical,
+    physical,
+    logicalCalls,
+    physicalCalls,
+    usage,
+    decodeInput,
+    decodeResult,
+  };
 }
 
 // Where a query finds the recorded outcomes of a function's calls.
@@ -250,8 +267,9 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   const historyReads = new Map<string, Query<Fields>>();
 
   for (const fn of pipeline.functions) {
-    const { logicalCalls, physicalCalls } = histories.get(fn.id)!;
+    const { logicalCalls, physicalCalls, usage } = histories.get(fn.id)!;
     historyReads.set(fn.logicalCalls.id, LogicalCall.visible(logicalCalls));
+    historyReads.set(fn.usage.id, usage);
 
     historyReads.set(
       fn.dependencies.id,
@@ -465,7 +483,7 @@ function ordered(
   for (const fn of pipeline.functions) {
     const callers = plans.filter(({ view }) => calledFunctions(view.query).includes(fn.id));
 
-    for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
+    for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies, fn.usage]) {
       producers.set(id, callers);
     }
   }

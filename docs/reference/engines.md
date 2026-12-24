@@ -77,6 +77,8 @@ npx tractorbeam inspect
 
 `inspect` shows the [execution profile](fn.md#count-attempts-and-retries) for each function and outbox across runs. Check `retries` even when `failed` is zero: a later attempt can succeed. A handler can send several provider requests or none, so these counts alone can't tell you what the provider billed.
 
+For `Ai.generateObject` and `Ai.embed`, `inspect` also shows [provider token counts](ai.md#measure-provider-usage). In `inspect --json`, compare `usage[].reports` with `inputReports` and `outputReports` to see how many reports contributed to each total. A total is `null` if no report included that count.
+
 Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
 
 ### Check work from a script or coding agent

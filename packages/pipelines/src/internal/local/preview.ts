@@ -5,7 +5,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
-import { summarize } from "../fn.ts";
+import { totals } from "../execution/usage.ts";
+import { Operation, summarize } from "../fn.ts";
 import {
   count,
   eq,
@@ -184,9 +185,8 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
 
-  const { histories, tables } = yield* Effect.fromResult(
-    PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline)),
-  );
+  const logical = Pipeline.plan(pipeline.id, pipeline);
+  const { histories, tables } = yield* Effect.fromResult(PipelinePlan.make(logical));
 
   return yield* sql
     .withTransaction(
@@ -205,7 +205,16 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
           functions.push({ name, ...profile! });
         }
 
-        return { pipeline: pipeline.id, functions };
+        const usage = [];
+
+        for (const fn of logical.functions) {
+          if (fn[Operation]) {
+            const [counts] = yield* db.rows(totals(histories.get(fn.id)!.usage));
+            usage.push({ name: fn.id, ...counts! });
+          }
+        }
+
+        return { pipeline: pipeline.id, functions, usage };
       }),
     )
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);

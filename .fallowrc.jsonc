@@ -79,6 +79,7 @@
           "execution/attempt.ts",
           "execution/call.ts",
           "execution/replay.ts",
+          "execution/usage.ts",
           "query/**",
         ],
       },

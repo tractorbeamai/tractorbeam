@@ -432,6 +432,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
         yield* tx.put(physical, PhysicalCall.finish(running, known, at));
 
+        if (PhysicalCall.Outcome.$is("Replied")(known) && known.usage) {
+          yield* tx.put(plan.usage, { functionId: id, physicalCallId, ...known.usage });
+        }
+
         if (PhysicalCall.Outcome.$is("Rejected")(known)) {
           return yield* move(id, membersOf(running), (call) => LogicalCall.stop(call, known.error));
         }

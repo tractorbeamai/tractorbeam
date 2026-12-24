@@ -43,7 +43,7 @@ it.effect("two traces with the same text share one embedding", () =>
           inputs.push(...request.inputs);
           return {
             results: request.inputs.map(() => [0.6, -0.8]),
-            usage: { inputTokens: undefined },
+            usage: { inputTokens: 7 },
           };
         }),
     });
@@ -58,9 +58,13 @@ it.effect("two traces with the same text share one embedding", () =>
         Traces.insert(["a", "b"].map((id) => ({ id, details: { text: "timeout" } }))),
       );
 
-      return yield* search.evaluate(
+      const results = yield* search.evaluate(
         Query.from(Traces).select((t) => ({ vector: Embed.call(t.details.text) })),
       );
+
+      const usage = yield* search.evaluate(Query.from(Embed.usage).select((u) => u));
+      expect(usage).toMatchObject([{ inputTokens: 7, outputTokens: null, cacheReadTokens: null }]);
+      return results;
     }).pipe(
       Effect.provide(LocalPipelineEngine.layerSql(Search).pipe(Layer.provide(Sql))),
       Effect.provideService(EmbeddingModel.EmbeddingModel, model),
@@ -69,6 +73,100 @@ it.effect("two traces with the same text share one embedding", () =>
     expect(rows).toEqual([{ vector: [0.6, -0.8] }, { vector: [0.6, -0.8] }]);
     expect(inputs).toEqual(["timeout"]);
   }),
+);
+
+it.effect("usage follows physical replies through invalid output, retry and reuse", () =>
+  Effect.gen(function* () {
+    let calls = 0;
+
+    const model = yield* LanguageModel.make({
+      generateText: () =>
+        Effect.sync(() => {
+          calls++;
+          return [
+            { type: "response-metadata" as const, modelId: "test-model" },
+            { type: "text" as const, text: calls === 1 ? "{}" : '{"answer":1}' },
+            {
+              type: "finish" as const,
+              reason: "stop" as const,
+              usage: {
+                inputTokens: { total: 13, uncached: 9, cacheRead: 4, cacheWrite: 0 },
+                outputTokens: {
+                  total: calls === 1 ? undefined : 5,
+                  text: undefined,
+                  reasoning: undefined,
+                },
+              },
+            },
+          ];
+        }),
+      streamText: () => Stream.empty,
+    });
+
+    const Detect = Ai.generateObject("Detect", {
+      input: Schema.String,
+      output: Schema.Struct({ answer: Schema.Int }),
+      prompt: (text) => Ai.prompt`${text}`,
+      retry: { maxAttempts: 2 },
+    });
+
+    const other = Ai.embed("Other");
+    const review = Pipeline.make("Review", { inboxes: [Traces], functions: [Detect, other] });
+
+    const embedding = yield* EmbeddingModel.make({
+      embedMany: () => Effect.die("unexpected embedding"),
+    });
+
+    const run = Effect.gen(function* () {
+      const service = yield* review;
+      yield* service.evaluate(Traces.insert([{ id: "a", details: { text: "private" } }]));
+
+      yield* service.evaluate(
+        Query.from(Traces).select((t) => ({ answer: Detect.call(t.details.text) })),
+      );
+
+      return yield* service.evaluate(
+        Query.from(Detect.usage)
+          .join(Detect.physicalCalls, (u, p) => Query.eq(u.physicalCallId, p.physicalCallId))
+          .unnest(({ right }) => ({ member: right.calls }))
+          .select(({ member, left }) => ({
+            attempt: member.attempt,
+            model: left.model,
+            output: left.outputTokens,
+          })),
+      );
+    }).pipe(
+      Effect.provide(LocalPipelineEngine.layerSql(review)),
+      Effect.provideService(LanguageModel.LanguageModel, model),
+      Effect.provideService(EmbeddingModel.EmbeddingModel, embedding),
+    );
+
+    const initial = yield* run;
+    const reopened = yield* run;
+    expect(calls).toBe(2);
+
+    for (const rows of [initial, reopened]) {
+      expect(rows.toSorted((a, b) => a.attempt - b.attempt)).toEqual([
+        { attempt: 1, model: "test-model", output: null },
+        { attempt: 2, model: "test-model", output: 5 },
+      ]);
+    }
+
+    const report = yield* LocalPipelineEngine.inspect(review);
+
+    expect(report.usage).toMatchObject([
+      {
+        name: "Detect",
+        reports: 2,
+        inputTokens: 26,
+        outputTokens: 5,
+        outputReports: 1,
+        cacheReadTokens: 8,
+        cacheWriteTokens: 0,
+      },
+      { name: "Other", reports: 0, inputTokens: null, outputTokens: null },
+    ]);
+  }).pipe(Effect.provide(Sql)),
 );
 
 it.effect.prop(
