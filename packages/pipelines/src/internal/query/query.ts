@@ -161,9 +161,9 @@ export const min = numeric("min");
 export const max = numeric("max");
 export const avg = numeric("avg");
 
-// Which row a column was read from. `extend` and `unnest` add columns to a row,
-// so later steps can still use earlier ones. A join or aggregation replaces the
-// row, and then the same path means something else.
+// Which row a column was read from. `unnest` adds a column to a row, so later steps
+// can still use earlier ones. A join or aggregation replaces the row, and then the
+// same path means something else.
 type Scope = { readonly extends?: Scope };
 const scopes = new WeakMap<Node, Scope>();
 
@@ -553,7 +553,6 @@ export type Step =
   | { readonly distinct: true }
   | { readonly join: Join; readonly right: Plan; readonly on: Node }
   | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, AggregateNode>> }
-  | { readonly extend: Projection }
   | { readonly unnest: Node; readonly as: string }
   | { readonly orderBy: readonly OrderNode[]; readonly limit: number }
   | { readonly distinctOn: Node; readonly orderBy: readonly OrderNode[] };
@@ -722,7 +721,7 @@ export function expressions(step: Step): readonly Node[] {
     return [];
   }
 
-  return Object.values("extend" in step ? step.extend : step.select);
+  return Object.values(step.select);
 }
 
 type Window = Extract<Node, { window: AggregateNode }>;
@@ -952,20 +951,6 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     return new Rows(this.#from, this.#row, [...this.#steps, { distinctOn, orderBy }], this.#scope);
   }
 
-  extend<const P extends Selection<R>>(build: (row: C) => P & Partial<Record<keyof C, never>>) {
-    const fields = build(this.#row);
-
-    const scope = { extends: this.#scope };
-    const bound = columns<R, Selected<P>>(schemasOf<P>(fields), [], scope);
-
-    return new Rows(
-      this.#from,
-      { ...this.#row, ...bound },
-      [...this.#steps, { extend: project(fields, this.#scope) }],
-      scope,
-    );
-  }
-
   select<const P extends Selection<R>>(
     build: (row: C) => P,
   ): Query<Selected<P>> & { readonly distinct: () => Query<Selected<P>> } {
@@ -998,7 +983,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 
 export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
   const schema = "materialized" in input ? input.query.schema : input.schema;
-  // An empty path denotes the original input row, independent of later extensions.
+  // An empty path denotes the original input row, without the columns that unnest adds.
   const scope: Scope = {};
   const row = column<R, typeof schema>(schema, [], scope);
 

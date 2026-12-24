@@ -263,7 +263,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
     {
       kind: Arbitrary.schema(Schema.Literals(["optional", "optionalKey", "nullish"])),
       nullable: Arbitrary.schema(Schema.Boolean),
-      shape: Arbitrary.schema(Schema.Literals(["select", "extend", "groupBy", "leftJoin"])),
+      shape: Arbitrary.schema(Schema.Literals(["select", "subquery", "groupBy", "leftJoin"])),
       values: Arbitrary.array(
         Arbitrary.schema(Schema.Literals(["absent", "undefined", "null", "number"])),
         { minLength: 1, maxLength: 4 },
@@ -300,8 +300,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
       const query = {
         select: () => source.select((r) => ({ id: r.id, out: r.field })),
-        extend: () =>
-          source.extend((r) => ({ out: r.field })).select((r) => ({ id: r.id, out: r.out })),
+        subquery: () =>
+          Query.from(source.select((r) => ({ ...r, out: r.field }))).select((r) => ({
+            id: r.id,
+            out: r.out,
+          })),
         groupBy: () => source.groupBy((r) => ({ id: r.id, out: r.field })).aggregate(() => ({})),
         leftJoin: () =>
           source

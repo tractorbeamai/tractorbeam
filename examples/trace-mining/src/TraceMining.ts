@@ -115,14 +115,17 @@ const Canonicalize = analyze(
 
 const Embed = Ai.embed("Embed", inference);
 
+const screened = Query.from(Traces)
+  .where((t) => gt(t.outputTokens, 1_000))
+  .select((t) => ({
+    ...t,
+    thrashing: Thrashing.call(t.messages),
+    abandoned: Abandonment.call(t.messages),
+    hallucination: Hallucination.call(t.messages),
+  }));
+
 const Candidates = View.make("Candidates", {
-  query: Query.from(Traces)
-    .where((t) => gt(t.outputTokens, 1_000))
-    .extend((t) => ({
-      thrashing: Thrashing.call(t.messages),
-      abandoned: Abandonment.call(t.messages),
-      hallucination: Hallucination.call(t.messages),
-    }))
+  query: Query.from(screened)
     .where((t) => or(t.thrashing.detected, t.abandoned.detected, t.hallucination.detected))
     .select((t) => ({
       traceId: t.id,
@@ -157,22 +160,27 @@ export const FailedExtractions = Query.from(ExtractFailures.logicalCalls)
   .where((c) => eq(c.status._tag, "Failed"))
   .select((c) => ({ input: c.input, error: c.status.error }));
 
+const diagnosed = Query.from(Suspicious)
+  .unnest((t) => ({ failure: t.findings.failures }))
+  .where((t) => gt(t.failure.severity, 0.5))
+  .select((t) => ({ ...t, diagnosis: Diagnose.call(t.failure) }));
+
+const labeled = Query.from(diagnosed).select((t) => ({
+  ...t,
+  label: Canonicalize.call(t.diagnosis.rootCause),
+}));
+
 export const Failures = View.make("Failures", {
-  query: Query.from(Suspicious)
-    .unnest((t) => ({ failure: t.findings.failures }))
-    .where((t) => gt(t.failure.severity, 0.5))
-    .extend((t) => ({ diagnosis: Diagnose.call(t.failure) }))
-    .extend((t) => ({ label: Canonicalize.call(t.diagnosis.rootCause) }))
-    .select((t) => ({
-      traceId: t.traceId,
-      model: t.model,
-      traceTokens: t.tokens,
-      task: t.task.category,
-      tool: t.failure.tool,
-      evidence: t.failure.evidence,
-      recoverable: t.diagnosis.recoverable,
-      category: t.label.category,
-    })),
+  query: Query.from(labeled).select((t) => ({
+    traceId: t.traceId,
+    model: t.model,
+    traceTokens: t.tokens,
+    task: t.task.category,
+    tool: t.failure.tool,
+    evidence: t.failure.evidence,
+    recoverable: t.diagnosis.recoverable,
+    category: t.label.category,
+  })),
 });
 
 export const FailureModes = View.make("FailureModes", {
@@ -193,9 +201,7 @@ const Dashboard = Outbox.make("Dashboard", {
 
 // Only search needs vectors. Repeated labels across tools and models share a call.
 const Search = Outbox.make("Search", {
-  query: Query.from(Failures)
-    .extend((f) => ({ embedding: Embed.call(f.category) }))
-    .select((f) => f),
+  query: Query.from(Failures).select((f) => ({ ...f, embedding: Embed.call(f.category) })),
   to: ({ changes }) => Console.log("Search index changes", changes.length),
 });
 

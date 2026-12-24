@@ -133,8 +133,7 @@ it.prop(
           expected = expected.map((r) => ({ a: r.b, b: r.a }));
           break;
         case "alias":
-          query = rows
-            .extend((r) => ({ copy: r.a }))
+          query = Query.from(rows.select((r) => ({ ...r, copy: r.a })))
             .where((r) => isNotNull(r.copy))
             .select((r) => ({ a: r.copy, b: r.b }));
 
@@ -259,7 +258,11 @@ it.prop(
 );
 
 it("a callback can use columns of its own row, including those from earlier steps", () => {
-  const rows = Query.from(Pairs);
+  const Lists = Inbox.make("Lists", {
+    schema: Schema.Struct({ a: nullable, b: nullable, cs: Schema.Array(Schema.Int) }),
+  });
+
+  const rows = Query.from(Lists);
   type Row = Parameters<Parameters<typeof rows.where>[0]>[0];
   let captured!: Row;
 
@@ -269,13 +272,17 @@ it("a callback can use columns of its own row, including those from earlier step
   });
 
   const query = kept
-    .extend((r) => ({ c: r.b }))
+    .unnest((r) => ({ c: r.cs }))
     .where(() => eq(captured.a, captured.b))
     .select((r) => ({ a: captured.a, c: r.c }));
 
-  expect(evaluate(query, new Map([[Pairs.id, pairs]]), noCalls)).toEqual([
-    { a: 0, c: 0 },
-    { a: 1, c: 1 },
+  const lists = pairs.map((pair) => ({ ...pair, cs: [7, 8] }));
+
+  expect(evaluate(query, new Map([[Lists.id, lists]]), noCalls)).toEqual([
+    { a: 0, c: 7 },
+    { a: 0, c: 8 },
+    { a: 1, c: 7 },
+    { a: 1, c: 8 },
   ]);
 });
 
@@ -299,7 +306,6 @@ it("columns of another row are rejected wherever they appear in a callback", () 
     () => other.where((r) => and(isNull(r.a), or(isNull(r.b), isNull(outer.b)))),
     () => other.join(Pairs, (_, right) => eq(right.a, outer.a)),
     () => rows.join(Pairs, (_, right) => eq(right.a, outer.a)),
-    () => other.extend(() => ({ c: outer.a })),
     () => other.select(() => ({ row: outer })),
     () => other.select(() => ({ n: window() })),
     () => other.groupBy(() => ({ a: outer.a })).aggregate(() => ({ n: Query.count() })),

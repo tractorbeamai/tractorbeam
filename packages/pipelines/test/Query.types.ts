@@ -25,7 +25,7 @@ import {
   Investigations,
   Model,
   Traces,
-  withAnalysis,
+  analyzed as analyzedTraces,
 } from "../../../examples/analytics/src/Analytics.ts";
 import { Suspicious } from "../../../examples/trace-mining/src/TraceMining.ts";
 
@@ -135,7 +135,7 @@ EmbedTrace.toLayer({
 
 // @ts-expect-error A scalar handler must return the full analysis.
 AnalyzeTrace.toLayer({ run: (text) => Effect.succeed(text) });
-const analyzed = FailedTraces.pipe(withAnalysis);
+const analyzed = Query.from(analyzedTraces);
 
 const totals = FailedTraces.groupBy((t) => ({ status: t.status })).aggregate((t) => ({
   requests: Query.count(),
@@ -340,8 +340,6 @@ FailedTraces.where((t) => eq(t.status, "failure"));
 FailedTraces.where((t) => gt(t.messages, 1000));
 // @ts-expect-error Predicates must produce boolean expressions.
 FailedTraces.where((t) => t.messages);
-// @ts-expect-error Extensions cannot overwrite existing columns.
-FailedTraces.extend((t) => ({ id: t.messages }));
 // @ts-expect-error AnalyzeTrace requires text.
 Query.from(Embeddings).select((t) => ({ analysis: AnalyzeTrace.call(t.vector) }));
 // @ts-expect-error Writers receive the declared row, without the raw messages.

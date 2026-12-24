@@ -123,7 +123,14 @@ export function generate(choices: readonly number[]) {
           steps.push({ where: bool(columns, 3) });
           break;
         case 1:
-          steps.push({ extend: { [name]: num(columns, 3) } });
+          // Adds a column to the row, whose own columns include the sides of a join.
+          steps.push({
+            select: {
+              ...Object.fromEntries(columns.map(({ path: [top] }) => [top!, { path: [top!] }])),
+              [name]: num(columns, 3),
+            },
+          });
+
           columns = [...columns, { path: [name], unique: false }];
           break;
         case 2: {

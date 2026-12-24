@@ -69,20 +69,27 @@ export function issues<N extends string>(connection: ReturnType<typeof make<N>>)
     run: ({ nodeId }) => Effect.flatMap(connection, (client) => client.getIssue(nodeId)),
   });
 
+  const changes = Query.from(Events)
+    .where((e) => eq(e.event, "issues"))
+    .select((e) => ({ offset: e.offset, change: Decode.call(e) }));
+
   // Elect before filtering: a deletion must displace the previous live row.
   // TODO: Reconcile missed or late notifications with a paginated snapshot.
   // A failed read alone cannot distinguish deletion from revoked access.
+  const current = Query.from(changes)
+    .distinctOn(
+      (e) => e.change.nodeId,
+      (e) => [desc(e.offset)],
+    )
+    .where((e) => eq(e.change.deleted, false))
+    .select((e) => ({ id: e.change.nodeId, issue: Fetch.call(e.change.refresh) }));
+
   const Issues = View.make(`${connection.id}/Issues`, {
-    query: Query.from(Events)
-      .where((e) => eq(e.event, "issues"))
-      .extend((e) => ({ change: Decode.call(e) }))
-      .distinctOn(
-        (e) => e.change.nodeId,
-        (e) => [desc(e.offset)],
-      )
-      .where((e) => eq(e.change.deleted, false))
-      .extend((e) => ({ issue: Fetch.call(e.change.refresh) }))
-      .select((e) => ({ id: e.change.nodeId, title: e.issue.title, state: e.issue.state })),
+    query: Query.from(current).select((e) => ({
+      id: e.id,
+      title: e.issue.title,
+      state: e.issue.state,
+    })),
   });
 
   return {

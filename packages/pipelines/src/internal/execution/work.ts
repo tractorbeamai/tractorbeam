@@ -394,22 +394,26 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
     .where((call) => eq(call.status, "Suspended"))
     .select((call) => call);
 
+  // `first` also counts the calls that aren't due yet.
+  const startable = from({ id: "startable", schema: Call, unionAll: [fresh, resumed] })
+    .whereNotExists(
+      from(idle)
+        .whereNotExists(
+          { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
+          (call, { id }) => eq(call.id, id),
+        )
+        .select((call) => call),
+      (call, { id }) => eq(call.logicalCallId, id),
+    )
+    .whereNotExists(blocked, (call, { id }) => eq(call.logicalCallId, id))
+    .select((call) => ({
+      ...call,
+      first: min(call.sequence).over({ orderBy: call.sequence, partitionBy: call.lane }),
+    }));
+
   return view(
     "queue",
-    from({ id: "startable", schema: Call, unionAll: [fresh, resumed] })
-      .whereNotExists(
-        from(idle)
-          .whereNotExists(
-            { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
-            (call, { id }) => eq(call.id, id),
-          )
-          .select((call) => call),
-        (call, { id }) => eq(call.logicalCallId, id),
-      )
-      .whereNotExists(blocked, (call, { id }) => eq(call.logicalCallId, id))
-      .extend((call) => ({
-        first: min(call.sequence).over({ orderBy: call.sequence, partitionBy: call.lane }),
-      }))
+    from(startable)
       .whereExists({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
         lte(call.readyAt, at),
       )

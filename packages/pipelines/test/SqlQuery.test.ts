@@ -266,8 +266,11 @@ it("runs long predicates and arithmetic under Durable Object SQL limits", () => 
 
 // Rows with 40 more columns, which their type leaves out.
 const wide = () =>
-  q().extend((r) =>
-    Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`c${i}`, r.id])),
+  Query.from(
+    q().select((r) => ({
+      ...r,
+      ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`c${i}`, r.id])),
+    })),
   ) as unknown as ReturnType<typeof q>;
 
 const queries: Record<string, Query.Query<any>> = {
@@ -385,9 +388,7 @@ const queries: Record<string, Query.Query<any>> = {
       c: r.right.id,
       big: r.left.right.big,
     })),
-  "an absent field stays absent": q()
-    .extend((r) => ({ again: r.maybe, far2: r.far }))
-    .select((r) => r),
+  "an absent field stays absent": q().select((r) => ({ ...r, again: r.maybe, far2: r.far })),
   vectors: Query.from(points)
     .crossJoin(points)
     .select((r) => ({ v: Query.cosineSimilarity(r.left.v, r.right.v) })),

@@ -468,19 +468,15 @@ export function evaluate(
         (group) => rank("distinctOn", group, descending)[0]!.item,
       );
     } else {
-      const fields = "extend" in step ? step.extend : step.select;
-
       rows = rows.flatMap((item) => {
-        const values = project(fields, item);
+        const values = project(step.select, item);
 
         if (values.some(([, v]) => withheld(v))) {
           return [];
         }
 
         const result = Object.fromEntries(values);
-        return "extend" in step
-          ? [{ ...item, row: { ...(item.row as object), ...result } }]
-          : [{ row: result, original: result }];
+        return [{ row: result, original: result }];
       });
     }
   }

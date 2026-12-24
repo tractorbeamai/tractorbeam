@@ -72,7 +72,7 @@ type LargeOrder = typeof large.schema.Type;
 
 You can add more steps before choosing your output:
 
-- `where`, `extend`, `unnest`, the joins, `distinctOn` and `orderBy(...).limit(...)` return a builder you can keep extending.
+- `where`, `whereExists`, `whereNotExists`, `unnest`, the joins, `distinctOn` and `orderBy(...).limit(...)` return a builder that takes more steps.
 - `select`, `aggregate` and `groupBy(...).aggregate` finish the query. Only a finished query can be read, named by a view or delivered by an outbox.
 
 ### where
@@ -123,17 +123,21 @@ const failures = Query.from(AnalyzeTrace.logicalCalls)
 
 Filtering with `eq(c.status._tag, "Succeeded")` lets you select `c.status.value` instead. See [Analytics](../../examples/analytics/src/Analytics.ts) for `AnalyzeTrace`.
 
-Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. Use `extend` to name a computed value before testing it.
+Successive filters and `and` combine what each test proves. `or`, comparisons between columns and tests on computed expressions don't narrow the input columns. To narrow a computed value, [name it in a subquery](#use-a-computed-column-in-a-later-step) before testing it.
 
-### extend
+### Use a computed column in a later step
 
-Use `extend` to give a calculation a name you can refer to in later steps. Here `total` includes tax, and the original `amount` and `id` are still available. A new column cannot reuse an existing name.
+As in SQL, a later step can read a computed column only from a subquery. Name the calculation in `select`, then start the next query from the result. Spread the row to keep its other columns, like `SELECT *, amount * 1.2 AS total`. Here `total` includes tax, and `id` is still available:
 
 ```ts
-const taxed = Query.from(Orders)
-  .extend((o) => ({ total: mul(o.amount, 1.2) }))
+const taxed = Query.from(Orders).select((o) => ({ ...o, total: mul(o.amount, 1.2) }));
+
+const largeTotals = Query.from(taxed)
+  .where((o) => gt(o.total, 100))
   .select((o) => ({ id: o.id, total: o.total }));
 ```
+
+The database runs both as one query, and a function called in the subquery runs once for each distinct input. If you name a computed column after an existing one, it replaces that column.
 
 ### unnest
 

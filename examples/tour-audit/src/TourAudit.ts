@@ -60,10 +60,12 @@ ${window}`,
     ),
 });
 
+const claims = Query.from(Turns)
+  .where((t) => eq(eq(t.originalId, t.replacementId), false))
+  .select((t) => ({ ...t, claim: ReadPromise.call(t.conversation) }));
+
 export const Promises = View.make("Promises", {
-  query: Query.from(Turns)
-    .where((t) => eq(eq(t.originalId, t.replacementId), false))
-    .extend((t) => ({ claim: ReadPromise.call(t.conversation) }))
+  query: Query.from(claims)
     .where((t) => eq(t.claim.promise, "moved"))
     .select((t) => ({
       traceId: t.traceId,

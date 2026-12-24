@@ -54,13 +54,18 @@ The [tour audit](../examples/tour-audit/src/TourAudit.ts) gets both booking IDs 
 ```ts
 const claims = Query.from(Turns)
   .where((t) => eq(eq(t.originalId, t.replacementId), false))
-  .extend((t) => ({ claim: ReadPromise.call(t.conversation) }))
-  .select((t) => ({ traceId: t.traceId, turn: t.turn, promise: t.claim.promise }));
+  .select((t) => ({ ...t, claim: ReadPromise.call(t.conversation) }));
+
+const promises = Query.from(claims).select((t) => ({
+  traceId: t.traceId,
+  turn: t.turn,
+  promise: t.claim.promise,
+}));
 ```
 
 `Turns` is an **inbox**. Your application sends it a record of each conversation turn, including the IDs of the original and replacement bookings. If those IDs are the same, there can't be two different bookings to review. The `where` filter lets us rule out those cases without paying for a model call.
 
-For the remaining turns, `ReadPromise` asks the model to interpret the conversation. It can see the customer's request, the booking tool's response and the assistant's reply. The query keeps the model's answer alongside the information you need to find the reply again. For this conversation, it returns `{ traceId: "tour-17", turn: 6, promise: "moved" }`.
+For the remaining turns, `ReadPromise` asks the model to interpret the conversation. It can see the customer's request, the booking tool's response and the assistant's reply. The `promises` query keeps the model's answer alongside the information you need to find the reply again. For this conversation, it returns `{ traceId: "tour-17", turn: 6, promise: "moved" }`.
 
 Notice what we left out of `ReadPromise`: the current status of each booking. A cancellation tomorrow changes whether someone needs to review the reply. It doesn't change what the assistant promised today. Because the input to the [function](reference/fn.md) stays the same, Tractorbeam can reuse the answer.
 

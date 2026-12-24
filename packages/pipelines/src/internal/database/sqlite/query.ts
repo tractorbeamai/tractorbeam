@@ -773,14 +773,10 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       return sql;
     }
 
-    function project(
-      step: Extract<Step, { select: unknown } | { extend: unknown }>,
-      last: boolean,
-    ) {
-      const extend = "extend" in step;
-      const result: Fields = extend ? fields() : new Map();
+    function project(select: Plan["select"], last: boolean) {
+      const result: Fields = new Map();
       let joins = "";
-      const entries = Object.entries(extend ? step.extend : step.select);
+      const entries = Object.entries(select);
 
       const required = entries.every(
         ([, node]) => "path" in node || ("call" in node && "path" in node.argument),
@@ -800,11 +796,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       }
 
       const sql = read(result, joins);
-      columns = columnsOf(result);
-
-      if (!extend) {
-        original = columns;
-      }
+      columns = original = columnsOf(result);
 
       const waiting = [...result].filter(([, v]) => v.waits);
 
@@ -862,7 +854,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       } else if ("distinctOn" in step || "limit" in step) {
         ranked(step);
       } else {
-        project(step, false);
+        project(step.select, false);
       }
     }
 
@@ -872,7 +864,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       window(node);
     }
 
-    const sql = project({ select }, true);
+    const sql = project(select, true);
     return { sql, columns };
   }
 

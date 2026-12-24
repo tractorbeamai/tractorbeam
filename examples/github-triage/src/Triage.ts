@@ -46,10 +46,12 @@ const DecodeIssue = Fn.make("DecodeIssue", {
     ),
 });
 
+const decoded = Query.from(Deliveries)
+  .where((d) => eq(d.event, "issues"))
+  .select((d) => ({ offset: d.offset, issue: DecodeIssue.call(d) }));
+
 const Backlog = View.make("Backlog", {
-  query: Query.from(Deliveries)
-    .where((d) => eq(d.event, "issues"))
-    .extend((d) => ({ issue: DecodeIssue.call(d) }))
+  query: Query.from(decoded)
     .distinctOn(
       (d) => d.issue.id,
       (d) => [desc(d.offset)],
