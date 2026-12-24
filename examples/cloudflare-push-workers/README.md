@@ -32,6 +32,14 @@ In a second terminal, set `URL` to the local API address Alchemy prints. If you 
 
 The classifier is private, but the API accepts unauthenticated requests that can incur model charges. Restrict access before exposing it to other callers. Run `npx alchemy deploy` and set `URL` to the deployed API URL. Run `npx alchemy destroy` to remove the stack.
 
+## Test a real deployment
+
+```sh
+npm run test:deploy
+```
+
+The [test](test/Deploy.test.ts) deploys both Workers to your Cloudflare account under a separate `test_<user>` stage, sends failures through the private classifier, restarts the object and checks that its totals survive. It destroys the stack when it finishes, even if a check fails. If you interrupt it, run it again or run `npx alchemy destroy --stage test_<user>`. Each run takes about a minute and can incur charges.
+
 ## Try it
 
 Send three failures. `callIndex` is the tool call's position in its trace. The API returns `204 No Content` once classification finishes or runs out of attempts:
