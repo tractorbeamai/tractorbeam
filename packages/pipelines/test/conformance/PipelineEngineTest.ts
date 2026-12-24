@@ -633,13 +633,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const present = yield* service.evaluate(
         Query.from(Requests)
-          .semiJoin(history, (r, h) => Query.eq(r.id, h.id))
+          .whereExists(history, (r, h) => Query.eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
       );
 
       const missing = yield* service.evaluate(
         Query.from(Requests)
-          .antiJoin(history, (r, h) => Query.eq(r.id, h.id))
+          .whereNotExists(history, (r, h) => Query.eq(r.id, h.id))
           .select((r) => ({ id: r.id })),
       );
 

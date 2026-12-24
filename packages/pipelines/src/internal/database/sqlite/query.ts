@@ -303,7 +303,7 @@ function columnsIn(nodes: readonly Node[], found = new Set<string>()): Wanted {
 }
 
 /**
- * The same plan without the columns that its reader, or a semi-join inside it, ignores.
+ * The same plan without the columns that its reader, or an `EXISTS` inside it, ignores.
  * Only plain columns go. An expression can fail or withhold a row.
  */
 export function prune(plan: Plan, wanted?: Wanted): Plan {
@@ -319,7 +319,7 @@ export function prune(plan: Plan, wanted?: Wanted): Plan {
         return step;
       }
 
-      const tests = step.join === "semi" || step.join === "anti";
+      const tests = step.join === "exists" || step.join === "notExists";
       return { ...step, right: prune(step.right, tests ? columnsIn([step.on]) : undefined) };
     }),
   };
@@ -649,12 +649,12 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       // SQLite can only use an index for a comparison it sees directly.
       const predicate = on.kind === "boolean" && !on.waits ? on.sql : `${holds(on)} IS 1`;
 
-      if (step.join === "semi" || step.join === "anti") {
+      if (step.join === "exists" || step.join === "notExists") {
         // SQLite indexes a stored relation once, but scans a subquery for every left row.
         const matches = add(right.sql);
 
         store(
-          `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "anti" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${matches} AS r WHERE ${predicate})`,
+          `SELECT ${projection(references(columns, "l"))} FROM ${source} AS l WHERE ${step.join === "notExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${matches} AS r WHERE ${predicate})`,
         );
       } else {
         const outer = step.join === "left";

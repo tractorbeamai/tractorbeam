@@ -80,7 +80,7 @@ describe("storage", () => {
       const nested = { kind: "view" as const, id: "nested", schema: At, source: value };
 
       const matching = Internal.from(nested)
-        .semiJoin(bound, (row, bound) => eq(row.at, bound.at))
+        .whereExists(bound, (row, bound) => eq(row.at, bound.at))
         .select((row) => row);
 
       const direct = yield* db.rows(value);

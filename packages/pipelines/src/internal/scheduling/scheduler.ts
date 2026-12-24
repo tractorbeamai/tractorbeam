@@ -104,7 +104,7 @@ const decide = Effect.fnUntraced(function* (
   const admitted = from(charges).select(({ grant, at, demand }) => ({ grant, at, demand }));
 
   const held = from(charges)
-    .semiJoin(active, (charge, holder) => eq(charge.physicalCallId, holder.id))
+    .whereExists(active, (charge, holder) => eq(charge.physicalCallId, holder.id))
     .select(({ grant, at, demand }) => ({ grant, at, demand }));
 
   const inputs = (demands: readonly unknown[]) => ({

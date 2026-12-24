@@ -392,8 +392,8 @@ export function evaluate(
           }
         }
 
-        if (step.join === "semi" || step.join === "anti") {
-          return matches.length > 0 === (step.join === "semi") ? [item] : [];
+        if (step.join === "exists" || step.join === "notExists") {
+          return matches.length > 0 === (step.join === "exists") ? [item] : [];
         }
 
         if (step.join === "left" && !matches.length) {

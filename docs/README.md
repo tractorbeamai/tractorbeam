@@ -72,12 +72,12 @@ We can now answer the other half of the question using the booking records alone
 
 ```ts
 const duplicates = Query.from(Promises)
-  .semiJoin(booked, (p, t) => eq(p.originalId, t.id))
-  .semiJoin(booked, (p, t) => eq(p.replacementId, t.id))
+  .whereExists(booked, (p, t) => eq(p.originalId, t.id))
+  .whereExists(booked, (p, t) => eq(p.replacementId, t.id))
   .select((p) => p);
 ```
 
-The first `semiJoin` keeps promises where the original booking is active. The second keeps only those where the replacement is also active. A reviewer needs the promise and its location in the conversation, so the query returns the promise itself.
+The first `whereExists` keeps promises where the original booking is active. The second keeps only those where the replacement is also active. A reviewer needs the promise and its location in the conversation, so the query returns the promise itself.
 
 An [outbox](reference/outbox.md) sends changes in this result to the review queue. When both bookings are active, the queue receives an item to add. When someone cancels the original booking, the queue receives the same item to remove. The conversation stays on record.
 

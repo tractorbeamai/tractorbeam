@@ -201,7 +201,7 @@ export const visible = (calls: Calls) =>
 
 export const visibleDependencies = (edges: DependencyTable, parents: Calls) =>
   from(edges)
-    .semiJoin(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
+    .whereExists(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
     .select((edge) => ({
       parentLogicalCallId: edge.parentLogicalCallId,
       physicalCallId: edge.physicalCallId,

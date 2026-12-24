@@ -113,7 +113,7 @@ function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][numbe
       return view(
         "through",
         from(events)
-          .semiJoin(last, (row, { at }) =>
+          .whereExists(last, (row, { at }) =>
             lte((row as Record<string, Expression<number, string>>)[position]!, at),
           )
           .select(() => event),

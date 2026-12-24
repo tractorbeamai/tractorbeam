@@ -746,7 +746,7 @@ export function windowsIn(node: Node): readonly Window[] {
   return "argument" in node ? windowsIn(node.argument) : [];
 }
 
-type Join = "inner" | "left" | "cross" | "semi" | "anti";
+type Join = "inner" | "left" | "cross" | "exists" | "notExists";
 type On<R extends string, C extends Selection<R>, F extends Fields> = (
   left: Columns<R, Selected<C>>,
   right: Columns<R, F>,
@@ -877,9 +877,11 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const sides = { left: Schema.Struct(left), right: Schema.Struct(output) };
     const joined = columns<R, typeof sides>(sides, [], pair);
 
-    const filters = kind === "semi" || kind === "anti";
+    const filters = kind === "exists" || kind === "notExists";
 
-    const row = (filters ? this.#row : joined) as K extends "semi" | "anti" ? C : typeof joined;
+    const row = (filters ? this.#row : joined) as K extends "exists" | "notExists"
+      ? C
+      : typeof joined;
 
     return new Rows(this.#from, row, [...this.#steps, step], filters ? this.#scope : pair);
   }
@@ -890,11 +892,11 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   leftJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
     return this.combine("left", input, on);
   }
-  semiJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
-    return this.combine("semi", input, on);
+  whereExists<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("exists", input, on);
   }
-  antiJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
-    return this.combine("anti", input, on);
+  whereNotExists<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("notExists", input, on);
   }
   crossJoin<F extends Fields>(input: Input<string, F>) {
     return this.combine("cross", input);

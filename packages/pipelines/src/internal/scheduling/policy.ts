@@ -164,7 +164,7 @@ export function fairShare<D extends Q.Fields = {}>(tenant: Selector<D, Key>): Po
     const history = Q.from(admitted).select((a) => ({ tenant: tenant(a.demand), grant: a.grant }));
 
     const turns = Q.from(history)
-      .semiJoin(proposed, (a, c) => Q.eq(a.tenant, c.tenant))
+      .whereExists(proposed, (a, c) => Q.eq(a.tenant, c.tenant))
       .aggregate((a) => ({ last: Q.max(a.grant) }));
 
     return Q.from(tenants)
@@ -188,7 +188,7 @@ export function exclusive<D extends Q.Fields = {}>(key: Selector<D, Key>): Polic
     const held = Q.from(active).select((a) => ({ key: key(a.demand) }));
 
     const conflicts = Q.from(proposed)
-      .semiJoin(held, (c, a) => Q.eq(c.key, a.key))
+      .whereExists(held, (c, a) => Q.eq(c.key, a.key))
       .aggregate(() => ({ n: Q.count() }));
 
     return Q.from(keys)

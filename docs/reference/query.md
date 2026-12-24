@@ -223,11 +223,11 @@ const named = Query.from(Orders)
 
 If an order arrives before its customer record, `join` leaves it out. Use `leftJoin` to keep it. Both sides retain their schemas under `left` and `right`, but `leftJoin` makes every right column nullable to allow for missing matches.
 
-If you only need to know whether a match exists, use `semiJoin` for at least one match or `antiJoin` for none. Both keep only the left columns and never multiply a left row by its number of matches. For example, find customers who haven't ordered:
+If you only need to know whether a match exists, use `whereExists` for at least one match or `whereNotExists` for none. Both keep only the left columns and never multiply a left row by its number of matches. For example, find customers who haven't ordered:
 
 ```ts
 const quiet = Query.from(Customers)
-  .antiJoin(Orders, (customer, order) => eq(customer.id, order.customerId))
+  .whereNotExists(Orders, (customer, order) => eq(customer.id, order.customerId))
   .select((c) => ({ id: c.id }));
 ```
 

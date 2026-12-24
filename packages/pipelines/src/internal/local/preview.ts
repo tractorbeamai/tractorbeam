@@ -33,7 +33,7 @@ const progress = Effect.fnUntraced(function* (
   const recorded = view(
     "recorded",
     from(calls)
-      .semiJoin(demanded, (call, use) => eq(call.memoKey, use.key))
+      .whereExists(demanded, (call, use) => eq(call.memoKey, use.key))
       .groupBy(({ status }) => ({ status: status._tag }))
       .aggregate(() => ({ calls: count() })),
   );
@@ -41,7 +41,7 @@ const progress = Effect.fnUntraced(function* (
   const missing = view(
     "missing",
     from(demanded)
-      .antiJoin(calls, (use, call) => eq(use.key, call.memoKey))
+      .whereNotExists(calls, (use, call) => eq(use.key, call.memoKey))
       .select(({ input }) => ({ input })),
   );
 

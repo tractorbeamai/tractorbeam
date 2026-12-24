@@ -57,7 +57,7 @@ it("a join can use a window computed on its input but cannot define one in its p
   ).toThrow(/window.*join/i);
 
   expect(() =>
-    rows.antiJoin(ratios, (l, r) =>
+    rows.whereNotExists(ratios, (l, r) =>
       and(
         eq(l.units, r.units),
         eq(l.amount, Query.add(Query.count().over({ orderBy: r.units }), 1)),

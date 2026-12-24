@@ -154,8 +154,8 @@ export const SharedTradeoffs = Query.from(byTheme)
   .select((t) => t);
 
 export const Evidence = Query.from(resolved)
-  .semiJoin(divided, (o, p) => and(eq(o.theme, p.theme), eq(o.product, p.product)))
-  .semiJoin(SharedTradeoffs, (o, t) => eq(o.theme, t.theme))
+  .whereExists(divided, (o, p) => and(eq(o.theme, p.theme), eq(o.product, p.product)))
+  .whereExists(SharedTradeoffs, (o, t) => eq(o.theme, t.theme))
   .select((o) => o);
 
 export const Sentiment = Query.from(Evidence)

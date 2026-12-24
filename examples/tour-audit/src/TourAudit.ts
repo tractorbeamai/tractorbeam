@@ -90,12 +90,12 @@ const booked = Query.from(latest)
 
 const withBothTours = (tours: typeof known) =>
   Query.from(Promises)
-    .semiJoin(tours, (p, t) => eq(p.originalId, t.id))
-    .semiJoin(tours, (p, t) => eq(p.replacementId, t.id))
+    .whereExists(tours, (p, t) => eq(p.originalId, t.id))
+    .whereExists(tours, (p, t) => eq(p.replacementId, t.id))
     .select((p) => p);
 
 export const AwaitingEvidence = Query.from(Promises)
-  .antiJoin(withBothTours(known), (p, c) => and(eq(p.traceId, c.traceId), eq(p.turn, c.turn)))
+  .whereNotExists(withBothTours(known), (p, c) => and(eq(p.traceId, c.traceId), eq(p.turn, c.turn)))
   .select((p) => ({ traceId: p.traceId, turn: p.turn }));
 
 export const DoubleBookings = Outbox.make("DoubleBookings", {

@@ -103,7 +103,7 @@ export function holders(
   const unopened = view(
     "unopened",
     from(leases)
-      .antiJoin(names, (lease, pipeline) => eq(lease.pipeline, pipeline.id))
+      .whereNotExists(names, (lease, pipeline) => eq(lease.pipeline, pipeline.id))
       .select((lease) => ({ id: lease.physicalCallId })),
   );
 
@@ -119,7 +119,7 @@ function ended(now: number) {
   return view(
     "ended",
     from(leases)
-      .semiJoin({ id: "now", schema: At, values: [{ at: now }] }, (lease, { at }) =>
+      .whereExists({ id: "now", schema: At, values: [{ at: now }] }, (lease, { at }) =>
         lte(lease.expires, at),
       )
       .select((lease) => lease),

@@ -156,7 +156,7 @@ export function generate(choices: readonly number[]) {
           break;
         case 4:
           if (nested) {
-            const join = item(["inner", "left", "semi", "anti"] as const);
+            const join = item(["inner", "left", "exists", "notExists"] as const);
             const right = query(nested - 1);
 
             const under = (side: string, of: readonly Column[]) =>
@@ -171,7 +171,7 @@ export function generate(choices: readonly number[]) {
             ];
 
             steps.push({ join, right, on: bool(both, 2) });
-            columns = join === "semi" || join === "anti" ? columns : both;
+            columns = join === "exists" || join === "notExists" ? columns : both;
           }
 
           break;

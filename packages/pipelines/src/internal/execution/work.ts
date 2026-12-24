@@ -79,7 +79,7 @@ export function make(
     name("work", "running"),
     from(physicalCalls)
       .where((call) => eq(call.status, "running"))
-      .semiJoin(procedures, (call, procedure) => eq(call.functionId, procedure.id))
+      .whereExists(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select((call) => ({ id: call.physicalCallId })),
     { keeps: "latest" },
   );
@@ -128,7 +128,7 @@ export function make(
   const requests = view(
     name("work", "requests"),
     from(dependencies)
-      .semiJoin(unsettled, (edge, call) => eq(edge.parentLogicalCallId, call.logicalCallId))
+      .whereExists(unsettled, (edge, call) => eq(edge.parentLogicalCallId, call.logicalCallId))
       .select((edge) => ({
         parent: edge.parentLogicalCallId,
         sequence: edge.sequence,
@@ -143,7 +143,7 @@ export function make(
     .select((call) => ({ id: call.logicalCallId }));
 
   const latest = from(requests)
-    .semiJoin(suspended, (edge, call) => eq(edge.parent, call.id))
+    .whereExists(suspended, (edge, call) => eq(edge.parent, call.id))
     .latestBy(
       (edge) => edge.parent,
       (edge) => edge.sequence,
@@ -155,7 +155,7 @@ export function make(
   const waits = view(
     "waits",
     from(requests)
-      .semiJoin(latest, (edge, last) =>
+      .whereExists(latest, (edge, last) =>
         and(eq(edge.parent, last.parent), eq(edge.physicalCallId, last.physicalCallId)),
       )
       .select((edge) => ({ parent: edge.parent, child: edge.child })),
@@ -168,7 +168,7 @@ export function make(
   const oldest = view(
     delivers ? name("work", "oldest") : "oldest",
     from(logicalCalls)
-      .semiJoin(procedures, (call, procedure) =>
+      .whereExists(procedures, (call, procedure) =>
         and(eq(call.functionId, procedure.id), eq(procedure.outbox, true)),
       )
       .where((call) =>
@@ -191,14 +191,14 @@ export function make(
   );
 
   const answered = from(waits)
-    .antiJoin(unsettled, (wait, call) => eq(wait.child, call.logicalCallId))
+    .whereNotExists(unsettled, (wait, call) => eq(wait.child, call.logicalCallId))
     .select((wait) => ({ id: wait.parent }));
 
   // The suspended calls that no answer has reached yet.
   const blocked = view(
     name("work", "blocked"),
     from(suspended)
-      .antiJoin(answered, (call, { id }) => eq(call.id, id))
+      .whereNotExists(answered, (call, { id }) => eq(call.id, id))
       .select((call) => call),
     { keeps: "latest" },
   );
@@ -215,9 +215,9 @@ export function make(
     name("work", "idle"),
     from(unsettled)
       .where((call) => eq(call.status, "Queued"))
-      .antiJoin(demanded, (call, use) => eq(call.memoKey, use.key))
-      .antiJoin(requests, (call, edge) => eq(call.logicalCallId, edge.child))
-      .antiJoin(oldest, (call, { id }) => eq(call.logicalCallId, id))
+      .whereNotExists(demanded, (call, use) => eq(call.memoKey, use.key))
+      .whereNotExists(requests, (call, edge) => eq(call.logicalCallId, edge.child))
+      .whereNotExists(oldest, (call, { id }) => eq(call.logicalCallId, id))
       .select((call) => ({ id: call.logicalCallId })),
     { keeps: "latest" },
   );
@@ -242,9 +242,9 @@ export function make(
       view(
         "accepted",
         from({ kind: "view", id: "unsettled", schema: Call, source: unsettled })
-          .antiJoin(
+          .whereNotExists(
             from(idle)
-              .antiJoin(
+              .whereNotExists(
                 { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
                 (call, { id }) => eq(call.id, id),
               )
@@ -252,7 +252,7 @@ export function make(
             (call, { id }) => eq(call.logicalCallId, id),
           )
           .where((call) => isNotNull(call.since))
-          .semiJoin({ id: "position", schema: At, values: [{ at: position }] }, (call, { at }) =>
+          .whereExists({ id: "position", schema: At, values: [{ at: position }] }, (call, { at }) =>
             lte(call.since, at),
           )
           .select((call) => ({ id: call.logicalCallId })),
@@ -262,16 +262,16 @@ export function make(
       view(
         "shared",
         from(unsettled)
-          .antiJoin(
+          .whereNotExists(
             from(idle)
-              .antiJoin(
+              .whereNotExists(
                 { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
                 (call, { id }) => eq(call.id, id),
               )
               .select((call) => call),
             (call, { id }) => eq(call.logicalCallId, id),
           )
-          .semiJoin({ kind: "view", id: "keys", schema: Key, source: uses }, (call, use) =>
+          .whereExists({ kind: "view", id: "keys", schema: Key, source: uses }, (call, use) =>
             eq(call.memoKey, use.key),
           )
           .select((call) => ({ id: call.logicalCallId })),
@@ -289,7 +289,7 @@ export function make(
         "stopped",
         from(unsettled)
           .where((call) => eq(call.status, "Stopped"))
-          .semiJoin(reached, (call, { id }) => eq(call.logicalCallId, id))
+          .whereExists(reached, (call, { id }) => eq(call.logicalCallId, id))
           .orderBy((call) => [asc(call.sequence)])
           .limit(1)
           .select((call) => ({ id: call.logicalCallId })),
@@ -309,7 +309,7 @@ export function make(
       return view(
         "cycle",
         from(reached)
-          .semiJoin(origin, (call, { id }) => eq(call.id, id))
+          .whereExists(origin, (call, { id }) => eq(call.id, id))
           .select((call) => call),
       );
     },
@@ -317,7 +317,7 @@ export function make(
     abandoned: view(
       "abandoned",
       from(unsettled)
-        .semiJoin(
+        .whereExists(
           {
             id: "reached",
             schema: Id,
@@ -351,7 +351,7 @@ export function make(
       return view(
         "results",
         from(dependencies)
-          .semiJoin(origin, (edge, { id }) => eq(edge.parentLogicalCallId, id))
+          .whereExists(origin, (edge, { id }) => eq(edge.parentLogicalCallId, id))
           .join(outcomes, (edge, call) => eq(edge.childLogicalCallId, call.id))
           .groupBy(({ left, right }) => ({ request: left.request, status: right.status }))
           .aggregate(({ left }) => ({ sequence: min(left.sequence) })),
@@ -390,20 +390,20 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
   return view(
     "queue",
     from({ id: "startable", schema: Call, unionAll: [fresh, resumed] })
-      .antiJoin(
+      .whereNotExists(
         from(idle)
-          .antiJoin(
+          .whereNotExists(
             { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
             (call, { id }) => eq(call.id, id),
           )
           .select((call) => call),
         (call, { id }) => eq(call.logicalCallId, id),
       )
-      .antiJoin(blocked, (call, { id }) => eq(call.logicalCallId, id))
+      .whereNotExists(blocked, (call, { id }) => eq(call.logicalCallId, id))
       .extend((call) => ({
         first: min(call.sequence).over({ orderBy: call.sequence, partitionBy: call.lane }),
       }))
-      .semiJoin({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
+      .whereExists({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
         lte(call.readyAt, at),
       )
       .select((call) => ({
@@ -436,7 +436,7 @@ export function next(works: readonly Kept[], now: number) {
   return view(
     "next",
     from(unsettled)
-      .semiJoin({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
+      .whereExists({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
         gt(call.readyAt, at),
       )
       .aggregate((call) => ({ at: min(call.readyAt) })),
@@ -464,22 +464,22 @@ export function still(
     .select((call) => ({ id: call.logicalCallId, attempt: call.attempt }));
 
   const startable = from({ id: "startable", schema: Attempt, unionAll: [fresh, resumed] })
-    .antiJoin(
+    .whereNotExists(
       from(idle)
-        .antiJoin(
+        .whereNotExists(
           { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
           (call, { id }) => eq(call.id, id),
         )
         .select((call) => call),
       (call, { id }) => eq(call.id, id),
     )
-    .antiJoin(blocked, (call, { id }) => eq(call.id, id))
+    .whereNotExists(blocked, (call, { id }) => eq(call.id, id))
     .select((call) => call);
 
   return view(
     "still",
     from(candidates)
-      .semiJoin(startable, (next, call) =>
+      .whereExists(startable, (next, call) =>
         and(eq(next.id, call.id), eq(next.attempt, call.attempt)),
       )
       .select((next) => next),
@@ -493,7 +493,7 @@ export function requested(dependencies: PipelinePlan["dependencies"], parent: st
   return view(
     "requested",
     from(dependencies)
-      .semiJoin(origin, (edge, { id }) => eq(edge.parentLogicalCallId, id))
+      .whereExists(origin, (edge, { id }) => eq(edge.parentLogicalCallId, id))
       .aggregate(() => ({ requests: count() })),
   );
 }
@@ -519,7 +519,7 @@ export function pending({ view: usage }: Uses, { logicalCalls }: History, { sett
   return view(
     "pending",
     from({ kind: "view", id: usage.id, schema, source: usage })
-      .antiJoin(settled, (use, done) => eq(use.key, done.key))
+      .whereNotExists(settled, (use, done) => eq(use.key, done.key))
       .leftJoin(
         from(logicalCalls).select((call) => ({ key: call.memoKey, id: call.logicalCallId })),
         (use, call) => eq(use.key, call.key),
@@ -545,8 +545,8 @@ export const interrupted = (
   view(
     "interrupted",
     from(physicalCalls)
-      .semiJoin(running, (call, active) => eq(call.physicalCallId, active.id))
-      .antiJoin(leases, (call, lease) => eq(call.physicalCallId, lease.physicalCallId))
+      .whereExists(running, (call, active) => eq(call.physicalCallId, active.id))
+      .whereNotExists(leases, (call, lease) => eq(call.physicalCallId, lease.physicalCallId))
       .select((call) => call),
   );
 
@@ -593,7 +593,7 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
     "recoverable",
     from(logicalCalls)
       .where((call) => or(eq(call.status._tag, "Retrying"), eq(call.status._tag, "Stopped")))
-      .semiJoin(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
+      .whereExists(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
       .leftJoin(last, (call, ending) => eq(call.logicalCallId, ending.id))
       .select(({ left, right }) => ({ call: left, status: right.status, result: right.result })),
   );

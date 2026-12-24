@@ -131,7 +131,7 @@ Reuse ordinary queries as TypeScript values with `Query.from(query)`. Register a
 
 `over` computes an ascending prefix through the current row. `partitionBy` starts a separate prefix for each key. Use a unique numeric order within each partition; a tie fails evaluation. The window orders the calculation, not the output rows. A step computes every window it mentions, over every row, before any row takes a branch. A tie, an overflow or a function call inside a window therefore counts even if no row reads the window's result. Join predicates can reference window results projected by either input but cannot define windows.
 
-`join`, `leftJoin` and `crossJoin` expose `{ left, right }` to preserve both schemas. A left join makes each right column nullable. `semiJoin` and `antiJoin` keep only the left columns and never multiply a left row by its number of matches.
+`join`, `leftJoin` and `crossJoin` expose `{ left, right }` to preserve both schemas. A left join makes each right column nullable. `whereExists` and `whereNotExists` keep only the left columns and never multiply a left row by its number of matches.
 
 Group keys become output columns alongside the metrics. With no input, grouped queries produce no rows. A global aggregate produces one row: counts return zero, numeric reductions return null and `arrayAgg` returns an empty array. `count()` counts rows. `count(column)` skips nulls. `count(distinct(column))` deduplicates only that aggregate's non-null inputs. `.distinct()` deduplicates whole projected rows.
 

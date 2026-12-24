@@ -440,7 +440,7 @@ export function generate(values: readonly number[]): Generated {
       } else if (kind >= 1 && kind <= 5 && joins < 2) {
         joins++;
 
-        const join = (["join", "leftJoin", "semiJoin", "antiJoin", "crossJoin"] as const)[
+        const join = (["join", "leftJoin", "whereExists", "whereNotExists", "crossJoin"] as const)[
           kind - 1
         ]!;
 
@@ -460,9 +460,9 @@ export function generate(values: readonly number[]): Generated {
         const condition = test.sql;
         const keep = scope(cols, "t");
 
-        if (join === "semiJoin" || join === "antiJoin") {
+        if (join === "whereExists" || join === "whereNotExists") {
           rows = rows[join](R, (l: any, r: any) => test.sdk({ left: l, right: r }));
-          sql = `SELECT * FROM (${sql}) AS t WHERE ${join === "antiJoin" ? "NOT " : ""}EXISTS (SELECT 1 FROM "R" AS r WHERE ${condition})`;
+          sql = `SELECT * FROM (${sql}) AS t WHERE ${join === "whereNotExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM "R" AS r WHERE ${condition})`;
           text += `\n  .${join}(R, (left, right) => ${test.text})`;
         } else {
           rows =
