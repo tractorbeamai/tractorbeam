@@ -77,6 +77,20 @@ npx tractorbeam inspect
 
 Both commands import the entry file and open storage. They skip the program, providers and worker recovery. Keep side effects inside the Effect. Opening SQLite can create an empty file. `query` starts the live engine, so it can resume unfinished work even if the query itself needs no new calls.
 
+### Check work from a script or coding agent
+
+`npx tractorbeam guide` prints the installed guide without loading your application. For a repeatable check, compare the plan before a change with the work the engine reports afterward:
+
+```sh
+npx tractorbeam plan lookup --name "Solar Turbines" --json
+npx tractorbeam query lookup --name "Solar Turbines" --json
+npx tractorbeam inspect --json
+```
+
+`plan` prints JSON on stdout. `includesFutureInserts` is false. When `downstreamInputsMayChange` is true, more inputs may appear as calls finish. `query` prints `rows` and a report for this execution. `inspect` prints cumulative counts across executions. Check the rows and compare `report.physicalCallsStarted` for the same query in a second process. Zero starts alone could mean a stored failure.
+
+`npx tractorbeam run --json` preserves application output on stdout and writes the execution report to stderr. Application logs and errors can also appear on stderr. Use `Pipeline.withReport` when the caller needs the report as a value.
+
 ### Observe a local run
 
 Wrap the Effect returned by `LocalPipelineEngine.run` with `program.pipe(Pipeline.onEvent(Effect.log))` to see physical calls start and finish. Keep observers short: the engine waits for them before continuing. `yield* program.pipe(Pipeline.withReport)` returns `{ value, report }`. `report.functions` counts starts and worker replies by function across the whole run. A retry can produce a failed reply and then a successful one for the same logical call.

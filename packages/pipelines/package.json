@@ -27,6 +27,7 @@
   "files": [
     "lib",
     "src",
+    "skills/building-pipelines/SKILL.md",
     "NOTICE"
   ],
   "type": "module",
@@ -60,7 +61,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "node -e \"fs.rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "build": "node -e \"fs.rmSync('lib', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && node ../../scripts/release/handbook.ts",
     "check": "tsc --noEmit",
     "lint": "oxlint --type-aware --quiet .",
     "test": "vitest run",

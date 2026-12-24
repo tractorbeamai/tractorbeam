@@ -4,6 +4,14 @@ Keep answers over documents, conversations and agent traces up to date without p
 
 You write the model call as a TypeScript function and the result you want as a query. Tractorbeam runs the function for inputs it hasn't answered, records each answer in SQLite and reuses it when you add data, ask a new question or restart the program.
 
+## Give this to your coding agent
+
+> Build a forecast tracker with `@tractorbeam/pipelines`. Install it with `effect` and `@effect/sql-sqlite-node`, then run `npx tractorbeam guide`. Use the bundled Caterpillar example to compare forecasts with later results. Show the source pages and measure which calls repeat after a restart. Ask before spending money on providers.
+
+The package includes the guide at `skills/building-pipelines/SKILL.md` and matching documentation and example source in `lib/handbook/`. The guide works without an entry file or credentials.
+
+## Install locally
+
 ```sh
 npm install @tractorbeam/pipelines effect @effect/sql-sqlite-node
 ```

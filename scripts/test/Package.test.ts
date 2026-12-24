@@ -90,7 +90,7 @@ beforeAll(() => {
 
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-it("packs compiled code, sources and notices, and nothing from the workspace", () => {
+it("packs the SDK and its matching guides without local project state", () => {
   const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" })
     .trim()
     .split("\n")
@@ -101,7 +101,16 @@ it("packs compiled code, sources and notices, and nothing from the workspace", (
     "NOTICE",
     "README.md",
     "package.json",
+    "skills/building-pipelines/SKILL.md",
   ]);
+
+  const handbook = files.filter((file) => file.startsWith("lib/handbook/"));
+  expect(handbook).toContain("lib/handbook/starters/predictions/Scorecard.ts");
+  expect(handbook).toContain("lib/handbook/docs/testing.md");
+
+  expect(handbook.filter((file) => !/\.(md|ts)$/.test(file) || file.endsWith("AGENTS.md"))).toEqual(
+    [],
+  );
 
   const sources = files.filter((file) => file.startsWith("src/"));
   const compiled = files.filter((file) => /^lib\/.*(\.js|\.d\.ts)$/.test(file));
@@ -298,9 +307,61 @@ it("plans and inspects without credentials and runs just the named query", () =>
     expect(edited).toMatchObject({ status: 0, parses: 0, extractions: 0 });
     expect(edited.stdout).toMatch(/'ReadPage'\s+│ 3\s+│ 0\s+│ 0\s+│ 0 /);
     expect(edited.stdout).toMatch(/'Extract'\s+│ 0\s+│ 0\s+│ 0\s+│ 2 /);
+    const preview = command(["plan", "--json"], noKeys);
+    expect(preview).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+    expect(JSON.parse(preview.stdout)).toMatchObject({ downstreamInputsMayChange: true });
   } finally {
     fs.writeFileSync(library, original);
   }
+});
+
+it("prints the installed guide without an entry program", () => {
+  const result = command(["guide"], {}, starters);
+  expect(result).toMatchObject({ status: 0, stdout: packed("skills/building-pipelines/SKILL.md") });
+});
+
+it("separates JSON verification reports from program output", () => {
+  forget();
+
+  const read = (...args: string[]) => {
+    const result = command(args);
+    expect(result).toMatchObject({ status: 0, parses: 0, extractions: 0 });
+    return JSON.parse(result.stdout);
+  };
+
+  expect(read("query", "--json")).toEqual({ queries: ["directory", "lookup"] });
+
+  expect(read("plan", "--json")).toMatchObject({
+    pipeline: "Library",
+    includesFutureInserts: false,
+    downstreamInputsMayChange: false,
+  });
+
+  expect(command(["query", "lookup", "--json"]).status).toBe(1);
+
+  const result = command(["run", "--json", "Chevron"]);
+  expect(result.status).toBe(0);
+  expect(result.stdout).toContain("Pages mentioning Chevron: 1");
+
+  expect(JSON.parse(result.stderr)).toMatchObject({
+    success: true,
+    report: { physicalCallsStarted: 5, successReplies: 5, failureReplies: 0 },
+  });
+
+  expect(read("inspect", "--json").functions).toContainEqual(
+    expect.objectContaining({ name: "ReadPage", succeeded: 3 }),
+  );
+
+  const args = ["lookup", "--name", "Solar Turbines"];
+
+  expect(read("plan", "--json", ...args).functions).toContainEqual(
+    expect.objectContaining({ name: "Extract", answered: 2, required: 0 }),
+  );
+
+  const query = read("query", ...args, "--json");
+  expect(query.rows).toHaveLength(2);
+  expect(query.rows).toContainEqual(expect.objectContaining({ page: 61 }));
+  expect(query.report.physicalCallsStarted).toBe(0);
 });
 
 it("builds the README's second index from recorded answers", () => {
@@ -397,6 +458,16 @@ it("runs the entry point's default export", () => {
     stdout: "",
     stderr: expect.stringContaining("refused Ada"),
   });
+
+  const failed = start("--json", "Ada", "1");
+
+  expect(failed).toMatchObject({
+    status: 1,
+    stdout: "",
+    stderr: expect.stringContaining("refused Ada"),
+  });
+
+  expect(JSON.parse(failed.stderr.split("\n")[0]!)).toMatchObject({ success: false });
 });
 
 it("runs on Node 24", () => {

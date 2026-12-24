@@ -4,8 +4,18 @@ Keep answers over documents, conversations and agent traces up to date without p
 
 You write model calls as TypeScript functions and describe the results you want as queries. Tractorbeam runs a function for inputs it hasn't answered, records each answer and updates your results as data arrives. Ask a new question tomorrow and it reuses the answers you already paid for.
 
+## Give your coding agent a product to build
+
+Share [the agent quickstart](start.md) with a question you care about. For example:
+
+> Use `@tractorbeam/pipelines` to track what companies predict and compare it with later results. Start with Caterpillar's public annual reports. Show me which forecasts held up, the pages behind each verdict and what you had to process when you added the second report. Check that a restart costs no new model calls.
+
+For another starting point, ask for a directory of companies mentioned in public documents or a breakdown of recurring failures across agent traces. Ask the agent to verify both the answer and the work it took to update it.
+
+## Install locally
+
 ```sh
-npm install @tractorbeam/pipelines effect
+npm install @tractorbeam/pipelines effect @effect/sql-sqlite-node
 ```
 
 Tractorbeam is in beta. The engine runs in one Node.js process and keeps its state in SQLite.
