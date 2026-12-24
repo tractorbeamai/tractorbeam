@@ -37,6 +37,7 @@ import {
   type Procedure,
   Control,
   exitCodec,
+  unpack,
   InvalidCompletion,
   lostReply,
 } from "../worker/protocol.ts";
@@ -195,6 +196,7 @@ function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<Physic
 
   return Effect.succeed({
     physicalCallId,
+    reportUsage: true,
     attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(calls, ({ input }) => input),
     ...(results && { results }),
@@ -221,8 +223,9 @@ function makeInvoker<R extends Rpc.Any>(
 
     const call = client(rpc._tag, input).pipe(
       Effect.flatMap(Schema.decodeEffect(rpc.successSchema)),
+      Effect.map(unpack),
       Effect.filterOrFail(
-        (replies) => replies.length === input.inputs.length,
+        ({ replies }) => replies.length === input.inputs.length,
         () => Rejected.make({ reason: "WrongResultCount" }),
       ),
       Effect.catchTag("RpcClientError", (error) =>
@@ -247,7 +250,7 @@ function makeInvoker<R extends Rpc.Any>(
 
     return exit.value === undefined
       ? PhysicalCall.Outcome.Unknown()
-      : PhysicalCall.Outcome.Replied({ replies: exit.value });
+      : PhysicalCall.Outcome.Replied(exit.value);
   });
 }
 
@@ -606,12 +609,12 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
             return yield* InvalidCompletion.make();
           }
-        } else if (reply.value.length !== physicalCall.calls.length) {
+        } else if (unpack(reply.value).replies.length !== physicalCall.calls.length) {
           return yield* InvalidCompletion.make();
         }
 
         const outcome = Exit.isSuccess(reply)
-          ? PhysicalCall.Outcome.Replied({ replies: reply.value })
+          ? PhysicalCall.Outcome.Replied(unpack(reply.value))
           : PhysicalCall.Outcome.Rejected({
               error: EngineError.make({ cause: Cause.squash(reply.cause) }),
             });

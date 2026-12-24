@@ -259,6 +259,14 @@ const cli = Effect.gen(function* () {
 
       yield* Console.log(`${result.pipeline} · Stored history`);
       yield* Console.table(result.functions);
+
+      if (result.usage.length) {
+        yield* Console.log(
+          "Provider tokens · Reported counts only. A null means no count was reported.",
+        );
+
+        yield* Console.table(result.usage);
+      }
     }),
   ).pipe(
     Command.withDescription(

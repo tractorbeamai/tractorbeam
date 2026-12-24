@@ -113,7 +113,12 @@ export function plan(name: string, members: Required<Members>) {
   unique("query source", [
     ...logicalPlan.inboxes,
     ...logicalPlan.views,
-    ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.dependencies]),
+    ...logicalPlan.functions.flatMap((fn) => [
+      fn.logicalCalls,
+      fn.physicalCalls,
+      fn.dependencies,
+      fn.usage,
+    ]),
     ...logicalPlan.outboxes.flatMap((outbox) => [outbox.deliveries, outbox.physicalCalls]),
   ]);
 

@@ -15,6 +15,7 @@ import {
   Results,
   Suspended,
 } from "./execution/replay.ts";
+import { Observation, RecordUsage, Usage } from "./execution/usage.ts";
 import {
   ExpressionTypeId,
   expression,
@@ -130,6 +131,7 @@ function historyTables<
       }),
     },
     physicalCalls: physicalCalls(`@tractorbeam/pipelines/Fn/${name}/physicalCalls`, output, error),
+    usage: { kind: "table", id: `@tractorbeam/pipelines/Fn/${name}/usage`, schema: Observation },
     dependencies: {
       kind: "table",
       id: `@tractorbeam/pipelines/Fn/${name}/dependencies`,
@@ -214,9 +216,14 @@ function single<N extends string, I extends Schema.Top, O, E>(
   fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
 ) {
   const rpc = batchRpc(name, fn);
+  const replies = Schema.Array(Schema.Union([rpc.successSchema.value, Suspended]));
   return rpc
-    .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
-    .setSuccess(Schema.Array(Schema.Union([rpc.successSchema.value, Suspended])));
+    .setPayload({
+      ...rpc.payloadSchema.fields,
+      results: Schema.optional(Results),
+      reportUsage: Schema.optionalKey(Schema.Boolean),
+    })
+    .setSuccess(Schema.Union([replies, Schema.Struct({ replies, usage: Usage })]));
 }
 
 interface Contract<
@@ -237,6 +244,7 @@ export const Logical = Symbol.for("@tractorbeam/pipelines/Fn/Logical");
 export interface Logical extends Contract {
   readonly logicalCalls: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
+  readonly usage: { id: string; schema: Schema.Top };
   readonly dependencies: { id: string; schema: Schema.Top };
 }
 
@@ -437,8 +445,25 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       retry: retry ?? defaultRetry,
     });
 
-    return Worker.handlerLayer(definition, rpc, resources ?? [], (assignment) =>
-      Effect.scoped(executeBatch(handler, assignment)),
+    return Worker.handlerLayer(
+      definition,
+      rpc,
+      resources ?? [],
+      ({ reportUsage, ...assignment }) => {
+        const execute = Effect.scoped(executeBatch(handler, assignment));
+
+        if (!reportUsage || !logical[Operation]) {
+          return execute;
+        }
+
+        let usage: typeof Usage.Type | undefined;
+        return execute.pipe(
+          Effect.provideService(RecordUsage, (value) => {
+            usage = value;
+          }),
+          Effect.map((replies) => (usage ? { replies, usage } : replies)),
+        );
+      },
     );
   }
 

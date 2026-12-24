@@ -15,11 +15,20 @@ import * as Tracer from "effect/Tracer";
 
 import { executionFields, ParentSpan } from "../execution/attempt.ts";
 import type { Results, Suspended } from "../execution/replay.ts";
+import type { Usage } from "../execution/usage.ts";
 
 // The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
 export class Rejected extends Schema.TaggedError<Rejected>(
   "@tractorbeam/pipelines/WorkerProtocol/Rejected",
 )("Rejected", { reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]) }) {}
+
+type Replies<O, E> = readonly (Result.Result<O, E> | typeof Suspended.Type)[];
+type Response<O, E> =
+  | Replies<O, E>
+  | { readonly replies: Replies<O, E>; readonly usage: typeof Usage.Type };
+
+export const unpack = <O, E>(response: Response<O, E>) =>
+  "replies" in response ? response : { replies: response };
 
 // One RPC represents one physical call. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
@@ -36,10 +45,11 @@ export type PhysicalRpc<
   Schema.Codec<
     Schema.Struct.Type<typeof executionFields> & {
       readonly results?: typeof Results.Type | undefined;
+      readonly reportUsage?: boolean;
       readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
     }
   >,
-  Schema.Codec<readonly (Result.Result<O, E> | typeof Suspended.Type)[]>,
+  Schema.Codec<Response<O, E>>,
   typeof Rejected
 >;
 

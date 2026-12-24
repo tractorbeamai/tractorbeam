@@ -65,6 +65,25 @@ Read `logicalCalls` for the input and final outcome. To see whether an earlier t
 
 `Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too.
 
+## Measure provider usage
+
+Suppose the model returns invalid JSON and the retry succeeds. You get one answer, but the provider may charge for both requests. Query the function's `usage` relation to count the tokens the provider reported across both tries:
+
+```ts
+const tokens = Query.from(Thrashing.usage).aggregate((u) => ({
+  reports: Query.count(),
+  inputReports: Query.count(u.inputTokens),
+  inputTokens: Query.sum(u.inputTokens),
+  cacheReadTokens: Query.sum(u.cacheReadTokens),
+}));
+```
+
+Each physical call with at least one reported count contributes one row. Reusing a stored answer adds no rows. Join `usage` to `physicalCalls` on `physicalCallId` to see which requests failed. The usage row contains no prompt or answer.
+
+`Ai.generateObject` records the model ID in `model` when available. Input tokens can include `uncachedInputTokens`, `cacheReadTokens` and `cacheWriteTokens`. Output tokens can include `textTokens` and `reasoningTokens`. Don't add these breakdowns to `inputTokens` or `outputTokens`. `Ai.embed` records only `inputTokens`.
+
+Zero means the provider reported zero. A missing field is `null`, and a lost reply can leave no row at all. If `inputReports` is smaller than `reports`, the sum covers only part of the recorded usage. Check the provider's bill for the full charge.
+
 ## Embed text for search
 
 If a dashboard needs labels and a search index needs vectors, ask for embeddings only in the query that feeds search. `Ai.embed` defines a function that takes a string and returns a vector of numbers. The [trace mining example](../../examples/trace-mining/src/TraceMining.ts) keeps each finding but shares the vector for a repeated category:
