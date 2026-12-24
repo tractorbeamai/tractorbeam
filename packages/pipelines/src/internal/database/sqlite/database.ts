@@ -317,8 +317,7 @@ function make(existing?: ReadonlySet<string>) {
     const kept = new Set<View<unknown>>();
     const current = new Map<View<unknown>, Statement>();
 
-    // Only open tables with the layout we would create. Check the format marker
-    // first, before writing anything to a database from an older engine.
+    // Only open tables with the layout we would create.
     const ensureTable = Effect.fnUntraced(function* (id: string, fields: string) {
       const ddl = `CREATE TABLE ${quoted(id)} (${fields})`;
 
@@ -340,10 +339,10 @@ function make(existing?: ReadonlySet<string>) {
       }
     });
 
-    // The constraint name versions the whole layout, including system table names.
+    // Revision zero represents an empty snapshot and never goes on disk.
     yield* ensureTable(
       "tb_versions",
-      "view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, CONSTRAINT tb_format_2 PRIMARY KEY (view_id, revision)",
+      "view_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision)",
     );
 
     // The latest transaction, so a commit whose reply was lost can be looked up.

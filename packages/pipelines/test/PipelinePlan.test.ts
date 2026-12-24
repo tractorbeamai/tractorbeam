@@ -17,7 +17,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-it.effect("rejects unprefixed storage before opening empty histories", () =>
+it.effect("inspection, planning and registration reject incompatible tables before writing", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`CREATE TABLE "tb_versions" (view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision))`;

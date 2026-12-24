@@ -206,8 +206,6 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
 
 /** The relations and queries a pipeline declares, in the order to evaluate them. */
 export function make(pipeline: Pipeline.LogicalPlan) {
-  // TODO: Check plan compatibility and migrate retained state on upgrades.
-  // Deployment revisions must not reset receipts or pending deliveries.
   const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
 
   const system = (kind: string) => `tb_${kind}/${escape(pipeline.name)}`;

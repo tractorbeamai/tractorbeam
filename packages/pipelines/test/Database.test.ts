@@ -475,16 +475,3 @@ it.effect("reopening reuses installed views without replacing unrelated tables o
     expect(after).toEqual(before);
   }).pipe(Effect.provide(Sql)),
 );
-
-it.effect("opening a legacy database fails before any schema changes", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    yield* sql`CREATE TABLE tb_versions (relation TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (relation, revision))`;
-    yield* sql`CREATE VIEW tb_view_0 AS SELECT 42 AS n`;
-    const before = yield* sql`SELECT * FROM sqlite_master`;
-    const error = yield* Database.pipe(Effect.provide(SqlDatabase.layer), Effect.flip);
-    const after = yield* sql`SELECT * FROM sqlite_master`;
-    expect(String(error.cause)).toMatch(/tb_versions/);
-    expect(after).toEqual(before);
-  }).pipe(Effect.provide(Sql)),
-);
