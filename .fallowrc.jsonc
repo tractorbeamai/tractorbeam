@@ -8,6 +8,9 @@
     "starters/*/tractorbeam.run.ts",
     "scripts/test/providers.mjs",
     "scripts/test/fixtures/*.ts",
+    // Harbor runs the reference solution and verifier in a trial directory.
+    "evals/tasks/*/solution/score.ts",
+    "evals/tasks/*/tests/verify.mjs",
   ],
   // Fallow takes each package's `./*` export to cover `src/internal/` too,
   // despite the `null` export that blocks it, and by default counts every
