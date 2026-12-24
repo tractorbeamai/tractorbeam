@@ -74,11 +74,13 @@ describe("storage", () => {
   it.effect("queries resolve bound sources through nested reads and joins", () =>
     Effect.gen(function* () {
       const db = yield* Database;
-      const value = Internal.from(Internal.bound(7)).select(({ at }) => ({ at }));
-      const nested = Internal.relation("nested", value.schema, value);
+      const At = Schema.Struct({ at: Schema.Finite });
+      const bound = { id: "bound", schema: At, values: [{ at: 7 }] };
+      const value = Internal.from(bound).select(({ at }) => ({ at }));
+      const nested = { kind: "view" as const, id: "nested", schema: At, source: value };
 
       const matching = Internal.from(nested)
-        .semiJoin(Internal.bound(7), (row, bound) => eq(row.at, bound.at))
+        .semiJoin(bound, (row, bound) => eq(row.at, bound.at))
         .select((row) => row);
 
       const direct = yield* db.rows(value);
@@ -324,12 +326,12 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
 
     // A union reads kept and computed members together, with every duplicate.
     const twice = (kept: View<unknown>) => {
-      const source = {
+      const both = {
+        id: "both",
         schema: Id,
         union: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
       };
 
-      const both = Internal.relation("both", Id, source);
       return Internal.view(
         "twice",
         Query.from(both).select((row) => row),

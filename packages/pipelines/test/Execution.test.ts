@@ -122,10 +122,7 @@ it.effect("the database allows only the attempt number that a call would start w
     const derived = yield* db.rows(logicalCalls.source, "sequence");
     expect(derived.map(({ status }) => status)).toEqual(statuses);
 
-    const awaited = Work.ids(
-      "awaited",
-      stored.map(({ logicalCallId }) => logicalCallId),
-    );
+    const awaited = stored.map(({ logicalCallId }) => logicalCallId);
 
     const expected = [[], [uuid(0), uuid(2)], [uuid(1)], []];
     const queue = yield* db.rows(Work.queue([work], awaited, 0));

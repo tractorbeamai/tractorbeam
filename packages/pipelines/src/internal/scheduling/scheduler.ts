@@ -9,16 +9,8 @@ import type { Database } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import type * as PhysicalCall from "../execution/attempt.ts";
 import { Requirements } from "../fn.ts";
-import type { Assignments, Charge, Ledger } from "../local/assignments.ts";
-import {
-  eq,
-  type Fields,
-  from,
-  type Query,
-  type Relation,
-  type Source,
-  view,
-} from "../query/query.ts";
+import type { Assignments, Charge, Holders, Ledger } from "../local/assignments.ts";
+import { eq, type Fields, from, type Query, type Source, view } from "../query/query.ts";
 import { project } from "../query/value.ts";
 import type { Procedure } from "../worker/protocol.ts";
 import * as Resource from "./resource.ts";
@@ -97,8 +89,6 @@ type Budget = {
   tables: Resource.Requirement<never>["tables"];
   key: string;
 };
-
-type Holders = Relation<{ id: typeof Schema.String }>;
 
 // One policy's decision about a candidate, over the charges recorded so far.
 // `active` names the physical calls that hold a slot.

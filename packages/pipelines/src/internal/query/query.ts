@@ -617,7 +617,8 @@ export type Source =
   // A query over defined tables.
   | Query<any>
   | View<any>
-  // Rows from outside the database.
+  // Rows from outside the database. A number that varies, such as the time, belongs in
+  // one: a literal would make the database compile the query again for each value.
   | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] }
   // Every row of each source, with duplicates. The schema names their shared columns.
   | { readonly schema: Schema.Schema<any>; readonly union: readonly Source[] }
@@ -663,27 +664,6 @@ export function view<F extends Fields>(
   return { id, schema: Schema.toType(query.schema), query, sources, lookups, keeps };
 }
 
-// A source under a name that queries can read.
-export type Relation<F extends Fields, S extends Source = Source> = {
-  readonly kind: "view";
-  readonly id: string;
-  readonly schema: Schema.Struct<F>;
-  readonly source: S;
-};
-
-export const relation = <F extends Fields, S extends Source>(
-  id: string,
-  schema: Schema.Struct<F>,
-  source: S,
-): Relation<F, S> => ({ kind: "view", id, schema, source });
-const At = Schema.Struct({ at: Schema.Finite });
-
-/**
- * One number, such as the time, as a row that a query compares with. A literal would
- * make the database compile the query again for each value.
- */
-export const bound = (at: number) => relation("bound", At, { schema: At, values: [{ at }] });
-
 // Application plans name their inputs. Engine queries can also bind them directly,
 // so a composed query carries the relations it reads, including nested joins.
 type Origin<R extends string> = { readonly from: R; readonly source?: Source };
@@ -698,9 +678,15 @@ export type Query<F extends Fields> = {
   readonly schema: Schema.Struct<F>;
   readonly [Plan]: Plan;
 };
-type Input<R extends string, F extends Fields> =
+
+/** What a query can read: a definition, another query, or a source with a name and schema. */
+export type Input<R extends string, F extends Fields> =
   | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F>; source?: Source }
   | (View<unknown, F> & { id: R })
+  | ({ readonly id: R; readonly schema: Schema.Struct<F> } & Exclude<
+      Source,
+      Query<any> | View<any>
+    >)
   | Query<F>;
 
 function origin<R extends string, F extends Fields>(input: Input<R, F>): Origin<R> {
@@ -709,7 +695,7 @@ function origin<R extends string, F extends Fields>(input: Input<R, F>): Origin<
     return source ? { from: from as R, source } : { from: from as R };
   }
 
-  const source = "keeps" in input ? input : input.source;
+  const source = "kind" in input ? input.source : input;
   return source ? { from: input.id, source } : { from: input.id };
 }
 

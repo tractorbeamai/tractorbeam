@@ -6,8 +6,8 @@ import * as Schema from "effect/Schema";
 import { Database, table, Transaction } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import { physicalCallId } from "../execution/attempt.ts";
-import { type Ids, ids, type Work } from "../execution/work.ts";
-import { bound, eq, from, lte, max, min, relation, view } from "../query/query.ts";
+import type { Work } from "../execution/work.ts";
+import { eq, type Input, from, lte, max, min, view } from "../query/query.ts";
 import { encode } from "../query/value.ts";
 import { StaleAssignment } from "../worker/protocol.ts";
 
@@ -21,6 +21,12 @@ const Lease = Schema.Struct({
 });
 
 export type Lease = typeof Lease.Type;
+
+const Id = Schema.Struct({ id: Schema.String });
+const At = Schema.Struct({ at: Schema.Finite });
+
+/** The physical calls that hold a slot. */
+export type Holders = Input<string, typeof Id.fields>;
 
 export const renewAfterMs = 10_000;
 const lifetime = 3 * renewAfterMs;
@@ -87,8 +93,12 @@ export type Grant = {
  */
 export function holders(
   registered: ReadonlyMap<string, { readonly work: Pick<Work, "running"> }>,
-): Ids {
-  const names = ids("registered", registered.keys());
+): Holders {
+  const names = {
+    id: "registered",
+    schema: Id,
+    values: Array.from(registered.keys(), (id) => ({ id })),
+  };
 
   const unopened = view(
     "unopened",
@@ -97,10 +107,11 @@ export function holders(
       .select((lease) => ({ id: lease.physicalCallId })),
   );
 
-  return relation("holders", names.schema, {
-    schema: names.schema,
+  return {
+    id: "holders",
+    schema: Id,
     union: [unopened, ...Array.from(registered.values(), ({ work }) => work.running)],
-  });
+  };
 }
 
 // The leases that ended by now.
@@ -108,7 +119,9 @@ function ended(now: number) {
   return view(
     "ended",
     from(leases)
-      .semiJoin(bound(now), (lease, { at }) => lte(lease.expires, at))
+      .semiJoin({ id: "now", schema: At, values: [{ at: now }] }, (lease, { at }) =>
+        lte(lease.expires, at),
+      )
       .select((lease) => lease),
   );
 }
@@ -144,7 +157,8 @@ export const make = Effect.fnUntraced(function* (
 
   const Grants = Schema.Struct({ grant: Schema.Int });
 
-  const grants = relation("grants", Grants, {
+  const grants = {
+    id: "grants",
     schema: Grants,
     union: [
       from(leases).select(({ grant }) => ({ grant })),
@@ -152,7 +166,7 @@ export const make = Effect.fnUntraced(function* (
         from(charges).select(({ grant }) => ({ grant })),
       ),
     ],
-  });
+  };
 
   const last = view(
     "last",

@@ -5,18 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
-import {
-  count,
-  eq,
-  type Fields,
-  from,
-  or,
-  type Query,
-  sum,
-  when,
-  view,
-  relation,
-} from "../query/query.ts";
+import { count, eq, type Fields, from, or, type Query, sum, when, view } from "../query/query.ts";
 import * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
 import type { Requirement } from "../scheduling/resource.ts";
@@ -39,7 +28,7 @@ const progress = Effect.fnUntraced(function* (
   }>;
 
   // Different inputs can share a key. Execution creates their call from the first one listed.
-  const demanded = relation("uses", schema, { schema, first: uses.map(({ view }) => view) });
+  const demanded = { id: "uses", schema, first: uses.map(({ view }) => view) };
 
   const recorded = view(
     "recorded",
@@ -91,7 +80,7 @@ const estimate = Effect.fnUntraced(function* (
     }
   }
 
-  const amounts = relation("amounts", Amount, { schema: Amount, values });
+  const amounts = { id: "amounts", schema: Amount, values };
 
   const totals = view(
     "totals",

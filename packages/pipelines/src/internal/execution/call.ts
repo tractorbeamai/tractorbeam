@@ -15,7 +15,6 @@ import {
   mul,
   object,
   or,
-  relation,
   view,
   when,
   type Query,
@@ -289,7 +288,7 @@ export function derive({
     status: decision.status,
   }));
 
-  const events = relation("events", Event, { schema: Event, union: [queued, replied, decided] });
+  const events = { id: "events", schema: Event, union: [queued, replied, decided] };
 
   const latest = from(events)
     .latestBy(

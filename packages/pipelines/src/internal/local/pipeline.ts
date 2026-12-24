@@ -141,7 +141,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     emit(observers, pipeline.name, call, outcome);
 
   const historyOf = (id: string) => histories.get(id)!;
-  const awaiting = () => Work.ids("awaited", awaited());
 
   // The live error behind each `Stopped` status. Reopening ends both.
   const stops = new Map<string, EngineError>();
@@ -163,7 +162,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       return undefined;
     }
 
-    const [stop] = yield* db.rows(work.stopped(Work.ids("waiting", ids)));
+    const [stop] = yield* db.rows(work.stopped(ids));
     return stop && stops.get(stop.id);
   });
 
@@ -253,8 +252,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       children.push(child.logicalCallId);
     }
 
-    const requested = Work.ids("children", children);
-    const cycle = yield* tx.rows(work.cycle(logicalCallId, requested));
+    const cycle = yield* tx.rows(work.cycle(logicalCallId, children));
 
     if (cycle.length) {
       return yield* error(`Cyclic call to ${functionId}`);
@@ -468,7 +466,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     call.status === "running";
 
   const canStart = Effect.fnUntraced(function* (attempts: readonly PhysicalCall.Attempt[]) {
-    const found = yield* db.rows(Work.still(work, awaiting(), attempts));
+    const found = yield* db.rows(Work.still(work, awaited(), attempts));
     return found.length === attempts.length;
   }, EngineError.refail);
 
@@ -495,7 +493,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         return Option.some(undefined);
       }
 
-      const needed = awaiting();
+      const needed = awaited();
       const found = [...(yield* db.rows(work.accepted(needed, position)))];
 
       if (found.length && !stops.size) {

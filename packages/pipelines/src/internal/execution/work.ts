@@ -16,11 +16,8 @@ import {
   mul,
   or,
   when,
-  bound,
-  relation,
   view,
   type Lookup,
-  type Relation,
   type View,
 } from "../query/query.ts";
 import type { History, PipelinePlan, Use, Uses } from "../registration/plan.ts";
@@ -46,10 +43,7 @@ const Call = Schema.Struct({
 
 const Key = Schema.Struct({ key: Schema.String });
 
-export const ids = (name: string, ids: Iterable<string>) =>
-  relation(name, Id, { schema: Id, values: Array.from(ids, (id) => ({ id })) });
-
-export type Ids = Relation<typeof Id.fields>;
+const At = Schema.Struct({ at: Schema.Finite });
 
 const Attempt = Schema.Struct({ id: Schema.String, attempt: Schema.Int });
 
@@ -72,7 +66,7 @@ export function make(
     outbox,
   }));
 
-  const procedures = relation("procedures", schema, { schema, values });
+  const procedures = { id: "procedures", schema, values };
 
   const running = view(
     name("work", "running"),
@@ -202,10 +196,11 @@ export function make(
     { keeps: "latest" },
   );
 
-  const demanded = relation("demanded", Key, {
+  const demanded = {
+    id: "demanded",
     schema: Key,
     union: order.flatMap(({ levels }) => levels.flat().map(({ view }) => view)),
-  });
+  };
 
   // The queued calls that nothing in the pipeline needs. None of them starts, and no
   // insert waits for one. A call that has started runs to its end.
@@ -236,37 +231,52 @@ export function make(
     blocked,
     // The calls that the inputs through a position still wait for. A delivery has no
     // position: it is done once recorded.
-    accepted: (awaited: Ids, position: number) =>
+    accepted: (awaited: Iterable<string>, position: number) =>
       view(
         "accepted",
-        from(relation("unsettled", Call, unsettled))
+        from({ kind: "view", id: "unsettled", schema: Call, source: unsettled })
           .antiJoin(
             from(idle)
-              .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+              .antiJoin(
+                { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
+                (call, { id }) => eq(call.id, id),
+              )
               .select((call) => call),
             (call, { id }) => eq(call.logicalCallId, id),
           )
           .where((call) => isNotNull(call.since))
-          .semiJoin(bound(position), (call, { at }) => lte(call.since, at))
+          .semiJoin({ id: "position", schema: At, values: [{ at: position }] }, (call, { at }) =>
+            lte(call.since, at),
+          )
           .select((call) => ({ id: call.logicalCallId })),
       ),
     // The outstanding calls that these uses share.
-    shared: (awaited: Ids, uses: View<{ readonly key: string }>) =>
+    shared: (awaited: Iterable<string>, uses: View<{ readonly key: string }>) =>
       view(
         "shared",
         from(unsettled)
           .antiJoin(
             from(idle)
-              .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+              .antiJoin(
+                { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
+                (call, { id }) => eq(call.id, id),
+              )
               .select((call) => call),
             (call, { id }) => eq(call.logicalCallId, id),
           )
-          .semiJoin(relation("keys", Key, uses), (call, use) => eq(call.memoKey, use.key))
+          .semiJoin({ kind: "view", id: "keys", schema: Key, source: uses }, (call, use) =>
+            eq(call.memoKey, use.key),
+          )
           .select((call) => ({ id: call.logicalCallId })),
       ),
     // The first stopped call that keeps these from finishing, if any.
-    stopped: (waiting: Ids) => {
-      const reached = relation("reached", Id, { seeds: waiting.source, edges: waits });
+    stopped: (waiting: readonly string[]) => {
+      const reached = {
+        id: "reached",
+        schema: Id,
+        seeds: { schema: Id, values: waiting.map((id) => ({ id })) },
+        edges: waits,
+      };
 
       return view(
         "stopped",
@@ -279,9 +289,15 @@ export function make(
       );
     },
     // The parent's own ID, if a chain of requests leads from these children back to it.
-    cycle: (parent: string, children: Ids) => {
-      const reached = relation("reached", Id, { seeds: children.source, edges: requests });
-      const origin = ids("origin", [parent]);
+    cycle: (parent: string, children: readonly string[]) => {
+      const reached = {
+        id: "reached",
+        schema: Id,
+        seeds: { schema: Id, values: children.map((id) => ({ id })) },
+        edges: requests,
+      };
+
+      const origin = { id: "origin", schema: Id, values: [{ id: parent }] };
 
       return view(
         "cycle",
@@ -295,13 +311,15 @@ export function make(
       "abandoned",
       from(unsettled)
         .semiJoin(
-          relation("reached", Id, {
+          {
+            id: "reached",
+            schema: Id,
             seeds: lost,
             edges: view(
               "waiters",
               from(waits).select((wait) => ({ parent: wait.child, child: wait.parent })),
             ),
-          }),
+          },
           (call, { id }) => eq(call.logicalCallId, id),
         )
         .select((call) => ({
@@ -314,7 +332,7 @@ export function make(
     ),
     // The outcome of each distinct request that a call has made, in order.
     results: (parent: string) => {
-      const origin = ids("origin", [parent]);
+      const origin = { id: "origin", schema: Id, values: [{ id: parent }] };
 
       const outcomes = from(logicalCalls)
         .where((call) => or(eq(call.status._tag, "Succeeded"), eq(call.status._tag, "Failed")))
@@ -342,18 +360,16 @@ type Kept = Pick<Work, "unsettled" | "idle" | "blocked">;
  * sequence number among those of the same function or outbox. `awaited` names the calls
  * that running finite queries wait for.
  */
-export function queue(works: readonly Kept[], awaited: Ids, now: number) {
-  const unsettled = relation("unsettled", Call, {
+export function queue(works: readonly Kept[], awaited: Iterable<string>, now: number) {
+  const unsettled = {
+    id: "unsettled",
     schema: Call,
     union: works.map(({ unsettled }) => unsettled),
-  });
+  };
 
-  const idle = relation("idle", Id, { schema: Id, union: works.map(({ idle }) => idle) });
+  const idle = { id: "idle", schema: Id, union: works.map(({ idle }) => idle) };
 
-  const blocked = relation("blocked", Id, {
-    schema: Id,
-    union: works.map(({ blocked }) => blocked),
-  });
+  const blocked = { id: "blocked", schema: Id, union: works.map(({ blocked }) => blocked) };
 
   return view(
     "queue",
@@ -363,7 +379,10 @@ export function queue(works: readonly Kept[], awaited: Ids, now: number) {
       )
       .antiJoin(
         from(idle)
-          .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+          .antiJoin(
+            { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
+            (call, { id }) => eq(call.id, id),
+          )
           .select((call) => call),
         (call, { id }) => eq(call.logicalCallId, id),
       )
@@ -371,7 +390,9 @@ export function queue(works: readonly Kept[], awaited: Ids, now: number) {
       .extend((call) => ({
         first: min(call.sequence).over({ orderBy: call.sequence, partitionBy: call.lane }),
       }))
-      .semiJoin(bound(now), (call, { at }) => lte(call.readyAt, at))
+      .semiJoin({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
+        lte(call.readyAt, at),
+      )
       .select((call) => ({
         pipeline: call.pipeline,
         place: call.place,
@@ -394,15 +415,18 @@ export function queue(works: readonly Kept[], awaited: Ids, now: number) {
  * work too early is harmless.
  */
 export function next(works: readonly Kept[], now: number) {
-  const unsettled = relation("unsettled", Call, {
+  const unsettled = {
+    id: "unsettled",
     schema: Call,
     union: works.map(({ unsettled }) => unsettled),
-  });
+  };
 
   return view(
     "next",
     from(unsettled)
-      .semiJoin(bound(now), (call, { at }) => gt(call.readyAt, at))
+      .semiJoin({ id: "now", schema: At, values: [{ at: now }] }, (call, { at }) =>
+        gt(call.readyAt, at),
+      )
       .aggregate((call) => ({ at: min(call.readyAt) })),
   );
 }
@@ -412,11 +436,11 @@ export type Ready = Omit<typeof Call.Type, "lane" | "memoKey" | "since">;
 /** The attempts among these that can still start under the same number. */
 export function still(
   { unsettled, idle, blocked }: Kept,
-  awaited: Ids,
+  awaited: Iterable<string>,
   attempts: readonly PhysicalCall.Attempt[],
 ) {
   const values = attempts.map(({ logicalCallId: id, attempt }) => ({ id, attempt }));
-  const candidates = relation("attempts", Attempt, { schema: Attempt, values });
+  const candidates = { id: "attempts", schema: Attempt, values };
 
   const startable = from(unsettled)
     .where((call) =>
@@ -424,7 +448,10 @@ export function still(
     )
     .antiJoin(
       from(idle)
-        .antiJoin(awaited, (call, { id }) => eq(call.id, id))
+        .antiJoin(
+          { id: "awaited", schema: Id, values: Array.from(awaited, (id) => ({ id })) },
+          (call, { id }) => eq(call.id, id),
+        )
         .select((call) => call),
       (call, { id }) => eq(call.logicalCallId, id),
     )
@@ -446,7 +473,7 @@ export function still(
 
 /** How many requests a call has made. */
 export function requested(dependencies: PipelinePlan["dependencies"], parent: string) {
-  const origin = ids("origin", [parent]);
+  const origin = { id: "origin", schema: Id, values: [{ id: parent }] };
 
   return view(
     "requested",
@@ -460,7 +487,7 @@ export function requested(dependencies: PipelinePlan["dependencies"], parent: st
 export function members({ logicalCalls }: History, ids: readonly string[]) {
   const schema = Schema.Struct({ index: Schema.Int, id: Schema.String });
   const values = ids.map((id, index) => ({ index, id }));
-  const members = relation("members", schema, { schema, values });
+  const members = { id: "members", schema, values };
 
   return view(
     "logicalCalls",
@@ -472,11 +499,11 @@ export function members({ logicalCalls }: History, ids: readonly string[]) {
 
 /** The uses that a finite query still waits for, each with its call if one exists. */
 export function pending({ view: usage }: Uses, { logicalCalls }: History, { settled }: Lookup) {
-  const uses = relation(usage.id, usage.query.schema as Schema.Struct<UseFields>, usage);
+  const schema = usage.query.schema as Schema.Struct<UseFields>;
 
   return view(
     "pending",
-    from(uses)
+    from({ kind: "view", id: usage.id, schema, source: usage })
       .antiJoin(settled, (use, done) => eq(use.key, done.key))
       .leftJoin(
         from(logicalCalls).select((call) => ({ key: call.memoKey, id: call.logicalCallId })),

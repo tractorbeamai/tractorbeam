@@ -22,8 +22,6 @@ import {
   Plan,
   type Fields,
   type Query,
-  bound,
-  relation,
   type Lookup,
   type Source,
   type View,
@@ -71,6 +69,8 @@ const error = (cause: unknown) => Result.fail(EngineError.make({ cause }));
 // Keeps a "/" inside a name from reading as a separator.
 const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2F");
 
+const At = Schema.Struct({ at: Schema.Int });
+
 type Name = (kind: string, ...id: readonly string[]) => string;
 
 function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][number]) {
@@ -108,7 +108,7 @@ function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][numbe
     all: from(events).select(() => event),
     // The rows that the inserts through a position added.
     through: (through: number) => {
-      const last = bound(through);
+      const last = { id: "last", schema: At, values: [{ at: through }] };
 
       return view(
         "through",
@@ -153,11 +153,12 @@ function execution(name: (kind: string) => string) {
   return {
     ...tables,
     tables: Object.values(tables),
-    logicalCalls: relation(
-      "logicalCalls",
-      LogicalCall.Stored,
-      LogicalCall.derive({ calls, physicalCalls, decisions }),
-    ),
+    logicalCalls: {
+      kind: "view" as const,
+      id: "logicalCalls",
+      schema: LogicalCall.Stored,
+      source: LogicalCall.derive({ calls, physicalCalls, decisions }),
+    },
   };
 }
 
