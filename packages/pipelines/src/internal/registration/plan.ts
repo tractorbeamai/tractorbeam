@@ -23,6 +23,7 @@ import {
   type Fields,
   type Query,
   bound,
+  relation,
   type Lookup,
   type Source,
   type View,
@@ -131,7 +132,7 @@ type Procedure = {
 
 function execution(name: (kind: string) => string) {
   // Memo keys include the function ID. Deliveries use their UUID instead.
-  const logicalCalls = table(name("logicalCalls"), LogicalCall.Stored, {
+  const calls = table(name("logicalCalls"), LogicalCall.Request(Schema.Json), {
     key: (call) => call.memoKey,
   });
 
@@ -143,7 +144,21 @@ function execution(name: (kind: string) => string) {
     key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
   });
 
-  return { logicalCalls, physicalCalls, dependencies };
+  const decisions = table(name("decisions"), LogicalCall.Decision(LogicalCall.Status), {
+    key: (decision) => decision.logicalCallId,
+  });
+
+  const tables = { calls, physicalCalls, dependencies, decisions };
+
+  return {
+    ...tables,
+    tables: Object.values(tables),
+    logicalCalls: relation(
+      "logicalCalls",
+      LogicalCall.Stored,
+      LogicalCall.derive({ calls, physicalCalls, decisions }),
+    ),
+  };
 }
 
 // Only a single procedure's rows can use its codecs. Writes know the procedure;
@@ -153,6 +168,8 @@ function history(
   outbox: boolean,
   { id, input, output, error, status }: Procedure,
 ) {
+  const request = { ...tables.calls, schema: LogicalCall.Request(input) };
+  const decision = { ...tables.decisions, schema: LogicalCall.Decision(status) };
   const logical = { ...tables.logicalCalls, schema: LogicalCall.LogicalCall(input, status) };
 
   const physical = {
@@ -179,7 +196,17 @@ function history(
     ),
   );
 
-  return { id, outbox, logical, physical, logicalCalls, physicalCalls, decodeInput, decodeResult };
+  return {
+    id,
+    outbox,
+    request,
+    decision,
+    physical,
+    logicalCalls,
+    physicalCalls,
+    decodeInput,
+    decodeResult,
+  };
 }
 
 // Where a query finds the recorded outcomes of a function's calls.
@@ -444,7 +471,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       clock,
       receipts,
       ...Array.from(inboxes.values(), ({ table }) => table),
-      ...Object.values(tables),
+      ...tables.tables,
     ],
   }));
 }

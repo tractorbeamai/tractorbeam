@@ -20,17 +20,18 @@ The engine schedules work, runs it, waits for it and stops calls that fail to di
 
 Each of those operations lands as one transaction. It writes the triggering fact (receipt and inputs or execution progress), call history and outbox changes. The [database](packages/pipelines/src/internal/database/database.ts) then recomputes every view of that pipeline and commits a new version of each with those writes. Calls without an outcome tell the engine what to resume.
 
-[Work queries](packages/pipelines/src/internal/execution/work.ts) identify unsettled, idle, blocked and ready calls. SQLite evaluates the queries, including recursive dependency searches. The [scheduler](packages/pipelines/src/internal/scheduling/scheduler.ts) chooses a batch from the ready rows, and TypeScript decides each call's next [status](packages/pipelines/src/internal/execution/call.ts). SQLite keeps the latest rows of shared queries in `tb_versions` so a queue read can reuse them without expanding every subquery.
+[Work queries](packages/pipelines/src/internal/execution/work.ts) identify unsettled, idle, blocked and ready calls. SQLite evaluates the queries, including recursive dependency searches. The [scheduler](packages/pipelines/src/internal/scheduling/scheduler.ts) chooses a batch from the ready rows, and TypeScript [decides](packages/pipelines/src/internal/execution/call.ts) whether to retry, stop or give up. SQLite keeps the latest rows of shared queries in `tb_versions` so a queue read can reuse them without expanding every subquery.
 
 Once an operation lands, the engine wakes waiters and free slots. Each free slot asks the database again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
 
-Each inbox has its own table. System tables start with `tb_`. Each pipeline shares three execution tables across its functions and outboxes: `tb_logicalCalls/<pipeline>`, `tb_physicalCalls/<pipeline>` and `tb_dependencies/<pipeline>`. Filter either call table by `functionId` to inspect one function or outbox.
+Each inbox has its own table. System tables start with `tb_`. Each pipeline shares four execution tables across its functions and outboxes: `tb_logicalCalls/<pipeline>`, `tb_physicalCalls/<pipeline>`, `tb_decisions/<pipeline>` and `tb_dependencies/<pipeline>`. No table holds a call's status. The database derives it as the latest thing on record: the request, a physical call or a decision to retry, stop or give up. Filter either call table by `functionId` to inspect one function or outbox.
 
 ```sql
 SELECT id, event FROM "AgentAnalytics/inbox/Deliveries";
-SELECT input, status ->> '$._tag' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
+SELECT input FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
+SELECT logicalCallId, attempt, status ->> '$._tag' FROM "tb_decisions/AgentAnalytics";
 SELECT physicalCallId, status FROM "tb_physicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
-SELECT input ->> '$.changes', status ->> '$._tag' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'Investigations';
+SELECT input ->> '$.changes' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'Investigations';
 SELECT name, sql FROM sqlite_master WHERE type = 'view';
 ```
 
@@ -40,7 +41,7 @@ Each view, outbox query and use of a function becomes a SQLite view named `tb_vi
 
 A connection can fail after the database commits. [The database](packages/pipelines/src/internal/database/sqlite/database.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 
-A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/execution/call.ts) as a function call. Only functions can suspend to request children, so only functions create dependency rows. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The current status and retry budget belong to the logical call. One function, `close`, decides what follows when an attempt ends or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/pipelines/src/internal/execution/attempt.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
+A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/execution/call.ts) as a function call. Only functions can suspend to request children, so only functions create dependency rows. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The retry budget belongs to the logical call. One function, `settle`, decides what follows when an attempt ends without an answer or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/pipelines/src/internal/execution/attempt.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 

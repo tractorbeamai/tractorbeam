@@ -65,10 +65,14 @@ export function row(columns: Columns, alias: string, nullable = false) {
     return "'{}'";
   }
 
-  const parts = [...columns]
+  return objectOf(references(columns, alias), nullable);
+}
+
+function objectOf(fields: Fields, nullable = false) {
+  const parts = [...fields]
     .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([name, kind]) => {
-      const value = encodeColumn(`${alias}.${quoted(name)}`, kind);
+    .map(([name, { sql, kind }]) => {
+      const value = encodeColumn(sql, kind);
       const prefix = text(`,${stringify(name)}:`);
 
       if (kind !== "json") {
@@ -320,8 +324,10 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
   // Collect a function's answers once, or SQLite would search its history for every key.
   const answers = (functionId: string, includeFailures: boolean) => {
     const id = encode([functionId, includeFailures]);
+
     const name =
       recorded.get(id) ?? add(`SELECT * FROM ${names.answers(functionId, includeFailures)}`);
+
     recorded.set(id, name);
     return name;
   };
@@ -382,6 +388,11 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       return bind({ ...given([k], "json", answer), waits: true }, guard);
     }
 
+    function object({ keys, args }: Extract<Node, { keys: unknown }>, guard?: string) {
+      const values = args.map((arg) => read(arg, guard));
+      return given(values, "json", objectOf(new Map(keys.map((key, i) => [key, values[i]!]))));
+    }
+
     function choose(a: Value, args: readonly Node[], branch: (test: string) => string) {
       const yes = `${plain(a)} IS 1`;
       const known = a.waits ? ready(a) : "1";
@@ -421,6 +432,10 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
 
       if (node.op === "and" || node.op === "or") {
         return logical(node.args, node.op === "and" ? 1 : 0, guard);
+      }
+
+      if (node.op === "object") {
+        return object(node, guard);
       }
 
       const a = read(node.args[0]!, guard);

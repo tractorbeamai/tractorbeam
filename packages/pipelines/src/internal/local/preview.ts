@@ -143,7 +143,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
         const changes = [];
 
         for (const name of histories.keys()) {
-          if (!db.tables.has(planned.logicalCalls.id) && (!query || demanded.has(name))) {
+          if (!db.tables.has(planned.calls.id) && (!query || demanded.has(name))) {
             changes.push({ kind: "New call history", name });
           }
         }

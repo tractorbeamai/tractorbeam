@@ -12,9 +12,7 @@ import {
   from,
   gt,
   isNotNull,
-  isSome,
   lte,
-  max,
   min,
   mul,
   or,
@@ -30,7 +28,7 @@ import {
 } from "../query/query.ts";
 import type { History, PipelinePlan, Use, Uses } from "../registration/plan.ts";
 import * as PhysicalCall from "./attempt.ts";
-import { startableStatuses, Status, Stored } from "./call.ts";
+import { last, startableStatuses, Status, Stored } from "./call.ts";
 
 // Which work is needed, which can start and which is finished. These are queries for
 // the database to run, so nothing here reads a row.
@@ -296,7 +294,13 @@ export function make(
           }),
           (call, { id }) => eq(call.logicalCallId, id),
         )
-        .select((call) => ({ functionId: call.functionId, memoKey: call.memoKey })),
+        .select((call) => ({
+          functionId: call.functionId,
+          logicalCallId: call.logicalCallId,
+          attempt: call.attempt,
+          readyAt: call.readyAt,
+          since: call.since,
+        })),
     ),
     // The outcome of each distinct request that a call has made, in order.
     results: (parent: string) => {
@@ -489,44 +493,13 @@ export const interrupted = (
       .select((call) => call),
   );
 
-/** The calls a restart left between attempts, each with the end of its last physical call. */
-export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { unsettled }: Work) {
-  const members = from(physicalCalls).unnest(() => ({
-    member: expression(Schema.Array(PhysicalCall.Stored.fields.calls.value), { path: ["calls"] }),
-  }));
-
-  const running = members
-    .where((call) => eq(call.status, "running"))
-    .select(({ member }) => ({ id: member.logicalCallId }));
-
-  // A suspended attempt runs again under the same number, so any other reply to
-  // that attempt came later.
-  const endings = members.select(({ member, status }) => ({
-    id: member.logicalCallId,
-    status,
-    result: member.result,
-    rank: add(
-      mul(member.attempt, 2),
-      when(eq(status, "completed"), when(isSome(member.result), 1).otherwise(0)).otherwise(1),
-    ),
-  }));
-
-  const last = from(endings)
-    .groupBy((ending) => ({ id: ending.id }))
-    .aggregate((ending) => ({ rank: max(ending.rank) }));
-
-  const ended = from(endings)
-    .semiJoin(last, (ending, final) => and(eq(ending.id, final.id), eq(final.rank, ending.rank)))
-    .select(({ id, status, result }) => ({ id, status, result }))
-    .distinct();
-
-  return view(
+/** The calls that a restart decides again, each with the end of its last physical call. */
+export const recoverable = ({ logicalCalls, physicalCalls }: PipelinePlan, { unsettled }: Work) =>
+  view(
     "recoverable",
     from(logicalCalls)
-      .where((call) => among(call.status._tag, "Running", "Retrying", "Stopped"))
+      .where((call) => among(call.status._tag, "Retrying", "Stopped"))
       .semiJoin(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
-      .antiJoin(running, (call, member) => eq(call.logicalCallId, member.id))
-      .leftJoin(ended, (call, ending) => eq(call.logicalCallId, ending.id))
+      .leftJoin(last(physicalCalls), (call, end) => eq(call.logicalCallId, end.id))
       .select(({ left, right }) => ({ call: left, status: right.status, result: right.result })),
   );
-}

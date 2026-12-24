@@ -127,6 +127,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     yield* db.defineTable(table);
   }
 
+  yield* db.defineView(plan.logicalCalls.source, plan.tables);
+
   for (const view of [
     ...order.flatMap(({ view, levels }) => [view, ...levels.flat().map((uses) => uses.view)]),
     ...(histories.size ? work.definitions : []),
@@ -165,9 +167,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     return stop && stops.get(stop.id);
   });
 
-  const save = Effect.fnUntraced(function* (call: LogicalCall.LogicalCall) {
+  const save = Effect.fnUntraced(function* (call: LogicalCall.Request) {
     const tx = yield* Transaction;
-    return yield* tx.put(historyOf(call.functionId).logical, call);
+    return yield* tx.put(historyOf(call.functionId).request, call);
+  });
+
+  const decide = Effect.fnUntraced(function* (id: string, decision: LogicalCall.Decision) {
+    const tx = yield* Transaction;
+    return yield* tx.put(historyOf(id).decision, decision);
   });
 
   // Creates calls and deliveries in one transaction, numbered in the order it needs them.
@@ -190,14 +197,12 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     );
 
     const fresh = (
-      call: Pick<LogicalCall.LogicalCall, "functionId" | "memoKey" | "input" | "since">,
+      call: Pick<LogicalCall.Request, "functionId" | "memoKey" | "input" | "since">,
       logicalCallId: string,
-    ): LogicalCall.LogicalCall => ({
+    ): LogicalCall.Request => ({
       ...call,
       logicalCallId,
       sequence: nextSequence++,
-      attempt: 0,
-      status: LogicalCall.queued,
       readyAt,
       trace,
     });
@@ -207,7 +212,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         { functionId, key, input }: PipelinePlan.Use,
         since: number | undefined,
       ) {
-        const existing = yield* tx.get(historyOf(functionId).logical, key);
+        const existing = yield* tx.get(historyOf(functionId).request, key);
 
         const next = LogicalCall.demand(existing, since, () =>
           fresh({ functionId, memoKey: key, input, since }, SecureRandom.uuidV4Unsafe()),
@@ -274,14 +279,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     const tx = yield* Transaction;
     const parents = yield* tx.rows(work.abandoned);
 
-    return yield* Effect.forEach(
-      parents,
-      Effect.fnUntraced(function* ({ functionId, memoKey }) {
-        const call = yield* tx.get(historyOf(functionId).logical, memoKey);
-        return yield* save(LogicalCall.abandon(call!));
-      }),
-      { concurrency: 1 },
-    );
+    for (const parent of parents) {
+      yield* decide(parent.functionId, LogicalCall.abandon(parent));
+    }
+
+    return parents;
   });
 
   // Records what the installed queries make of this transaction's writes.
@@ -314,20 +316,22 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   // Applies one transition with everything that follows from it: new calls
   // and deliveries.
   const advance = Effect.fnUntraced(function* ({
-    updates = [],
+    calls = [],
+    lost = false,
     answered,
     position,
   }: {
-    updates?: readonly LogicalCall.LogicalCall[];
+    // The calls that this transition started, ended or decided.
+    calls?: readonly LogicalCall.LogicalCall[];
+    // Whether one of them will never have a known result.
+    lost?: boolean;
     answered?: Answered | undefined;
     position?: number;
   }) {
     const create = yield* creating(position);
-    const saved = yield* Effect.forEach(updates, save, { concurrency: 1 });
-
     let suspended = false;
 
-    for (const [index, parent] of saved.entries()) {
+    for (const [index, parent] of calls.entries()) {
       const reply = answered?.replyAt(index);
 
       if (answered && Predicate.isTagged(reply, "Suspended")) {
@@ -337,9 +341,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     }
 
     // Only these can leave a parent waiting for a child with no known result.
-    const lost = updates.some(({ status }) => Predicate.isTagged(status, "Indeterminate"));
     const abandoned = lost || suspended ? yield* abandon : [];
-    const causes = [...updates, ...abandoned];
+    const causes = [...calls, ...abandoned];
 
     // A worker can answer calls from several inputs together. Everything that
     // follows counts toward the earliest, so no wait ends before its work does.
@@ -392,18 +395,34 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     return { needs, created: missing.length > 0 };
   });
 
-  // Moves calls to their next status.
+  // Records a physical call, if there is one, with what the engine decides about its members.
   const move = Effect.fnUntraced(function* (
     id: string,
     ids: readonly string[],
-    step: (call: LogicalCall.LogicalCall, index: number) => LogicalCall.LogicalCall,
-    answered?: Answered,
+    {
+      physical,
+      next = () => undefined,
+      answered,
+    }: {
+      physical?: PhysicalCall.PhysicalCall;
+      next?: (call: LogicalCall.LogicalCall, index: number) => LogicalCall.Decision | undefined;
+      answered?: Answered;
+    },
   ) {
     const tx = yield* Transaction;
     const found = yield* tx.rows(Work.members(historyOf(id), ids), "index");
-    const updates = found.map(({ call, index }) => step(call, index));
-    return yield* advance({ updates, answered });
+    const calls = found.map(({ call }) => call);
+    const decisions = calls.map(next).filter(Predicate.isNotUndefined);
+
+    if (physical) {
+      yield* tx.put(historyOf(id).physical, physical);
+    }
+
+    yield* Effect.forEach(decisions, (decision) => decide(id, decision), { concurrency: 1 });
+    return yield* advance({ calls, lost: decisions.some(isLost), ...(answered && { answered }) });
   });
+
+  const isLost = ({ status }: LogicalCall.Decision) => Predicate.isTagged(status, "Indeterminate");
 
   const membersOf = ({ calls }: PhysicalCall.Running) =>
     calls.map(({ logicalCallId }) => logicalCallId);
@@ -416,29 +435,28 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   ) =>
     commit(
       Effect.gen(function* () {
-        const tx = yield* Transaction;
         const { functionId: id, physicalCallId } = running;
-        const { outbox, physical } = historyOf(id);
+        const { outbox } = historyOf(id);
         const known = outbox ? Outbox.diagnostic(outcome) : outcome;
 
         if (completion) {
           yield* close(completion.lease, completion.exit);
         }
 
-        yield* tx.put(physical, PhysicalCall.finish(running, known, at));
+        const physical = PhysicalCall.finish(running, known, at);
 
         if (PhysicalCall.Outcome.$is("Rejected")(known)) {
-          return yield* move(id, membersOf(running), (call) => LogicalCall.stop(call, known.error));
+          const next = (call: LogicalCall.LogicalCall) => LogicalCall.stop(call, known.error);
+          return yield* move(id, membersOf(running), { physical, next });
         }
 
         const replyAt = (index: number) => PhysicalCall.replyAt(known, index);
 
-        return yield* move(
-          id,
-          membersOf(running),
-          (call, index) => LogicalCall.settle(call, replyAt(index), retry(id), at),
-          { physicalCallId, replyAt },
-        );
+        return yield* move(id, membersOf(running), {
+          physical,
+          next: (call, index) => LogicalCall.settle(call, replyAt(index), retry(id), at),
+          answered: { physicalCallId, replyAt },
+        });
       }),
     ).pipe(
       PhysicalCall.Outcome.$is("Rejected")(outcome)
@@ -620,19 +638,43 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     Effect.gen(function* () {
       const tx = yield* Transaction;
       const now = yield* Clock.currentTimeMillis;
+      const calls: LogicalCall.LogicalCall[] = [];
+      let lost = false;
+
+      // Applies the current retry policy, which can replace an earlier decision.
+      const again = Effect.fnUntraced(function* (
+        call: LogicalCall.LogicalCall,
+        last: PhysicalCall.Ended | undefined,
+      ) {
+        const { functionId: id, logicalCallId } = call;
+        const next = last && LogicalCall.settle(call, last.reply, retry(id), now);
+        yield* next ? decide(id, next) : tx.delete(plan.decisions, logicalCallId);
+        lost ||= next !== undefined && isLost(next);
+        calls.push(call);
+      });
+
+      const decided = yield* tx.rows(Work.recoverable(plan, work));
       const interrupted: PhysicalCall.Running[] = [];
-      const updates: LogicalCall.LogicalCall[] = [];
 
       for (const call of yield* tx.rows(Work.interrupted(plan, work, leases))) {
+        const { functionId: id } = call;
+        const running: PhysicalCall.Running = { ...call, status: "running" };
+        const found = yield* tx.rows(Work.members(historyOf(id), membersOf(running)), "index");
         yield* tx.put(plan.physicalCalls, { ...call, status: "indeterminate" });
-        interrupted.push({ ...call, status: "running" });
+
+        for (const member of found) {
+          yield* again(member.call, { reply: undefined });
+        }
+
+        interrupted.push(running);
       }
 
-      for (const { call, status, result } of yield* tx.rows(Work.recoverable(plan, work))) {
+      for (const { call, status, result } of decided) {
         const history = historyOf(call.functionId);
         const input = yield* history.decodeInput(call.input);
 
-        const last =
+        yield* again(
+          { ...call, input },
           status === null || result === null
             ? undefined
             : {
@@ -640,13 +682,12 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
                   { status },
                   { result: yield* history.decodeResult(result) },
                 ),
-              };
-
-        updates.push(LogicalCall.recover({ ...call, input }, last, retry(history.id), now));
+              },
+        );
       }
 
-      if (updates.length) {
-        yield* advance({ updates });
+      if (calls.length) {
+        yield* advance({ calls, lost });
       }
 
       return interrupted;
@@ -670,17 +711,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     commit(
       Effect.gen(function* () {
         yield* reserve(grant);
-        const tx = yield* Transaction;
-        const { functionId: id } = physicalCall;
-        yield* tx.put(plan.physicalCalls, physicalCall);
-        return yield* move(id, membersOf(physicalCall), (call, index) =>
-          LogicalCall.start(call, physicalCall.calls[index]!.attempt),
-        );
+        return yield* move(physicalCall.functionId, membersOf(physicalCall), {
+          physical: physicalCall,
+        });
       }),
     ).pipe(Effect.andThen(report(physicalCall)), Effect.andThen(follow), EngineError.refail);
 
   const stop = (id: string, ids: readonly string[], error: EngineError) =>
-    commit(move(id, ids, (call) => LogicalCall.stop(call, error))).pipe(
+    commit(move(id, ids, { next: (call) => LogicalCall.stop(call, error) })).pipe(
       holding(ids, error),
       Effect.andThen(follow),
       EngineError.refail,

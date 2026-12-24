@@ -44,6 +44,7 @@ export type Node =
         | "when";
       readonly args: readonly Node[];
     }
+  | { readonly op: "object"; readonly keys: readonly string[]; readonly args: readonly Node[] }
   | { readonly window: AggregateNode; readonly orderBy: Node; readonly partitionBy?: Node }
   | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
@@ -75,6 +76,17 @@ export function expression<S extends Schema.Schema<unknown>, R extends string>(
 }
 
 type Scalar = string | number | boolean;
+
+/** One value of this schema, built from its fields. */
+export const object = <S extends Schema.Schema<unknown>, R extends string>(
+  schema: S,
+  fields: Readonly<Record<string, Scalar | Expression<unknown, R>>>,
+) =>
+  expression<S, R>(schema, {
+    op: "object",
+    keys: Object.keys(fields),
+    args: Object.values(fields).map(operand),
+  });
 
 export type AggregateNode = {
   readonly op: "count" | "sum" | "min" | "max" | "avg" | "arrayAgg";

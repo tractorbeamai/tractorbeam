@@ -163,30 +163,39 @@ const transient = memoize((query: Query<any>) => makeView("query", query));
 
 // Every view that a source reads, directly or through others.
 function upstream(source: Source, found = new Set<View<unknown>>()) {
-  if (Plan in source) {
-    upstream(transient(source), found);
-  } else if ("query" in source) {
-    if (!found.has(source)) {
-      found.add(source);
+  const view = Plan in source ? transient(source) : source;
 
-      for (const read of source.sources.values()) {
-        upstream(read, found);
-      }
+  if ("query" in view) {
+    if (found.has(view)) {
+      return found;
     }
-  } else if ("union" in source) {
-    for (const member of source.union) {
-      upstream(member, found);
-    }
-  } else if ("first" in source) {
-    for (const member of source.first) {
-      upstream(member, found);
-    }
-  } else if ("seeds" in source) {
-    upstream(source.seeds, found);
-    upstream(source.edges, found);
+
+    found.add(view);
+  }
+
+  for (const read of readsOf(view)) {
+    upstream(read, found);
   }
 
   return found;
+}
+
+// What a source reads directly.
+function readsOf(source: Exclude<Source, Query<any>>): readonly Source[] {
+  if ("query" in source) {
+    const lookups = [...source.lookups.values()];
+    return [...source.sources.values(), ...lookups.flatMap((l) => [l.recorded, l.settled])];
+  }
+
+  if ("union" in source) {
+    return source.union;
+  }
+
+  if ("first" in source) {
+    return source.first;
+  }
+
+  return "seeds" in source ? [source.seeds, source.edges] : [];
 }
 
 // A source's rows as one JSON array.
@@ -465,8 +474,11 @@ function make(existing?: ReadonlySet<string>) {
             return latest([source], pick(columnsOf(source.schema), wanted), run);
           }
 
+          // An installed definition can't use the rows kept by the views it reads.
+          const reusable = run && [...upstream(source)].some((read) => isKept(read, run));
+
           return (
-            current.get(source) ??
+            (reusable ? undefined : current.get(source)) ??
             (yield* compileView(source, run, wanted).pipe(Effect.map(subquery)))
           );
         }
@@ -873,21 +885,26 @@ function make(existing?: ReadonlySet<string>) {
           const outdated = () => [...kept].filter((view) => stale.has(view));
           const current = readsWith(stale);
 
+          // Refreshes what many reads share before this one computes it again.
+          const share = Effect.fnUntraced(function* (view: Parameters<typeof upstream>[0]) {
+            const needed = upstream(view);
+
+            for (const source of outdated()) {
+              if (source.keeps === "latest" && needed.has(source)) {
+                yield* refresh(source, stale);
+              }
+            }
+          });
+
           const tx = Transaction.of({
             ...current,
             rows: Effect.fnUntraced(function* (view, ...order) {
-              const needed = upstream(view);
-
-              for (const source of outdated()) {
-                if (source.keeps === "latest" && needed.has(source)) {
-                  yield* refresh(source, stale);
-                }
-              }
-
+              yield* share(view);
               return yield* current.rows(view, ...order);
             }),
             // This transaction adds its versions last, so the latest is still the one before it.
             changes: Effect.fnUntraced(function* (view) {
+              yield* share(view);
               const after = yield* payloadOf(view, stale);
               const before = yield* load(view);
               return yield* changesBetween(view, before.payload, after);

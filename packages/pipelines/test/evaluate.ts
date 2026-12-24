@@ -236,6 +236,10 @@ export function evaluate(
       return reason;
     }
 
+    if (node.op === "object") {
+      return Object.fromEntries(node.keys.map((key, index) => [key, args[index]]));
+    }
+
     const [a, b] = args as [number, number];
 
     switch (node.op) {

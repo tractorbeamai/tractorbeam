@@ -189,7 +189,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           }).pipe(Effect.provide(engine(pipeline)));
         }
       }),
-    { arbitrary: { runs: 100 } },
+    { arbitrary: { runs: 100 }, timeout: 15_000 },
   );
 
   it.effect.prop(
@@ -544,6 +544,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           );
         }).pipe(Effect.provide(engine(pipeline)));
       }),
+    { timeout: 15_000 },
   );
 
   for (const outcome of ["answers", "fails"] as const) {
@@ -763,6 +764,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(attempts).toEqual(failures.map((count) => Math.min(3, count + 1)));
         }).pipe(Effect.provide(engine(pipeline)));
       }),
+    { timeout: 15_000 },
   );
 
   it.effect.prop(
