@@ -69,9 +69,13 @@ function consumptionTable<S extends Schema.Top>(name: string, amount: S) {
   };
 }
 
-export type Requirement<I, Id = string> = {
+export type Requirement<
+  I,
+  Id = string,
+  Amount extends Schema.Struct<Fields> = Schema.Struct<Fields>,
+> = {
   readonly name: string;
-  readonly consumption: ReturnType<typeof consumptionTable<Schema.Struct<Fields>>>;
+  readonly consumption: ReturnType<typeof consumptionTable<Amount>>;
   readonly project: (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
   readonly key: string;
   readonly schema: Schema.Schema<unknown>;
@@ -100,11 +104,29 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
   const demand = Schema.toType(schema);
   const stored = demand.annotate({ parseOptions: { onExcessProperty: "error" } });
   const decode = Schema.decodeUnknownEffect(demand);
-  const amountSchema = options?.consumption ?? (schema as unknown as Schema.Struct<C>);
+
+  const amountSchema: Schema.Struct<NoInfer<C>> =
+    options?.consumption ?? (schema as unknown as Schema.Struct<C>);
+
   const consumption = consumptionTable(name, amountSchema);
   const validate = Schema.decodeUnknownEffect(Schema.toType(amountSchema));
 
-  function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<I, Id> {
+  const consume = Effect.fnUntraced(function* (amount: typeof amountSchema.Type) {
+    const { physicalCallId } = yield* Execution;
+    const validated = yield* validate(amount).pipe(Effect.orDie);
+
+    for (const observe of yield* ConsumptionObservers) {
+      observe({ physicalCallId, resource: name, amount: validated });
+    }
+  });
+
+  function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<
+    I,
+    Id,
+    typeof amountSchema
+  > & {
+    readonly consume: typeof consume;
+  } {
     const columns = Object.entries(fields);
 
     const project = (input: unknown) =>
@@ -119,6 +141,7 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
 
     return {
       name,
+      consume,
       consumption,
       project,
       key,
@@ -158,17 +181,8 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
 
   return {
     demand: schema,
-    consume: Effect.fnUntraced(function* (amount: Schema.Struct<C>["Type"]) {
-      const { physicalCallId } = yield* Execution;
-      const validated = yield* validate(amount).pipe(Effect.orDie);
-
-      for (const observe of yield* ConsumptionObservers) {
-        observe({ physicalCallId, resource: name, amount: validated });
-      }
-    }),
     layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
-    consumption,
     require: <const M extends { [K in keyof D]: string }>(mapping: M) =>
       requirement<{ [K in keyof D as M[K]]: D[K] }>(mapping),
   };

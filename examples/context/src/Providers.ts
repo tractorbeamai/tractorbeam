@@ -8,6 +8,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { OpenAI } from "./Library.ts";
 import * as Pages from "./Pages.ts";
 
 const Chunks = Schema.Array(Schema.Struct({ content: Schema.String }));
@@ -83,4 +84,4 @@ const Model = OpenAiLanguageModel.layer({ model: "gpt-4o-mini", config: { store:
   Layer.provide(FetchHttpClient.layer),
 );
 
-export const Providers = Layer.merge(Model, Reducto);
+export const Providers = Layer.mergeAll(Model, Reducto, OpenAI.layer());
