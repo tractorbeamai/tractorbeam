@@ -2,6 +2,8 @@
 
 Use these sources to compare designs. [ENGINE.md](ENGINE.md) defines the behavior a Tractorbeam engine must preserve.
 
+To read source locally, run `.agents/clone-references effect alchemy` with Git 2.49 or newer. Choose any combination of `alchemy`, `daft`, `effect` and `foldkit`. The [script](.agents/clone-references) clones only the pinned revisions into `.agents/references/`, skips nested submodules and leaves existing checkouts alone.
+
 ## How much of a computation can the engine see?
 
 - [Daft, `@daft.func`](https://github.com/Eventual-Inc/Daft/blob/865feff8cc479360afa5deed1645cd1338c07e29/docs/custom-code/func.md) and [Drizzle, partial joins](https://orm.drizzle.team/docs/joins). Read the examples from the caller's perspective. A function can take column expressions, and a selection can preserve the shape of a joined object. Neither operation needs to execute the query while the user builds it.
