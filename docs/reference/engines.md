@@ -79,7 +79,7 @@ Both commands import the entry file and open storage. They skip the program, pro
 
 ### Check work from a script or coding agent
 
-`npx tractorbeam guide` prints the installed guide without loading your application. For a repeatable check, compare the plan before a change with the work the engine reports afterward:
+`npx @tractorbeam/pipelines guide` prints the guide without loading your application. It uses the SDK installed in your project or fetches it from npm if you haven't installed it yet. For a repeatable check, compare the plan before a change with the work the engine reports afterward:
 
 ```sh
 npx tractorbeam plan lookup --name "Solar Turbines" --json

@@ -1,24 +1,23 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-// Keep relative links intact. Copy only example inputs, never credentials or databases.
 const root = path.resolve(import.meta.dirname, "../..");
 const sdk = path.join(root, "packages/pipelines");
 
-const patterns = [
-  "docs/{*,concepts/*,reference/*}.md",
-  "examples/*/src/*.ts",
-  "examples/README.md",
-  "examples/*/{README.md,package.json,tsconfig.json,*.ts}",
-  "examples/product-reviews/sample/{City,Trail}.txt",
-];
+fs.rmSync(path.join(sdk, "docs"), { recursive: true, force: true });
 
-for (const directory of ["docs", "examples"]) {
-  fs.rmSync(path.join(sdk, directory), { recursive: true, force: true });
-}
-
-for (const file of fs.globSync(patterns, { cwd: root, exclude: ["docs/AGENTS.md"] })) {
+for (const file of fs.globSync("docs/{*,concepts/*,reference/*}.md", {
+  cwd: root,
+  exclude: ["docs/AGENTS.md"],
+})) {
   const destination = path.join(sdk, file);
   fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.copyFileSync(path.join(root, file), destination);
+  const markdown = fs.readFileSync(path.join(root, file), "utf8");
+
+  const linked = markdown.replace(/\]\((?:\.\.\/)+(examples\/[^)]+)\)/g, (_, target: string) => {
+    const view = path.extname(target) ? "blob" : "tree";
+    return `](https://github.com/tractorbeamai/tractorbeam/${view}/main/${target})`;
+  });
+
+  fs.writeFileSync(destination, linked);
 }

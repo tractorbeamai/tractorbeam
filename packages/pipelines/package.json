@@ -26,7 +26,6 @@
   },
   "files": [
     "docs",
-    "examples",
     "lib",
     "src",
     "skills/building-pipelines/SKILL.md",

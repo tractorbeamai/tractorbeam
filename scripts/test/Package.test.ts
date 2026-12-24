@@ -10,7 +10,7 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pipelines-package-"));
-const examples = path.join(scratch, "package/examples");
+const examples = path.join(scratch, "examples");
 const app = path.join(examples, "context");
 const providerLog = path.join(scratch, "providers.log");
 
@@ -75,10 +75,16 @@ beforeAll(() => {
     execFileSync("pnpm", ["pack", "--out", tarball], { cwd, stdio: "pipe" });
   }
 
-  execFileSync("tar", ["-xzf", tarball, "-C", scratch, "package/examples"]);
-
   for (const name of ["context", "predictions"]) {
     const cwd = path.join(examples, name);
+    const source = path.join(root, "examples", name);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+
+    for (const file of fs.globSync("{README.md,package.json,tsconfig.json,*.ts,src/*.ts}", {
+      cwd: source,
+    })) {
+      fs.copyFileSync(path.join(source, file), path.join(cwd, file));
+    }
 
     const install = run(
       "npm",
@@ -100,17 +106,24 @@ it("packs the SDK and its matching guides without local project state", () => {
     .split("\n")
     .map((file) => file.replace("package/", ""));
 
-  expect(files.filter((file) => !/^(lib|src|docs|examples)\//.test(file)).toSorted()).toStrictEqual(
-    ["LICENSE", "NOTICE", "README.md", "package.json", "skills/building-pipelines/SKILL.md"],
-  );
+  expect(files.filter((file) => !/^(lib|src|docs)\//.test(file)).toSorted()).toStrictEqual([
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "package.json",
+    "skills/building-pipelines/SKILL.md",
+  ]);
 
-  const handbook = files.filter((file) => /^(docs|examples)\//.test(file));
-  expect(handbook).toContain("examples/predictions/Scorecard.ts");
+  const handbook = files.filter((file) => file.startsWith("docs/"));
   expect(handbook).toContain("docs/testing.md");
 
-  const allowed = /\.(md|ts)$|\/(package\.json|tsconfig\.json|sample\/(City|Trail)\.txt)$/;
+  expect(handbook.filter((file) => !file.endsWith(".md") || file.endsWith("AGENTS.md"))).toEqual(
+    [],
+  );
 
-  expect(handbook.filter((file) => !allowed.test(file) || file.endsWith("AGENTS.md"))).toEqual([]);
+  expect(packed("docs/reference/engines.md")).toContain(
+    "https://github.com/tractorbeamai/tractorbeam/blob/main/examples/context/tractorbeam.run.ts",
+  );
 
   const sources = files.filter((file) => file.startsWith("src/"));
   const compiled = files.filter((file) => file.startsWith("lib/") && !file.endsWith(".map"));
@@ -133,16 +146,13 @@ it("packs the SDK and its matching guides without local project state", () => {
   expect(JSON.stringify(dependencies)).not.toMatch(/workspace:|catalog:/);
 });
 
-it("ships a standalone project for every example", () => {
+it("keeps each repository example independently installable", () => {
   for (const file of fs.globSync("examples/*/package.json", { cwd: root })) {
-    const manifest = fs.readFileSync(path.join(scratch, "package", file), "utf8");
+    const manifest = fs.readFileSync(path.join(root, file), "utf8");
     expect(manifest, file).not.toMatch(/workspace:|catalog:|file:|link:/);
     expect(JSON.parse(manifest).scripts.dev, file).toBeTruthy();
 
-    expect(
-      fs.existsSync(path.join(scratch, "package", path.dirname(file), "tsconfig.json")),
-      file,
-    ).toBe(true);
+    expect(fs.existsSync(path.join(root, path.dirname(file), "tsconfig.json")), file).toBe(true);
   }
 });
 
@@ -329,7 +339,13 @@ it("plans and inspects without credentials and runs just the named query", () =>
 });
 
 it("prints the installed guide without an entry program", () => {
-  const result = command(["guide"], {}, fs.mkdtempSync(path.join(app, "empty-")));
+  const result = run(
+    "npx",
+    ["--offline", "@tractorbeam/pipelines", "guide"],
+    {},
+    fs.mkdtempSync(path.join(app, "empty-")),
+  );
+
   expect(result).toMatchObject({ status: 0, stdout: packed("skills/building-pipelines/SKILL.md") });
 });
 

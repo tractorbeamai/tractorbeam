@@ -6,7 +6,7 @@ You write model calls as TypeScript functions and describe the results you want 
 
 ## Give this to your coding agent
 
-> Move the pipelines in this project to Tractorbeam using [start.md](start.md).
+> Move the pipelines in this project to Tractorbeam using `npx @tractorbeam/pipelines guide`.
 
 ## Install locally
 

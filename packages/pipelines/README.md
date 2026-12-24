@@ -6,7 +6,7 @@ You write the model call as a TypeScript function and the result you want as a q
 
 ## Give this to your coding agent
 
-> Move the pipelines in this project to Tractorbeam using the guide in `@tractorbeam/pipelines` (`npx tractorbeam guide`).
+> Move the pipelines in this project to Tractorbeam using `npx @tractorbeam/pipelines guide`.
 
 ## Install locally
 
@@ -91,7 +91,7 @@ To keep the answers between runs, move the program to `tractorbeam.run.ts`, expo
 
 ## Try it on real documents
 
-Copy any directory from `node_modules/@tractorbeam/pipelines/examples/` into your project. Run `npm install` and `npm run dev` inside the copy. Try `trace-mining` without credentials, or use `predictions` to compare Caterpillar's forecasts with its next annual report. The [PDF examples](https://github.com/tractorbeamai/tractorbeam/tree/main/examples) use your Reducto and OpenAI keys. You pay to process new pages and can query stored answers without another model call.
+Copy a project from the [examples directory](https://github.com/tractorbeamai/tractorbeam/tree/main/examples). Run `npm install` and `npm run dev` inside the copy. Try `trace-mining` without credentials, or use `predictions` to compare Caterpillar's forecasts with its next annual report. The PDF examples use your Reducto and OpenAI keys. You pay to process new pages and can query stored answers without another model call.
 
 Then read [what Tractorbeam is for](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/README.md), or build a pipeline a step at a time in [Getting started](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/getting-started.md).
 

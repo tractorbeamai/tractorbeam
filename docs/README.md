@@ -94,7 +94,7 @@ To work with real documents, compare [forecasts with reported results](../exampl
 
 You can also try this programming model in a single Node.js process, without setting up a database server or connecting a model provider. In [Getting started](getting-started.md), you'll build a pipeline that counts failures across agent sessions. You'll see which messages the classifier reads, then save its work in SQLite and run the program again.
 
-Each guide uses a [standalone example](../examples/README.md). Copy its directory from the repository or from `node_modules/@tractorbeam/pipelines/examples/`.
+Each guide uses a [standalone example](../examples/README.md). Copy its directory from the repository.
 
 ## Concepts
 
