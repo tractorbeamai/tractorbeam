@@ -65,6 +65,32 @@ Read `logicalCalls` for the input and final outcome. To see whether an earlier t
 
 `Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too.
 
+## Track provider tokens
+
+If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account and use `Ai.track` to choose which one receives the provider's counts. The [document index](../../examples/context/src/Library.ts) uses this pattern:
+
+```ts
+const OpenAI = Resource.make("OpenAI", { consumption: Ai.Usage });
+
+const Summarize = Ai.generateObject("Summarize", {
+  resources: [Ai.track(OpenAI)],
+  input: Schema.String,
+  output: Schema.Struct({ summary: Schema.String }),
+  prompt: (text) => Ai.prompt`Summarize this page: ${text}`,
+});
+
+const tokens = Query.from(OpenAI.consumption)
+  .groupBy((c) => ({ functionId: c.functionId }))
+  .aggregate((c) => ({
+    input: Query.sum(c.amount.inputTokens),
+    output: Query.sum(c.amount.outputTokens),
+  }));
+```
+
+Provide `OpenAI.layer()` alongside your model service. The service still selects the model and credentials. `Ai.track` reports through [the resource's `consume` method](engines.md#compare-demand-with-measured-consumption). You can include other requirements for scheduling, but only one per function can track usage. If your resource requires an estimate, wrap the mapped requirement: `Ai.track(OpenAI.require({ tokens: "estimatedTokens" }))`.
+
+`Ai.Usage` records `model`, `inputTokens` and `outputTokens` when available. `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `textTokens` and `reasoningTokens` break down those totals. Don't add the breakdowns to the totals. Missing fields are `null`. If the provider reports no counts, the call adds no row. A malformed answer can still contribute tokens before a retry succeeds. Reusing an answer adds none.
+
 ## Embed text for search
 
 If a dashboard needs labels and a search index needs vectors, ask for embeddings only in the query that feeds search. `Ai.embed` defines a function that takes a string and returns a vector of numbers. The [trace mining example](../../examples/trace-mining/src/TraceMining.ts) keeps each finding but shares the vector for a repeated category:
@@ -78,6 +104,8 @@ const searchable = Query.from(Failures)
 ```
 
 Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
+
+`Ai.embed("Embed", { resources: [Ai.track(OpenAI)] })` records `inputTokens` once per provider batch. Tractorbeam groups up to 32 texts by default when tracking. Set `batch: { maxSize: 8, maxWait: 0 }` to use a smaller limit. With neither tracking nor an explicit batch, Effect handles batching.
 
 Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. `Ai.embed` takes only the text as input, so switching the model service leaves the function name and input unchanged. Tractorbeam can still reuse a vector from the previous model for the same text.
 
