@@ -61,7 +61,7 @@ A failed function call doesn't fail the program, because the pipeline [records i
 
 ### Plan a change and run one query
 
-The [context starter](../../starters/context/tractorbeam.run.ts) passes `queries: { directory, lookup }` to `LocalPipelineEngine.run`. The names and flag schemas stay in the CLI. The database receives only the query you choose to evaluate. Adding a name creates no continuous work and requires no change to `Pipeline.make`.
+The [context example](../../examples/context/tractorbeam.run.ts) passes `queries: { directory, lookup }` to `LocalPipelineEngine.run`. The names and flag schemas stay in the CLI. The database receives only the query you choose to evaluate. Adding a name creates no continuous work and requires no change to `Pipeline.make`.
 
 ```sh
 npx tractorbeam query

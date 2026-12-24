@@ -1,0 +1,25 @@
+{
+  "name": "@tractorbeam/example-context",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Find names and their source pages in public reports.",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev": "tractorbeam run",
+    "lint": "oxlint --type-aware --quiet ."
+  },
+  "dependencies": {
+    "@effect/ai-openai": "4.2.1",
+    "@effect/sql-sqlite-node": "4.2.1",
+    "@tractorbeam/pipelines": "0.1.0-beta.1",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

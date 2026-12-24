@@ -10,20 +10,27 @@ client → Api → TriageObject → Classifier → Workers AI
 
 The arrows show who initiates each request. The [API](src/Api.ts) sends every batch to the same [Durable Object](src/TriageObject.ts). The object uses `WorkerHttp.layerProtocol` to call the [classifier](src/Classifier.ts), which serves the [pipeline's](src/Triage.ts) functions with `WorkerHttp.toHttpEffect`. Only the classifier has the Workers AI binding. The service binding determines where requests go, so you don't need a DNS record for `classifier.internal`.
 
-## Deploy it
+## Run it locally
 
-You need a Cloudflare account on the Workers Paid plan for Thinking Machines' Inkling 2 Small. The classifier is private, but the example API accepts unauthenticated requests that can trigger model calls. Restrict access to the API before exposing it to other callers.
-
-From the workspace root:
+Use Node.js 24.11.1 or newer on the 24.x line, or Node.js 25.1 or later. Run these commands in this example's directory. You don't need a Cloudflare account to install or typecheck it.
 
 ```sh
-pnpm install
-cd examples/cloudflare-push-workers
-pnpm alchemy profile edit --add Cloudflare
-pnpm alchemy deploy
+npm install
+npm run check
 ```
 
-Set `URL` to the API URL printed by [Alchemy](https://alchemy.run). To run the stack locally instead, use `pnpm alchemy dev` and set `URL` to the local API address it prints. Workers AI calls still go to Cloudflare and can incur charges. Use `pnpm alchemy destroy` to remove the deployed stack when you're finished.
+To run the example, you need a Cloudflare account on the Workers Paid plan for Thinking Machines' Inkling 2 Small. The Workers and Durable Object run locally, but Workers AI calls go to Cloudflare and can incur charges.
+
+```sh
+npx alchemy profile edit --add Cloudflare
+npm run dev
+```
+
+In a second terminal, set `URL` to the local API address Alchemy prints. If you already set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, you can skip the profile command.
+
+## Deploy it
+
+The classifier is private, but the API accepts unauthenticated requests that can incur model charges. Restrict access before exposing it to other callers. Run `npx alchemy deploy` and set `URL` to the deployed API URL. Run `npx alchemy destroy` to remove the stack.
 
 ## Try it
 

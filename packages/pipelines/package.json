@@ -25,6 +25,8 @@
     "tractorbeam": "./src/internal/cli.ts"
   },
   "files": [
+    "docs",
+    "examples",
     "lib",
     "src",
     "skills/building-pipelines/SKILL.md",

@@ -6,10 +6,11 @@ Consider a support team that reviews rescheduled appointments. If an assistant t
 
 There are two questions here. What did the assistant promise? Which appointments are still booked? A model can read the conversation once to answer the first question. For the second, you can write a query over the booking records. As those records change, Tractorbeam tells you which replies to add to the queue and which to remove.
 
-Run the [offline tour audit](../examples/tour-audit/src/TourDemo.ts) from the repository root after `pnpm install`. It uses a fixed model response and needs no API key.
+Run the [offline tour audit](../examples/tour-audit/src/TourDemo.ts) inside a copy of `examples/tour-audit`. It uses a fixed model response and needs no API key.
 
 ```sh
-pnpm --filter @tractorbeam/example-tour-audit dev
+npm install
+npm run dev
 ```
 
 The [audit](../examples/tour-audit/src/TourAudit.ts) reads the assistant's promise once. Four booking records arrive, one at a time. Watch what happens to turn 6 of `tour-17`:

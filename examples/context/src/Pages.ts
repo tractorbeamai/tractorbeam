@@ -9,14 +9,15 @@ export const Pages = Inbox.make("Pages", {
   key: ({ url, page }) => `${url}#page=${page}`,
 });
 
-export class ReductoError extends Schema.TaggedError<ReductoError>(
-  "context-library/Pages/ReductoError",
-)("ReductoError", { message: Schema.String }) {}
+export class ReductoError extends Schema.TaggedError<
+  ReductoError,
+  { readonly brand: unique symbol }
+>("@tractorbeam/example-context/Pages/ReductoError")("ReductoError", { message: Schema.String }) {}
 
 export class Reducto extends Context.Service<
   Reducto,
   { readonly parse: (page: typeof Page.Type) => Effect.Effect<string, ReductoError> }
->()("context-library/Pages/Reducto") {}
+>()("@tractorbeam/example-context/Pages/Reducto") {}
 
 export const ReadPage = Fn.make("ReadPage", {
   input: Page,

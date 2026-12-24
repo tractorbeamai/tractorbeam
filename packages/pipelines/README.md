@@ -6,9 +6,7 @@ You write the model call as a TypeScript function and the result you want as a q
 
 ## Give this to your coding agent
 
-> Build a forecast tracker with `@tractorbeam/pipelines`. Install it with `effect` and `@effect/sql-sqlite-node`, then run `npx tractorbeam guide`. Use the bundled Caterpillar example to compare forecasts with later results. Show the source pages and measure which calls repeat after a restart. Ask before spending money on providers.
-
-The package includes the guide at `skills/building-pipelines/SKILL.md` and matching documentation and example source in `lib/handbook/`. The guide works without an entry file or credentials.
+> Move the pipelines in this project to Tractorbeam using the guide in `@tractorbeam/pipelines` (`npx tractorbeam guide`).
 
 ## Install locally
 
@@ -93,7 +91,7 @@ To keep the answers between runs, move the program to `tractorbeam.run.ts`, expo
 
 ## Try it on real documents
 
-Try the [predictions starter](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/predictions) to compare Caterpillar's forecasts with its next annual report, or the [context library](https://github.com/tractorbeamai/tractorbeam/tree/main/starters/context) to find the pages behind a name. Both use your Reducto and OpenAI keys. You pay to process new pages and can query the stored answers again without another model call.
+Copy any directory from `node_modules/@tractorbeam/pipelines/examples/` into your project. Run `npm install` and `npm run dev` inside the copy. Try `trace-mining` without credentials, or use `predictions` to compare Caterpillar's forecasts with its next annual report. The [PDF examples](https://github.com/tractorbeamai/tractorbeam/tree/main/examples) use your Reducto and OpenAI keys. You pay to process new pages and can query stored answers without another model call.
 
 Then read [what Tractorbeam is for](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/README.md), or build a pipeline a step at a time in [Getting started](https://github.com/tractorbeamai/tractorbeam/blob/main/docs/getting-started.md).
 

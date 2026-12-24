@@ -69,9 +69,8 @@ export const Reducto = Layer.effect(
         return text;
       },
       (effect, { url, page }) =>
-        Effect.mapError(
-          effect,
-          (error) => new Pages.ReductoError({ message: `${url}#page=${page}: ${String(error)}` }),
+        Effect.mapError(effect, (error) =>
+          Pages.ReductoError.make({ message: `${url}#page=${page}: ${String(error)}` }),
         ),
     );
 

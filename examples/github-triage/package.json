@@ -6,15 +6,17 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
+    "dev": "tsx src/Triage.ts",
     "lint": "oxlint --type-aware --quiet ."
   },
   "dependencies": {
-    "@tractorbeam/connect-github": "workspace:*",
-    "@tractorbeam/pipelines": "workspace:*",
-    "effect": "catalog:"
+    "@effect/sql-sqlite-node": "4.2.1",
+    "@tractorbeam/pipelines": "0.1.0-beta.1",
+    "effect": "4.2.1"
   },
   "devDependencies": {
-    "@types/node": "catalog:",
-    "typescript": "catalog:"
+    "@types/node": "26.6.12",
+    "tsx": "4.23.16",
+    "typescript": "7.0.2"
   }
 }

@@ -2,7 +2,7 @@
 
 Which complaints deserve a closer look before you redesign a product? Buyers may praise battery life in one review and criticize it in another. Look for that disagreement on several products, then read what people were doing when the battery lasted or ran out.
 
-The [demo](../examples/product-reviews/src/ReviewDemo.ts) starts with four Amazon reviews per product from [Minqing Hu and Bing Liu's dataset](https://www.cs.uic.edu/~liub/FBS/sentiment-analysis.html#datasets). The [reader](../examples/product-reviews/src/Amazon.ts) strips out the researchers' annotations. You can see which features the model discovers from the reviews alone and compare its answers with the original annotations.
+The [demo](../examples/product-reviews/src/ReviewDemo.ts) includes four synthetic reviews. This guide uses four Amazon reviews per product from [Minqing Hu and Bing Liu's dataset](https://www.cs.uic.edu/~liub/FBS/sentiment-analysis.html#datasets). The [reader](../examples/product-reviews/src/Amazon.ts) strips out the researchers' annotations. You can see which features the model discovers from the reviews alone and compare its answers with the original annotations.
 
 ## Run a sample with OpenAI
 
@@ -10,14 +10,14 @@ Set `OPENAI_API_KEY` in your environment. The demo uses Effect AI to send review
 
 **Both models can incur charges.** The sample sends 20 reviews. To process all 314 reviews across five products, set `reviewsPerProduct` to `undefined` in the demo. The engine uses memory, so starting another run requests fresh answers.
 
-From the repository root, run:
+In a copy of `examples/product-reviews`, run:
 
 ```sh
-pnpm install
+npm install
 data=$(mktemp -d)
 curl -fsSL https://www.cs.uic.edu/~liub/FBS/CustomerReviewData.zip -o "$data/reviews.zip"
 unzip -q "$data/reviews.zip" -d "$data"
-REVIEWS_DIRECTORY="$data/customer review data" pnpm --filter @tractorbeam/example-product-reviews dev
+REVIEWS_DIRECTORY="$data/customer review data" npm run dev
 ```
 
 The demo evaluates `Reviews.insert(reviews)` once and waits for processing to finish before reading results. Check the call counts for `ReadReview` and `EmbedLabel`. These count distinct inputs, not HTTP requests. Effect AI can batch several labels into one request, and a review can take up to three attempts. If a model call fails permanently, the demo stops before printing a partial report.

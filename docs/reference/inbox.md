@@ -80,7 +80,7 @@ const forward = Effect.gen(function* () {
 
 If the source depends on where you deploy, omit `from`. `Inbox.make` returns the same service with a `layer(stream)` function so you can supply the stream later. A stream failure surfaces as `InboxError`, with the inbox name.
 
-Run `pnpm --filter @tractorbeam/example-analytics dev` from the repository root to see a [local stream](../../examples/analytics/src/Demo.ts) feed a pipeline. Pass a SQLite filename as the first argument to keep the results.
+Run `npm install` and `npm run dev` in a copy of `examples/analytics` to see a [local stream](../../examples/analytics/src/Demo.ts) feed a pipeline. Pass a SQLite filename with `npm run dev -- analytics.db` to keep the results.
 
 ## Receive webhooks
 
@@ -127,17 +127,10 @@ Decode the bytes with a [Fn](fn.md) in a query. Set `deterministic: true` when d
 
 ## Follow GitHub issues
 
-The [triage example](../../examples/github-triage/src/Triage.ts) uses `@tractorbeam/connect-github` to keep an open issue backlog. `GitHub.make("Work")` names the connection. Supply a `deliveries` stream and a `getIssue(nodeId)` Effect for that account.
+The [triage example](../../examples/github-triage/src/Triage.ts) builds an open issue backlog from sample GitHub webhooks. With Node.js 24 or later, run `npm install` and `npm run dev` in `examples/github-triage`. You don't need GitHub credentials.
 
-```ts
-const Work = GitHub.make("Work");
-const github = GitHub.issues(Work);
-const Triage = Pipeline.make("Triage", github.members);
-```
+Watch the backlog after each delivery. Two issues open, an edit replaces the first title, then a closure and a deletion leave the backlog empty. The inbox keeps all five deliveries.
 
-Forward deliveries to `Triage.inboxes[0]` as in the stream example above. Read `github.Issues` for each issue's `id`, `title` and `state`.
+`Backlog` uses [`latestBy`](query.md#latestby) to choose the highest receipt offset for each issue **before** filtering for open issues. Filtering first would discard the closure and deletion, leaving both earlier issues visible.
 
-- **When someone edits an issue**, the issue ID stays the same. The connector includes the endpoint and delivery ID alongside the issue ID in the read's input so a new delivery can fetch a fresh title.
-- **When someone deletes an issue**, the connector chooses the highest receipt offset per issue before filtering deletions. Filtering first would leave the previous open issue visible.
-
-You see GitHub's state at fetch time. The offset orders arrivals, so missed notifications and out-of-order arrivals can leave this view out of date.
+The example reads each issue from the webhook body. If deliveries arrive out of order or go missing, the backlog can differ from GitHub's current state.

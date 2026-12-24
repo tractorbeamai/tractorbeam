@@ -6,3 +6,5 @@ node_modules/
 .amp/portals/*
 /.agents/references/
 lib/
+/packages/pipelines/docs/
+/packages/pipelines/examples/

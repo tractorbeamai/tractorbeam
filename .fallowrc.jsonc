@@ -4,8 +4,8 @@
   "supportEntry": [
     // TypeScript checks these assertions without running them.
     "packages/*/test/*.types.ts",
-    // The package test copies the starter out of the workspace and runs it.
-    "starters/*/tractorbeam.run.ts",
+    // The CLI loads these examples by convention.
+    "examples/*/tractorbeam.run.ts",
     "scripts/test/providers.mjs",
     "scripts/test/fixtures/*.ts",
     // Harbor runs the reference solution and verifier in a trial directory.
@@ -22,7 +22,6 @@
     { "file": "packages/*/src/*.ts", "exports": ["*"] },
     { "file": "packages/*/test/*.types.ts", "exports": ["*"] },
     { "file": "examples/**", "exports": ["*"] },
-    { "file": "starters/**", "exports": ["*"] },
     { "file": "scripts/test/fixtures/*.ts", "exports": ["*"] },
   ],
   // The packages have no duplicated code, so any clone fails. Each example

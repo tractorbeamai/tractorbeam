@@ -11,7 +11,7 @@ pnpm run ci
 
 `pnpm run ci` runs every check that a pull request must pass. While you work, run one file, such as `pnpm -C packages/pipelines test QuerySemantics.test.ts`. [AGENTS.md](AGENTS.md) describes the design preferences, package boundaries and test conventions, for people as well as agents.
 
-In the workspace, packages import each other's TypeScript sources, so there is nothing to build. npm installs compiled files instead, because Node doesn't run TypeScript under `node_modules`. [`Package.test.ts`](scripts/test/Package.test.ts) packs the package, installs the tarball into a copy of the [starters](starters) and runs both against simulated providers.
+Each [example](examples/README.md) installs a published SDK with npm. Inside this workspace, pnpm overrides that dependency with the local TypeScript sources. [`Package.test.ts`](scripts/test/Package.test.ts) extracts the context and predictions examples from the SDK tarball, installs the tarball in each project separately and runs both against simulated providers.
 
 To try an unreleased build in your own project, pack it and install the tarball:
 

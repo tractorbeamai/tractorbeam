@@ -27,12 +27,11 @@
       "dependsOn": ["^transit"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/examples/**/*.ts"]
     },
-    // Packs the package and installs it into a copy of the starter.
+    // Packs the SDK and tests the examples outside the workspace.
     "@tractorbeam/scripts#test": {
       "dependsOn": ["^transit"],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/starters/**",
         "$TURBO_ROOT$/docs/**",
         "$TURBO_ROOT$/examples/**",
         "$TURBO_ROOT$/LICENSE"

@@ -5,14 +5,13 @@ import * as path from "node:path";
 
 import { afterAll, beforeAll, expect, it } from "vitest";
 
-// Installs the packed package the way a stranger would: the starter, copied out
-// of the repository, with npm and the exact tarball a release publishes. Only
-// the network is simulated.
+// Install each PDF example outside the repository with the exact tarball a
+// release publishes. Only the provider requests are simulated.
 
 const root = path.resolve(import.meta.dirname, "../..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pipelines-package-"));
-const starters = path.join(scratch, "starters");
-const app = path.join(starters, "context");
+const examples = path.join(scratch, "package/examples");
+const app = path.join(examples, "context");
 const providerLog = path.join(scratch, "providers.log");
 
 // A release tests the tarball it is about to publish. Otherwise, pack one.
@@ -33,7 +32,7 @@ function run(command: string, args: readonly string[], env: NodeJS.ProcessEnv = 
   return { status, stdout, stderr };
 }
 
-// One run of the starter, with the number of requests it sent to each provider.
+// Count the requests each run sent to each provider.
 function command(args: string[], env: NodeJS.ProcessEnv = {}, cwd = app) {
   fs.writeFileSync(providerLog, "");
 
@@ -76,16 +75,21 @@ beforeAll(() => {
     execFileSync("pnpm", ["pack", "--out", tarball], { cwd, stdio: "pipe" });
   }
 
-  fs.cpSync(path.join(root, "starters"), starters, {
-    recursive: true,
-    filter: (file) => !/^(node_modules|\.env|.*\.db.*)$/.test(path.basename(file)),
-  });
+  execFileSync("tar", ["-xzf", tarball, "-C", scratch, "package/examples"]);
 
-  // Replaces the starter's registry version with this tarball. npm fetches
-  // everything else from the registry, as a reader's install would.
-  const install = run("npm", ["install", "--no-audit", "--no-fund", tarball], {}, starters);
-  expect(install.stderr).not.toMatch(/ERR|EBADENGINE/);
-  expect(install.status).toBe(0);
+  for (const name of ["context", "predictions"]) {
+    const cwd = path.join(examples, name);
+
+    const install = run(
+      "npm",
+      ["install", "--no-save", "--no-audit", "--no-fund", tarball],
+      {},
+      cwd,
+    );
+
+    expect(install.stderr).not.toMatch(/ERR|EBADENGINE/);
+    expect(install.status, install.stderr).toBe(0);
+  }
 });
 
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -96,24 +100,20 @@ it("packs the SDK and its matching guides without local project state", () => {
     .split("\n")
     .map((file) => file.replace("package/", ""));
 
-  expect(files.filter((file) => !/^(lib|src)\//.test(file)).toSorted()).toStrictEqual([
-    "LICENSE",
-    "NOTICE",
-    "README.md",
-    "package.json",
-    "skills/building-pipelines/SKILL.md",
-  ]);
-
-  const handbook = files.filter((file) => file.startsWith("lib/handbook/"));
-  expect(handbook).toContain("lib/handbook/starters/predictions/Scorecard.ts");
-  expect(handbook).toContain("lib/handbook/docs/testing.md");
-
-  expect(handbook.filter((file) => !/\.(md|ts)$/.test(file) || file.endsWith("AGENTS.md"))).toEqual(
-    [],
+  expect(files.filter((file) => !/^(lib|src|docs|examples)\//.test(file)).toSorted()).toStrictEqual(
+    ["LICENSE", "NOTICE", "README.md", "package.json", "skills/building-pipelines/SKILL.md"],
   );
 
+  const handbook = files.filter((file) => /^(docs|examples)\//.test(file));
+  expect(handbook).toContain("examples/predictions/Scorecard.ts");
+  expect(handbook).toContain("docs/testing.md");
+
+  const allowed = /\.(md|ts)$|\/(package\.json|tsconfig\.json|sample\/(City|Trail)\.txt)$/;
+
+  expect(handbook.filter((file) => !allowed.test(file) || file.endsWith("AGENTS.md"))).toEqual([]);
+
   const sources = files.filter((file) => file.startsWith("src/"));
-  const compiled = files.filter((file) => /^lib\/.*(\.js|\.d\.ts)$/.test(file));
+  const compiled = files.filter((file) => file.startsWith("lib/") && !file.endsWith(".map"));
 
   // One module and one declaration for each source, and no stale build output.
   expect(compiled.toSorted()).toStrictEqual(
@@ -133,6 +133,19 @@ it("packs the SDK and its matching guides without local project state", () => {
   expect(JSON.stringify(dependencies)).not.toMatch(/workspace:|catalog:/);
 });
 
+it("ships a standalone project for every example", () => {
+  for (const file of fs.globSync("examples/*/package.json", { cwd: root })) {
+    const manifest = fs.readFileSync(path.join(scratch, "package", file), "utf8");
+    expect(manifest, file).not.toMatch(/workspace:|catalog:|file:|link:/);
+    expect(JSON.parse(manifest).scripts.dev, file).toBeTruthy();
+
+    expect(
+      fs.existsSync(path.join(scratch, "package", path.dirname(file), "tsconfig.json")),
+      file,
+    ).toBe(true);
+  }
+});
+
 it("resolves public modules from the install and blocks the rest", () => {
   const program = `
     const found = {};
@@ -146,7 +159,7 @@ it("resolves public modules from the install and blocks the rest", () => {
   const { stdout, stderr } = run("node", ["--input-type=module", "--eval", program]);
   expect(stderr).toBe("");
 
-  const lib = `file://${fs.realpathSync(starters)}/node_modules/@tractorbeam/pipelines/lib`;
+  const lib = `file://${fs.realpathSync(app)}/node_modules/@tractorbeam/pipelines/lib`;
 
   expect(JSON.parse(stdout)).toStrictEqual({
     "": `${lib}/index.js`,
@@ -219,7 +232,7 @@ it("infers a query's row type from the published declarations", () => {
 });
 
 it("scores only matching results and only pays for the new report", () => {
-  const cwd = path.join(starters, "predictions");
+  const cwd = path.join(examples, "predictions");
   const predict = (...args: string[]) => command(args, {}, cwd);
   const first = predict("run");
   expect(first).toMatchObject({ status: 0, parses: 1, extractions: 1 });
@@ -316,7 +329,7 @@ it("plans and inspects without credentials and runs just the named query", () =>
 });
 
 it("prints the installed guide without an entry program", () => {
-  const result = command(["guide"], {}, starters);
+  const result = command(["guide"], {}, fs.mkdtempSync(path.join(app, "empty-")));
   expect(result).toMatchObject({ status: 0, stdout: packed("skills/building-pipelines/SKILL.md") });
 });
 
@@ -475,9 +488,9 @@ it("runs on Node 24", () => {
   const npx = ["--yes", "--package=node@24", "node"];
   expect(run("npx", [...npx, "--version"]).stdout).toMatch(/^v24\./);
 
-  const { status, stdout } = run(
+  const { status, stdout, stderr } = run(
     "npx",
-    [...npx, "../node_modules/.bin/tractorbeam", "run", "Chevron"],
+    [...npx, "node_modules/.bin/tractorbeam", "run", "Chevron"],
     {
       REDUCTO_API_KEY: "test",
       OPENAI_API_KEY: "test",
@@ -486,6 +499,6 @@ it("runs on Node 24", () => {
     },
   );
 
-  expect(status).toBe(0);
+  expect(status, stderr).toBe(0);
   expect(stdout).toContain("Pages mentioning Chevron: 1");
 });
