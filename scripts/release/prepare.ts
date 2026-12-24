@@ -35,7 +35,7 @@ fs.writeFileSync(target.file, stamped);
 if (!preview) {
   const file = path.join(root, "CHANGELOG.md");
   const changelog = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-  fs.writeFileSync(file, addRelease(changelog, version, releaseNotes(root)));
+  fs.writeFileSync(file, addRelease(changelog, version, releaseNotes(root, version)));
 }
 
 console.log(`Releasing ${version}, from ${target.manifest.version}`);

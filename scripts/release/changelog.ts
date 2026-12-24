@@ -3,56 +3,124 @@ import { execFileSync } from "node:child_process";
 const repository = "https://github.com/tractorbeamai/tractorbeam";
 
 const sections = [
-  ["feat", "Features"],
-  ["fix", "Bug fixes"],
-  ["perf", "Performance"],
+  ["breaking", "🚨 Breaking changes"],
+  ["feat", "🚀 Features"],
+  ["fix", "🐞 Bug fixes"],
+  ["perf", "⚡ Performance"],
 ] as const;
 
-type Commit = {
-  readonly hash: string;
-  readonly type: string;
-  readonly scope: string | undefined;
-  readonly subject: string;
-  /** What a reader has to change, if the commit says. */
-  readonly breaking: string | undefined;
-};
+type Note = { type: string; scope: string[]; text: string };
 
-/** Reads a conventional commit. Other commits don't appear in release notes. */
-export function parseCommit(hash: string, message: string): Commit | undefined {
-  const [title = "", ...body] = message.trim().split("\n");
-  const match = /^([a-z]+)(?:\(([^)]+)\))?(!)?: +(.+)$/.exec(title);
+function conventional(line: string) {
+  const match = /^([a-z]+)(?:\(([^)]+)\))?(!)?: +(.+)$/.exec(line);
 
   if (!match) {
-    return undefined;
+    return;
   }
 
-  const [, type = "", scope, bang, subject = ""] = match;
-  const footer = body.map((line) => /^BREAKING[ -]CHANGE: +(.+)$/.exec(line)?.[1]).find(Boolean);
-  return { hash, type, scope, subject, breaking: footer ?? (bang ? subject : undefined) };
+  const [, type, scope, bang, text] = match;
+  return { type: bang ? "breaking" : type!, scope: scope?.split("/") ?? [], text: text! };
 }
 
-export function render(commits: readonly Commit[]): string {
-  const line = ({ hash, scope }: Commit, text: string) =>
-    `- ${scope ? `**${scope}:** ` : ""}${text} ([${hash.slice(0, 7)}](${repository}/commit/${hash}))`;
+/** GitHub wraps the PR body in the squash commit, including long bullets. */
+function bullets(body: string) {
+  const block = body
+    .split(/^## Release notes[ \t]*$/im)[1]
+    ?.trim()
+    .split(/^(?:#|---|BREAKING[ -]CHANGE:|Co-authored-by:|[ \t]*$)/im)[0];
 
-  const groups = [
-    {
-      title: "Breaking changes",
-      lines: commits.flatMap((commit) =>
-        commit.breaking === undefined ? [] : [line(commit, commit.breaking)],
-      ),
-    },
-    ...sections.map(([type, title]) => ({
-      title,
-      lines: commits
-        .filter((commit) => commit.type === type && commit.breaking === undefined)
-        .map((commit) => line(commit, commit.subject)),
-    })),
-  ].filter(({ lines }) => lines.length);
+  if (!block?.startsWith("- ")) {
+    return [];
+  }
 
-  return groups.length
-    ? groups.map(({ title, lines }) => `### ${title}\n\n${lines.join("\n")}`).join("\n\n")
-    : "No changes to the package's behavior.";
+  const notes: Note[] = [];
+
+  for (const item of block.slice(2).split(/\n- /)) {
+    const note = conventional(item.replace(/\n\s*/g, " ").trim());
+
+    if (!note || !sections.some(([type]) => type === note.type)) {
+      return [];
+    }
+
+    notes.push(note);
+  }
+
+  return notes;
+}
+
+export function parseCommit(hash: string, message: string, authors: string[]) {
+  const [title = "", ...lines] = message.trim().split("\n");
+  const pr = / \(#(\d+)\)$/.exec(title);
+  const summary = conventional(title.slice(0, pr?.index));
+  const body = lines.join("\n");
+  const notes = bullets(body);
+
+  const footer = /^BREAKING[ -]CHANGE: +(.+(?:\n(?![\w-]+:|#|---|- ).+)*)/m
+    .exec(body)?.[1]
+    ?.replace(/\n\s*/g, " ");
+
+  if (footer) {
+    notes.unshift({ type: "breaking", scope: summary?.scope ?? [], text: footer });
+  } else if (
+    summary &&
+    (!notes.length ||
+      (summary.type === "breaking" && !notes.some((note) => note.type === "breaking")))
+  ) {
+    notes.unshift(summary);
+  }
+
+  const people = [...new Set(authors)].filter((name) => name && !/\[bot\]$|^Amp$/i.test(name));
+  const by = people.length ? ` by ${people.map((name) => `**${name}**`).join(", ")}` : "";
+  const pull = pr ? ` in [#${pr[1]}](${repository}/pull/${pr[1]})` : "";
+  const source = `${by}${pull} ([${hash.slice(0, 7)}](${repository}/commit/${hash}))`.trim();
+  return notes
+    .filter((note) => sections.some(([type]) => type === note.type))
+    .map((note) => ({ ...note, source }));
+}
+
+function grouped(notes: Note[], depth = 0): string[] {
+  const pad = "  ".repeat(depth);
+  const groups = Map.groupBy(notes, (note) => note.scope[depth]);
+  const lines = (groups.get(undefined) ?? []).map((note) => `${pad}- ${note.text}`);
+  groups.delete(undefined);
+
+  const inline = [...groups.values()].every(
+    (items) => items.length === 1 && items[0]!.scope.length === depth + 1,
+  );
+
+  for (const [name, items] of groups) {
+    const label = `${pad}- **${name}**:`;
+
+    if (inline) {
+      lines.push(`${label} ${items[0]!.text}`);
+    } else {
+      lines.push(label, ...grouped(items, depth + 1));
+    }
+  }
+
+  return lines;
+}
+
+export function render(notes: (Note & { source: string })[]): string {
+  // A single squash can account for the whole release. Credit it once.
+  const shared = notes.length > 1 && notes.every((note) => note.source === notes[0]!.source);
+
+  const groups = sections.flatMap(([type, title]) => {
+    const items = notes
+      .filter((note) => note.type === type)
+      .map((note) => ({
+        ...note,
+        text: shared ? note.text : `${note.text} · ${note.source}`,
+      }));
+
+    return items.length ? [`### ${title}\n\n${grouped(items).join("\n")}`] : [];
+  });
+
+  if (shared) {
+    groups.push(notes[0]!.source.replace(/^by /, "By "));
+  }
+
+  return groups.join("\n\n") || "No changes to the package's behavior.";
 }
 
 const git = (cwd: string, ...args: readonly string[]) =>
@@ -63,12 +131,12 @@ const git = (cwd: string, ...args: readonly string[]) =>
  * With no earlier tag, the notes name no commits: those came before the
  * repository had a public release.
  */
-export function releaseNotes(cwd: string): string {
+export function releaseNotes(cwd: string, version: string): string {
   const tags = git(cwd, "tag", "--list", "v*", "--merged", "HEAD");
   const previous = tags && git(cwd, "describe", "--tags", "--abbrev=0", "--match", "v*");
 
   if (!previous) {
-    return `The first public release. Start with the [README](${repository}/tree/main/packages/pipelines#readme) or the [predictions example](${repository}/tree/main/examples/predictions).`;
+    return `The first public release. Start with the [README](${repository}/tree/v${version}/packages/pipelines#readme).`;
   }
 
   const range = `${previous}..HEAD`;
@@ -77,18 +145,21 @@ export function releaseNotes(cwd: string): string {
     cwd,
     "log",
     "--reverse",
-    "--format=%H%x1f%B%x1e",
+    "--format=%H%x1f%an%x1f%(trailers:key=Co-authored-by,valueonly)%x1f%B%x1e",
     range,
     "--",
     "packages/pipelines",
   );
 
-  return render(
+  const notes = render(
     log.split("\u001E").flatMap((entry) => {
-      const [hash = "", message = ""] = entry.trim().split("\u001F");
-      return parseCommit(hash, message) ?? [];
+      const [hash = "", author = "", trailers = "", message = ""] = entry.trim().split("\u001F");
+      const coauthors = [...trailers.matchAll(/^(.+?) <[^>]+>$/gm)].map((match) => match[1]!);
+      return parseCommit(hash, message, [author, ...coauthors]);
     }),
   );
+
+  return `${notes}\n\n[View changes on GitHub](${repository}/compare/${previous}...v${version})`;
 }
 
 /** Adds a release to the top of the changelog, unless it's already there. */
