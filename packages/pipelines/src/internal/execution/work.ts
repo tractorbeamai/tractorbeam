@@ -206,7 +206,7 @@ export function make(
   const demanded = {
     id: "demanded",
     schema: Key,
-    union: order.flatMap(({ levels }) => levels.flat().map(({ view }) => view)),
+    unionAll: order.flatMap(({ levels }) => levels.flat().map(({ view }) => view)),
   };
 
   // The queued calls that nothing in the pipeline needs. None of them starts, and no
@@ -371,12 +371,12 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
   const unsettled = {
     id: "unsettled",
     schema: Call,
-    union: works.map(({ unsettled }) => unsettled),
+    unionAll: works.map(({ unsettled }) => unsettled),
   };
 
-  const idle = { id: "idle", schema: Id, union: works.map(({ idle }) => idle) };
+  const idle = { id: "idle", schema: Id, unionAll: works.map(({ idle }) => idle) };
 
-  const blocked = { id: "blocked", schema: Id, union: works.map(({ blocked }) => blocked) };
+  const blocked = { id: "blocked", schema: Id, unionAll: works.map(({ blocked }) => blocked) };
 
   const fresh = from(unsettled)
     .where((call) => or(eq(call.status, "Queued"), eq(call.status, "Retrying")))
@@ -389,7 +389,7 @@ export function queue(works: readonly Kept[], awaited: Iterable<string>, now: nu
 
   return view(
     "queue",
-    from({ id: "startable", schema: Call, union: [fresh, resumed] })
+    from({ id: "startable", schema: Call, unionAll: [fresh, resumed] })
       .antiJoin(
         from(idle)
           .antiJoin(
@@ -430,7 +430,7 @@ export function next(works: readonly Kept[], now: number) {
   const unsettled = {
     id: "unsettled",
     schema: Call,
-    union: works.map(({ unsettled }) => unsettled),
+    unionAll: works.map(({ unsettled }) => unsettled),
   };
 
   return view(
@@ -463,7 +463,7 @@ export function still(
     .where((call) => eq(call.status, "Suspended"))
     .select((call) => ({ id: call.logicalCallId, attempt: call.attempt }));
 
-  const startable = from({ id: "startable", schema: Attempt, union: [fresh, resumed] })
+  const startable = from({ id: "startable", schema: Attempt, unionAll: [fresh, resumed] })
     .antiJoin(
       from(idle)
         .antiJoin(
@@ -580,7 +580,7 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
     }))
     .distinct();
 
-  const endings = { id: "endings", schema: Ending, union: [ended, suspended] };
+  const endings = { id: "endings", schema: Ending, unionAll: [ended, suspended] };
 
   const last = from(endings)
     .latestBy(

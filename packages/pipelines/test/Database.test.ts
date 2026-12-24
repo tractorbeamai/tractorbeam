@@ -329,7 +329,7 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
       const both = {
         id: "both",
         schema: Id,
-        union: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
+        unionAll: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
       };
 
       return Internal.view(

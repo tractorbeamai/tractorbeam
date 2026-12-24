@@ -296,7 +296,7 @@ export function derive({
   const events = {
     id: "events",
     schema: Event,
-    union: [queued, running, suspended, succeeded, decided],
+    unionAll: [queued, running, suspended, succeeded, decided],
   };
 
   const latest = from(events)

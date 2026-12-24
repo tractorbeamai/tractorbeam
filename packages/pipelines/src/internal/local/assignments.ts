@@ -110,7 +110,7 @@ export function holders(
   return {
     id: "holders",
     schema: Id,
-    union: [unopened, ...Array.from(registered.values(), ({ work }) => work.running)],
+    unionAll: [unopened, ...Array.from(registered.values(), ({ work }) => work.running)],
   };
 }
 
@@ -160,7 +160,7 @@ export const make = Effect.fnUntraced(function* (
   const grants = {
     id: "grants",
     schema: Grants,
-    union: [
+    unionAll: [
       from(leases).select(({ grant }) => ({ grant })),
       ...Array.from(ledgers.values(), (charges) =>
         from(charges).select(({ grant }) => ({ grant })),

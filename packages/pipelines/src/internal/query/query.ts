@@ -587,7 +587,7 @@ export type Source =
   // one: a literal would make the database compile the query again for each value.
   | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] }
   // Every row of each source, with duplicates. The schema names their shared columns.
-  | { readonly schema: Schema.Schema<any>; readonly union: readonly Source[] }
+  | { readonly schema: Schema.Schema<any>; readonly unionAll: readonly Source[] }
   // One row for each `key` among the views: the first one listed, taking the views in turn.
   // A view lists its rows here in the order that `rows` and `changes` return them.
   | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
@@ -614,8 +614,7 @@ export interface View<A, F extends Fields = Fields> {
   // name a version, and the view has no rows before the first. `committed` drops all but the
   // last of those, which is enough to tell what a transaction changes. With `latest`, many
   // reads share one computation, even within a transaction, until a table that the view
-  // reads changes. A view that keeps none is
-  // computed when read.
+  // reads changes. A view that keeps none is computed when read.
   readonly keeps: "none" | "latest" | "committed" | "every";
 }
 

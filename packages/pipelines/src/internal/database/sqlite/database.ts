@@ -188,8 +188,8 @@ function readsOf(source: Exclude<Source, Query<any>>): readonly Source[] {
     return [...source.sources.values(), ...lookups.flatMap((l) => [l.recorded, l.settled])];
   }
 
-  if ("union" in source) {
-    return source.union;
+  if ("unionAll" in source) {
+    return source.unionAll;
   }
 
   if ("first" in source) {
@@ -443,7 +443,7 @@ function make(existing?: ReadonlySet<string>) {
 
     // Reads the kept members together, and computes the rest.
     const compileUnion = Effect.fnUntraced(function* (
-      { schema, union: sources }: Extract<Source, { union: unknown }>,
+      { schema, unionAll: sources }: Extract<Source, { unionAll: unknown }>,
       run: Run | undefined,
       wanted: Wanted,
     ) {
@@ -492,7 +492,7 @@ function make(existing?: ReadonlySet<string>) {
           );
         }
 
-        if ("union" in source) {
+        if ("unionAll" in source) {
           return yield* compileUnion(source, run, wanted);
         }
 
