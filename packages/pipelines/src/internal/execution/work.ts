@@ -31,7 +31,7 @@ import {
 import type { History, PipelinePlan, Use, Uses } from "../registration/plan.ts";
 import { ParentSpan } from "./attempt.ts";
 import type * as PhysicalCall from "./attempt.ts";
-import { Status } from "./call.ts";
+import { startableStatuses, Status } from "./call.ts";
 
 // Which work is needed, which can start and which is finished. These are queries for
 // the database to run, so nothing here reads a row.
@@ -359,7 +359,7 @@ const startable = (works: readonly Kept[], awaited: Ids) =>
   view(
     "startable",
     from(outstanding(works, awaited))
-      .where((call) => among(call.status, "Queued", "Retrying", "Suspended"))
+      .where((call) => among(call.status, ...startableStatuses))
       .antiJoin(
         union(
           "blocked",
@@ -368,7 +368,10 @@ const startable = (works: readonly Kept[], awaited: Ids) =>
         ),
         (call, { id }) => eq(call.logicalCallId, id),
       )
-      .select((call) => call),
+      .select((call) => ({
+        ...call,
+        attempt: add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1)),
+      })),
   );
 
 /**
@@ -420,10 +423,7 @@ export const still = (work: Kept, awaited: Ids, attempts: readonly PhysicalCall.
     "still",
     from(candidates)
       .semiJoin(startable([work], awaited), (next, call) =>
-        and(
-          eq(next.id, call.logicalCallId),
-          eq(next.attempt, add(call.attempt, when(eq(call.status, "Suspended"), 0).otherwise(1))),
-        ),
+        and(eq(next.id, call.logicalCallId), eq(next.attempt, call.attempt)),
       )
       .select((next) => next),
   );

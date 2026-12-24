@@ -55,7 +55,7 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
     const claim = Effect.fn("claim")(function* (callId: string, slotId: string, attemptId: string) {
       const tx = yield* Database.Transaction;
 
-      const [eligible] = yield* tx.query(
+      const [eligible] = yield* tx.rows(
         Query.from(Eligible)
           .where((e) => and(eq(e.callId, callId), eq(e.slotId, slotId)))
           .select((e) => ({ callId: e.callId })),
@@ -80,8 +80,8 @@ it.effect("a claim requires a positive witness in the transaction that reserves 
 
     const recorded = Effect.all(
       {
-        claims: db.query(Query.from(Claims).select((claim) => claim)),
-        reservations: db.query(Query.from(Reservations).select((reservation) => reservation)),
+        claims: db.rows(Query.from(Claims).select((claim) => claim)),
+        reservations: db.rows(Query.from(Reservations).select((reservation) => reservation)),
       },
       { concurrency: 1 },
     );

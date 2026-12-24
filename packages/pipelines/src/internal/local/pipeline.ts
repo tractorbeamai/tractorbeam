@@ -24,7 +24,7 @@ import type { Suspended } from "../execution/replay.ts";
 import * as Replay from "../execution/replay.ts";
 import * as Work from "../execution/work.ts";
 import * as Outbox from "../outbox.ts";
-import { type Fields, inputs, type Query } from "../query/query.ts";
+import type { Fields, Query } from "../query/query.ts";
 import { encode } from "../query/value.ts";
 import { emit, type Observer } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
@@ -457,7 +457,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const attempt = Effect.fnUntraced(function* (row: Work.Ready) {
     const history = historyOf(row.functionId);
     const input = yield* history.decodeInput(row.input);
-    const next = LogicalCall.next({ ...row, input, status: { _tag: row.status } })!;
+    const { logicalCallId, attempt, readyAt, trace } = row;
+    const next = { logicalCallId, input, attempt, readyAt, trace };
 
     // A queued call has requested nothing yet, and a delivery never can.
     if (row.status === "Queued" || history.outbox) {
@@ -520,26 +521,15 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     }
 
     const { position } = (yield* db.get(clock, "")) ?? { position: 0 };
-    const { steps, result, sources } = plan.finite(query, position);
-
-    // Copies each history when a step first reads it.
-    const pin = Effect.fnUntraced(function* (names: Iterable<string>) {
-      for (const name of names) {
-        if (!sources.has(name)) {
-          const stored = plan.sources.get(name) as Query<Fields>;
-          const values = yield* db.query(stored);
-          sources.set(name, { schema: Schema.toType(stored.schema), values });
-        }
-      }
-    });
+    const { steps, result } = plan.finite(query, position);
 
     const read = Symbol();
 
     const step = Effect.gen(function* () {
       reads.delete(read);
 
-      for (const { view, levels } of steps) {
-        yield* pin(inputs(view.query));
+      for (const { pin, levels } of steps) {
+        yield* pin(db);
 
         for (const level of levels) {
           const { needs, created } = yield* waitFor(level);
@@ -683,7 +673,9 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         const tx = yield* Transaction;
         const { functionId: id } = physicalCall;
         yield* tx.put(plan.physicalCalls, physicalCall);
-        return yield* move(id, membersOf(physicalCall), LogicalCall.start);
+        return yield* move(id, membersOf(physicalCall), (call, index) =>
+          LogicalCall.start(call, physicalCall.calls[index]!.attempt),
+        );
       }),
     ).pipe(Effect.andThen(report(physicalCall)), Effect.andThen(follow), EngineError.refail);
 

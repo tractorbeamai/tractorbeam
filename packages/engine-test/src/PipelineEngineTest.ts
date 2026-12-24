@@ -887,6 +887,18 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(direct).toEqual([{ value: "HELLO" }, { value: "HELLO" }]);
 
       expect(calls.toSorted()).toEqual(["Cached", "Other"]);
+
+      // The calls for a and b enter history while this query waits for them.
+      // Only the next evaluation should see them as inputs.
+      const expand = Query.from(History)
+        .crossJoin(Requests)
+        .select(({ right }) => ({ value: Cached.call(right.id) }));
+
+      const original = yield* service.evaluate(expand);
+      const expanded = yield* service.evaluate(expand);
+      expectRows(original, [{ value: "A" }, { value: "B" }]);
+      expectRows(expanded, [...original, ...original, ...original]);
+
       const after = yield* service.snapshot(Texts);
       expectRows(after.rows, before.rows);
       const unpublished = yield* Effect.flip(service.snapshot(View.make("Unpublished", { query })));

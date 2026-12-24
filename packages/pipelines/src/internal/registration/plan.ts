@@ -1,9 +1,10 @@
+import * as Effect from "effect/Effect";
 import * as Graph from "effect/Graph";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { table } from "../database/database.ts";
+import { type Reads, table } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import * as PhysicalCall from "../execution/attempt.ts";
 import * as LogicalCall from "../execution/call.ts";
@@ -250,20 +251,30 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     ].map((item) => [item.id, item]),
   );
 
-  // What each name in a query refers to in storage.
-  const sources = new Map<string, Source>(Array.from(inboxes, ([id, { all }]) => [id, all]));
+  const historyReads = new Map<string, Query<Fields>>();
 
   for (const fn of pipeline.functions) {
     const { calls, physicalCalls } = histories.get(fn.id)!;
-    sources.set(fn.logicalCalls.id, LogicalCall.visible(calls));
-    sources.set(fn.dependencies.id, LogicalCall.visibleDependencies(tables.dependencies, calls));
-    sources.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));
+    historyReads.set(fn.logicalCalls.id, LogicalCall.visible(calls));
+
+    historyReads.set(
+      fn.dependencies.id,
+      LogicalCall.visibleDependencies(tables.dependencies, calls),
+    );
+
+    historyReads.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));
   }
 
   for (const outbox of pipeline.outboxes) {
     const { calls, physicalCalls } = histories.get(outbox.id)!;
-    sources.set(outbox.deliveries.id, Outbox.visible(calls));
-    sources.set(outbox.physicalCalls.id, PhysicalCall.visible(physicalCalls));
+    historyReads.set(outbox.deliveries.id, Outbox.visible(calls));
+    historyReads.set(outbox.physicalCalls.id, PhysicalCall.visible(physicalCalls));
+  }
+
+  const sources = new Map<string, Source>(historyReads);
+
+  for (const [id, inbox] of inboxes) {
+    sources.set(id, inbox.all);
   }
 
   const lookups = new Map(
@@ -310,53 +321,78 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   const order = ordered(pipeline, plans, views);
 
-  // The same query over only the inputs through a position.
-  const through = <A>(target: View<A>, position: number): View<A> => {
-    const bound = new Map(target.sources);
+  // Settle each view once, before its readers, in first-use order.
+  const upstream = (query: Query<Fields>) => {
+    const ordered = new Map<string, Calling>();
 
-    for (const name of inputs(target.query)) {
-      const source = target.sources.get(name)!;
-      const inbox = inboxes.get(name);
+    const visit = (reader: Query<Fields>) => {
+      for (const id of inputs(reader)) {
+        const target = views.get(id);
 
-      if (inbox) {
-        bound.set(name, inbox.through(position));
-      } else if ("query" in source) {
-        bound.set(name, through(source, position));
-      }
-    }
-
-    return { ...target, sources: bound, keeps: "none" };
-  };
-
-  // A query to run once over the inputs through a position: the views it reads,
-  // each before its readers, and then the query. `sources` starts without the
-  // histories they read, which must be copied so the result can't keep changing.
-  const finite = (query: Query<Fields>, position: number) => {
-    const sources = new Map<string, Source>(
-      Array.from(inboxes, ([id, { through }]) => [id, through(position)]),
-    );
-
-    const steps: Calling[] = [];
-
-    const add = (id: string, query: Query<Fields>) => {
-      for (const name of inputs(query)) {
-        const view = views.get(name)?.view;
-
-        if (view && !sources.has(name)) {
-          sources.set(name, add(view.id, view.query));
+        if (target && !ordered.has(id)) {
+          visit(target.view.query);
+          ordered.set(id, target);
         }
       }
-
-      const step = calling(id, query, { sources, keeps: "none" });
-      steps.push(step);
-      return step.view;
     };
 
-    return { result: add("finite", query), steps, sources };
+    visit(query);
+    return ordered;
   };
 
-  // A query over everything recorded so far.
-  const current = (query: Query<Fields>) => calling("current", query, { sources, keeps: "none" });
+  const current = (query: Query<Fields>) => [
+    ...upstream(query).values(),
+    calling("current", query, { sources, keeps: "none" }),
+  ];
+
+  const inputsThrough = (position: number) =>
+    new Map<string, Source>(Array.from(inboxes, ([id, { through }]) => [id, through(position)]));
+
+  // An insert waits on the current history, limited to demand from its input prefix.
+  const through = <A>(target: View<A>, position: number): View<A> => {
+    const sources = inputsThrough(position);
+
+    for (const [name, history] of historyReads) {
+      sources.set(name, history);
+    }
+
+    for (const [name, { view }] of upstream(target.query)) {
+      sources.set(name, { ...view, sources, keeps: "none" });
+    }
+
+    return { ...target, sources, keeps: "none" };
+  };
+
+  const finite = (query: Query<Fields>, position: number) => {
+    const sources = inputsThrough(position);
+
+    // Earlier steps can create history. Freeze it only when its first reader runs,
+    // and keep that copy if the reader has to wait for a call.
+    const step = (id: string, reader: Query<Fields>) => {
+      const reads = [...inputs(reader)].filter((name) => historyReads.has(name));
+
+      const pin = Effect.fnUntraced(function* (db: Reads) {
+        for (const name of reads) {
+          if (!sources.has(name)) {
+            const stored = historyReads.get(name)!;
+            const values = yield* db.rows(stored);
+            sources.set(name, { schema: Schema.toType(stored.schema), values });
+          }
+        }
+      });
+
+      return { ...calling(id, reader, { sources, keeps: "none" }), pin };
+    };
+
+    const steps = Array.from(upstream(query), ([name, { view }]) => {
+      const target = step(view.id, view.query);
+      sources.set(name, target.view);
+      return target;
+    });
+
+    const result = step("finite", query);
+    return { result: result.view, steps: [...steps, result] };
+  };
 
   // The key under which a query looks up a call with this input. The database
   // computes it, so that it always agrees with the keys in `Uses`.

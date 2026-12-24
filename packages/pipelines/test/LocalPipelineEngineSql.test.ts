@@ -1088,7 +1088,7 @@ it.effect(
       yield* db.define(rows);
       fault = "lost reply";
       yield* db.transaction(put(a));
-      const landed = yield* db.query(all);
+      const landed = yield* db.rows(all);
       expect(landed).toEqual([a]);
 
       fault = "disconnect";
@@ -1096,7 +1096,7 @@ it.effect(
       fault = "none";
       offline = false;
       yield* Effect.flip(db.transaction(put({ ...a, text: "changed" })));
-      const kept = yield* db.query(all);
+      const kept = yield* db.rows(all);
       expect(new Set(kept)).toEqual(new Set([a, b]));
     }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Flaky))));
   },

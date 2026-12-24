@@ -16,7 +16,7 @@ import {
   type View,
   calledFunctions,
   Change,
-  type Fields,
+  view as makeView,
   Plan,
   type Query,
 } from "../../query/query.ts";
@@ -159,9 +159,13 @@ const listed = (from: string, columns: Columns): Statement => ({
   columns,
 });
 
+const transient = memoize((query: Query<any>) => makeView("query", query));
+
 // Every view that a source reads, directly or through others.
 function upstream(source: Source, found = new Set<View<unknown>>()) {
-  if ("query" in source) {
+  if (Plan in source) {
+    upstream(transient(source), found);
+  } else if ("query" in source) {
     if (!found.has(source)) {
       found.add(source);
 
@@ -398,29 +402,6 @@ function make(existing?: ReadonlySet<string>) {
       return write(value);
     });
 
-    const unanswered = () => {
-      throw new Error("Database queries require recorded function results");
-    };
-
-    const compileQuery = (query: Query<any>) =>
-      Effect.try({
-        try: () =>
-          compile(query[Plan], {
-            answers: unanswered,
-            key: unanswered,
-            source: (name) => {
-              const table = tables.get(name);
-
-              if (!table) {
-                throw new Error(`Unknown table: ${name}`);
-              }
-
-              return table;
-            },
-          }),
-        catch: (cause) => DatabaseError.make({ cause }),
-      });
-
     // What a query that runs once can use, and a stored definition can't: the views
     // whose kept rows are out of date, and values to bind.
     type Run = { readonly stale: ReadonlySet<View<unknown>>; readonly values: string[] };
@@ -477,7 +458,7 @@ function make(existing?: ReadonlySet<string>) {
     ) => Effect.Effect<Statement, DatabaseError> = Effect.fnUntraced(
       function* (source, run, wanted) {
         if (Plan in source) {
-          return yield* compileQuery(source).pipe(Effect.map(subquery));
+          return yield* compileSource(transient(source), run, wanted);
         }
 
         if ("query" in source) {
@@ -557,9 +538,14 @@ function make(existing?: ReadonlySet<string>) {
       const answers = new Map<string, { recorded: string; settled: string }>();
 
       for (const name of calledFunctions(view.query)) {
-        const { recorded, settled } = view.lookups.get(name)!;
-        const values = yield* compileQuery(recorded);
-        const ended = yield* compileQuery(settled);
+        const lookup = view.lookups.get(name);
+
+        if (!lookup) {
+          return yield* DatabaseError.make({ cause: `Missing recorded results for ${name}` });
+        }
+
+        const values = yield* compileView(transient(lookup.recorded), run);
+        const ended = yield* compileView(transient(lookup.settled), run);
 
         // A recorded JSON null is an answer. Only an unmatched key is terminally missing.
         const value = encodeColumn("r.value", values.columns.get("value")!);
@@ -695,11 +681,16 @@ function make(existing?: ReadonlySet<string>) {
     });
 
     const readsWith = (stale: Run["stale"] = new Set()): Reads => ({
-      rows: Effect.fnUntraced(function* (view, ...order) {
+      rows: Effect.fnUntraced(function* (source, ...order) {
+        const view = Plan in source ? transient(source) : source;
         const payload = yield* payloadOf(view, stale, order);
 
-        return yield* decode(rowsOf(view.schema), payload).pipe(
-          Effect.mapError((cause) => ViewError.make({ view: view.id, cause })),
+        return yield* decode(source.schema.pipe(Schema.toType, rowsOf), payload).pipe(
+          Effect.mapError((cause) =>
+            Plan in source
+              ? DatabaseError.make({ cause })
+              : ViewError.make({ view: source.id, cause }),
+          ),
         );
       }),
       get: Effect.fnUntraced(function* <A>(table: Table<A>, key: string) {
@@ -709,11 +700,6 @@ function make(existing?: ReadonlySet<string>) {
           SELECT CAST(${sql.literal(row(layout.columns, "r"))} AS BLOB) AS row FROM ${named(table.id)} AS r WHERE ${named(layout.key)} = ${stringify(key)}`;
 
         return found && (yield* decode(table.schema, jsonText(found.row)));
-      }, DatabaseError.refail),
-      query: Effect.fnUntraced(function* <F extends Fields>(query: Query<F>) {
-        const statement = yield* compileQuery(query);
-        const payload = yield* select(subquery(statement));
-        return yield* decode(query.schema.pipe(Schema.toType, Schema.Array), payload);
       }, DatabaseError.refail),
     });
 
@@ -981,5 +967,5 @@ export const preview = Effect.fnUntraced(function* (definitions: readonly Table<
     return found.length > 0;
   });
 
-  return { rows: db.rows, query: db.query, tables, hasSnapshot };
+  return { rows: db.rows, tables, hasSnapshot };
 });

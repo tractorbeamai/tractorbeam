@@ -764,7 +764,7 @@ function pauseFirstDecision() {
         rows: (view, ...order) =>
           db.rows(view, ...order).pipe(
             Effect.tap(() => {
-              if (first && view.id === "policy") {
+              if (first && "id" in view && view.id === "policy") {
                 first = false;
                 return Deferred.succeed(paused, undefined).pipe(
                   Effect.andThen(Deferred.await(resume)),

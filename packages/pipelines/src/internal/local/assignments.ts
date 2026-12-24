@@ -160,7 +160,7 @@ export const make = Effect.fnUntraced(function* (
 
   for (const charges of ledgers.values()) {
     // Fails if the resource's demand schema changed.
-    yield* db.query(
+    yield* db.rows(
       from(charges)
         .select(({ demand }) => ({ demand }))
         .distinct(),
@@ -183,7 +183,7 @@ export const make = Effect.fnUntraced(function* (
     // The leases that ended by now.
     expired: (now: number) => db.rows(ended(now)).pipe(EngineError.refail),
     // When the next lease ends.
-    nextExpiry: db.query(from(leases).aggregate((lease) => ({ at: min(lease.expires) }))).pipe(
+    nextExpiry: db.rows(from(leases).aggregate((lease) => ({ at: min(lease.expires) }))).pipe(
       Effect.map(([next]) => next?.at ?? Infinity),
       EngineError.refail,
     ),

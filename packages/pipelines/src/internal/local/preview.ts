@@ -11,7 +11,6 @@ import {
   type Expression,
   type Fields,
   from,
-  inputs,
   or,
   type Query,
   sum,
@@ -118,7 +117,6 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   const requirements = Worker.from(pipeline)[Worker.Resources];
   const planned = yield* Effect.fromResult(PipelinePlan.make(logical));
   const { order, histories, views, tables } = planned;
-  const targets = new Set<ReturnType<typeof planned.current>>();
 
   if (query) {
     const reason = PipelinePlan.invalid(planned, query);
@@ -126,31 +124,13 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
     if (reason !== undefined) {
       return yield* EngineError.make({ cause: reason });
     }
-
-    // Each view before its readers, as evaluating the query would settle them.
-    const add = (target: ReturnType<typeof planned.current>) => {
-      for (const input of inputs(target.view.query)) {
-        const upstream = views.get(input);
-
-        if (upstream && !targets.has(upstream)) {
-          add(upstream);
-        }
-      }
-
-      targets.add(target);
-    };
-
-    add(planned.current(query));
-  } else {
-    for (const target of order) {
-      targets.add(target);
-    }
   }
 
-  const read = new Set(Array.from(targets, ({ view }) => view));
+  const targets = query ? planned.current(query) : order;
+  const read = new Set(targets.map(({ view }) => view));
 
   const demanded = Map.groupBy(
-    [...targets].flatMap(({ levels }) => levels.flat()),
+    targets.flatMap(({ levels }) => levels.flat()),
     ({ functionId }) => functionId,
   );
 
@@ -214,7 +194,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const functions = [];
 
         for (const [name, { calls, physicalCalls }] of histories) {
-          const [outcomes] = yield* db.query(
+          const [outcomes] = yield* db.rows(
             from(calls).aggregate(({ status }) => ({
               total: count(),
               succeeded: having(eq(status._tag, "Succeeded")),
@@ -222,7 +202,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
             })),
           );
 
-          const [starts] = yield* db.query(
+          const [starts] = yield* db.rows(
             from(physicalCalls).aggregate(() => ({ total: count() })),
           );
 

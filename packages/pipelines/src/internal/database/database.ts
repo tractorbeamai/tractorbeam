@@ -40,14 +40,10 @@ export function table<const N extends string, F extends Fields>(
 
 export type Reads = {
   readonly get: <A>(table: Table<A>, key: string) => Effect.Effect<A | undefined, DatabaseError>;
-  // Reads defined tables and never dispatches a function.
-  readonly query: <F extends Fields>(
-    query: Query<F>,
-  ) => Effect.Effect<readonly Schema.Struct.Type<F>[], DatabaseError>;
-  // A view's current rows, including this transaction's writes. They come in
+  // Current rows, including this transaction's writes. They come in
   // ascending order of the given numeric columns.
   readonly rows: <A>(
-    view: View<A>,
+    source: View<A> | (Query<Fields> & { readonly schema: Schema.Schema<A> }),
     ...order: readonly (keyof A & string)[]
   ) => Effect.Effect<readonly A[], DatabaseError | ViewError>;
 };

@@ -1,12 +1,11 @@
 import * as Duration from "effect/Duration";
 import * as Inspectable from "effect/Inspectable";
-import * as Match from "effect/Match";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import type { EngineError } from "../engine.ts";
 import { eq, from, type Query } from "../query/query.ts";
-import { type Attempt, type Ended, ParentSpan } from "./attempt.ts";
+import { type Ended, ParentSpan } from "./attempt.ts";
 import { Call } from "./replay.ts";
 
 // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
@@ -92,33 +91,8 @@ const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: 
     Number.MAX_SAFE_INTEGER,
   );
 
-type Startable = Pick<LogicalCall, "logicalCallId" | "input" | "attempt" | "readyAt" | "trace"> & {
-  readonly status: { readonly _tag: LogicalCall["status"]["_tag"] };
-};
-
-// The number of a call's next attempt, if it can have one.
-export function ordinal(call: Pick<Startable, "attempt" | "status">) {
-  const advance = () => call.attempt + 1;
-  const idle = () => undefined;
-  return Match.valueTags(call.status, {
-    Queued: advance,
-    Retrying: advance,
-    Suspended: () => call.attempt,
-    Running: idle,
-    Stopped: idle,
-    Succeeded: idle,
-    Failed: idle,
-    Indeterminate: idle,
-  });
-}
-
-// The next attempt of a call that can have one. Whether a suspended call has an answer
-// to resume with depends on other calls, which a query decides.
-export function next(call: Startable): Attempt | undefined {
-  const { logicalCallId, input, readyAt, trace } = call;
-  const attempt = ordinal(call);
-  return attempt === undefined ? undefined : { logicalCallId, input, attempt, readyAt, trace };
-}
+export const startableStatuses = ["Queued", "Retrying", "Suspended"] as const;
+const canStart = Status.isAnyOf(startableStatuses);
 
 /**
  * What a use from this input position makes of the call for its key. The first use
@@ -139,10 +113,8 @@ export function demand(
     : { ...existing, since };
 }
 
-export function start(call: LogicalCall): LogicalCall {
-  const attempt = ordinal(call);
-
-  if (attempt === undefined) {
+export function start(call: LogicalCall, attempt: number): LogicalCall {
+  if (!canStart(call.status)) {
     throw new Error(`Cannot start ${call.status._tag}`);
   }
 
@@ -196,7 +168,7 @@ export function settle(
 
 /** Holds unfinished work until the pipeline is reopened. */
 export function stop(call: LogicalCall, { cause }: EngineError): LogicalCall {
-  if (!Status.guards.Running(call.status) && ordinal(call) === undefined) {
+  if (!Status.guards.Running(call.status) && !canStart(call.status)) {
     throw new Error(`Cannot stop ${call.status._tag}`);
   }
 

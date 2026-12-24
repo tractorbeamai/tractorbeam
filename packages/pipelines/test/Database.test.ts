@@ -121,6 +121,25 @@ const Step = Schema.Struct({ writes: Schema.Array(Write), abort: Schema.Boolean 
 const byId = (a: Job, b: Job) => a.id.localeCompare(b.id);
 
 describe("storage", () => {
+  it.effect("queries resolve bound sources through nested reads and joins", () =>
+    Effect.gen(function* () {
+      const db = yield* Database;
+      const value = Internal.from(Internal.bound(7)).select(({ at }) => ({ at }));
+      const nested = Internal.relation("nested", value.schema, value);
+
+      const matching = Internal.from(nested)
+        .semiJoin(Internal.bound(7), (row, bound) => eq(row.at, bound.at))
+        .select((row) => row);
+
+      const direct = yield* db.rows(value);
+      const joined = yield* db.rows(matching);
+      const named = yield* db.rows(Internal.view("matching", matching));
+      expect(direct).toEqual([{ at: 7 }]);
+      expect(joined).toEqual(direct);
+      expect(named).toEqual(direct);
+    }).pipe(Effect.provide(Storage)),
+  );
+
   it.effect.prop(
     "reads by key and by query match a map through committed and aborted transactions",
     { steps: Arbitrary.array(Arbitrary.schema(Step), { maxLength: 8 }) },
@@ -131,7 +150,7 @@ describe("storage", () => {
         let committed = new Map<string, Job>();
 
         const matches = Effect.fnUntraced(function* (
-          read: Pick<Database["Service"], "get" | "query">,
+          read: Pick<Database["Service"], "get" | "rows">,
           model: ReadonlyMap<string, Job>,
         ) {
           const expected = [...model.values()].sort(byId);
@@ -141,10 +160,10 @@ describe("storage", () => {
             expect(job).toEqual(model.get(id));
           }
 
-          const rows = yield* read.query(all);
+          const rows = yield* read.rows(all);
           expect(rows.toSorted(byId)).toEqual(expected);
 
-          const queued = yield* read.query(
+          const queued = yield* read.rows(
             Query.from(jobs)
               .where((job) => eq(job.state, "queued"))
               .select((job) => job),
@@ -337,7 +356,7 @@ describe("storage", () => {
           expect(each.rows.toSorted((a, b) => a.id.localeCompare(b.id))).toEqual(rows);
           // Even a global aggregate has no row until something is written.
           expect(sum.rows).toEqual(written ? [totals(rows)] : []);
-          const stored = yield* db.query(all);
+          const stored = yield* db.rows(all);
           expect(stored.toSorted(byId)).toEqual([...committed.jobs.values()].sort(byId));
         }
       }).pipe(Effect.provide(Layer.fresh(Storage))),
@@ -421,7 +440,7 @@ describe("storage", () => {
         const put = Effect.flatMap(Transaction, (tx) => tx.put(odd, row));
         const saved = yield* db.transaction(put);
         const found = yield* db.get(odd, row.id);
-        const rows = yield* db.query(Query.from(odd).select((r) => r));
+        const rows = yield* db.rows(Query.from(odd).select((r) => r));
         // Generated structs may have no prototype, which only a strict comparison notices.
         expect(saved).toEqual(row);
         expect(found).toStrictEqual(saved);
@@ -472,7 +491,7 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
     const write = Effect.gen(function* () {
       const tx = yield* Transaction;
       yield* tx.put(jobs, { id: "a", state: "queued", n: 0 });
-      const first = yield* tx.rows(twice(queued));
+      const first = yield* tx.rows(twice(queued).query);
       yield* tx.put(jobs, { id: "b", state: "queued", n: 0 });
       yield* tx.put(jobs, { id: "a", state: "done", n: 0 });
       const second = yield* tx.rows(twice(queued));

@@ -109,7 +109,7 @@ it.effect.prop(
           expect(LogicalCall.recover(call, undefined, retry, step)).toBe(call);
           expect(LogicalCall.demand(call, -1, () => queued("other"))).toBe(call);
           expect(() => LogicalCall.abandon(call)).toThrow(/Cannot abandon/);
-          expect(() => LogicalCall.start(call)).toThrow(/Cannot start/);
+          expect(() => LogicalCall.start(call, attempt)).toThrow(/Cannot start/);
           expect(() => LogicalCall.stop(call, unreachable)).toThrow(/Cannot stop/);
           expect(() => LogicalCall.settle(call, undefined, retry, step)).toThrow(/Cannot settle/);
           continue;
@@ -134,7 +134,7 @@ it.effect.prop(
 
           expect(call.attempt).toBe(attempt);
         } else if (call.status._tag === "Stopped") {
-          expect(LogicalCall.next(call)).toBeUndefined();
+          expect(() => LogicalCall.start(call, attempt)).toThrow(/Cannot start/);
         } else if (move.type === "stop") {
           call = LogicalCall.stop(call, unreachable);
           expect(call.status).toEqual({ _tag: "Stopped", reason: "unreachable" });
@@ -145,9 +145,7 @@ it.effect.prop(
             attempt++;
           }
 
-          const next = LogicalCall.next(call)!;
-          expect(next.readyAt).toBe(readyAt);
-          expect(next.attempt).toBe(attempt);
+          expect(call.readyAt).toBe(readyAt);
 
           // Resuming a suspension continues an attempt that already started.
           if (!replay) {
@@ -155,8 +153,12 @@ it.effect.prop(
           }
 
           const physicalCallId = uuid(step);
-          const running = PhysicalCall.running(Job.id, physicalCallId, step, [next]);
-          call = LogicalCall.start(call);
+
+          const running = PhysicalCall.running(Job.id, physicalCallId, step, [
+            { ...call, attempt },
+          ]);
+
+          call = LogicalCall.start(call, attempt);
           expect(call.attempt).toBe(attempt);
           expect(call.status._tag).toBe("Running");
 
@@ -201,7 +203,7 @@ it.effect.prop(
           }
 
           if (move.type === "suspend") {
-            expect(LogicalCall.next(call)?.attempt).toBe(attempt);
+            expect(call.attempt).toBe(attempt);
             expect(LogicalCall.abandon(call).status._tag).toBe("Indeterminate");
             expect(finished.calls[0].result).toEqual(Option.none());
           }
@@ -248,7 +250,7 @@ it("a shared physical call retries only the input with budget left", () => {
   let batch = 0;
 
   while (Arr.isArrayNonEmpty(pending)) {
-    const items = Arr.map(pending, (call) => LogicalCall.next(call)!);
+    const items = Arr.map(pending, (call) => ({ ...call, attempt: call.attempt + 1 }));
 
     const running = PhysicalCall.running(Job.id, `p${++batch}`, batch, items);
     const replies = items.map(() => (batch === 1 ? Result.fail("boom") : Result.succeed(2)));
@@ -259,8 +261,8 @@ it("a shared physical call retries only the input with budget left", () => {
     finishedCalls.push(finished);
     pending = [];
 
-    for (const [index, { logicalCallId }] of finished.calls.entries()) {
-      const call = LogicalCall.start(calls.get(logicalCallId)!);
+    for (const [index, { logicalCallId, attempt }] of finished.calls.entries()) {
+      const call = LogicalCall.start(calls.get(logicalCallId)!, attempt);
       const next = LogicalCall.settle(call, PhysicalCall.replyAt(outcome, index), retry, batch + 1);
       calls.set(logicalCallId, next);
 
@@ -308,7 +310,13 @@ it.effect("the database allows only the attempt number that a call would start w
       { _tag: "Succeeded", value: 1 },
     ];
 
-    const stored = statuses.map((status, n) => ({ ...queued(uuid(n)), attempt: 1, status }));
+    const stored = statuses.map((status, n) => ({
+      ...queued(uuid(n)),
+      sequence: n,
+      attempt: 1,
+      status,
+    }));
+
     const db = yield* Database;
     yield* db.define(...plan.tables, ...work.definitions);
 
@@ -336,14 +344,19 @@ it.effect("the database allows only the attempt number that a call would start w
       stored.map(({ logicalCallId }) => logicalCallId),
     );
 
-    for (const attempt of [0, 1, 2, 3]) {
+    const expected = [[], [uuid(2)], [uuid(0), uuid(1)], []];
+    const queue = yield* db.rows(Work.queue([work], awaited, 0));
+
+    expect(queue.map(({ logicalCallId, attempt }) => [logicalCallId, attempt]).sort()).toEqual([
+      [uuid(0), 2],
+      [uuid(1), 2],
+      [uuid(2), 1],
+    ]);
+
+    for (const [attempt, ids] of expected.entries()) {
       const attempts = stored.map((call) => ({ ...call, attempt }));
       const rows = yield* db.rows(Work.still(work, awaited, attempts));
-      const expected = stored.filter((call) => LogicalCall.ordinal(call) === attempt);
-
-      expect(rows.map(({ id }) => id).toSorted()).toEqual(
-        expected.map(({ logicalCallId }) => logicalCallId).toSorted(),
-      );
+      expect(rows.map(({ id }) => id).toSorted()).toEqual(ids);
     }
   }).pipe(Effect.provide(Storage)),
 );
