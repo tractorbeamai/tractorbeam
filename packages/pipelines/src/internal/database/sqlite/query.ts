@@ -315,6 +315,17 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
     return name;
   };
 
+  const recorded = new Map<string, string>();
+
+  // Collect a function's answers once, or SQLite would search its history for every key.
+  const answers = (functionId: string, includeFailures: boolean) => {
+    const id = encode([functionId, includeFailures]);
+    const name =
+      recorded.get(id) ?? add(`SELECT * FROM ${names.answers(functionId, includeFailures)}`);
+    recorded.set(id, name);
+    return name;
+  };
+
   // Name repeated operands once. A lifted computation must retain the guard of
   // its branch, including when an earlier argument is still waiting for a call.
   function expr(root: Node, path: Scope, windows: ReadonlyMap<Node, Value>): Value {
@@ -367,7 +378,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
       }
 
       const k = bind(key, guard);
-      const answer = `coalesce((SELECT coalesce(value, ${ended}) FROM ${names.answers(id, true)} WHERE key = ${k.sql}), ${pending})`;
+      const answer = `coalesce((SELECT coalesce(value, ${ended}) FROM ${answers(id, true)} WHERE key = ${k.sql}), ${pending})`;
       return bind({ ...given([k], "json", answer), waits: true }, guard);
     }
 
@@ -715,7 +726,7 @@ export function compile(root: Plan, names: Names, output?: Columns): Statement {
         if (required && "call" in node) {
           const alias = fresh();
           const key = keyText(names.key(node.call), json(value(node.argument)));
-          joins += ` JOIN ${names.answers(node.call, false)} AS ${alias} ON ${alias}.key = ${key} AND ${alias}.value IS NOT NULL`;
+          joins += ` JOIN ${answers(node.call, false)} AS ${alias} ON ${alias}.key = ${key} AND ${alias}.value IS NOT NULL`;
           result.set(name, { kind: "json", sql: `${alias}.value` });
         } else {
           result.set(name, value(node));
