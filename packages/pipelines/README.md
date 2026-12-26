@@ -51,9 +51,13 @@ const Classify = Fn.make("Classify", {
     }),
 });
 
+const classified = Query.from(Failures).select((f) => ({
+  ...f,
+  reason: Classify.call(f.message),
+}));
+
 const Totals = View.make("Totals", {
-  query: Query.from(Failures)
-    .extend((f) => ({ reason: Classify.call(f.message) }))
+  query: Query.from(classified)
     .groupBy((f) => ({ reason: f.reason }))
     .aggregate(() => ({ failures: count() })),
 });

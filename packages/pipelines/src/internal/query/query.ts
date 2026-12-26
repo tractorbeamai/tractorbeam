@@ -41,9 +41,12 @@ export type Node =
         | "ceil"
         | "cosineSimilarity"
         | "coalesce"
-        | "when";
+        | "caseWhen"
+        // Every argument after the first is a literal.
+        | "inArray";
       readonly args: readonly Node[];
     }
+  | { readonly op: "object"; readonly keys: readonly string[]; readonly args: readonly Node[] }
   | { readonly window: AggregateNode; readonly orderBy: Node; readonly partitionBy?: Node }
   | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
@@ -75,6 +78,17 @@ export function expression<S extends Schema.Schema<unknown>, R extends string>(
 }
 
 type Scalar = string | number | boolean;
+
+/** One value of this schema, built from its fields. */
+export const object = <S extends Schema.Schema<unknown>, R extends string>(
+  schema: S,
+  fields: Readonly<Record<string, Scalar | Expression<unknown, R>>>,
+) =>
+  expression<S, R>(schema, {
+    op: "object",
+    keys: Object.keys(fields),
+    args: Object.values(fields).map(operand),
+  });
 
 export type AggregateNode = {
   readonly op: "count" | "sum" | "min" | "max" | "avg" | "arrayAgg";
@@ -149,9 +163,9 @@ export const min = numeric("min");
 export const max = numeric("max");
 export const avg = numeric("avg");
 
-// Which row a column was read from. `extend` and `unnest` add columns to a row,
-// so later steps can still use earlier ones. A join or aggregation replaces the
-// row, and then the same path means something else.
+// Which row a column was read from. `unnest` adds a column to a row, so later steps
+// can still use earlier ones. A join or aggregation replaces the row, and then the
+// same path means something else.
 type Scope = { readonly extends?: Scope };
 const scopes = new WeakMap<Node, Scope>();
 
@@ -224,6 +238,17 @@ export function eq<
     (V extends Scalar ? Proves<E, { eq: V }> : unknown);
 }
 
+/** `IN`: whether a value equals one in the list. An empty list has no match. */
+export function inArray<
+  E extends Expression<Scalar | null, string>,
+  const V extends E[typeof ExpressionTypeId]["schema"]["Type"] & Scalar,
+>(value: E, values: readonly V[]) {
+  return expression<typeof Schema.Boolean, From<E>>(Schema.Boolean, {
+    op: "inArray",
+    args: [value[ExpressionTypeId].node, ...values.map(operand)],
+  });
+}
+
 function binary<S extends Schema.Schema<unknown>>(
   op: "gt" | "lt" | "lte" | "add" | "sub" | "mul" | "div" | "greatest",
   schema: S,
@@ -275,22 +300,35 @@ export function coalesce<R extends string>(
   });
 }
 
-export function when<R extends string>(
+type Case<R extends string> = Scalar | null | Expression<Scalar | null, R>;
+type CaseType<C> = C extends Expression<infer A, string> ? A : C;
+
+function schemaOfCase(value: Case<string>): Schema.Schema<Scalar | null> {
+  if (value === null) {
+    return Schema.Null;
+  }
+
+  return typeof value === "object" ? value[ExpressionTypeId].schema : Schema.Literal(value);
+}
+
+/** `CASE WHEN test THEN value ELSE other END`. A test that isn't true takes `else`. */
+export function caseWhen<R extends string, const A extends Case<R>>(
   test: Expression<boolean, R>,
-  yes: number | Expression<number, NoInfer<R>>,
+  value: A,
 ) {
   return {
-    otherwise: <A extends number | Expression<number, R> | null>(no: A) => {
-      const schema = (no === null ? Schema.NullOr(Schema.Finite) : Schema.Finite) as Schema.Schema<
-        number | Extract<A, null>
-      >;
+    else: <const B extends Case<R>>(other: B) => {
+      const schema = Schema.Union([
+        schemaOfCase(value),
+        schemaOfCase(other),
+      ]) as Schema.Schema<unknown> as Schema.Schema<CaseType<A> | CaseType<B>>;
 
       return expression<typeof schema, R>(schema, {
-        op: "when",
+        op: "caseWhen",
         args: [
           test[ExpressionTypeId].node,
-          operand(yes),
-          no === null ? { literal: null } : operand(no),
+          value === null ? { literal: null } : operand(value),
+          other === null ? { literal: null } : operand(other),
         ],
       });
     },
@@ -338,6 +376,8 @@ type Order<R extends string> = {
   readonly value: Expression<string | number | bigint, R>;
   readonly direction: "asc" | "desc";
 };
+
+type Orders<R extends string> = readonly [Order<R>, ...Order<R>[]];
 
 export function asc<R extends string>(value: Order<R>["value"]): Order<R> {
   return { value, direction: "asc" };
@@ -561,18 +601,16 @@ export type Step =
   | { readonly distinct: true }
   | { readonly join: Join; readonly right: Plan; readonly on: Node }
   | { readonly groupBy: Projection; readonly aggregate: Readonly<Record<string, AggregateNode>> }
-  | { readonly extend: Projection }
   | { readonly unnest: Node; readonly as: string }
-  | {
-      readonly orderBy: readonly {
-        readonly node: Node;
-        readonly direction: "asc" | "desc";
-        // Storage writes a bigint as text, which would otherwise sort as a string.
-        readonly type: "string" | "number" | "bigint";
-      }[];
-      readonly limit: number;
-    }
-  | { readonly latestBy: Node; readonly orderBy: Node };
+  | { readonly orderBy: readonly OrderNode[]; readonly limit: number }
+  | { readonly distinctOn: Node; readonly orderBy: readonly OrderNode[] };
+
+export type OrderNode = {
+  readonly node: Node;
+  readonly direction: "asc" | "desc";
+  // Storage writes a bigint as text, which would otherwise sort as a string.
+  readonly type: "string" | "number" | "bigint";
+};
 
 // Every callback's result passes through here before it joins the plan.
 function resolve(value: Expression<unknown, string>, scope: Scope) {
@@ -593,15 +631,17 @@ export type Source =
   // A query over defined tables.
   | Query<any>
   | View<any>
-  // Rows from outside the database.
+  // Rows from outside the database. A number that varies, such as the time, belongs in
+  // one: a literal would make the database compile the query again for each value.
   | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] }
   // Every row of each source, with duplicates. The schema names their shared columns.
-  | { readonly schema: Schema.Schema<any>; readonly union: readonly Source[] }
+  | { readonly schema: Schema.Schema<any>; readonly unionAll: readonly Source[] }
   // One row for each `key` among the views: the first one listed, taking the views in turn.
   // A view lists its rows here in the order that `rows` and `changes` return them.
   | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
-  // Each distinct `id` among the seeds, and every one that a chain of edges leads to.
-  | { readonly seeds: Source; readonly edges: Source };
+  // Each distinct `id` in `from`, and every one that rows of `join` lead to, from their
+  // `parent` to their `child`.
+  | { readonly withRecursive: { readonly from: Source; readonly join: Source } };
 
 // What a call in a query reads: at most one value for each key.
 export type Lookup = {
@@ -618,11 +658,13 @@ export interface View<A, F extends Fields = Fields> {
   readonly query: Query<F>;
   readonly sources: ReadonlyMap<string, Source>;
   readonly lookups: ReadonlyMap<string, Lookup>;
-  // Which versions of a defined view the database keeps. Every transaction that writes
-  // to a table defined together with the view makes a new one. With `every`, a cursor can
-  // name a version, and the view has no rows before the first. With `latest`, many reads
-  // share one computation. A view that keeps none is computed when read.
-  readonly keeps: "none" | "latest" | "every";
+  // Whether the database stores a defined view's rows. If not, each read computes them. With
+  // `true`, many reads share one computation, even within a transaction, until a table that
+  // the view reads changes. The others store versions: every transaction that writes to a
+  // table defined together with the view makes a new one. With `every`, a cursor can name a
+  // version, and the view has no rows before the first. `committed` drops all but the last,
+  // which is enough to tell what a transaction changes.
+  readonly materialized: boolean | "committed" | "every";
 }
 
 export function view<F extends Fields>(
@@ -631,32 +673,11 @@ export function view<F extends Fields>(
   {
     sources = bindings(query[Plan]),
     lookups = new Map(),
-    keeps = "none",
+    materialized = false,
   }: Partial<View<unknown>> = {},
 ): View<Schema.Struct.Type<F>, F> {
-  return { id, schema: Schema.toType(query.schema), query, sources, lookups, keeps };
+  return { id, schema: Schema.toType(query.schema), query, sources, lookups, materialized };
 }
-
-// A source under a name that queries can read.
-export type Relation<F extends Fields, S extends Source = Source> = {
-  readonly kind: "view";
-  readonly id: string;
-  readonly schema: Schema.Struct<F>;
-  readonly source: S;
-};
-
-export const relation = <F extends Fields, S extends Source>(
-  id: string,
-  schema: Schema.Struct<F>,
-  source: S,
-): Relation<F, S> => ({ kind: "view", id, schema, source });
-const At = Schema.Struct({ at: Schema.Finite });
-
-/**
- * One number, such as the time, as a row that a query compares with. A literal would
- * make the database compile the query again for each value.
- */
-export const bound = (at: number) => relation("bound", At, { schema: At, values: [{ at }] });
 
 // Application plans name their inputs. Engine queries can also bind them directly,
 // so a composed query carries the relations it reads, including nested joins.
@@ -672,9 +693,15 @@ export type Query<F extends Fields> = {
   readonly schema: Schema.Struct<F>;
   readonly [Plan]: Plan;
 };
-type Input<R extends string, F extends Fields> =
+
+/** What a query can read: a definition, another query, or a source with a name and schema. */
+export type Input<R extends string, F extends Fields> =
   | { kind: "inbox" | "view" | "table"; id: R; schema: Schema.Struct<F>; source?: Source }
   | (View<unknown, F> & { id: R })
+  | ({ readonly id: R; readonly schema: Schema.Struct<F> } & Exclude<
+      Source,
+      Query<any> | View<any>
+    >)
   | Query<F>;
 
 function origin<R extends string, F extends Fields>(input: Input<R, F>): Origin<R> {
@@ -683,7 +710,7 @@ function origin<R extends string, F extends Fields>(input: Input<R, F>): Origin<
     return source ? { from: from as R, source } : { from: from as R };
   }
 
-  const source = "keeps" in input ? input : input.source;
+  const source = "kind" in input ? input.source : input;
   return source ? { from: input.id, source } : { from: input.id };
 }
 
@@ -727,8 +754,8 @@ export function expressions(step: Step): readonly Node[] {
     return step.orderBy.map(({ node }) => node);
   }
 
-  if ("latestBy" in step) {
-    return [step.latestBy, step.orderBy];
+  if ("distinctOn" in step) {
+    return [step.distinctOn, ...step.orderBy.map(({ node }) => node)];
   }
 
   if ("groupBy" in step) {
@@ -742,7 +769,7 @@ export function expressions(step: Step): readonly Node[] {
     return [];
   }
 
-  return Object.values("extend" in step ? step.extend : step.select);
+  return Object.values(step.select);
 }
 
 type Window = Extract<Node, { window: AggregateNode }>;
@@ -768,7 +795,7 @@ export function windowsIn(node: Node): readonly Window[] {
   return "argument" in node ? windowsIn(node.argument) : [];
 }
 
-type Join = "inner" | "left" | "cross" | "semi" | "anti";
+type Join = "inner" | "left" | "cross" | "exists" | "notExists";
 type On<R extends string, C extends Selection<R>, F extends Fields> = (
   left: Columns<R, Selected<C>>,
   right: Columns<R, F>,
@@ -845,13 +872,17 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     );
   }
 
-  // Ordering chooses which rows survive the limit, not their presentation order.
-  orderBy(build: (row: C) => readonly [Order<R>, ...Order<R>[]]) {
-    const orderBy = build(this.#row).map(({ value, direction }) => ({
+  #ordered(build: (row: C) => Orders<R>): readonly OrderNode[] {
+    return build(this.#row).map(({ value, direction }) => ({
       node: resolve(value, this.#scope),
       direction,
       type: orderType(value[ExpressionTypeId].schema.ast),
     }));
+  }
+
+  // Ordering chooses which rows survive the limit, not their presentation order.
+  orderBy(build: (row: C) => Orders<R>) {
+    const orderBy = this.#ordered(build);
 
     return {
       limit: (limit: number) => {
@@ -869,7 +900,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     input: Input<string, F>,
     test?: On<R, C, F>,
   ) {
-    const fields = ("keeps" in input ? input.query.schema : input.schema).fields;
+    const fields = ("materialized" in input ? input.query.schema : input.schema).fields;
 
     const right: Plan =
       Plan in input
@@ -899,9 +930,11 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     const sides = { left: Schema.Struct(left), right: Schema.Struct(output) };
     const joined = columns<R, typeof sides>(sides, [], pair);
 
-    const filters = kind === "semi" || kind === "anti";
+    const filters = kind === "exists" || kind === "notExists";
 
-    const row = (filters ? this.#row : joined) as K extends "semi" | "anti" ? C : typeof joined;
+    const row = (filters ? this.#row : joined) as K extends "exists" | "notExists"
+      ? C
+      : typeof joined;
 
     return new Rows(this.#from, row, [...this.#steps, step], filters ? this.#scope : pair);
   }
@@ -912,11 +945,11 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   leftJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
     return this.combine("left", input, on);
   }
-  semiJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
-    return this.combine("semi", input, on);
+  whereExists<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("exists", input, on);
   }
-  antiJoin<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
-    return this.combine("anti", input, on);
+  whereNotExists<F extends Fields>(input: Input<string, F>, on: On<R, C, F>) {
+    return this.combine("notExists", input, on);
   }
   crossJoin<F extends Fields>(input: Input<string, F>) {
     return this.combine("cross", input);
@@ -956,30 +989,14 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     return this.groupBy(() => ({})).aggregate(build);
   }
 
+  // The first row of each group in this order.
   // TODO: Lower to per-group top-1 with retractions. Require a total order within
   // each group so replay and physical completion order cannot change the winner.
-  latestBy(
-    group: (row: C) => Expression<Scalar, R>,
-    order: (row: C) => Expression<number | bigint, R>,
-  ) {
-    const latestBy = resolve(group(this.#row), this.#scope);
-    const orderBy = resolve(order(this.#row), this.#scope);
+  distinctOn(group: (row: C) => Expression<Scalar, R>, order: (row: C) => Orders<R>) {
+    const distinctOn = resolve(group(this.#row), this.#scope);
+    const orderBy = this.#ordered(order);
 
-    return new Rows(this.#from, this.#row, [...this.#steps, { latestBy, orderBy }], this.#scope);
-  }
-
-  extend<const P extends Selection<R>>(build: (row: C) => P & Partial<Record<keyof C, never>>) {
-    const fields = build(this.#row);
-
-    const scope = { extends: this.#scope };
-    const bound = columns<R, Selected<P>>(schemasOf<P>(fields), [], scope);
-
-    return new Rows(
-      this.#from,
-      { ...this.#row, ...bound },
-      [...this.#steps, { extend: project(fields, this.#scope) }],
-      scope,
-    );
+    return new Rows(this.#from, this.#row, [...this.#steps, { distinctOn, orderBy }], this.#scope);
   }
 
   select<const P extends Selection<R>>(
@@ -1013,8 +1030,8 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 }
 
 export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
-  const schema = "keeps" in input ? input.query.schema : input.schema;
-  // An empty path denotes the original input row, independent of later extensions.
+  const schema = "materialized" in input ? input.query.schema : input.schema;
+  // An empty path denotes the original input row, without the columns that unnest adds.
   const scope: Scope = {};
   const row = column<R, typeof schema>(schema, [], scope);
 

@@ -16,6 +16,7 @@ import {
   type View,
   calledFunctions,
   Change,
+  inputs,
   view as makeView,
   Plan,
   type Query,
@@ -163,31 +164,48 @@ const transient = memoize((query: Query<any>) => makeView("query", query));
 
 // Every view that a source reads, directly or through others.
 function upstream(source: Source, found = new Set<View<unknown>>()) {
-  if (Plan in source) {
-    upstream(transient(source), found);
-  } else if ("query" in source) {
-    if (!found.has(source)) {
-      found.add(source);
+  const view = Plan in source ? transient(source) : source;
 
-      for (const read of source.sources.values()) {
-        upstream(read, found);
-      }
+  if ("query" in view) {
+    if (found.has(view)) {
+      return found;
     }
-  } else if ("union" in source) {
-    for (const member of source.union) {
-      upstream(member, found);
-    }
-  } else if ("first" in source) {
-    for (const member of source.first) {
-      upstream(member, found);
-    }
-  } else if ("seeds" in source) {
-    upstream(source.seeds, found);
-    upstream(source.edges, found);
+
+    found.add(view);
+  }
+
+  for (const read of readsOf(view)) {
+    upstream(read, found);
   }
 
   return found;
 }
+
+// What a source reads directly.
+function readsOf(source: Exclude<Source, Query<any>>): readonly Source[] {
+  if ("query" in source) {
+    const lookups = [...source.lookups.values()];
+    return [...source.sources.values(), ...lookups.flatMap((l) => [l.recorded, l.settled])];
+  }
+
+  if ("unionAll" in source) {
+    return source.unionAll;
+  }
+
+  if ("first" in source) {
+    return source.first;
+  }
+
+  return "withRecursive" in source ? [source.withRecursive.from, source.withRecursive.join] : [];
+}
+
+// Every table that a view reads, directly or through other views.
+const tablesOf = (view: View<unknown>) =>
+  new Set(
+    [...upstream(view)].flatMap(({ query, sources }) =>
+      [...inputs(query)].filter((name) => !sources.has(name)),
+    ),
+  );
 
 // A source's rows as one JSON array.
 const collected = ({ sql, columns }: Statement, order: readonly string[] = []) => {
@@ -425,7 +443,7 @@ function make(existing?: ReadonlySet<string>) {
 
     // Reads the kept members together, and computes the rest.
     const compileUnion = Effect.fnUntraced(function* (
-      { schema, union: sources }: Extract<Source, { union: unknown }>,
+      { schema, unionAll: sources }: Extract<Source, { unionAll: unknown }>,
       run: Run | undefined,
       wanted: Wanted,
     ) {
@@ -465,13 +483,16 @@ function make(existing?: ReadonlySet<string>) {
             return latest([source], pick(columnsOf(source.schema), wanted), run);
           }
 
+          // An installed definition can't use the rows kept by the views it reads.
+          const reusable = run && [...upstream(source)].some((read) => isKept(read, run));
+
           return (
-            current.get(source) ??
+            (reusable ? undefined : current.get(source)) ??
             (yield* compileView(source, run, wanted).pipe(Effect.map(subquery)))
           );
         }
 
-        if ("union" in source) {
+        if ("unionAll" in source) {
           return yield* compileUnion(source, run, wanted);
         }
 
@@ -483,15 +504,16 @@ function make(existing?: ReadonlySet<string>) {
           return firstOf(members, columnsOf(source.schema));
         }
 
-        if ("seeds" in source) {
-          const seeds = yield* compileSource(source.seeds, run, new Set(["id"]));
-          const edges = yield* compileSource(source.edges, run, new Set(["parent", "child"]));
+        if ("withRecursive" in source) {
+          const { from, join } = source.withRecursive;
+          const start = yield* compileSource(from, run, new Set(["id"]));
+          const edges = yield* compileSource(join, run, new Set(["parent", "child"]));
 
           return {
-            columns: seeds.columns,
+            columns: start.columns,
             sql: `(WITH RECURSIVE
             _tb_edges AS MATERIALIZED (SELECT parent, child FROM ${edges.sql}),
-            _tb_reached(id) AS (SELECT id FROM ${seeds.sql}
+            _tb_reached(id) AS (SELECT id FROM ${start.sql}
               UNION SELECT e.child FROM _tb_reached AS r CROSS JOIN _tb_edges AS e WHERE e.parent = r.id)
             SELECT id FROM _tb_reached)`,
           };
@@ -665,12 +687,19 @@ function make(existing?: ReadonlySet<string>) {
 
     // Stores a stale view's current rows as its latest version.
     const refresh = Effect.fnUntraced(function* (view: View<unknown>, stale: Set<View<unknown>>) {
-      if (view.keeps === "every") {
+      if (view.materialized === "every" || view.materialized === "committed") {
         const payload = yield* payloadOf(view, stale);
 
         yield* sql`INSERT INTO tb_versions (view_id, revision, row_data)
           SELECT ${view.id}, COALESCE(MAX(revision), 0) + 1, ${payload}
           FROM tb_versions WHERE view_id = ${view.id}`.pipe(DatabaseError.refail);
+
+        if (view.materialized === "committed") {
+          yield* sql`DELETE FROM tb_versions WHERE view_id = ${view.id}
+            AND revision < (SELECT max(revision) FROM tb_versions WHERE view_id = ${view.id})`.pipe(
+            DatabaseError.refail,
+          );
+        }
       } else {
         const statement = yield* refreshOf(view, stale);
         yield* sql.unsafe(statement.sql, statement.parameters).pipe(viewErrors(view));
@@ -831,20 +860,23 @@ function make(existing?: ReadonlySet<string>) {
         tables.set(id, { sql: source, columns, key, put: upsert(id, key, columns) });
       }, DatabaseError.refail),
       defineView: Effect.fnUntraced(function* (view, sources) {
-        if (view.keeps === "latest") {
+        if (view.materialized === true) {
           // Recompute on reopen because the query may have changed.
           yield* refresh(view, new Set([view]));
         } else {
           yield* install(view);
         }
 
-        if (view.keeps === "none") {
+        if (!view.materialized) {
           return;
         }
 
         kept.add(view);
 
-        for (const { id } of sources) {
+        // Rows kept in place change only with the tables they come from.
+        const written = view.materialized === true ? tablesOf(view) : sources.map(({ id }) => id);
+
+        for (const id of written) {
           const views = installed.get(id) ?? new Set<View<unknown>>();
           views.add(view);
           installed.set(id, views);
@@ -866,21 +898,26 @@ function make(existing?: ReadonlySet<string>) {
           const outdated = () => [...kept].filter((view) => stale.has(view));
           const current = readsWith(stale);
 
+          // Refreshes what many reads share before this one computes it again.
+          const share = Effect.fnUntraced(function* (view: Parameters<typeof upstream>[0]) {
+            const needed = upstream(view);
+
+            for (const source of outdated()) {
+              if (source.materialized === true && needed.has(source)) {
+                yield* refresh(source, stale);
+              }
+            }
+          });
+
           const tx = Transaction.of({
             ...current,
             rows: Effect.fnUntraced(function* (view, ...order) {
-              const needed = upstream(view);
-
-              for (const source of outdated()) {
-                if (source.keeps === "latest" && needed.has(source)) {
-                  yield* refresh(source, stale);
-                }
-              }
-
+              yield* share(view);
               return yield* current.rows(view, ...order);
             }),
             // This transaction adds its versions last, so the latest is still the one before it.
             changes: Effect.fnUntraced(function* (view) {
+              yield* share(view);
               const after = yield* payloadOf(view, stale);
               const before = yield* load(view);
               return yield* changesBetween(view, before.payload, after);

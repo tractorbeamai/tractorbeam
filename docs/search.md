@@ -39,15 +39,15 @@ Give each document a stable ID and each edit a higher revision. Send a deletion 
 
 ```ts
 const current = Query.from(Documents)
-  .latestBy(
+  .distinctOn(
     (d) => d.id,
-    (d) => d.revision,
+    (d) => [desc(d.revision)],
   )
   .where((d) => eq(d.deleted, false))
   .select((d) => ({ id: d.id, text: d.text }));
 ```
 
-`latestBy` picks revision 3 for the guide and revision 2 for the FAQ. Only then does `where` discard the deleted FAQ. If you reversed those steps, you'd discard the deletion first, leaving revision 1 as the latest FAQ. The offer would reappear in search.
+`distinctOn` picks revision 3 for the guide and revision 2 for the FAQ. Only then does `where` discard the deleted FAQ. If you reversed those steps, you'd discard the deletion first, leaving revision 1 as the latest FAQ. The offer would reappear in search.
 
 We keep `id` in the result because the index needs to know which page to update. We can leave out `revision`: if a new revision has exactly the same ID and text, there's nothing for the index to change.
 

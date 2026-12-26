@@ -260,7 +260,7 @@ it.effect("non-finite inputs fail as EngineError without consuming the record ke
 });
 
 it.effect(
-  "latestBy rejects duplicate orders even below the maximum, independent of arrival order",
+  "distinctOn rejects duplicate orders even below the maximum, independent of arrival order",
   () => {
     const Events = Inbox.make("Events", {
       schema: Schema.Struct({ id: Schema.String, at: Schema.Int }),
@@ -268,9 +268,9 @@ it.effect(
 
     const Latest = View.make("Latest", {
       query: Query.from(Events)
-        .latestBy(
+        .distinctOn(
           (r) => r.id,
-          (r) => r.at,
+          (r) => [Query.desc(r.at)],
         )
         .select((r) => ({ id: r.id })),
     });

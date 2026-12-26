@@ -44,7 +44,7 @@ export function generate(choices: readonly number[]) {
       case 4:
         return { op: "coalesce", args: [inner(), inner()] };
       case 5:
-        return { op: "when", args: [bool(columns, depth - 1), inner(), inner()] };
+        return { op: "caseWhen", args: [bool(columns, depth - 1), inner(), inner()] };
       case 6:
         return window(columns, depth) ?? column();
       case 7:
@@ -60,7 +60,7 @@ export function generate(choices: readonly number[]) {
       args: [number(num(columns, depth - 1)), number(num(columns, depth - 1))],
     });
 
-    switch (depth > 0 ? pick(5) : 0) {
+    switch (depth > 0 ? pick(6) : 0) {
       case 1:
         return { call: "Even", argument: num(columns, depth - 1) };
       case 2:
@@ -71,6 +71,14 @@ export function generate(choices: readonly number[]) {
         };
       case 4:
         return { op: "isNotNull", args: [num(columns, depth - 1)] };
+      case 5:
+        return {
+          op: "inArray",
+          args: [
+            num(columns, depth - 1),
+            ...Array.from({ length: pick(3) }, () => ({ literal: pick(4) - 1 })),
+          ],
+        };
       default:
         return compared();
     }
@@ -123,7 +131,14 @@ export function generate(choices: readonly number[]) {
           steps.push({ where: bool(columns, 3) });
           break;
         case 1:
-          steps.push({ extend: { [name]: num(columns, 3) } });
+          // Adds a column to the row, whose own columns include the sides of a join.
+          steps.push({
+            select: {
+              ...Object.fromEntries(columns.map(({ path: [top] }) => [top!, { path: [top!] }])),
+              [name]: num(columns, 3),
+            },
+          });
+
           columns = [...columns, { path: [name], unique: false }];
           break;
         case 2: {
@@ -156,7 +171,7 @@ export function generate(choices: readonly number[]) {
           break;
         case 4:
           if (nested) {
-            const join = item(["inner", "left", "semi", "anti"] as const);
+            const join = item(["inner", "left", "exists", "notExists"] as const);
             const right = query(nested - 1);
 
             const under = (side: string, of: readonly Column[]) =>
@@ -171,7 +186,7 @@ export function generate(choices: readonly number[]) {
             ];
 
             steps.push({ join, right, on: bool(both, 2) });
-            columns = join === "semi" || join === "anti" ? columns : both;
+            columns = join === "exists" || join === "notExists" ? columns : both;
           }
 
           break;
@@ -188,11 +203,10 @@ export function generate(choices: readonly number[]) {
           const by = order(columns);
 
           if (by) {
-            steps.push(
-              pick(2)
-                ? { latestBy: num(columns, 2), orderBy: by }
-                : { orderBy: [{ node: by, direction: "desc", type: "number" }], limit: 2 },
-            );
+            const grouped = pick(2);
+            const direction = item(["desc", "asc"] as const);
+            const orderBy = [{ node: by, direction, type: "number" } as const];
+            steps.push(grouped ? { distinctOn: num(columns, 2), orderBy } : { orderBy, limit: 2 });
           }
 
           break;

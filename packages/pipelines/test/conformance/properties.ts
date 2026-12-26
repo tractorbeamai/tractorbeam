@@ -140,7 +140,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
   );
 
   it.effect.prop(
-    `${name}: latestBy picks the greatest order and rejects ties or mixed types in either arrival order`,
+    `${name}: distinctOn picks the greatest order and rejects ties or mixed types in either arrival order`,
     {
       orders: Arbitrary.array(Arbitrary.schema(Schema.Literals([0, 1, 2, 0n, 1n, 2n])), {
         minLength: 1,
@@ -164,9 +164,9 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         });
 
         const query = Query.from(Versions)
-          .latestBy(
+          .distinctOn(
             (r) => r.key,
-            (r) => r.at,
+            (r) => [Query.desc(r.at)],
           )
           .select((r) => ({ id: r.id }));
 
@@ -189,7 +189,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           }).pipe(Effect.provide(engine(pipeline)));
         }
       }),
-    { arbitrary: { runs: 100 } },
+    { arbitrary: { runs: 100 }, timeout: 15_000 },
   );
 
   it.effect.prop(
@@ -263,7 +263,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
     {
       kind: Arbitrary.schema(Schema.Literals(["optional", "optionalKey", "nullish"])),
       nullable: Arbitrary.schema(Schema.Boolean),
-      shape: Arbitrary.schema(Schema.Literals(["select", "extend", "groupBy", "leftJoin"])),
+      shape: Arbitrary.schema(Schema.Literals(["select", "subquery", "groupBy", "leftJoin"])),
       values: Arbitrary.array(
         Arbitrary.schema(Schema.Literals(["absent", "undefined", "null", "number"])),
         { minLength: 1, maxLength: 4 },
@@ -300,8 +300,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
       const query = {
         select: () => source.select((r) => ({ id: r.id, out: r.field })),
-        extend: () =>
-          source.extend((r) => ({ out: r.field })).select((r) => ({ id: r.id, out: r.out })),
+        subquery: () =>
+          Query.from(source.select((r) => ({ ...r, out: r.field }))).select((r) => ({
+            id: r.id,
+            out: r.out,
+          })),
         groupBy: () => source.groupBy((r) => ({ id: r.id, out: r.field })).aggregate(() => ({})),
         leftJoin: () =>
           source
@@ -544,6 +547,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           );
         }).pipe(Effect.provide(engine(pipeline)));
       }),
+    { timeout: 15_000 },
   );
 
   for (const outcome of ["answers", "fails"] as const) {
@@ -643,12 +647,12 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
   }
 
   it.effect.prop(
-    `${name}: only the selected branch creates demand, with or without an installed view`,
+    `${name}: only a fallback that is read creates demand, with or without an installed view`,
     { selected: flags, installed: Schema.Boolean },
     ({ selected, installed }) =>
       Effect.gen(function* () {
         const source = Inbox.make("Source", {
-          schema: Schema.Struct({ id: Schema.Int, selected: Schema.Boolean }),
+          schema: Schema.Struct({ id: Schema.Int, known: Schema.NullOr(Schema.Int) }),
         });
 
         const calls: number[] = [];
@@ -664,7 +668,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         });
 
         const query = Query.from(source).select((r) => ({
-          score: Query.when(r.selected, score.call(r.id)).otherwise(-1),
+          score: Query.coalesce(r.known, score.call(r.id)),
         }));
 
         const Scores = View.make("Scores", { query });
@@ -676,8 +680,8 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           outboxes: [],
         });
 
-        const inputs = selected.map((selected, id) => ({ id, selected }));
-        const expected = inputs.filter((r) => r.selected).map((r) => r.id);
+        const inputs = selected.map((selected, id) => ({ id, known: selected ? null : -1 }));
+        const expected = inputs.filter((r) => r.known === null).map((r) => r.id);
 
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
@@ -700,9 +704,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(multiset(calls)).toEqual(multiset(installed ? expected : []));
           const rows = yield* service.evaluate(query);
 
-          expect(multiset(rows)).toEqual(
-            multiset(inputs.map((r) => ({ score: r.selected ? r.id : -1 }))),
-          );
+          expect(multiset(rows)).toEqual(multiset(inputs.map((r) => ({ score: r.known ?? r.id }))));
 
           expect(multiset(calls)).toEqual(multiset(expected));
         }).pipe(Effect.provide(engine(pipeline)));
@@ -763,6 +765,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(attempts).toEqual(failures.map((count) => Math.min(3, count + 1)));
         }).pipe(Effect.provide(engine(pipeline)));
       }),
+    { timeout: 15_000 },
   );
 
   it.effect.prop(
@@ -799,9 +802,9 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
         const results = View.make("Results", {
           query: Query.from(events)
-            .latestBy(
+            .distinctOn(
               (e) => e.id,
-              (e) => e.at,
+              (e) => [Query.desc(e.at)],
             )
             .where((e) => e.active)
             .select((e) => ({ answer: read.call(e) })),

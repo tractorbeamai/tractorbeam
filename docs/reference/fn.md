@@ -83,7 +83,7 @@ export const reasons = Query.from(Failures).select((f) => ({
 }));
 ```
 
-`F.call(arg)` takes an input expression, which can be a whole row, and returns an output expression. The engine requests work only when evaluation reaches the call. Filters and untaken branches can avoid it, but a call inside a [window](query.md#running-windows) always runs for every row the window reads. Here a trace appears in `reasons` only if `Classify` succeeds.
+`F.call(arg)` takes an input expression, which can be a whole row, and returns an output expression. The engine requests work only when evaluation reaches the call. Filters, untaken `caseWhen` branches and unused `coalesce` fallbacks can avoid it, but a call inside a [window](query.md#running-windows) always runs for every row the window reads. Here a trace appears in `reasons` only if `Classify` succeeds.
 
 To find out how many traces a failure affects without running the classifier, use `F.memoKey(arg)`. It returns a branded string expression for the same key without requesting `F`. Join it to `F.logicalCalls.memoKey` as in [trace coverage](../../examples/trace-mining/src/TraceMining.ts).
 

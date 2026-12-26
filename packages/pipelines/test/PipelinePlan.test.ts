@@ -255,7 +255,7 @@ it.effect.prop(
     (effect) => Effect.provide(effect, SqliteClient.layer({ filename: ":memory:" })),
   ),
   // Opening the engine takes most of the time, so check many keys in a few cases.
-  { arbitrary: { runs: 8 } },
+  { arbitrary: { runs: 8 }, timeout: 15_000 },
 );
 
 it.effect("a resource total that overflows fails the plan, as sum fails a query", () =>

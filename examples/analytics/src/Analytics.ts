@@ -39,11 +39,12 @@ export const DecodeTrace = Fn.make("DecodeTrace", {
     ),
 });
 
+const decoded = Query.from(Deliveries)
+  .where((d) => eq(d.event, "trace"))
+  .select((d) => ({ trace: DecodeTrace.call(d) }));
+
 export const Traces = View.make("Traces", {
-  query: Query.from(Deliveries)
-    .where((d) => eq(d.event, "trace"))
-    .extend((d) => ({ trace: DecodeTrace.call(d) }))
-    .select((d) => d.trace),
+  query: Query.from(decoded).select((d) => d.trace),
 });
 
 const Analysis = Schema.Struct({ category: Schema.String, severity: Schema.Finite });
@@ -76,12 +77,12 @@ export const EmbedTrace = Fn.make("EmbedTrace", {
 
 export const FailedTraces = Query.from(Traces).where((t) => eq(t.status, "failed"));
 
-export const withAnalysis = (query: typeof FailedTraces) =>
-  query.extend((t) => ({
-    analysis: AnalyzeTrace.call(t.messages),
-  }));
+export const analyzed = FailedTraces.select((t) => ({
+  ...t,
+  analysis: AnalyzeTrace.call(t.messages),
+}));
 
-export const analysisRows = FailedTraces.pipe(withAnalysis).select((t) => ({
+export const analysisRows = Query.from(analyzed).select((t) => ({
   traceId: t.id,
   category: t.analysis.category,
   severity: t.analysis.severity,

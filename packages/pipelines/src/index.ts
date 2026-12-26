@@ -15,6 +15,7 @@ export {
   arrayAgg,
   asc,
   avg,
+  caseWhen,
   ceil,
   coalesce,
   cosineSimilarity,
@@ -25,6 +26,7 @@ export {
   eq,
   greatest,
   gt,
+  inArray,
   isFailure,
   isNotNull,
   isNull,
@@ -38,7 +40,6 @@ export {
   or,
   sub,
   sum,
-  when,
 } from "./Query.ts";
 export * as Inbox from "./Inbox.ts";
 export * as Outbox from "./Outbox.ts";

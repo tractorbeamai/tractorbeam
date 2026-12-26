@@ -24,7 +24,7 @@ The ranking accounts for seven of the twenty sessions. Did the other thirteen go
 
 ## Skip short traces before inference
 
-Suppose you're investigating long sessions where an agent seems to get stuck. You can narrow the search before sending any text to a model. Each `Traces` inbox row already includes the session ID, model, messages and token counts. The `Candidates` query starts with a filter on the number of tokens the agent produced:
+Suppose you're investigating long sessions where an agent seems to get stuck. You can narrow the search before sending any text to a model. Each `Traces` inbox row already includes the session ID, model, messages and token counts. The first query, `screened`, starts with a filter on the number of tokens the agent produced:
 
 ```ts
 Query.from(Traces).where((t) => gt(t.outputTokens, 1_000));
@@ -34,15 +34,21 @@ Every fifth trace has only 500 output tokens. The other 16 have 1,500. Filtering
 
 ## Screen the remaining transcripts
 
-Before asking for detailed evidence, we want to know which transcripts are worth a closer look. Did the agent repeat a failed action, abandon the task or contradict its tools? Each detector uses [Ai.generateObject](reference/ai.md) to return an object with a boolean `detected` field. The next part of `Candidates` keeps a session if any detector says yes:
+Before asking for detailed evidence, we want to know which transcripts are worth a closer look. Did the agent repeat a failed action, abandon the task or contradict its tools? Each detector uses [Ai.generateObject](reference/ai.md) to return an object with a boolean `detected` field. `screened` adds the three answers to each long session, and `Candidates` keeps a session if any detector says yes:
 
 ```ts
-.extend((t) => ({
-  thrashing: Thrashing.call(t.messages),
-  abandoned: Abandonment.call(t.messages),
-  hallucination: Hallucination.call(t.messages),
-}))
-.where((t) => or(t.thrashing.detected, t.abandoned.detected, t.hallucination.detected))
+const screened = Query.from(Traces)
+  .where((t) => gt(t.outputTokens, 1_000))
+  .select((t) => ({
+    ...t,
+    thrashing: Thrashing.call(t.messages),
+    abandoned: Abandonment.call(t.messages),
+    hallucination: Hallucination.call(t.messages),
+  }));
+
+Query.from(screened).where((t) =>
+  or(t.thrashing.detected, t.abandoned.detected, t.hallucination.detected),
+);
 ```
 
 The demo sends 16 inputs to each detector. Eight transcripts contain `command not found`. Each triggers two detectors, but `or` makes a single decision about each row. We have eight transcripts to investigate, not sixteen.
@@ -85,14 +91,21 @@ Look for `Extraction coverage` in the output. Seven traces show `Succeeded` and 
 
 ## Diagnose only serious findings
 
-We have one row per successfully analyzed session, but each row contains several findings. To decide which ones merit a diagnosis, we need to look at their severities individually. In `Failures`, `unnest` turns each finding into a row. That lets us filter out minor findings before asking a model to explain them:
+We have one row per successfully analyzed session, but each row contains several findings. To decide which ones merit a diagnosis, we need to look at their severities individually. `unnest` turns each finding into a row. That lets us filter out minor findings before asking a model to explain them. Labeling a finding needs its diagnosis, so each answer gets its own query:
 
 ```ts
-.unnest((t) => ({ failure: t.findings.failures }))
-.where((t) => gt(t.failure.severity, 0.5))
-.extend((t) => ({ diagnosis: Diagnose.call(t.failure) }))
-.extend((t) => ({ label: Canonicalize.call(t.diagnosis.rootCause) }))
+const diagnosed = Query.from(Suspicious)
+  .unnest((t) => ({ failure: t.findings.failures }))
+  .where((t) => gt(t.failure.severity, 0.5))
+  .select((t) => ({ ...t, diagnosis: Diagnose.call(t.failure) }));
+
+const labeled = Query.from(diagnosed).select((t) => ({
+  ...t,
+  label: Canonicalize.call(t.diagnosis.rootCause),
+}));
 ```
+
+The `Failures` view picks its columns from `labeled`.
 
 The seven transcripts yield three findings each. Of those 21 findings, seven describe verbose logging (severity 0.1). The other 14 describe the repeated command (0.8) or the false success claim (1).
 
@@ -115,9 +128,7 @@ Compare the two counts for `alpha` in the output. Each of four sessions has both
 Suppose reviewers also want to search the findings by meaning. The dashboard can rank categories without a vector, so we can put the call to `Embed` in the `Search` outbox's query. We're embedding the category, not the individual quotes:
 
 ```ts
-Query.from(Failures)
-  .extend((f) => ({ embedding: Embed.call(f.category) }))
-  .select((f) => f);
+Query.from(Failures).select((f) => ({ ...f, embedding: Embed.call(f.category) }));
 ```
 
 All 14 rows share one category, so they share one embedding across both models. The search index still gets a row for each finding, including its evidence and trace ID. If you want search to distinguish individual quotes, embed the evidence instead and budget for each distinct quote.

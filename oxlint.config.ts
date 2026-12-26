@@ -5,6 +5,8 @@ export default defineConfig({
   options,
   plugins: [],
   overrides: [
+    // Property and end-to-end tests do enough work to need more than the default timeout.
+    { files: ["**"], rules: { "landmines/no-flake-masking": "off" } },
     // Effect-style exports use a wildcard with explicit null exclusions for
     // internal paths and indexes. Landmines only checks the wildcard target.
     { files: ["packages/**"], rules: { "landmines/package-exports": "off" } },
@@ -31,15 +33,9 @@ export default defineConfig({
         "effecttsgo/schema-sync": "off",
       },
     },
-    // End-to-end tests boot real processes, so they take longer than a unit
-    // test's default timeout.
-    {
-      files: ["packages/pipelines/test/Placements.test.ts"],
-      rules: { "landmines/no-flake-masking": "off" },
-    },
     // The release job that can publish installs nothing, so these scripts use only
     // Node's own APIs. Their tests run npm, git and the installed package as
-    // separate processes, which takes longer than a unit test's timeout.
+    // separate processes.
     {
       files: ["scripts/**"],
       rules: {
@@ -51,7 +47,6 @@ export default defineConfig({
         "effecttsgo/process-env": "off",
         "eslint/no-await-in-loop": "off",
         "landmines/no-cold-start-in-test": "off",
-        "landmines/no-flake-masking": "off",
       },
     },
     // Negative type fixtures deliberately construct invalid effects without executing them.

@@ -72,9 +72,10 @@ If a dashboard needs labels and a search index needs vectors, ask for embeddings
 ```ts
 const Embed = Ai.embed("Embed", inference);
 
-const searchable = Query.from(Failures)
-  .extend((f) => ({ embedding: Embed.call(f.category) }))
-  .select((f) => f);
+const searchable = Query.from(Failures).select((f) => ({
+  ...f,
+  embedding: Embed.call(f.category),
+}));
 ```
 
 Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.

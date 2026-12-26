@@ -16,13 +16,12 @@ import {
   type Expression,
   expression,
   from,
+  inArray,
   inputs,
   lte,
-  or,
   Plan,
   type Fields,
   type Query,
-  bound,
   type Lookup,
   type Source,
   type View,
@@ -70,6 +69,8 @@ const error = (cause: unknown) => Result.fail(EngineError.make({ cause }));
 // Keeps a "/" inside a name from reading as a separator.
 const escape = (part: string) => part.replaceAll("%", "%25").replaceAll("/", "%2F");
 
+const At = Schema.Struct({ at: Schema.Int });
+
 type Name = (kind: string, ...id: readonly string[]) => string;
 
 function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][number]) {
@@ -107,12 +108,12 @@ function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][numbe
     all: from(events).select(() => event),
     // The rows that the inserts through a position added.
     through: (through: number) => {
-      const last = bound(through);
+      const last = { id: "last", schema: At, values: [{ at: through }] };
 
       return view(
         "through",
         from(events)
-          .semiJoin(last, (row, { at }) =>
+          .whereExists(last, (row, { at }) =>
             lte((row as Record<string, Expression<number, string>>)[position]!, at),
           )
           .select(() => event),
@@ -131,7 +132,7 @@ type Procedure = {
 
 function execution(name: (kind: string) => string) {
   // Memo keys include the function ID. Deliveries use their UUID instead.
-  const logicalCalls = table(name("logicalCalls"), LogicalCall.Stored, {
+  const calls = table(name("logicalCalls"), LogicalCall.Request(Schema.Json), {
     key: (call) => call.memoKey,
   });
 
@@ -143,7 +144,22 @@ function execution(name: (kind: string) => string) {
     key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
   });
 
-  return { logicalCalls, physicalCalls, dependencies };
+  const decisions = table(name("decisions"), LogicalCall.Decision(LogicalCall.Status), {
+    key: (decision) => decision.logicalCallId,
+  });
+
+  const tables = { calls, physicalCalls, dependencies, decisions };
+
+  return {
+    ...tables,
+    tables: Object.values(tables),
+    logicalCalls: {
+      kind: "view" as const,
+      id: "logicalCalls",
+      schema: LogicalCall.Stored,
+      source: LogicalCall.derive({ calls, physicalCalls, decisions }),
+    },
+  };
 }
 
 // Only a single procedure's rows can use its codecs. Writes know the procedure;
@@ -153,6 +169,8 @@ function history(
   outbox: boolean,
   { id, input, output, error, status }: Procedure,
 ) {
+  const request = { ...tables.calls, schema: LogicalCall.Request(input) };
+  const decision = { ...tables.decisions, schema: LogicalCall.Decision(status) };
   const logical = { ...tables.logicalCalls, schema: LogicalCall.LogicalCall(input, status) };
 
   const physical = {
@@ -179,7 +197,17 @@ function history(
     ),
   );
 
-  return { id, outbox, logical, physical, logicalCalls, physicalCalls, decodeInput, decodeResult };
+  return {
+    id,
+    outbox,
+    request,
+    decision,
+    physical,
+    logicalCalls,
+    physicalCalls,
+    decodeInput,
+    decodeResult,
+  };
 }
 
 // Where a query finds the recorded outcomes of a function's calls.
@@ -193,13 +221,7 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
     // Every function's success has a value.
     recorded: recorded as Lookup["recorded"],
     settled: from(logicalCalls)
-      .where(({ status }) =>
-        or(
-          eq(status._tag, "Succeeded"),
-          eq(status._tag, "Failed"),
-          eq(status._tag, "Indeterminate"),
-        ),
-      )
+      .where(({ status }) => inArray(status._tag, ["Succeeded", "Failed", "Indeterminate"]))
       .select((call) => ({ key: call.memoKey })),
   };
 }
@@ -280,7 +302,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   const calling = (
     id: string,
     query: Query<Fields>,
-    options: Pick<View<unknown>, "sources" | "keeps">,
+    options: Pick<View<unknown>, "sources" | "materialized">,
   ): Calling => {
     const uses = demand(query[Plan]).map(({ functionId, level, uses }, index) => {
       const schema = Schema.Struct({ key: Schema.String, input: functions.get(functionId)!.input });
@@ -288,7 +310,16 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       return {
         functionId,
         level,
-        view: view(`${id}/uses/${index}`, { schema, [Plan]: uses }, { ...options, lookups }),
+        view: view(
+          `${id}/uses/${index}`,
+          { schema, [Plan]: uses },
+          {
+            ...options,
+            lookups,
+            // Only a view's own rows have cursors.
+            materialized: options.materialized === "every" ? "committed" : options.materialized,
+          },
+        ),
       };
     });
 
@@ -301,7 +332,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   // A name covers the query too, so a cursor can't resume a different one.
   const install = (kind: string, { id, query }: { id: string; query: Query<Fields> }) =>
-    calling(name(kind, id, encode(query[Plan])), query, { sources, keeps: "every" });
+    calling(name(kind, id, encode(query[Plan])), query, {
+      sources,
+      materialized: kind === "outbox" ? "committed" : "every",
+    });
 
   const views = new Map(pipeline.views.map((item) => [item.id, install("view", item)]));
 
@@ -338,7 +372,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   const current = (query: Query<Fields>) => [
     ...upstream(query).values(),
-    calling("current", query, { sources, keeps: "none" }),
+    calling("current", query, { sources, materialized: false }),
   ];
 
   const inputsThrough = (position: number) =>
@@ -353,10 +387,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     }
 
     for (const [name, { view }] of upstream(target.query)) {
-      sources.set(name, { ...view, sources, keeps: "none" });
+      sources.set(name, { ...view, sources, materialized: false });
     }
 
-    return { ...target, sources, keeps: "none" };
+    return { ...target, sources, materialized: false };
   };
 
   const finite = (query: Query<Fields>, position: number) => {
@@ -377,7 +411,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
         }
       });
 
-      return { ...calling(id, reader, { sources, keeps: "none" }), pin };
+      return { ...calling(id, reader, { sources, materialized: false }), pin };
     };
 
     const steps = Array.from(upstream(query), ([name, { view }]) => {
@@ -432,7 +466,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       clock,
       receipts,
       ...Array.from(inboxes.values(), ({ table }) => table),
-      ...Object.values(tables),
+      ...tables.tables,
     ],
   }));
 }

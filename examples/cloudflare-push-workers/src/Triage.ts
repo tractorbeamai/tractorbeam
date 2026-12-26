@@ -24,10 +24,14 @@ export const Classify = Ai.generateObject("Classify", {
 });
 
 // Repeated messages share one classification, across batches and restarts.
+const classified = Query.from(Failures).select((f) => ({
+  tool: f.tool,
+  classification: Classify.call(f.message),
+}));
+
 export const Causes = View.make("Causes", {
-  query: Query.from(Failures)
-    .extend((f) => ({ classified: Classify.call(f.message) }))
-    .groupBy((f) => ({ tool: f.tool, cause: f.classified.cause }))
+  query: Query.from(classified)
+    .groupBy((f) => ({ tool: f.tool, cause: f.classification.cause }))
     .aggregate(() => ({ failures: count() })),
 });
 

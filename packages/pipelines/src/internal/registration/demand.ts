@@ -12,17 +12,22 @@ type Demand = {
 const always: Node = { literal: true };
 const path = (name: string): Node => ({ path: [name] });
 
-const when = (test: Node, yes: Node, no: Node): Node => ({ op: "when", args: [test, yes, no] });
+const caseWhen = (test: Node, yes: Node, no: Node): Node => ({
+  op: "caseWhen",
+  args: [test, yes, no],
+});
 
 // What must hold before the evaluator reads an operator's nth argument.
 function guards({ op, args }: Extract<Node, { op: string }>, index: number): readonly Node[] {
   const [first] = args;
 
   switch (op) {
-    case "when":
-      return [[], [first!], [when(first!, { literal: false }, always)]][index]!;
+    case "caseWhen":
+      return [[], [first!], [caseWhen(first!, { literal: false }, always)]][index]!;
     case "coalesce":
-      return index ? [when({ op: "isNotNull", args: [first!] }, { literal: false }, always)] : [];
+      return index
+        ? [caseWhen({ op: "isNotNull", args: [first!] }, { literal: false }, always)]
+        : [];
     case "and":
     case "or":
       // Gives the null only if no earlier argument decides the result or is pending.
@@ -53,7 +58,10 @@ export function demand({ from, steps, select }: Plan, first = 0): readonly Deman
     reach: readonly Node[],
     level: number,
   ): number {
-    const reached = reach.reduceRight((rest, test) => when(test, rest, { literal: false }), always);
+    const reached = reach.reduceRight(
+      (rest, test) => caseWhen(test, rest, { literal: false }),
+      always,
+    );
 
     if ("argument" in node) {
       level = visit(node.argument, before, reach, level);
@@ -61,7 +69,7 @@ export function demand({ from, steps, select }: Plan, first = 0): readonly Deman
 
     if ("call" in node) {
       // Compute the input before dropping rows, since a window inside it counts them all.
-      const input = when(reached, node.argument, { literal: null });
+      const input = caseWhen(reached, node.argument, { literal: null });
 
       found.push({
         functionId: node.call,

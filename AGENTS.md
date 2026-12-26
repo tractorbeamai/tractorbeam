@@ -14,7 +14,7 @@
 ### Programming model
 
 - Keep declarative queries on the data side of the boundary and imperative TypeScript on the control-flow side.
-- Prefer SQL-shaped relational operations and ordinary TypeScript composition.
+- Build queries with syntax that closely follows SQL, and name operations after their SQL keywords, such as `unionAll` for `UNION ALL`. Write each query out in full. Name a subquery with a `const`, as `WITH` does, instead of building queries from helper functions.
 - Start queries with `Query.from(...)`.
 - Add general-purpose primitives before specialized convenience methods. Prefer composing `distinct` and `count` over inventing `countDistinct`, for example.
 - Let ordinary TypeScript values represent reusable query definitions.
