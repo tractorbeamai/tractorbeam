@@ -512,9 +512,9 @@ export function members({ logicalCalls }: History, ids: readonly string[]) {
 
   return view(
     "logicalCalls",
-    from(members)
-      .join(logicalCalls, (member, call) => eq(member.id, call.logicalCallId))
-      .select(({ left, right }) => ({ index: left.index, call: right })),
+    from(logicalCalls)
+      .join(members, (call, member) => eq(call.logicalCallId, member.id))
+      .select(({ left, right }) => ({ ...left, index: right.index })),
   );
 }
 

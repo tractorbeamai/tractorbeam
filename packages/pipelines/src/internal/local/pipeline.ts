@@ -8,6 +8,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import {
@@ -412,7 +413,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   ) {
     const tx = yield* Transaction;
     const found = yield* tx.rows(Work.members(historyOf(id), ids), "index");
-    const calls = found.map(({ call }) => call);
+    const calls = found.map(Struct.omit(["index"]));
     const decisions = calls.map(next).filter(Predicate.isNotUndefined);
 
     if (physical) {
@@ -664,7 +665,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         yield* tx.put(plan.physicalCalls, { ...call, status: "indeterminate" });
 
         for (const member of found) {
-          yield* again(member.call, { reply: undefined });
+          yield* again(Struct.omit(member, ["index"]), { reply: undefined });
         }
 
         interrupted.push(running);

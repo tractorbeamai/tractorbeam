@@ -40,6 +40,7 @@ import {
   failure,
   fromCells,
   type Kind,
+  listOf,
   nested,
   noSteps,
   number,
@@ -49,8 +50,8 @@ import {
   reads,
   render,
   type Statement,
-  stepOf,
   stepsOf,
+  stored,
   subquery,
   union,
   type Wanted,
@@ -274,8 +275,8 @@ const jsonCodec = memoize(
 
 const codec = <A>(schema: Schema.Schema<A>): Schema.Codec<A, string> => derived(schema);
 
-const listOf = memoize((schema: Schema.Schema<any>) => Schema.Array(schema));
-const rowsOf = <A>(schema: Schema.Schema<A>): Schema.Schema<readonly A[]> => listOf(schema);
+const arrayOf = memoize((schema: Schema.Schema<any>) => Schema.Array(schema));
+const rowsOf = <A>(schema: Schema.Schema<A>): Schema.Schema<readonly A[]> => arrayOf(schema);
 
 // The changes that turn some rows into others. Counting the copies of each row matches
 // duplicates one to one.
@@ -457,23 +458,27 @@ function make(existing?: ReadonlySet<string>) {
 
     // Rows bound with every column in `all`, as a source with these columns.
     const listed = (rows: string, values: string[] | undefined, columns: Columns, all = columns) =>
-      stepOf(
+      listOf(
         `SELECT ${extract("r.value", columns, all) || '1 AS "_empty"'} FROM json_each(${bind(rows, values)}) AS r`,
         columns,
       );
 
-    // The rows of the defined views read since the last write. The permit keeps other
-    // fibers from reading rows that a transaction might roll back.
+    // The rows of the defined views read since a table they read last changed. The permit
+    // keeps other fibers from reading rows that a transaction might roll back.
     const computed = new Map<View<unknown>, string>();
 
-    // A defined view's rows. SQLite counts every table that a statement reads through its
-    // views, once for each time it does, and workerd allows 100. So each view runs alone,
-    // over the rows of those before it.
+    // A view's rows, kept if it's defined. SQLite counts every table that a statement reads
+    // through its views, once for each time it does, and workerd allows 100. So each defined
+    // view runs alone, over the rows of those before it.
     const compute = Effect.fnUntraced(function* (
       view: View<unknown>,
     ): Effect.fn.Return<string, DatabaseError | ViewError> {
       const rows = computed.get(view) ?? (yield* rowsIn(view));
-      computed.set(view, rows);
+
+      if (current.has(view)) {
+        computed.set(view, rows);
+      }
+
       return rows;
     });
 
@@ -616,6 +621,7 @@ function make(existing?: ReadonlySet<string>) {
 
         const recorded = yield* compileView(transient(lookup.recorded), values);
         const ended = yield* compileView(transient(lookup.settled), values);
+        const known = stored({ ...recorded, sql: subquery(recorded.sql) });
 
         // A recorded JSON null is an answer. Only an unmatched key is terminally missing.
         const value = encodeColumn("r.value", recorded.columns.get("value")!);
@@ -627,9 +633,9 @@ function make(existing?: ReadonlySet<string>) {
           },
           settled: {
             ...recorded,
-            steps: stepsOf([recorded, ended]),
+            steps: stepsOf([known, ended]),
             sql: `(SELECT s.key AS key, CASE WHEN r.key IS NOT NULL THEN ${value} END AS value
-          FROM (${ended.sql}) AS s LEFT JOIN (${recorded.sql}) AS r ON r.key = s.key)`,
+          FROM (${ended.sql}) AS s LEFT JOIN ${known.sql} AS r ON r.key = s.key)`,
           },
         });
       }
@@ -688,7 +694,7 @@ function make(existing?: ReadonlySet<string>) {
     const reads: Reads = {
       rows: Effect.fnUntraced(function* (source, ...order) {
         const view = Plan in source ? transient(source) : source;
-        const rows = yield* rowsIn(view, order);
+        const rows = yield* order.length ? rowsIn(view, order) : compute(view);
         const columns = columnsOf(view.schema);
         const values = (parse(rows) as Rows).map((row) => fromCells(row, columns));
 
@@ -803,7 +809,7 @@ function make(existing?: ReadonlySet<string>) {
           Stream.mapAccumEffect(
             (): Rows | undefined => undefined,
             Effect.fnUntraced(function* (seen) {
-              const text = yield* permit.withPermit(rowsIn(view));
+              const text = yield* permit.withPermit(compute(view));
               const rows = parse(text) as Rows;
               const columns = columnsOf(view.schema);
 
@@ -844,7 +850,12 @@ function make(existing?: ReadonlySet<string>) {
 
           const written = (table: string) => {
             touched.add(table);
-            computed.clear();
+
+            for (const view of computed.keys()) {
+              if (tablesOf(view).has(table)) {
+                computed.delete(view);
+              }
+            }
           };
 
           const tx = Transaction.of({
@@ -878,12 +889,9 @@ function make(existing?: ReadonlySet<string>) {
             }),
           });
 
-          return transact(
-            body.pipe(
-              Effect.provideService(Transaction, tx),
-              Effect.ensuring(Effect.sync(() => computed.clear())),
-            ),
-          ).pipe(
+          return transact(Effect.provideService(body, Transaction, tx)).pipe(
+            // The commit can fail too, and then none of the rows read since are current.
+            Effect.onError(() => Effect.sync(() => computed.clear())),
             permit.withPermit,
             // Even a transaction that failed may have landed, and subscribers check.
             Effect.ensuring(Effect.suspend(() => reactivity.invalidate([...touched]))),
