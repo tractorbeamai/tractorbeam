@@ -18,10 +18,10 @@ const Count = Fn.make("Count", {
 
 const run = () => Effect.succeed(1);
 Count.toLayer({ resources: [Inference], run });
-// @ts-expect-error Token demand is numeric.
-Count.toLayer({ resources: [Inference.require({ tokens: "text" })], run });
+// @ts-expect-error Token request is numeric.
+Count.toLayer({ resources: [Inference.mapInput({ tokens: "text" })], run });
 // @ts-expect-error Missing field.
-Count.toLayer({ resources: [Inference.require({ tokens: "missing" })], run });
+Count.toLayer({ resources: [Inference.mapInput({ tokens: "missing" })], run });
 // @ts-expect-error No implicit tokens field on a string.
 EmbedTrace.toLayer({ resources: [Inference], run: () => Effect.succeed([1]) });
 
@@ -31,7 +31,7 @@ class Model extends Context.Service<Model, number>()(
 const gpu = Resource.make("GPU");
 const count = Count.toLayer({ resources: [Inference], run: () => Model });
 
-const limits = Resource.all<typeof Inference.demand.fields>(
+const limits = Resource.all<typeof Inference.request.fields>(
   Resource.maxConcurrency(8),
   Resource.tokenBucket({ limit: 10, window: "1 second", tokens: (d) => d.tokens }),
 );
@@ -39,7 +39,7 @@ const limits = Resource.all<typeof Inference.demand.fields>(
 Inference.layer(limits);
 // @ts-expect-error Missing tokens.
 gpu.layer(limits);
-// @ts-expect-error Unknown demand property.
+// @ts-expect-error Unknown request property.
 Inference.layer(Resource.fairShare((d) => d.organizationId));
 
 Inference.layer(

@@ -35,7 +35,7 @@ import {
   type Query,
 } from "./query/query.ts";
 import { project } from "./query/value.ts";
-import { ConsumptionObservers, type Requirement } from "./scheduling/resource.ts";
+import { UsageObservers, type Requirement } from "./scheduling/resource.ts";
 import { batchRpc, type PhysicalRpc, Rejected, response } from "./worker/protocol.ts";
 import * as Worker from "./worker/worker.ts";
 
@@ -437,10 +437,10 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
 
     const measurement = Schema.toType(
       Schema.Union(
-        (resources ?? []).map(({ name, consumption }) =>
+        (resources ?? []).map(({ name, usage }) =>
           Schema.Struct({
             resource: Schema.Literal(name),
-            amount: consumption.schema.fields.amount,
+            amount: usage.schema.fields.amount,
           }),
         ),
       ),
@@ -460,19 +460,19 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       definition,
       rpc,
       resources ?? [],
-      ({ reportConsumption, ...assignment }) => {
+      ({ reportUsage, ...assignment }) => {
         const execute = Effect.scoped(executeBatch(handler, assignment));
 
-        if (!reportConsumption || !resources?.length) {
+        if (!reportUsage || !resources?.length) {
           return execute;
         }
 
-        const consumption: Measurement[] = [];
+        const usage: Measurement[] = [];
         return execute.pipe(
-          Effect.updateService(ConsumptionObservers, (listeners) => [
+          Effect.updateService(UsageObservers, (listeners) => [
             (entry) => {
               if (resources.some((r) => r.name === entry.resource)) {
-                consumption.push({ resource: entry.resource, amount: entry.amount });
+                usage.push({ resource: entry.resource, amount: entry.amount });
               } else {
                 for (const observe of listeners) {
                   observe(entry);
@@ -480,7 +480,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
               }
             },
           ]),
-          Effect.map((replies) => (consumption.length ? { replies, consumption } : replies)),
+          Effect.map((replies) => (usage.length ? { replies, usage } : replies)),
         );
       },
     );

@@ -24,27 +24,28 @@ export const Usage = Schema.Struct({
 });
 
 type RecordUsage = (usage: typeof Usage.Type) => Effect.Effect<void, never, Execution>;
+const ProviderUsage = Symbol("ProviderUsage");
 type Options<I, Id extends string> = Fn.ExecutionOptions & {
   readonly resources?: readonly (Requirement<NoInfer<I>, Id> & {
-    readonly recordUsage?: RecordUsage;
+    readonly [ProviderUsage]?: RecordUsage;
   })[];
 };
 
-/** Bind one declared resource to provider reports, independently of its demand mapping. */
+/** Choose which resource records provider usage, independently of its input mapping. */
 export function track<I, Id extends string>(
-  resource: Requirement<I, Id, typeof Usage> & { readonly consume: RecordUsage },
+  resource: Requirement<I, Id, typeof Usage> & { readonly recordUsage: RecordUsage },
 ) {
-  return { ...resource, recordUsage: resource.consume };
+  return { ...resource, [ProviderUsage]: resource.recordUsage };
 }
 
 function recorder(resources: Options<never, string>["resources"]) {
-  const tracked = resources?.filter((r) => r.recordUsage);
+  const tracked = resources?.filter((r) => r[ProviderUsage]);
 
   if (tracked && tracked.length > 1) {
     throw new TypeError("Choose one resource to track AI usage");
   }
 
-  return tracked?.[0]?.recordUsage;
+  return tracked?.[0]?.[ProviderUsage];
 }
 
 type Parts = Parameters<Telemetry.SpanTransformer>[0]["response"];

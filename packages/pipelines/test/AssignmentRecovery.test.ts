@@ -20,7 +20,7 @@ import { Rejected, Control, exitCodec, StaleAssignment } from "../src/internal/w
 import { RpcId } from "../src/internal/worker/worker.ts";
 import { Sql } from "./sqlite.ts";
 
-const quota = Resource.make("Quota", { consumption: Schema.Struct({ pages: Schema.Int }) });
+const quota = Resource.make("Quota", { usage: Schema.Struct({ pages: Schema.Int }) });
 
 const jobs = Inbox.make("Jobs", {
   schema: Schema.Struct({ id: Schema.Int }),
@@ -119,10 +119,10 @@ const acquire = Effect.gen(function* () {
   return grant;
 }).pipe(Effect.scoped);
 
-it.effect("a changed demand schema cannot silently reset stored charges", () =>
+it.effect("a changed request schema cannot silently reset stored charges", () =>
   Effect.gen(function* () {
     yield* acquire;
-    const changed = Resource.make("Quota", { demand: Schema.Struct({ tokens: Schema.Int }) });
+    const changed = Resource.make("Quota", { request: Schema.Struct({ tokens: Schema.Int }) });
 
     const consume = Fn.make("Consume", {
       input: Schema.Struct({ tokens: Schema.Int }),
@@ -190,12 +190,12 @@ it.effect("a start that storage can't even record as stopped fails the wait", ()
 it.effect("after receipt rollback and restart only the committed reply can replay", () =>
   Effect.gen(function* () {
     const grant = yield* acquire;
-    const usage = Query.from(quota.consumption).select((row) => row);
+    const usage = Query.from(quota.usage).select((row) => row);
 
     const exit = yield* encode(
       Exit.succeed({
         replies: [Result.succeed(7)],
-        consumption: [{ resource: "Quota", amount: { pages: 12 } }],
+        usage: [{ resource: "Quota", amount: { pages: 12 } }],
       }),
     );
 

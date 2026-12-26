@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 
 import { Pages, ReadPage } from "./Pages.ts";
 
-export const OpenAI = Resource.make("OpenAI", { consumption: Ai.Usage });
+export const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
 
 export const Extract = Ai.generateObject("Extract", {
   resources: [Ai.track(OpenAI)],

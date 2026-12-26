@@ -29,7 +29,7 @@ import { encode } from "../query/value.ts";
 import { emit, type Observer } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
-import type { ConsumptionObservers } from "../scheduling/resource.ts";
+import type { UsageObservers } from "../scheduling/resource.ts";
 import { type Assignments, close, type Grant, type Lease, leases } from "./assignments.ts";
 
 // Counts changes to some state. Read it before the state, then wait for a
@@ -71,7 +71,7 @@ type Engine = {
   db: Database["Service"];
   assignments: Assignments;
   observers: readonly Observer[];
-  consumptionObservers: typeof ConsumptionObservers.Service;
+  usageObservers: typeof UsageObservers.Service;
   resources: PipelinePlan.Resources;
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
@@ -449,11 +449,11 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
         const physical = PhysicalCall.finish(running, known, at);
 
-        if (PhysicalCall.Outcome.$is("Replied")(known) && known.consumption) {
+        if (PhysicalCall.Outcome.$is("Replied")(known) && known.usage) {
           const tx = yield* Transaction;
 
-          for (const [sequence, { resource, amount }] of known.consumption.entries()) {
-            yield* tx.put(plan.consumption.get(resource)!, {
+          for (const [sequence, { resource, amount }] of known.usage.entries()) {
+            yield* tx.put(plan.usage.get(resource)!, {
               functionId: id,
               physicalCallId,
               sequence,
@@ -753,8 +753,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       ),
       Effect.flatMap((committed) => {
         if (PhysicalCall.Outcome.$is("Replied")(committed)) {
-          for (const entry of committed.consumption ?? []) {
-            for (const observe of engine.consumptionObservers) {
+          for (const entry of committed.usage ?? []) {
+            for (const observe of engine.usageObservers) {
               observe({ ...entry, physicalCallId: running.physicalCallId });
             }
           }

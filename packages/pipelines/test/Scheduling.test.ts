@@ -12,12 +12,12 @@ import { makeQueue } from "./assignments.ts";
 it.effect("at the eligibility deadline, earlier preferences dominate and FIFO breaks ties", () =>
   Effect.gen(function* () {
     const scores = { priority: Schema.Int, affinity: Schema.Int };
-    const gpu = Resource.make("GPU", { demand: Schema.Struct(scores) });
+    const gpu = Resource.make("GPU", { request: Schema.Struct(scores) });
 
     const render = Fn.make("Render", {
       input: Schema.Struct({ id: Schema.String, ...scores }),
       output: Schema.String,
-      resources: [gpu.require({ priority: "priority", affinity: "affinity" })],
+      resources: [gpu.mapInput({ priority: "priority", affinity: "affinity" })],
       run: ({ id }) => Effect.succeed(id),
     });
 
@@ -28,10 +28,10 @@ it.effect("at the eligibility deadline, earlier preferences dominate and FIFO br
             Query.from(clock).select(({ now }) => ({ readyAt: Query.greatest(now, 713) })),
           ),
           Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ demand }) => ({ score: demand.priority })),
+            Query.from(candidate).select(({ request }) => ({ score: request.priority })),
           ),
           Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ demand }) => ({ score: demand.affinity })),
+            Query.from(candidate).select(({ request }) => ({ score: request.affinity })),
           ),
         ),
       ),

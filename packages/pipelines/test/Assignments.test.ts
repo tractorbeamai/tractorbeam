@@ -123,7 +123,7 @@ it.effect(
     Effect.gen(function* () {
       const retrying = EmbeddingsLive.definition.toLayer({
         retry: { maxAttempts: 2 },
-        resources: [Inference.require({ tokens: "estimatedTokens" })],
+        resources: [Inference.mapInput({ tokens: "estimatedTokens" })],
         run: ({ text }) => Effect.succeed([text.length]),
       });
 
@@ -267,16 +267,16 @@ it.effect("calls from separate inserts share a batch that continues the first in
   }),
 );
 
-it.effect("one decoded estimate can supply two demand fields", () =>
+it.effect("one decoded estimate can supply two request fields", () =>
   Effect.gen(function* () {
     const quota = Resource.make("Quota", {
-      demand: Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
+      request: Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
     });
 
     const fn = Fn.make("Count", {
       input: Schema.Struct({ estimate: Schema.FiniteFromString }),
       output: Schema.Finite,
-      resources: [quota.require({ tokens: "estimate", bytes: "estimate" })],
+      resources: [quota.mapInput({ tokens: "estimate", bytes: "estimate" })],
       run: ({ estimate }) => Effect.succeed(estimate),
     });
 
@@ -284,8 +284,8 @@ it.effect("one decoded estimate can supply two demand fields", () =>
       Effect.provide(
         quota.layer(
           Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ demand }) => ({
-              fits: Query.or(Query.lt(demand.tokens, 7), Query.lt(demand.bytes, 7)),
+            Query.from(candidate).select(({ request }) => ({
+              fits: Query.or(Query.lt(request.tokens, 7), Query.lt(request.bytes, 7)),
             })),
           ),
         ),
@@ -354,7 +354,7 @@ it.effect(
   "hard limits override preference, and interrupting a waiter leaves queued and active work intact",
   () =>
     Effect.gen(function* () {
-      const pool = Resource.make("Pool", { demand: Schema.Struct({ tokens: Schema.Finite }) });
+      const pool = Resource.make("Pool", { request: Schema.Struct({ tokens: Schema.Finite }) });
 
       const single = Fn.make("Single", {
         input: Schema.Struct({ tokens: Schema.Finite }),
@@ -369,9 +369,9 @@ it.effect(
             Inference.layer(Resource.maxConcurrency(1)),
             pool.layer(
               Resource.policy(({ candidate }) =>
-                Query.from(candidate).select(({ demand }) => ({
-                  eligible: Query.lt(demand.tokens, 5),
-                  score: demand.tokens,
+                Query.from(candidate).select(({ request }) => ({
+                  eligible: Query.lt(request.tokens, 5),
+                  score: request.tokens,
                 })),
               ),
             ),
@@ -489,7 +489,7 @@ it.effect("a window closing during selection lets the next eligible batch run", 
             Query.from(clock)
               .crossJoin(candidate)
               .select(({ left, right }) => ({
-                eligible: Query.or(Query.eq(right.demand.tokens, 2), Query.lt(left.now, 50)),
+                eligible: Query.or(Query.eq(right.request.tokens, 2), Query.lt(left.now, 50)),
               })),
           ),
         ),

@@ -24,7 +24,7 @@ export class Rejected extends Schema.TaggedError<Rejected>(
 type Replies<O, E> = readonly (Result.Result<O, E> | typeof Suspended.Type)[];
 type Response<O, E> =
   | Replies<O, E>
-  | { readonly replies: Replies<O, E>; readonly consumption: readonly Measurement[] };
+  | { readonly replies: Replies<O, E>; readonly usage: readonly Measurement[] };
 
 export const unpack = <O, E>(response: Response<O, E>) =>
   "replies" in response ? response : { replies: response };
@@ -44,7 +44,7 @@ export type PhysicalRpc<
   Schema.Codec<
     Schema.Struct.Type<typeof executionFields> & {
       readonly results?: typeof Results.Type | undefined;
-      readonly reportConsumption?: boolean;
+      readonly reportUsage?: boolean;
       readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
     }
   >,
@@ -53,10 +53,7 @@ export type PhysicalRpc<
 >;
 
 export function response<S extends Schema.Top>(replies: S, measurement: Schema.Codec<Measurement>) {
-  return Schema.Union([
-    replies,
-    Schema.Struct({ replies, consumption: Schema.Array(measurement) }),
-  ]);
+  return Schema.Union([replies, Schema.Struct({ replies, usage: Schema.Array(measurement) })]);
 }
 
 export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
@@ -71,7 +68,7 @@ export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
   return Rpc.make(name, {
     payload: {
       ...executionFields,
-      reportConsumption: Schema.optionalKey(Schema.Boolean),
+      reportUsage: Schema.optionalKey(Schema.Boolean),
       results: Schema.optionalKey(Schema.Never),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },

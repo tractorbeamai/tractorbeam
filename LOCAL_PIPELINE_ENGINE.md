@@ -76,15 +76,15 @@ Pipelines registered with the same engine share its [resource limits](packages/p
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
-`Resource.make(name, { demand })` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or maps input fields with `Inference.require({ tokens: "estimatedTokens" })`. A worker never acquires a resource inside `run`.
+`Resource.make(name, { request })` declares an Effect service. `request` is a `Schema.Struct` describing one logical input's request, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or maps input fields with `Inference.mapInput({ tokens: "estimatedTokens" })`. A worker never acquires a resource inside `run`.
 
-Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same demand schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
+Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same request schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
 
-The engine projects and validates the demand of each input when a free slot looks for work, and stops a call whose demand is invalid. It checks capacity again at admission and charges only the inputs it dispatches.
+The engine projects and validates the request of each input when a free slot looks for work, and stops a call whose request is invalid. It checks capacity again at admission and charges only the inputs it dispatches.
 
 ### Policies query the engine's accounting rows
 
-Each policy builds a query over five inputs. `candidate` contains the proposed batch and `clock` holds one observation of `now`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
+Each policy builds a query over five inputs. `candidate` contains the proposed batch and `clock` holds one observation of `now`. `pending` contains one request per queued logical input. `admitted` records each request with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
 
 ```ts
 const concurrency = Resource.policy(({ active }) => {
@@ -109,7 +109,7 @@ For outside-TI, supply time as data. A policy emits `readyAt` as an absolute tim
 
 Each physical call occupies a slot and charges usage. Resuming after a reported suspension continues the same logical attempt with a new physical ID. Even a graceful shutdown can follow an external side effect, so the engine never refunds a start.
 
-On open, the engine loads [charges, outbound leases and completion receipts](packages/pipelines/src/internal/local/assignments.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds demand or guarantees exactly-once external effects.
+On open, the engine loads [charges, outbound leases and completion receipts](packages/pipelines/src/internal/local/assignments.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds capacity already spent or guarantees exactly-once external effects.
 
 ### A lease gives an outbound worker the right to report one physical call
 

@@ -230,7 +230,7 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
 export type Resources = ReadonlyMap<string, readonly Requirement<never>[]>;
 
 function measurements(name: Name, resource: Requirement<never>) {
-  const { amount, ...metadata } = resource.consumption.schema.fields;
+  const { amount, ...metadata } = resource.usage.schema.fields;
 
   const schema = Schema.Struct({
     ...metadata,
@@ -286,16 +286,16 @@ export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new 
   );
 
   const historyReads = new Map<string, Query<Fields>>();
-  const consumption = new Map<string, ReturnType<typeof measurements>>();
+  const usage = new Map<string, ReturnType<typeof measurements>>();
 
   for (const fn of pipeline.functions) {
     for (const resource of resources.get(fn.id) ?? []) {
-      if (!consumption.has(resource.name)) {
+      if (!usage.has(resource.name)) {
         const rows = measurements(name, resource);
-        consumption.set(resource.name, rows);
+        usage.set(resource.name, rows);
 
         historyReads.set(
-          resource.consumption.id,
+          resource.usage.id,
           from(rows).select((row) => row),
         );
       }
@@ -467,7 +467,7 @@ export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new 
     clock,
     receipts,
     ...tables,
-    consumption,
+    usage,
     inboxes,
     functions,
     histories,
@@ -483,7 +483,7 @@ export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new 
       clock,
       receipts,
       ...Array.from(inboxes.values(), ({ table }) => table),
-      ...consumption.values(),
+      ...usage.values(),
       ...tables.tables,
     ],
   }));
@@ -522,8 +522,8 @@ function ordered(
       producers.set(id, callers);
     }
 
-    for (const { consumption } of resources.get(fn.id) ?? []) {
-      producers.set(consumption.id, [...(producers.get(consumption.id) ?? []), ...callers]);
+    for (const { usage } of resources.get(fn.id) ?? []) {
+      producers.set(usage.id, [...(producers.get(usage.id) ?? []), ...callers]);
     }
   }
 

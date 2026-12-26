@@ -4,11 +4,11 @@ import * as Schema from "effect/Schema";
 import * as Q from "../query/query.ts";
 import type { Decision } from "./resource.ts";
 
-type Input<D extends Q.Fields> = { demand: Schema.Struct<D> };
+type Input<D extends Q.Fields> = { request: Schema.Struct<D> };
 
-export function policyTables<D extends Q.Fields>(key: string, demand: Schema.Struct<D>) {
-  const input = Schema.Struct({ demand });
-  const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, demand });
+export function policyTables<D extends Q.Fields>(key: string, request: Schema.Struct<D>) {
+  const input = Schema.Struct({ request });
+  const grant = Schema.Struct({ grant: Schema.Int, at: Schema.Finite, request });
 
   const table = <F extends Q.Fields>(name: string, schema: Schema.Struct<F>) => {
     const id = `${key}/${name}`;
@@ -98,7 +98,7 @@ export function maxRequests(limit: number, window: Duration.Input): Policy {
 }
 
 type Selector<D extends Q.Fields, A> = (
-  demand: Q.Columns<string, Input<D>>["demand"],
+  request: Q.Columns<string, Input<D>>["request"],
 ) => Q.Expression<A, string>;
 
 /** Start full, replenishing `limit` tokens per window. Charge every input at admission. */
@@ -120,13 +120,13 @@ export function tokenBucket<D extends Q.Fields = {}>({
 
   return policy(({ candidate, admitted }) => {
     const request = Q.from(candidate).aggregate((c) => ({
-      amount: Q.sum(tokens(c.demand)),
-      minimum: Q.min(tokens(c.demand)),
+      amount: Q.sum(tokens(c.request)),
+      minimum: Q.min(tokens(c.request)),
     }));
 
     const grants = Q.from(admitted)
       .groupBy((a) => ({ grant: a.grant, at: a.at }))
-      .aggregate((a) => ({ amount: Q.sum(tokens(a.demand)) }));
+      .aggregate((a) => ({ amount: Q.sum(tokens(a.request)) }));
 
     // Each grant starts a possible refill interval. The latest end wins, so idle
     // time cannot accumulate more than a full bucket. Group before ordering.
@@ -157,11 +157,11 @@ type Key = string | number | boolean;
 export function fairShare<D extends Q.Fields = {}>(tenant: Selector<D, Key>): Policy<D> {
   return policy(({ candidate, admitted }) => {
     const proposed = Q.from(candidate)
-      .select((c) => ({ tenant: tenant(c.demand) }))
+      .select((c) => ({ tenant: tenant(c.request) }))
       .distinct();
 
     const tenants = Q.from(proposed).aggregate(() => ({ n: Q.count() }));
-    const history = Q.from(admitted).select((a) => ({ tenant: tenant(a.demand), grant: a.grant }));
+    const history = Q.from(admitted).select((a) => ({ tenant: tenant(a.request), grant: a.grant }));
 
     const turns = Q.from(history)
       .whereExists(proposed, (a, c) => Q.eq(a.tenant, c.tenant))
@@ -178,14 +178,14 @@ export function fairShare<D extends Q.Fields = {}>(tenant: Selector<D, Key>): Po
 
 export function exclusive<D extends Q.Fields = {}>(key: Selector<D, Key>): Policy<D> {
   return policy(({ candidate, active }) => {
-    const proposed = Q.from(candidate).select((c) => ({ key: key(c.demand) }));
+    const proposed = Q.from(candidate).select((c) => ({ key: key(c.request) }));
 
     const keys = Q.from(proposed).aggregate((c) => ({
       n: Q.count(),
       unique: Q.count(Q.distinct(c.key)),
     }));
 
-    const held = Q.from(active).select((a) => ({ key: key(a.demand) }));
+    const held = Q.from(active).select((a) => ({ key: key(a.request) }));
 
     const conflicts = Q.from(proposed)
       .whereExists(held, (c, a) => Q.eq(c.key, a.key))
@@ -206,8 +206,8 @@ export function prefixAffinity<D extends Q.Fields = {}>(
 ): Policy<D> {
   const ms = windowMillis(window);
   return policy(({ candidate, admitted, clock }) => {
-    const proposed = Q.from(candidate).select((c) => ({ prefix: prefix(c.demand) }));
-    const history = Q.from(admitted).select((a) => ({ prefix: prefix(a.demand), at: a.at }));
+    const proposed = Q.from(candidate).select((c) => ({ prefix: prefix(c.request) }));
+    const history = Q.from(admitted).select((a) => ({ prefix: prefix(a.request), at: a.at }));
 
     const warm = Q.from(history)
       .crossJoin(clock)

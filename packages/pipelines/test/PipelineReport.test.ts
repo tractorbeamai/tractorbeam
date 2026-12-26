@@ -18,11 +18,11 @@ import { Sql } from "./sqlite.ts";
 it.effect("queries each resource report once across retries and reopening", () =>
   Effect.gen(function* () {
     const model = Resource.make("Inference", {
-      demand: Schema.Struct({ estimate: Schema.Int }),
-      consumption: Schema.Struct({ tokens: Schema.Int, cached: Schema.NullOr(Schema.Int) }),
+      request: Schema.Struct({ estimate: Schema.Int }),
+      usage: Schema.Struct({ tokens: Schema.Int, cached: Schema.NullOr(Schema.Int) }),
     });
 
-    const ocr = Resource.make("OCR", { consumption: Schema.Struct({ pages: Schema.Int }) });
+    const ocr = Resource.make("OCR", { usage: Schema.Struct({ pages: Schema.Int }) });
     const documents = Inbox.make("Documents", { initial: [{ estimate: 20 }] });
     let calls = 0;
 
@@ -34,13 +34,13 @@ it.effect("queries each resource report once across retries and reopening", () =
       retry: { maxAttempts: 2, initialDelay: 0 },
       run: Effect.fnUntraced(function* () {
         if (++calls === 1) {
-          yield* ocr.consume({ pages: 3 });
-          yield* model.consume({ tokens: 9, cached: null });
+          yield* ocr.recordUsage({ pages: 3 });
+          yield* model.recordUsage({ tokens: 9, cached: null });
           return yield* Effect.fail("invalid answer");
         }
 
-        yield* model.consume({ tokens: 7, cached: 0 });
-        yield* model.consume({ tokens: 7, cached: 0 });
+        yield* model.recordUsage({ tokens: 7, cached: 0 });
+        yield* model.recordUsage({ tokens: 7, cached: 0 });
         return "ok";
       }),
     });
@@ -50,10 +50,10 @@ it.effect("queries each resource report once across retries and reopening", () =
     const run = Effect.gen(function* () {
       const service = yield* pipeline;
       yield* service.evaluate(Query.from(documents).select((d) => ({ text: extract.call(d) })));
-      const pages = yield* service.evaluate(Query.from(ocr.consumption).select((c) => c.amount));
+      const pages = yield* service.evaluate(Query.from(ocr.usage).select((c) => c.amount));
       expect(pages).toEqual([{ pages: 3 }]);
       return yield* service.evaluate(
-        Query.from(model.consumption)
+        Query.from(model.usage)
           .join(extract.physicalCalls, (c, p) => Query.eq(c.physicalCallId, p.physicalCallId))
           .unnest(({ right }) => ({ member: right.calls }))
           .groupBy(({ member }) => ({ attempt: member.attempt }))
@@ -76,17 +76,17 @@ it.effect("queries each resource report once across retries and reopening", () =
       { attempt: 2, tokens: 14, cached: 0 },
     ]);
 
-    expect(initial.report.consumption).toHaveLength(4);
+    expect(initial.report.usage).toHaveLength(4);
     const reopened = yield* run;
     expect(reopened.value).toEqual(initial.value);
-    expect(reopened.report.consumption).toEqual([]);
+    expect(reopened.report.usage).toEqual([]);
     expect(calls).toBe(2);
     const inspection = yield* LocalPipelineEngine.inspect(pipeline);
 
-    expect(inspection.consumption).toContainEqual({
+    expect(inspection.usage).toContainEqual({
       resource: "Inference",
       field: "cached",
-      reports: 3,
+      records: 3,
       measured: 2,
       total: 0,
     });
@@ -175,7 +175,7 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
 
     expect(first.report).toMatchObject({
       functions: [{ functionId: "Size", physicalCallsStarted: 2, failureReplies: 1 }],
-      consumption: [],
+      usage: [],
       physicalCallsStarted: 2,
       physicalCallsFinished: 2,
       membersStarted: 2,
@@ -210,7 +210,7 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
     expect(reopened.report).toMatchObject({
       physicalCallsStarted: 0,
       functions: [],
-      consumption: [],
+      usage: [],
     });
 
     expect(events).toHaveLength(4);

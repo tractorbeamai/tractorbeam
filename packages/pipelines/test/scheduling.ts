@@ -4,7 +4,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 export const Inference = Resource.make("Inference", {
-  demand: Schema.Struct({ tokens: Schema.Finite }),
+  request: Schema.Struct({ tokens: Schema.Finite }),
 });
 
 const EmbedTrace = Fn.make("EmbedTrace", {
@@ -13,7 +13,7 @@ const EmbedTrace = Fn.make("EmbedTrace", {
 });
 
 export const EmbeddingsLive = EmbedTrace.toLayer({
-  resources: [Inference.require({ tokens: "estimatedTokens" })],
+  resources: [Inference.mapInput({ tokens: "estimatedTokens" })],
   batch: { maxSize: 32, maxWait: "100 millis" },
   run: (rows) => Effect.succeed(rows.map(({ text }) => Result.succeed([text.length]))),
 });
@@ -24,17 +24,17 @@ export const InferenceLive = Inference.layer(
 );
 
 export const FairShare = Resource.make("FairShare", {
-  demand: Schema.Struct({ organizationId: Schema.String }),
+  request: Schema.Struct({ organizationId: Schema.String }),
 });
 export const FairShareLive = FairShare.layer(Resource.fairShare((d) => d.organizationId));
 
 export const DocumentLock = Resource.make("DocumentLock", {
-  demand: Schema.Struct({ documentId: Schema.String }),
+  request: Schema.Struct({ documentId: Schema.String }),
 });
 export const DocumentLockLive = DocumentLock.layer(Resource.exclusive((d) => d.documentId));
 
 export const PromptCache = Resource.make("PromptCache", {
-  demand: Schema.Struct({ prefix: Schema.String }),
+  request: Schema.Struct({ prefix: Schema.String }),
 });
 export const PromptCacheLive = PromptCache.layer(
   Resource.prefixAffinity((d) => d.prefix, "1 minute"),

@@ -77,7 +77,7 @@ export type Measurement = { readonly resource: string; readonly amount: unknown 
 export type Outcome = Data.TaggedEnum<{
   Replied: {
     readonly replies: readonly (Result.Result<unknown, unknown> | typeof Suspended.Type)[];
-    readonly consumption?: readonly Measurement[];
+    readonly usage?: readonly Measurement[];
   };
   Unknown: {};
   Rejected: { readonly error: EngineError };

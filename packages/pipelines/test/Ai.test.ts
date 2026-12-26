@@ -74,8 +74,8 @@ it.effect("two traces with the same text share one embedding", () =>
 );
 
 it("rejects ambiguous AI usage attribution", () => {
-  const a = Resource.make("A", { consumption: Ai.Usage });
-  const b = Resource.make("B", { consumption: Ai.Usage });
+  const a = Resource.make("A", { usage: Ai.Usage });
+  const b = Resource.make("B", { usage: Ai.Usage });
 
   expect(() => Ai.embed("Embed", { resources: [Ai.track(a), Ai.track(b)] })).toThrow(
     /one resource/,
@@ -84,7 +84,7 @@ it("rejects ambiguous AI usage attribution", () => {
 
 it.effect("records a provider batch once, even when several rows reuse its vectors", () =>
   Effect.gen(function* () {
-    const account = Resource.make("Account", { consumption: Ai.Usage });
+    const account = Resource.make("Account", { usage: Ai.Usage });
     const embed = Ai.embed("Embed", { resources: [Ai.track(account)] });
     const search = Pipeline.make("Search", { inboxes: [Traces], functions: [embed] });
     const sizes: number[] = [];
@@ -112,7 +112,7 @@ it.effect("records a provider batch once, even when several rows reuse its vecto
       expect(vectors.map((v) => v.vector[0]).toSorted()).toEqual([1, 1, 3]);
       yield* service.evaluate(Traces.insert([{ id: "new", details: { text: "more" } }]));
       yield* service.evaluate(query);
-      const rows = yield* service.evaluate(Query.from(account.consumption).select((c) => c.amount));
+      const rows = yield* service.evaluate(Query.from(account.usage).select((c) => c.amount));
       expect(sizes).toEqual([2, 1]);
       expect(rows).toMatchObject([{ inputTokens: 17, outputTokens: null, model: null }]);
     }).pipe(
@@ -127,11 +127,11 @@ it.effect("records a provider batch once, even when several rows reuse its vecto
 it.effect("reports invalid answers and retries only to the bound resource", () =>
   Effect.gen(function* () {
     const account = Resource.make("Account", {
-      demand: Schema.Struct({ tokens: Schema.Int }),
-      consumption: Ai.Usage,
+      request: Schema.Struct({ tokens: Schema.Int }),
+      usage: Ai.Usage,
     });
 
-    const other = Resource.make("Other", { consumption: Ai.Usage });
+    const other = Resource.make("Other", { usage: Ai.Usage });
 
     const docs = Inbox.make("Docs", {
       schema: Schema.Struct({ text: Schema.String, estimate: Schema.Int }),
@@ -142,7 +142,7 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
       input: docs.schema,
       output: Schema.Struct({ answer: Schema.Int }),
       retry: { maxAttempts: 2 },
-      resources: [other, Ai.track(account.require({ tokens: "estimate" }))],
+      resources: [other, Ai.track(account.mapInput({ tokens: "estimate" }))],
       prompt: (d) => Ai.prompt`${d.text}`,
     });
 
@@ -180,12 +180,10 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
 
       expect(results).toEqual([{ result: { answer: 1 } }]);
 
-      const untracked = yield* service.evaluate(
-        Query.from(other.consumption).select((c) => c.amount),
-      );
+      const untracked = yield* service.evaluate(Query.from(other.usage).select((c) => c.amount));
 
       expect(untracked).toEqual([]);
-      return yield* service.evaluate(Query.from(account.consumption).select((c) => c.amount));
+      return yield* service.evaluate(Query.from(account.usage).select((c) => c.amount));
     }).pipe(
       Effect.provide(
         LocalPipelineEngine.layerSql(pipeline).pipe(
@@ -203,8 +201,8 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
     const reused = yield* run;
     expect(calls).toBe(2);
     expect(spans).toBe(2);
-    expect(first.report.consumption).toHaveLength(2);
-    expect(reused.report.consumption).toEqual([]);
+    expect(first.report.usage).toHaveLength(2);
+    expect(reused.report.usage).toEqual([]);
     expect(reused.value).toHaveLength(2);
 
     expect(reused.value).toContainEqual(

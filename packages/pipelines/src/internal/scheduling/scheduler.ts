@@ -99,17 +99,23 @@ const decide = Effect.fnUntraced(function* (
   policy: Query<Fields>,
   { active, pending, candidate, now }: Resource.Observation & { readonly active: Holders },
 ) {
-  const Input = Schema.Struct({ demand: charges.schema.fields.demand });
+  // The charge ledger stores requests under the original column name, `demand`.
+  const Input = Schema.Struct({ request: charges.schema.fields.demand });
   const Clock = Schema.Struct({ now: Schema.Finite });
-  const admitted = from(charges).select(({ grant, at, demand }) => ({ grant, at, demand }));
+
+  const admitted = from(charges).select(({ grant, at, demand }) => ({
+    grant,
+    at,
+    request: demand,
+  }));
 
   const held = from(charges)
     .whereExists(active, (charge, holder) => eq(charge.physicalCallId, holder.id))
-    .select(({ grant, at, demand }) => ({ grant, at, demand }));
+    .select(({ grant, at, demand }) => ({ grant, at, request: demand }));
 
   const inputs = (demands: readonly unknown[]) => ({
     schema: Input,
-    values: demands.map((demand) => ({ demand })),
+    values: demands.map((request) => ({ request })),
   });
 
   const sources = new Map<string, Source>([

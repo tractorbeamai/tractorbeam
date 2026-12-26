@@ -379,18 +379,18 @@ it("separates JSON verification reports from program output", () => {
 
   const inspection = read("inspect", "--json");
 
-  expect(inspection.consumption).toContainEqual({
+  expect(inspection.usage).toContainEqual({
     resource: "OpenAI",
     field: "inputTokens",
-    reports: 2,
+    records: 2,
     measured: 2,
     total: 2,
   });
 
-  expect(inspection.consumption).toContainEqual({
+  expect(inspection.usage).toContainEqual({
     resource: "OpenAI",
     field: "cacheReadTokens",
-    reports: 2,
+    records: 2,
     measured: 2,
     total: 0,
   });

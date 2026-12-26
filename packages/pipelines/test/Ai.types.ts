@@ -5,8 +5,8 @@ const input = Schema.Struct({ trace: Schema.Struct({ text: Schema.String }) });
 const output = Schema.Struct({ detected: Schema.Boolean });
 
 const account = Resource.make("Account", {
-  demand: Schema.Struct({ tokens: Schema.Int }),
-  consumption: Ai.Usage,
+  request: Schema.Struct({ tokens: Schema.Int }),
+  usage: Ai.Usage,
 });
 
 // @ts-expect-error Slot-only resources cannot store token counts.
@@ -14,7 +14,7 @@ Ai.track(Resource.make("Slots"));
 // @ts-expect-error A text input cannot supply the account's token estimate.
 Ai.embed("Embed", { resources: [Ai.track(account)] });
 
-Query.from(account.consumption).aggregate((c) => ({
+Query.from(account.usage).aggregate((c) => ({
   input: Query.sum(c.amount.inputTokens),
   // @ts-expect-error Model IDs aren't counts.
   model: Query.sum(c.amount.model),
@@ -23,7 +23,7 @@ Query.from(account.consumption).aggregate((c) => ({
 Ai.generateObject("Mapped", {
   input: Schema.Struct({ text: Schema.String, estimate: Schema.Int }),
   output,
-  resources: [Ai.track(account.require({ tokens: "estimate" }))],
+  resources: [Ai.track(account.mapInput({ tokens: "estimate" }))],
   prompt: (row) => Ai.prompt`${row.text}`,
 });
 

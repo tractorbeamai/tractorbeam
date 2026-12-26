@@ -76,7 +76,7 @@ const progress = Effect.fnUntraced(function* (
 
 const Amount = Schema.Struct({ field: Schema.String, value: Schema.Finite });
 
-// The total of the numbers that these inputs demand in each field. A field can hold other
+// The total of the numbers that these inputs request in each field. A field can hold other
 // values too, so each value decides whether it counts, whatever the field's schema says.
 const estimate = Effect.fnUntraced(function* (
   db: Preview,
@@ -163,7 +163,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
               name: resource.name,
               functionId: name,
               inputs: missing.length,
-              demand: yield* estimate(db, resource, missing),
+              request: yield* estimate(db, resource, missing),
             });
           }
         }
@@ -195,7 +195,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
     }
   }
 
-  const { histories, tables, consumption } = yield* Effect.fromResult(
+  const { histories, tables, usage } = yield* Effect.fromResult(
     PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline), resources),
   );
 
@@ -218,7 +218,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
 
         const totals = [];
 
-        for (const [resource, rows] of consumption) {
+        for (const [resource, rows] of usage) {
           for (const [field, schema] of Object.entries(rows.schema.fields.amount.fields)) {
             if (!numeric(schema.ast)) {
               continue;
@@ -227,7 +227,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
             const [result] = yield* db.rows(
               from(rows).aggregate(({ amount }) => {
                 const value = amount[field] as Expression<number | null, string>;
-                return { reports: count(), measured: count(value), total: sum(value) };
+                return { records: count(), measured: count(value), total: sum(value) };
               }),
             );
 
@@ -235,7 +235,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
           }
         }
 
-        return { pipeline: pipeline.id, functions, consumption: totals };
+        return { pipeline: pipeline.id, functions, usage: totals };
       }),
     )
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);

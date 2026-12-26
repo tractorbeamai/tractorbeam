@@ -48,18 +48,18 @@ export function decision(rows: readonly unknown[]): Decision {
   return row;
 }
 
-export type Consumption = Measurement & {
+export type Usage = Measurement & {
   readonly physicalCallId: string;
 };
-export const ConsumptionObservers = Context.Reference<readonly ((entry: Consumption) => void)[]>(
-  "@tractorbeam/pipelines/ConsumptionObservers",
+export const UsageObservers = Context.Reference<readonly ((entry: Usage) => void)[]>(
+  "@tractorbeam/pipelines/UsageObservers",
   { defaultValue: () => [] },
 );
 
-function consumptionTable<S extends Schema.Top>(name: string, amount: S) {
+function usageTable<S extends Schema.Top>(name: string, amount: S) {
   return {
     kind: "table" as const,
-    id: `@tractorbeam/pipelines/Resource/${name}/consumption`,
+    id: `@tractorbeam/pipelines/Resource/${name}/usage`,
     schema: Schema.Struct({
       physicalCallId,
       functionId: Schema.String,
@@ -75,7 +75,7 @@ export type Requirement<
   Amount extends Schema.Struct<Fields> = Schema.Struct<Fields>,
 > = {
   readonly name: string;
-  readonly consumption: ReturnType<typeof consumptionTable<Amount>>;
+  readonly usage: ReturnType<typeof usageTable<Amount>>;
   readonly project: (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
   readonly key: string;
   readonly schema: Schema.Schema<unknown>;
@@ -91,31 +91,31 @@ export type Requirement<
 
 export function make<N extends string, F extends Fields = {}, C extends Fields = F>(
   name: N,
-  options?: { readonly demand?: Schema.Struct<F>; readonly consumption?: Schema.Struct<C> },
+  options?: { readonly request?: Schema.Struct<F>; readonly usage?: Schema.Struct<C> },
 ) {
   type D = Schema.Struct<F>["Type"];
   type Id = `Resource/${N}`;
   const service = named<{ tables: Tables; plans: readonly Query<Fields>[] }>()("Resource", name);
   const key = service.key;
-  const schema = options?.demand ?? Schema.Struct({} as F);
+  const schema = options?.request ?? Schema.Struct({} as F);
   const fields = Rec.map(schema.fields, (_, key) => key);
   const tables = policyTables(key, schema);
   const ids = new Set<string>(Object.values(tables).map((table) => table.id));
-  const demand = Schema.toType(schema);
-  const stored = demand.annotate({ parseOptions: { onExcessProperty: "error" } });
-  const decode = Schema.decodeUnknownEffect(demand);
+  const request = Schema.toType(schema);
+  const stored = request.annotate({ parseOptions: { onExcessProperty: "error" } });
+  const decode = Schema.decodeUnknownEffect(request);
 
   const amountSchema: Schema.Struct<NoInfer<C>> =
-    options?.consumption ?? (schema as unknown as Schema.Struct<C>);
+    options?.usage ?? (schema as unknown as Schema.Struct<C>);
 
-  const consumption = consumptionTable(name, amountSchema);
+  const usage = usageTable(name, amountSchema);
   const validate = Schema.decodeUnknownEffect(Schema.toType(amountSchema));
 
-  const consume = Effect.fnUntraced(function* (amount: typeof amountSchema.Type) {
+  const recordUsage = Effect.fnUntraced(function* (amount: typeof amountSchema.Type) {
     const { physicalCallId } = yield* Execution;
     const validated = yield* validate(amount).pipe(Effect.orDie);
 
-    for (const observe of yield* ConsumptionObservers) {
+    for (const observe of yield* UsageObservers) {
       observe({ physicalCallId, resource: name, amount: validated });
     }
   });
@@ -125,7 +125,7 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
     Id,
     typeof amountSchema
   > & {
-    readonly consume: typeof consume;
+    readonly recordUsage: typeof recordUsage;
   } {
     const columns = Object.entries(fields);
 
@@ -141,8 +141,8 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
 
     return {
       name,
-      consume,
-      consumption,
+      recordUsage,
+      usage,
       project,
       key,
       schema: stored,
@@ -180,10 +180,10 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
   }
 
   return {
-    demand: schema,
+    request: schema,
     layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
-    require: <const M extends { [K in keyof D]: string }>(mapping: M) =>
+    mapInput: <const M extends { [K in keyof D]: string }>(mapping: M) =>
       requirement<{ [K in keyof D as M[K]]: D[K] }>(mapping),
   };
 }

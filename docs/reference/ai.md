@@ -70,7 +70,7 @@ Read `logicalCalls` for the input and final outcome. To see whether an earlier t
 If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account and use `Ai.track` to choose which one receives the provider's counts. The [document index](../../examples/context/src/Library.ts) uses this pattern:
 
 ```ts
-const OpenAI = Resource.make("OpenAI", { consumption: Ai.Usage });
+const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
 
 const Summarize = Ai.generateObject("Summarize", {
   resources: [Ai.track(OpenAI)],
@@ -79,7 +79,7 @@ const Summarize = Ai.generateObject("Summarize", {
   prompt: (text) => Ai.prompt`Summarize this page: ${text}`,
 });
 
-const tokens = Query.from(OpenAI.consumption)
+const tokens = Query.from(OpenAI.usage)
   .groupBy((c) => ({ functionId: c.functionId }))
   .aggregate((c) => ({
     input: Query.sum(c.amount.inputTokens),
@@ -87,7 +87,7 @@ const tokens = Query.from(OpenAI.consumption)
   }));
 ```
 
-Provide `OpenAI.layer()` alongside your model service. The service still selects the model and credentials. `Ai.track` reports through [the resource's `consume` method](engines.md#compare-demand-with-measured-consumption). You can include other requirements for scheduling, but only one per function can track usage. If your resource requires an estimate, wrap the mapped requirement: `Ai.track(OpenAI.require({ tokens: "estimatedTokens" }))`.
+Provide `OpenAI.layer()` alongside your model service. The service selects the model and credentials. `Ai.track` calls [the resource's `recordUsage` method](engines.md#compare-requests-with-usage) for you. A function can use several resources for scheduling, but only one can receive automatic AI usage records. If the resource's `request` calls a field `tokens` and the function input calls it `estimatedTokens`, use `Ai.track(OpenAI.mapInput({ tokens: "estimatedTokens" }))`.
 
 `Ai.Usage` records `model`, `inputTokens` and `outputTokens` when available. `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `textTokens` and `reasoningTokens` break down those totals. Don't add the breakdowns to the totals. Missing fields are `null`. If the provider reports no counts, the call adds no row. A malformed answer can still contribute tokens before a retry succeeds. Reusing an answer adds none.
 

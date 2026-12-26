@@ -26,7 +26,7 @@ it("rejects a token bucket with a zero refill window", () => {
     Resource.tokenBucket<{ tokens: typeof Schema.Finite }>({
       limit: 2,
       window: 0,
-      tokens: (demand) => demand.tokens,
+      tokens: (request) => request.tokens,
     }),
   ).toThrow(RangeError);
 });

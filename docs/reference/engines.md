@@ -73,7 +73,7 @@ npx tractorbeam inspect
 
 `query` lists names without opening storage. `query lookup` evaluates the same query as `library.evaluate(lookup({ name: "Solar Turbines" }))`. `Query.makeParametric` takes a record of Effect schemas and a function that builds the query. Each field becomes a required string flag. Use `Schema.NumberFromString` to decode a numeric flag.
 
-`plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric demand fields for those new inputs, before batching or retries. Values that aren't numbers, such as the string `"12"`, never count. A total that overflows fails the plan.
+`plan` counts distinct inputs for views and outbox queries. Give it a query name to focus on that query and its upstream views. `required` counts inputs without a recorded call. An unanswered call can hide downstream inputs, so the count can grow as answers arrive. Resource estimates sum numeric request fields for those new inputs, before batching or retries. Values that aren't numbers, such as the string `"12"`, never count. A total that overflows fails the plan.
 
 `inspect` shows the [execution profile](fn.md#count-attempts-and-retries) for each function and outbox across runs. Check `retries` even when `failed` is zero: a later attempt can succeed. A handler can send several provider requests or none, so these counts alone can't tell you what the provider billed.
 
@@ -97,34 +97,36 @@ npx tractorbeam inspect --json
 
 Wrap the Effect returned by `LocalPipelineEngine.run` with `program.pipe(Pipeline.onEvent(Effect.log))` to see physical calls start and finish. Keep observers short: the engine waits for them before continuing. `yield* program.pipe(Pipeline.withReport)` returns `{ value, report }`. `report.functions` counts starts and worker replies by function across the whole run. A retry can produce a failed reply and then a successful one for the same logical call.
 
-`report.consumption` lists the amounts reported during this run by physical call ID. For totals across runs, query the resource's `consumption` relation or run `npx tractorbeam inspect`.
+`report.usage` lists the amounts reported during this run by physical call ID. For totals across runs, query the resource's `usage` relation or run `npx tractorbeam inspect`.
 
-### Compare demand with measured consumption
+### Compare requests with usage
 
 Suppose you reserve 1,000 tokens before a call, then the provider reports 750 input tokens and 80 output tokens. The reservation still counts toward the limit. Record the two measurements separately from the estimate:
 
 ```ts
 const Model = Resource.make("Model", {
-  demand: Schema.Struct({ tokens: Schema.Int }),
-  consumption: Schema.Struct({ inputTokens: Schema.Int, outputTokens: Schema.NullOr(Schema.Int) }),
+  request: Schema.Struct({ tokens: Schema.Int }),
+  usage: Schema.Struct({ inputTokens: Schema.Int, outputTokens: Schema.NullOr(Schema.Int) }),
 });
 ```
 
-Declare `resources: [Model.require({ tokens: "estimatedTokens" })]` on the function and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.consume({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `consumption` schema, `consume` accepts the same fields as `demand`.
+Declare `resources: [Model.mapInput({ tokens: "estimatedTokens" })]` on the function and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.recordUsage({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `usage` schema, `recordUsage` accepts the same fields as `request`.
 
 ```ts
-const totals = Query.from(Model.consumption)
+const totals = Query.from(Model.usage)
   .groupBy((c) => ({ functionId: c.functionId }))
   .aggregate((c) => ({
-    reports: Query.count(),
+    records: Query.count(),
     measured: Query.count(c.amount.outputTokens),
     outputTokens: Query.sum(c.amount.outputTokens),
   }));
 ```
 
-Each `consume` on a declared resource adds one row when the engine accepts the worker's reply, even if the function returned a typed failure. A retry can add more rows. Reusing an answer or redelivering the same completion adds none. A lost reply can leave no measurement. Use `null` for an unknown count and zero only for a reported zero. `inspect --json` shows `reports`, `measured` and `total` for each numeric field.
+Each call to `recordUsage` on a declared resource adds one row when the engine accepts the worker's reply, even if the function returned a typed failure. A retry can add more rows. Reusing an answer or redelivering the same completion adds none. A lost reply can leave no usage record.
 
-The query sees only this pipeline's reports, even if other pipelines share the budget. Join `physicalCallId` to the function's `physicalCalls` to inspect a batch. `sequence` distinguishes multiple reports in one physical call. Count a batch total once before expanding its inputs. A local handler can also report an undeclared resource to `Pipeline.withReport`, but that observation lasts only for the run.
+Use `null` for an unknown count and zero only for a reported zero. For each numeric field, `inspect --json` shows how many usage rows exist (`records`), how many contain a value (`measured`) and the sum of known values (`total`).
+
+The query sees only this pipeline's usage, even if other pipelines share the budget. Join `physicalCallId` to the function's `physicalCalls` to inspect a batch. `sequence` distinguishes multiple usage records in one physical call. Count a batch total once before expanding its inputs. If a local handler records usage for an undeclared resource, only the current run's `Pipeline.withReport` includes it.
 
 ## Choose local storage
 
@@ -158,7 +160,7 @@ import { Resource } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 const Inference = Resource.make("Inference", {
-  demand: Schema.Struct({ tokens: Schema.Finite, organizationId: Schema.String }),
+  request: Schema.Struct({ tokens: Schema.Finite, organizationId: Schema.String }),
 });
 
 const InferenceLive = Inference.layer(
@@ -169,13 +171,13 @@ const InferenceLive = Inference.layer(
 );
 ```
 
-Provide `InferenceLive` to the local engine with `Layer.provide(InferenceLive)`. Each input supplies `tokens` and `organizationId`. If your input calls the estimate `estimatedTokens`, use `Inference.require({ tokens: "estimatedTokens", organizationId: "organizationId" })` in the resources array. For limits that need no input fields, use `Resource.make("GPU")`.
+Provide `InferenceLive` to the local engine with `Layer.provide(InferenceLive)`. Each input supplies `tokens` and `organizationId`. If your input calls the estimate `estimatedTokens`, use `Inference.mapInput({ tokens: "estimatedTokens", organizationId: "organizationId" })` in the resources array. For limits that need no input fields, use `Resource.make("GPU")`.
 
 A batch of ten inputs takes one of the eight slots and counts as one request in the trailing minute. The bucket starts full, refills continuously and charges the sum of the ten estimates when the batch starts. Completion releases the slot. It doesn't refund tokens or requests. A retry spends capacity again. These are your estimates, independent of what the provider bills.
 
 `fairShare` keeps each batch within one organization and favors the least recently served organization. `exclusive` prevents overlapping work for the same key, including duplicates within a batch. `prefixAffinity((d) => d.prefix, "1 minute")` favors batches with more recently used prefixes by proportion. All limits must pass. Earlier preferences take priority, and queue order breaks ties. Use `Resource.all(...)` to reuse a group of policies.
 
-For a custom rule, `Resource.policy` builds a query over the proposed inputs (`candidate`), queued inputs (`pending`), running inputs (`active`), all starts (`admitted`) and `clock`. Each input row has `demand`. Running and admitted rows also carry a shared batch number `grant` and start time `at`. The clock has one row with `now` in milliseconds. Return exactly one row with one or more of these columns:
+For a custom rule, `Resource.policy` builds a query over the proposed inputs (`candidate`), queued inputs (`pending`), running inputs (`active`), all starts (`admitted`) and `clock`. Each input row has `request`. Running and admitted rows also carry a shared batch number `grant` and start time `at`. The clock has one row with `now` in milliseconds. Return exactly one row with one or more of these columns:
 
 | Column | Effect |
 | --- | --- |
@@ -227,7 +229,7 @@ When you [evaluate an insert](pipeline.md#insert-a-batch) with `wait: false`, th
 - Pending deliveries keep their IDs and attempt counts. An outbox that exhausted its attempts stays stopped.
 - With a [keyed inbox](inbox.md#identify-a-record), you can send the same records again to wait for their processing without appending another copy. An unkeyed inbox appends every occurrence.
 
-**Persistent storage keeps quota history across pipelines.** If a backfill spends the last token before a restart, a live pipeline must wait for the bucket to refill even if you reopen it first. Each retry needs fresh capacity. The engine records the demand it authorized. Your provider may bill a different amount.
+**Persistent storage keeps quota history across pipelines.** If a backfill spends the last token before a restart, a live pipeline must wait for the bucket to refill even if you reopen it first. Each retry needs fresh capacity. The engine records the request it authorized. Your provider may bill a different amount.
 
 Use one engine writer per store. The local engine retains history and can read it again as results change. Test with a representative amount of data: storage and processing time can grow even when you reuse every model answer.
 
