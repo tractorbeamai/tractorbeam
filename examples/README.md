@@ -29,3 +29,4 @@ These examples can incur charges. Follow the linked setup instructions before ru
 | [Product reviews](product-reviews/README.md) | Find features that buyers both praise and criticize. | OpenAI |
 | [Durable Object](cloudflare-do/README.md) | Classify tool errors in one Durable Object. | Cloudflare Workers AI |
 | [Push workers](cloudflare-push-workers/README.md) | Send classification work to a separate Worker. | Cloudflare Workers AI |
+| [Vercel worker](vercel-worker/README.md) | Send classification work from a Durable Object to a Vercel Function. | Cloudflare and Vercel |
