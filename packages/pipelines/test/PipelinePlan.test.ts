@@ -9,6 +9,7 @@ import {
   Resource,
   View,
   eq,
+  or,
 } from "@tractorbeam/pipelines";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
@@ -144,13 +145,13 @@ it.effect.prop(
     rows: Arbitrary.array(
       Arbitrary.schema(
         Schema.Struct({
-          group: Schema.Literals(["1", "2", "3"]),
+          group: Schema.Literals(["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
           reader: Schema.Literals(["first", "second", "query"]),
           tokens: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 })),
           extra: Schema.NullOr(Schema.Literals([0, 5, -2, "7", "1e3", "none"])),
         }),
       ),
-      { minLength: 1, maxLength: 12 },
+      { minLength: 6, maxLength: 30 },
     ),
     evaluated: Arbitrary.schema(Schema.Boolean),
   },
@@ -195,7 +196,7 @@ it.effect.prop(
 
         yield* service.evaluate(
           Query.from(Texts)
-            .where((row) => eq(row.group, "1"))
+            .where((row) => or(eq(row.group, "1"), eq(row.group, "2")))
             .select((row) => ({ score: score.call(row) })),
         );
 
@@ -217,7 +218,7 @@ it.effect.prop(
         if (evaluated) {
           yield* service.evaluate(query);
         } else {
-          const unread = { group: "4", reader: "nobody", tokens: 1, extra: 1 };
+          const unread = { group: "10", reader: "nobody", tokens: 1, extra: 1 };
           yield* service.evaluate(Texts.insert([unread]));
         }
 
@@ -245,10 +246,15 @@ it.effect.prop(
             ]
           : [],
       );
+
+      const settled = yield* LocalPipelineEngine.plan(after, evaluated ? query : undefined);
+      expect(settled.functions).toMatchObject([{ required: 0 }]);
+      expect(settled.resources).toEqual([]);
     },
     (effect) => Effect.provide(effect, SqliteClient.layer({ filename: ":memory:" })),
   ),
-  { timeout: 15_000 },
+  // Opening the engine takes most of the time, so check many keys in a few cases.
+  { arbitrary: { runs: 8 }, timeout: 15_000 },
 );
 
 it.effect("a resource total that overflows fails the plan, as sum fails a query", () =>
