@@ -104,13 +104,14 @@ export const Control = RpcGroup.make(
 export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
 
 // The peer may have handled the request: the connection or body was lost, or a
-// gateway answered for it. Any other status or malformed RPC data is an error.
+// gateway answered for it. Cloudflare uses 520 to 524 when it can't reach a server
+// or gets no reply. Any other status or malformed RPC data is an error.
 export const lostReply = ({ reason }: RpcClientError.RpcClientError) =>
   Predicate.isTagged(reason, "HttpError") &&
   (reason.kind === "TransportError" ||
     reason.kind === "DecodeError" ||
     (reason.cause instanceof HttpClientError.StatusCodeError &&
-      [502, 503, 504].includes(reason.cause.response.status)));
+      [502, 503, 504, 520, 521, 522, 523, 524].includes(reason.cause.response.status)));
 
 type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof Control>, RpcClientError.RpcClientError>;
 
