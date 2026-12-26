@@ -9,7 +9,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -39,6 +38,7 @@ import {
   Control,
   exitCodec,
   InvalidCompletion,
+  lostReply,
 } from "../worker/protocol.ts";
 import * as Worker from "../worker/worker.ts";
 import * as Assignments from "./assignments.ts";
@@ -225,12 +225,8 @@ function makeInvoker<R extends Rpc.Any>(
         (replies) => replies.length === input.inputs.length,
         () => Rejected.make({ reason: "WrongResultCount" }),
       ),
-      // A dropped response body is uncertain. Malformed RPC data is a protocol error.
       Effect.catchTag("RpcClientError", (error) =>
-        Predicate.isTagged(error.reason, "HttpError") &&
-        (error.reason.kind === "TransportError" || error.reason.kind === "DecodeError")
-          ? Effect.undefined
-          : Effect.fail(error),
+        lostReply(error) ? Effect.undefined : Effect.fail(error),
       ),
       EngineError.refail,
     );

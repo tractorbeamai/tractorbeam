@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "alchemy dev",
     "check": "tsc --noEmit",
-    "lint": "oxlint --type-aware --quiet ."
+    "lint": "oxlint --type-aware --quiet .",
+    "test:deploy": "vitest run"
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",
@@ -17,10 +18,13 @@
     "effect": "4.2.1"
   },
   "devDependencies": {
+    "@alchemy.run/test": "2.0.0-beta.88",
     "@cloudflare/workers-types": "5.20261217.1",
     "@effect/platform-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
     "@tractorbeam/typescript-config": "0.8.0",
     "@types/node": "26.6.12",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
   }
 }

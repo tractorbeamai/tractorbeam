@@ -71,7 +71,7 @@ const Engine = LocalPipelineEngine.layerSql(Analytics, protocol).pipe(
 );
 ```
 
-For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how an engine in a Durable Object reaches a private Worker over a service binding.
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how an engine in a Durable Object reaches a private Worker over a service binding. For a public endpoint, authenticate each request. The [Vercel example](../../examples/vercel-worker/README.md) shares a generated secret between the engine and a Vercel Function.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 
@@ -99,6 +99,8 @@ The polling examples use an in-memory host built with private SDK modules. Resta
 ### When a worker disconnects
 
 If the connection drops while a function is running, Tractorbeam may have no way to tell whether the function finished. The original request may already have reached your provider. A timeout can't cancel a charge or undo a write.
+
+A `502`, `503` or `504` response counts as a lost connection, because a gateway can return one while your function keeps running. The attempt counts, and the engine tries again if the retry policy allows it. Any other HTTP error, such as `401` or `500`, leaves the call [`Stopped`](fn.md#inspect-missing-results) until you fix the endpoint and reopen the pipeline.
 
 An outbound worker retries a lost renewal or completion acknowledgement with the same assignment token. Resending a result doesn't invoke the handler again. Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending calls can wait indefinitely, even when you set a function timeout.
 

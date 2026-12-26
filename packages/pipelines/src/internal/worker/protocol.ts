@@ -103,6 +103,15 @@ export const Control = RpcGroup.make(
 
 export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
 
+// The peer may have handled the request: the connection or body was lost, or a
+// gateway answered for it. Any other status or malformed RPC data is an error.
+export const lostReply = ({ reason }: RpcClientError.RpcClientError) =>
+  Predicate.isTagged(reason, "HttpError") &&
+  (reason.kind === "TransportError" ||
+    reason.kind === "DecodeError" ||
+    (reason.cause instanceof HttpClientError.StatusCodeError &&
+      [502, 503, 504].includes(reason.cause.response.status)));
+
 type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof Control>, RpcClientError.RpcClientError>;
 
 // One slot long-polls only when free. Renewal loss interrupts execution; finishing
@@ -152,10 +161,7 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
       Effect.retry({
         times: 2,
         schedule: Schedule.exponential(renewAfterMs / 10),
-        while: (error) =>
-          Predicate.isTagged(error, "RpcClientError") &&
-          Predicate.isTagged(error.reason, "HttpError") &&
-          (error.reason.kind === "TransportError" || error.reason.kind === "DecodeError"),
+        while: (error) => Predicate.isTagged(error, "RpcClientError") && lostReply(error),
       }),
     );
 

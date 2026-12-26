@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as Layer from "effect/Layer";
 import type * as Rpc from "effect/rpc/Rpc";
@@ -10,9 +11,19 @@ import * as RpcServer from "effect/rpc/RpcServer";
 import { Client } from "./internal/worker/outbound.ts";
 import * as Worker from "./internal/worker/worker.ts";
 
+// Effect decodes a reply without checking its status, so a gateway's error page
+// would look like malformed RPC data.
+const StatusChecked = Layer.effect(
+  HttpClient.HttpClient,
+  Effect.map(HttpClient.HttpClient, HttpClient.filterStatusOk),
+);
+
 // Push physical calls to a worker using the host's HTTP client.
 export const layerProtocol = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
-  RpcClient.layerProtocolHttp(options).pipe(Layer.provide(RpcSerialization.layerJson));
+  RpcClient.layerProtocolHttp(options).pipe(
+    Layer.provide(RpcSerialization.layerJson),
+    Layer.provide(StatusChecked),
+  );
 
 // Poll an engine for assignments from an outbound-only worker.
 export const layer = (options: Parameters<typeof RpcClient.layerProtocolHttp>[0]) =>
