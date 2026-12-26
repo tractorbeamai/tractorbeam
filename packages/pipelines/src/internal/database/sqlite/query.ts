@@ -14,6 +14,7 @@ import { encode, parse, stringify } from "../../query/value.ts";
 
 export type Kind = "number" | "string" | "boolean" | "json";
 export type Columns = ReadonlyMap<string, Kind>;
+// Each step's definition, by name.
 type Steps = ReadonlyMap<string, string>;
 
 // A query and the steps it reads, each after those it reads itself. A step's name comes
@@ -33,7 +34,7 @@ export const stepsOf = (statements: readonly Statement[]): Steps =>
 
 export const render = ({ sql, steps }: Pick<Statement, "sql" | "steps">) =>
   steps.size
-    ? `WITH ${Array.from(steps, ([name, step]) => `${name} AS MATERIALIZED (${step})`).join(",\n")} ${sql}`
+    ? `WITH ${Array.from(steps, ([name, step]) => `${name} AS ${step}`).join(",\n")} ${sql}`
     : sql;
 
 // 53 bits of a string (cyrb53). Installed views need the same names after a restart.
@@ -53,7 +54,7 @@ function digest(value: string) {
 }
 
 /** Names a query, so that everything that reads it in one statement shares its rows. */
-export function stepOf(sql: string, columns: Columns, steps = noSteps): Statement {
+function stepOf(sql: string, columns: Columns, steps = noSteps): Statement {
   const known = copied(sql);
 
   if (known) {
@@ -61,7 +62,30 @@ export function stepOf(sql: string, columns: Columns, steps = noSteps): Statemen
   }
 
   const name = `_tb_${digest(sql)}`;
-  return { sql: name, columns, steps: new Map([...steps, [name, sql]]) };
+  return { sql: name, columns, steps: new Map([...steps, [name, `MATERIALIZED (${sql})`]]) };
+}
+
+/**
+ * Names rows that can't fail to be read. SQLite copies them only if a statement reads
+ * them twice. Otherwise it filters them as it reads them.
+ */
+export function listOf(sql: string, columns: Columns): Statement {
+  const name = `_tb_${digest(sql)}`;
+  return { sql: name, columns, steps: new Map([[name, `(${sql})`]]) };
+}
+
+/** The same rows as a table, which SQLite can index to look one up. */
+export function stored(statement: Statement): Statement {
+  const { sql, columns, steps } = statement;
+  const step = steps.get(sql);
+
+  if (!step) {
+    return stepOf(selectAll(sql), columns, steps);
+  }
+
+  return step.startsWith("(")
+    ? { ...statement, steps: new Map([...steps, [sql, `MATERIALIZED ${step}`]]) }
+    : statement;
 }
 
 // The step whose rows this query only copies.
@@ -879,14 +903,15 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     const harmless = simplePredicate(step.on);
     settle(harmless);
     const matches = references(right.columns, alias);
+    const operand = nested(right);
+    const table = operand.sql.startsWith('"');
 
     if (step.join === "exists" || step.join === "notExists") {
       // SQLite indexes a stored relation once, but scans a subquery for every left row.
-      const { sql } = nested(right);
-      const stored = sql.startsWith("_tb_") ? include({ ...right, sql }) : add(include(right));
+      const rows = include(table ? stepOf(right.sql, right.columns, right.steps) : stored(operand));
 
       filter(
-        `${step.join === "notExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${stored} AS ${alias} WHERE ${read(matches)})`,
+        `${step.join === "notExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${rows} AS ${alias} WHERE ${read(matches)})`,
       );
 
       return;
@@ -907,7 +932,11 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
       ]),
     );
 
-    from += ` ${step.join.toUpperCase()} JOIN ${include(nested(right))} AS ${alias} ON ${read(matches)}`;
+    // SQLite keeps the order of a cross join, so it reads the left side once and looks up
+    // each row in the right. The other way around, it could unpack bound rows repeatedly.
+    const rows = include(table ? operand : stored(operand));
+
+    from += ` ${outer ? "LEFT" : "CROSS"} JOIN ${rows} AS ${alias} ON ${read(matches)}`;
 
     // The left side can itself be a join, whose sides stay nested when packed.
     fields = new Map([
@@ -1057,7 +1086,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
       if (required && "call" in node) {
         const alias = fresh();
         const key = keyText(names.key(node.call), json(value(node.argument)));
-        joins += ` JOIN ${answers(node.call, false)} AS ${alias} ON ${alias}.key = ${key} AND ${alias}.value IS NOT NULL`;
+        joins += ` CROSS JOIN ${answers(node.call, false)} AS ${alias} ON ${alias}.key = ${key} AND ${alias}.value IS NOT NULL`;
         result.set(name, { kind: "json", sql: `${alias}.value` });
       } else {
         const v = value(node);
