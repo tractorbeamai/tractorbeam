@@ -12,11 +12,12 @@ import * as Schema from "effect/Schema";
 import { Database, table, Transaction } from "../src/internal/database/database.ts";
 // fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import {
+  cells,
   compile,
+  fromCells,
   noSteps,
   quoted,
   render,
-  row as encodeRow,
   type Columns,
   type Kind,
 } from "../src/internal/database/sqlite/query.ts";
@@ -89,12 +90,14 @@ it.prop(
       });
 
       const actual = db
-        .prepare(
-          `SELECT ${encodeRow(statement.columns, "t")} AS row FROM (${render(statement)}) AS t`,
-        )
+        .prepare(`SELECT ${cells(statement.columns, "t")} AS row FROM (${render(statement)}) AS t`)
         .all();
 
-      const parsed = actual.map(({ row }) => encode(parse(String(row))));
+      const parsed = actual.map(({ row }) => {
+        const found = parse(String(row)) as readonly unknown[];
+        return encode(fromCells(found, statement.columns));
+      });
+
       // The evaluator can leave a computed field undefined, which JSON omits.
       const plain = expected.map((row) => encode(parse(stringify(row))));
       expect(parsed.toSorted()).toEqual(plain.toSorted());
@@ -178,9 +181,9 @@ function runInObject(
 
     db.exec(`CREATE VIEW results AS ${render(sql)}`);
     return db
-      .prepare(`SELECT ${encodeRow(sql.columns, "t")} AS row FROM results AS t ORDER BY row`)
+      .prepare(`SELECT ${cells(sql.columns, "t")} AS row FROM results AS t ORDER BY row`)
       .all()
-      .map(({ row }) => parse(String(row)));
+      .map(({ row }) => fromCells(parse(String(row)) as readonly unknown[], sql.columns));
   } finally {
     db.close();
   }

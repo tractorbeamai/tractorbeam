@@ -670,17 +670,17 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         interrupted.push(running);
       }
 
-      for (const { call, status, result } of decided) {
+      for (const { ended, result, ...call } of decided) {
         const history = historyOf(call.functionId);
         const input = yield* history.decodeInput(call.input);
 
         yield* again(
           { ...call, input },
-          status === null || result === null
+          ended === null || result === null
             ? undefined
             : {
                 reply: PhysicalCall.replyOf(
-                  { status },
+                  { status: ended },
                   { result: yield* history.decodeResult(result) },
                 ),
               },
