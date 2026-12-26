@@ -10,6 +10,8 @@
     "examples/*/tractorbeam.run.ts",
     // VercelProvider.ts bundles this handler by path.
     "examples/vercel-worker/src/ClassifierHandler.ts",
+    // Alchemy bundles this server by path.
+    "examples/modal-worker/src/ClassifierServer.ts",
     "scripts/test/providers.mjs",
     "scripts/test/fixtures/*.ts",
     // Harbor runs the reference solution and verifier in a trial directory.
