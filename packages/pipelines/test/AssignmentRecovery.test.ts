@@ -13,9 +13,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database } from "../src/internal/database/database.ts";
-import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
 import { layerAssignments } from "../src/internal/local/engine.ts";
+import * as Storage from "../src/internal/storage/storage.ts";
 import { Rejected, Control, exitCodec, StaleAssignment } from "../src/internal/worker/protocol.ts";
 import { RpcId } from "../src/internal/worker/worker.ts";
 import { Sql } from "./sqlite.ts";
@@ -50,11 +49,11 @@ const physicalCalls = Query.from(echo.physicalCalls).select((row) => row);
 const encode = Schema.encodeEffect(exitCodec(echo.Live[RpcId]));
 const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
 
-const connect = (database: typeof SqlDatabase.layer) =>
+const connect = (storage: typeof Storage.layer) =>
   Effect.gen(function* () {
     const Engine = pipeline.layer.pipe(
       Layer.provideMerge(layerAssignments(Worker.make(echo))),
-      Layer.provide(database),
+      Layer.provide(storage),
     );
 
     const services = yield* Layer.build(Engine);
@@ -65,7 +64,7 @@ const connect = (database: typeof SqlDatabase.layer) =>
     return { service, client };
   }).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1), Resource.maxRequests(1, 80_000))));
 
-const open = connect(SqlDatabase.layer);
+const open = connect(Storage.layer);
 
 it.effect("interrupting an inbox waiter leaves the worker free to renew and publish", () =>
   Effect.gen(function* () {
@@ -132,13 +131,13 @@ it.effect("a changed demand schema cannot silently reset stored charges", () =>
     });
 
     const error = yield* layerAssignments(Worker.make(consume)).pipe(
-      Layer.provide(SqlDatabase.layer),
+      Layer.provide(Storage.layer),
       Layer.build,
       Effect.provide(changed.layer(Resource.maxConcurrency(1))),
       Effect.flip,
     );
 
-    expect(error).toMatchObject({ _tag: "EngineError", cause: { _tag: "DatabaseError" } });
+    expect(error).toMatchObject({ _tag: "EngineError", cause: { _tag: "StorageError" } });
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -149,7 +148,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`tb_assignments/charges/${quota.key}`)}
+      yield* sql`CREATE TRIGGER reject_start BEFORE INSERT ON ${sql(`tb_charges/${quota.key}`)}
         BEGIN SELECT RAISE(ABORT, 'start failed'); END`;
 
       const waiting = yield* client.Acquire().pipe(Effect.forkChild);
@@ -196,7 +195,7 @@ it.effect("after receipt rollback and restart only the committed reply can repla
     yield* Effect.gen(function* () {
       const { service, client } = yield* open;
 
-      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("tb_assignments/receipts")}
+      yield* sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON ${sql("tb_reports")}
         BEGIN SELECT RAISE(ABORT, 'receipt failed'); END`;
 
       const attempt = yield* Effect.exit(client.Complete(completion));
@@ -241,7 +240,7 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
     });
 
     const host = yield* layerAssignments(Worker.make(echo)).pipe(
-      Layer.provide(SqlDatabase.layer),
+      Layer.provide(Storage.layer),
       Layer.build,
       Effect.provide(quota.layer(Resource.maxConcurrency(1))),
     );
@@ -295,22 +294,22 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     let opened = false;
 
     const Paused = Layer.effect(
-      Database,
-      Effect.map(Database, (db) =>
-        Database.of({
-          ...db,
+      Storage.Storage,
+      Effect.map(Storage.Storage, (storage) =>
+        Storage.Storage.of({
+          ...storage,
           transaction: (body) =>
             Effect.suspend(() =>
               opened
                 ? Deferred.succeed(writing, undefined).pipe(
                     Effect.andThen(Deferred.await(release)),
-                    Effect.andThen(db.transaction(body)),
+                    Effect.andThen(storage.transaction(body)),
                   )
-                : db.transaction(body),
+                : storage.transaction(body),
             ),
         }),
       ),
-    ).pipe(Layer.provide(SqlDatabase.layer));
+    ).pipe(Layer.provide(Storage.layer));
 
     const { service, client } = yield* connect(Paused);
     opened = true;
@@ -401,7 +400,7 @@ it.effect("a batch leased before a redeploy keeps the children of every suspende
     const deploy = Effect.fnUntraced(function* (parent: typeof Batched | typeof Single) {
       const Engine = Redeployed.layer.pipe(
         Layer.provideMerge(layerAssignments(Worker.make(parent, Child))),
-        Layer.provide(SqlDatabase.layer),
+        Layer.provide(Storage.layer),
       );
 
       const services = yield* Layer.build(Engine);

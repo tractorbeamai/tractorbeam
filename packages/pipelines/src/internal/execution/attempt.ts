@@ -97,20 +97,6 @@ export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
 export const Stored = PhysicalCall({ output: Schema.Json, error: Schema.Json });
 export type Running = PhysicalCall & { readonly status: "running" };
 
-// How a physical call ended for one of its members. Undefined if nobody knows.
-export function replyOf(
-  { status }: Pick<PhysicalCall, "status">,
-  { result }: Pick<PhysicalCall["calls"][number], "result">,
-): Ended["reply"] {
-  return status === "completed"
-    ? Option.getOrElse(result, () => ({ _tag: "Suspended" as const }))
-    : undefined;
-}
-
-export type Ended = {
-  readonly reply: Result.Result<unknown, unknown> | { readonly _tag: "Suspended" } | undefined;
-};
-
 export function running(
   functionId: string,
   physicalCallId: string,

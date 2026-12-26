@@ -1,6 +1,6 @@
 # LocalPipelineEngine
 
-[LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) runs a pipeline in your process. Use it when the input history fits in memory and one writer can handle the pipeline. State lives in [SQLite](packages/pipelines/src/internal/database/sqlite/database.ts), which evaluates queries over full snapshots. Neither the storage format nor the cost of recomputing a snapshot defines the [programming model](ENGINE.md).
+[LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) runs a pipeline in your process. Use it when the input history fits in memory and one writer can handle the pipeline. State lives in [SQLite](packages/pipelines/src/internal/storage/storage.ts), which evaluates queries over full snapshots. Neither the storage format nor the cost of recomputing a snapshot defines the [programming model](ENGINE.md).
 
 ## Run locally or reopen a file
 
@@ -14,36 +14,51 @@ Start with a fresh SQLite file. Reopen it with the same storage schema and a com
 
 Workers run handlers outside the writer lock and storage transactions. In-process and remote workers use the same procedures. The engine decides which inputs to retry. A started attempt counts even if the worker never replies: the handler may have performed an external effect. A logical call that exhausts its attempts without a reply stays `Indeterminate` with no typed outcome.
 
-The SDK [derives a query](packages/pipelines/src/internal/registration/demand.ts) for each function call in a view or outbox, with one row for each use of the function. After each write, the engine creates a call for each key it hasn't recorded. [Compiled queries](packages/pipelines/src/internal/database/sqlite/query.ts) only look up recorded outcomes. Filters and unused fallbacks can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
+The SDK [derives a query](packages/pipelines/src/internal/registration/demand.ts) for each function call in a view or outbox, with one row for each use of the function. After each write, the engine creates a call for each key it hasn't recorded. [Compiled queries](packages/pipelines/src/internal/storage/query.ts) only look up recorded outcomes. Filters and unused fallbacks can prevent calls. A missing success withholds the dependent row. Each new outcome can expose more demand downstream. `Fn.logicalCalls`, `Fn.physicalCalls` and `Fn.dependencies` expose execution history, including in-flight local work. Reading them creates no demand. The engine orders history readers after producers and rejects cycles.
 
-The engine schedules work, runs it, waits for it and stops calls that fail to dispatch. [Pipeline execution](packages/pipelines/src/internal/local/pipeline.ts) runs one pipeline's transitions: accept a batch, start a physical call with its lease and charges, settle it or stop a call. [Assignments](packages/pipelines/src/internal/local/assignments.ts) hold the leases, receipts and charges that every pipeline shares. The engine never sees the call history. It asks which attempts are ready, whether the inputs through a position still wait for work, and which error will keep that work from finishing.
+The engine schedules work, runs it, waits for it and stops calls that fail to dispatch. [Pipeline execution](packages/pipelines/src/internal/local/pipeline.ts) runs one pipeline's transitions: accept a batch, start a physical call with its lease and charges, settle it or stop a call. [Assignments](packages/pipelines/src/internal/local/assignments.ts) hold the leases, reports and charges that every pipeline shares. The engine never sees the call history. It asks which attempts are ready, whether the inputs through a position still wait for work, and which error will keep that work from finishing.
 
 Each of those operations lands as one transaction. It writes the triggering fact (receipt and inputs or execution progress), then the calls and deliveries that follow from it. The engine evaluates every view of the pipeline before it commits, and rolls back a write that leaves one impossible to compute. Calls without an outcome tell the engine what to resume.
 
-[Work queries](packages/pipelines/src/internal/execution/work.ts) identify unsettled, idle, blocked and ready calls. SQLite evaluates the queries, including recursive dependency searches. The [scheduler](packages/pipelines/src/internal/scheduling/scheduler.ts) chooses a batch from the ready rows, and TypeScript [decides](packages/pipelines/src/internal/execution/call.ts) whether to retry, stop or give up.
+The engine and its SQLite storage are one unit. The engine reads and writes [a pipeline's history](packages/pipelines/src/internal/storage/history.ts) through named operations, such as `listMissingCalls`, `listReadyAttempts` and `createPhysicalCall`. Each is a short hand-written SQL statement. `listMissingCalls` is the anti-join that drives computation: it returns the uses that have no call yet. Only the queries that people write [compile to SQL](packages/pipelines/src/internal/storage/views.ts). The [scheduler](packages/pipelines/src/internal/scheduling/scheduler.ts) chooses a batch from the ready rows, and TypeScript [decides](packages/pipelines/src/internal/execution/call.ts) whether to retry, stop or give up.
 
 Once an operation lands, the engine wakes waiters and free slots. Each free slot asks the database again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped call stays in the process, because reopening should discard it. Stored rows have no order, so calls and deliveries carry a sequence number and the time they can next start. A retry stores the end of its delay, and reopening starts that delay again.
 
-Each inbox has its own table. System tables start with `tb_`. Each pipeline shares four execution tables across its functions and outboxes: `tb_logicalCalls/<pipeline>`, `tb_physicalCalls/<pipeline>`, `tb_decisions/<pipeline>` and `tb_dependencies/<pipeline>`. No table holds a call's status. The database derives it as the latest thing on record: the request, a physical call or a decision to retry, stop or give up. Filter either call table by `functionId` to inspect one function or outbox.
+Each inbox has its own table. System tables start with `tb_`. Each pipeline shares these tables across its functions and outboxes:
+
+| Table                         | One row for each                                  |
+| ----------------------------- | ------------------------------------------------- |
+| `tb_calls/<pipeline>`         | Logical call or delivery, with its input          |
+| `tb_physicalCalls/<pipeline>` | Batch sent to a worker                            |
+| `tb_attempts/<pipeline>`      | Member of that batch, with its result             |
+| `tb_requests/<pipeline>`      | Child that a suspended call asked for             |
+| `tb_decisions/<pipeline>`     | Choice to retry, stop or give up on a call        |
+| `tb_inputReceipts/<pipeline>` | Inbox key, with the insert that first accepted it |
+| `tb_functions/<pipeline>`     | Function and outbox that the pipeline declares    |
+
+`tb_clock/<pipeline>` holds the last input position. Every pipeline shares `tb_leases`, `tb_reports` and a `tb_charges/<resource>` table for each resource.
+
+No table holds a call's status. The view `tb_status/<pipeline>` derives it from the call's last attempt and any decision made since. Filter it by `functionId` to inspect one function or outbox. `Fn.logicalCalls` and `Fn.physicalCalls` read `tb_logicalCallHistory/<pipeline>` and `tb_physicalCallHistory/<pipeline>`, two views over the same tables.
 
 ```sql
 SELECT id, event FROM "AgentAnalytics/inbox/Deliveries";
-SELECT input FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
+SELECT input, state FROM "tb_status/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
 SELECT logicalCallId, attempt, status ->> '$._tag' FROM "tb_decisions/AgentAnalytics";
+SELECT logicalCallId, attempt, result FROM "tb_attempts/AgentAnalytics";
 SELECT physicalCallId, status FROM "tb_physicalCalls/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
-SELECT input ->> '$.changes' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'Investigations';
+SELECT input ->> '$.changes' FROM "tb_calls/AgentAnalytics" WHERE functionId = 'Investigations';
 SELECT name, sql FROM sqlite_master WHERE type = 'view';
 ```
 
-Each top-level field has its own column. SQLite stores strings as text, numbers as reals and booleans as 0 or 1. Structured values and mixed types use canonical JSON. Optional fields use the text `undefined` for an absent field, distinct from JSON `null`. An unkeyed inbox counts identical events separately. A keyed inbox stores only the first record for each key, even across overlapping inserts.
+Each top-level field of an inbox or charge has its own column. SQLite stores strings as text, numbers as reals and booleans as 0 or 1. Structured values and mixed types use canonical JSON. Optional fields use the text `undefined` for an absent field, distinct from JSON `null`. An unkeyed inbox counts identical events separately. A keyed inbox stores only the first record for each key, even across overlapping inserts.
 
 Each view, outbox query and use of a function becomes a SQLite view named `tb_view_<n>`. A one-off query runs as a `SELECT`. No table holds a view's rows. SQLite expands a view wherever a statement reads it and limits how many tables one statement can read, which a Durable Object sets to 100. The engine therefore evaluates each view in its own statement, binds the rows to the statements that read it and keeps them in memory until a table the view reads changes. SQLite formats numbers in memo keys, so opening a file with a SQLite version that prints decimals differently can make calls run again.
 
-A connection can fail after the database commits. [The database](packages/pipelines/src/internal/database/sqlite/database.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
+A connection can fail after the database commits. [The storage](packages/pipelines/src/internal/storage/transaction.ts) resolves this below the engine: each transaction records its ID, and after a lost reply it looks the ID up and reports whether the transaction landed. If the lookup fails too, it refuses further writes until it reopens.
 
 An outbox stores no copy of what it delivered. The engine adds up the changes in its recorded deliveries, compares the total with the query's current rows and records the difference as the next delivery. The cost of that sum grows with the outbox's history.
 
-A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/execution/call.ts) as a function call. Only functions can suspend to request children, so only functions create dependency rows. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The retry budget belongs to the logical call. One function, `settle`, decides what follows when an attempt ends without an answer or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/pipelines/src/internal/execution/attempt.ts) records its ordered inputs by logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate dependency records associate those requests with child logical call IDs, so resolving a child never rewrites the parent's reply.
+A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/execution/call.ts) as a function call. Only functions can suspend to request children, so only functions create requests. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The retry budget belongs to the logical call. One function, `settle`, decides what follows when an attempt ends without an answer or the pipeline reopens: `Retrying` with budget left, otherwise `Failed` after a declared failure and `Indeterminate` without a reply. It reads how the attempt ended from the last physical call, so a new retry policy can't change what happened. Each [physical call](packages/pipelines/src/internal/execution/attempt.ts) records an attempt for each of its ordered inputs, with the logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate request rows link it to its child logical calls, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 
@@ -109,7 +124,7 @@ For outside-TI, supply time as data. A policy emits `readyAt` as an absolute tim
 
 Each physical call occupies a slot and charges usage. Resuming after a reported suspension continues the same logical attempt with a new physical ID. Even a graceful shutdown can follow an external side effect, so the engine never refunds a start.
 
-On open, the engine loads [charges, outbound leases and completion receipts](packages/pipelines/src/internal/local/assignments.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds demand or guarantees exactly-once external effects.
+On open, the engine loads [charges, outbound leases and reports](packages/pipelines/src/internal/storage/assignments.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds demand or guarantees exactly-once external effects.
 
 ### A lease gives an outbound worker the right to report one physical call
 

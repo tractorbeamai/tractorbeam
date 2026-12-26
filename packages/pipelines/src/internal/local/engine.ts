@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Order from "effect/Order";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -20,17 +21,16 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { Database } from "../database/database.ts";
-import * as SqlDatabase from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
 import * as PipelineEngine from "../engine.ts";
 import * as PhysicalCall from "../execution/attempt.ts";
-import * as Work from "../execution/work.ts";
 import { Requirements } from "../fn.ts";
 import type { Fields, Query } from "../query/query.ts";
 import { Observers } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
 import { resourceBudgets, fifo, type Item } from "../scheduling/scheduler.ts";
+import type { Lease } from "../storage/assignments.ts";
+import * as Storage from "../storage/storage.ts";
 import {
   type PhysicalRpc,
   Rejected,
@@ -49,15 +49,15 @@ export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/pipelines/internal/assignments/Unschedulable",
 )("Unschedulable", { tag: Schema.String, logicalCallId: PhysicalCall.logicalCallId }) {}
 
-const DatabaseLayer = SqlDatabase.layer.pipe(
-  Layer.catchTag("DatabaseError", (cause) =>
-    Layer.effectContext<Database, EngineError, never>(EngineError.make({ cause })),
+const StorageLayer = Storage.layer.pipe(
+  Layer.catchTag("StorageError", (cause) =>
+    Layer.effectContext<Storage.Storage, EngineError, never>(EngineError.make({ cause })),
   ),
 );
 
-export const layerSql = withDatabase(DatabaseLayer);
+export const layerSql = withStorage(StorageLayer);
 
-function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
+function withStorage<E, R>(storage: Layer.Layer<Storage.Storage, E, R>) {
   function local<P extends Worker.Implemented, Id, Err, Services>(
     pipeline: P & {
       layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
@@ -99,7 +99,7 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
 
         return engine;
       }),
-    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(database)]));
+    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(storage)]));
 
     return Worker.Rpcs in source ? Engine : source.layer.pipe(Layer.provide(Engine));
   }
@@ -148,7 +148,7 @@ export function run<P extends Worker.Implemented, Id, StorageError, ProvidersErr
   program: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | EngineError | SqlError.SqlError | StorageError | ProvidersError> {
   // Only the engine sees `storage`, so a function can use a SqlClient of its own.
-  const engine = withDatabase(DatabaseLayer.pipe(Layer.provide(options.storage)))(pipeline);
+  const engine = withStorage(StorageLayer.pipe(Layer.provide(options.storage)))(pipeline);
   const Live = Layer.provideMerge(engine, options.providers);
 
   // TypeScript can't subtract generic services. The options above require each one.
@@ -183,6 +183,11 @@ export const layerAssignments = <S extends Worker.Source<Procedure>>(source: S) 
     ),
     Layer.unwrap,
   );
+
+const longestReady = Order.mapInput(
+  Order.Number,
+  ({ row }: { readonly row: { readonly readyAt: number } }) => row.readyAt,
+);
 
 type Registered = Effect.Success<ReturnType<typeof LocalPipeline.make>>;
 
@@ -255,7 +260,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const worker = Worker.from(source);
   const group = worker[Worker.Rpcs];
 
-  const db = yield* Database;
+  const storage = yield* Storage.Storage;
   const observers = yield* Observers;
 
   const assignments = yield* Assignments.make(
@@ -265,14 +270,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const scope = yield* Effect.scope;
   const pipelines = new Map<string, Registered>();
 
-  // The work of each pipeline that can have any.
-  const works = () =>
-    [...pipelines.values()].flatMap(({ plan, work }) =>
-      plan.functions.length || plan.outboxes.length ? [work] : [],
-    );
-
-  const awaited = () => [...pipelines.values()].flatMap((pipeline) => [...pipeline.awaited()]);
-
   const lookup = (tag: string): Effect.Effect<Procedure> => {
     const rpc = group.requests.get(tag);
     return rpc
@@ -281,11 +278,22 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   };
 
   const budgets = yield* resourceBudgets(
-    db,
-    assignments,
+    storage,
+    assignments.charges,
     worker[Worker.Resources],
-    // A grant holds capacity while its call runs.
-    () => Assignments.holders(pipelines),
+    // A grant holds capacity while its call runs. So does any lease whose pipeline hasn't
+    // registered.
+    Effect.gen(function* () {
+      const unopened = yield* assignments.listUnopenedLeases([...pipelines.keys()]);
+
+      const running = yield* Effect.forEach(
+        pipelines.values(),
+        (pipeline) => pipeline.listRunningPhysicalCalls,
+        { concurrency: 1 },
+      );
+
+      return [...unopened, ...running.flat()].map(({ physicalCallId }) => physicalCallId);
+    }),
   );
 
   let { nextGrant } = assignments;
@@ -309,32 +317,25 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const queue = Effect.fnUntraced(function* (now: number) {
     const items: Item[] = [];
     const refused = new Map<Omit<Item, "demands">, EngineError>();
-    const active = works();
 
-    if (!active.length) {
-      return { items, refused };
-    }
-
-    // Calls that became ready together start in the order their pipeline created
-    // them, grouped by function so that they can share a batch.
-    const rows = yield* db.rows(
-      Work.queue(active, awaited(), now),
-      "readyAt",
-      "place",
-      "first",
-      "sequence",
+    const waiting = yield* Effect.forEach(
+      pipelines,
+      ([name, pipeline]) =>
+        Effect.map(pipeline.listReady(now), (rows) => rows.map((row) => ({ name, pipeline, row }))),
+      { concurrency: 1 },
     );
 
-    for (const row of rows) {
-      const { pipeline, functionId } = row;
-      const rpc = yield* lookup(functionId);
-      const call = yield* pipelines.get(pipeline)!.attempt(row);
-      const demands = yield* Effect.result(budgets.prepare(functionId, call.input));
+    // Calls that became ready together start in the order their pipeline created them,
+    // grouped by function so that they can share a batch. The sort keeps that order.
+    for (const { name, pipeline, row } of Arr.sort(waiting.flat(), longestReady)) {
+      const rpc = yield* lookup(row.functionId);
+      const call = yield* pipeline.attempt(row);
+      const demands = yield* Effect.result(budgets.prepare(row.functionId, call.input));
 
       if (Result.isFailure(demands)) {
-        refused.set({ pipeline, rpc, call }, EngineError.make({ cause: demands.failure }));
+        refused.set({ pipeline: name, rpc, call }, EngineError.make({ cause: demands.failure }));
       } else {
-        items.push({ pipeline, rpc, call, demands: demands.success });
+        items.push({ pipeline: name, rpc, call, demands: demands.success });
       }
     }
 
@@ -342,9 +343,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   const nextDue = Effect.fnUntraced(function* (now: number) {
-    const active = works();
-    const [next] = active.length ? yield* db.rows(Work.next(active, now)) : [];
-    return next?.at ?? Infinity;
+    const times = yield* Effect.forEach(
+      pipelines.values(),
+      (pipeline) => pipeline.getNextDueTime(now),
+      { concurrency: 1 },
+    );
+
+    return Math.min(...times.map((at) => at ?? Infinity));
   });
 
   // Whether these members of one batch can all still start.
@@ -358,8 +363,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   ) {
     if (yield* waits(batch)) {
       const ids = batch.map(({ call }) => call.logicalCallId);
-      const { pipeline, rpc } = batch[0]!;
-      yield* pipelines.get(pipeline)!.stop(rpc._tag, ids, error);
+      yield* pipelines.get(batch[0]!.pipeline)!.stop(ids, error);
     }
   });
 
@@ -373,7 +377,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   const settleLeased = Effect.fnUntraced(function* (
-    lease: Assignments.Lease,
+    lease: Lease,
     outcome: PhysicalCall.Outcome,
     at: number,
     exit?: Schema.Json,
@@ -426,11 +430,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       item: Item,
       request: Effect.Success<ReturnType<typeof payload>>,
     ) => Effect.Effect<
-      (
-        running: PhysicalCall.Running,
-        grant: number,
-        at: number,
-      ) => { lease?: Assignments.Lease; value: A },
+      (running: PhysicalCall.Running, grant: number, at: number) => { lease?: Lease; value: A },
       Schema.SchemaError
     >,
   ) {
@@ -681,14 +681,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       }
 
       const registered = yield* LocalPipeline.make(pipeline, {
-        db,
+        storage,
         assignments,
         observers,
         scope,
         exclusive,
         wake,
         stopped: Deferred.await(stopped),
-        place: pipelines.size,
         retry: (id) => Context.get(procedures.get(id)!.annotations, Requirements).retry,
       });
 

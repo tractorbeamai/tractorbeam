@@ -30,10 +30,9 @@
     { "file": "scripts/test/fixtures/*.ts", "exports": ["*"] },
   ],
   // The packages have no other duplicated code, so any clone fails. Each example
-  // stands alone, so examples repeat their setup. The engine's work queries are each
-  // written out in full, so that one can be read without the others.
+  // stands alone, so examples repeat their setup.
   "duplicates": {
-    "ignore": ["examples/**", "packages/pipelines/src/internal/execution/work.ts"],
+    "ignore": ["examples/**"],
     "threshold": 0.01,
   },
   "health": {
@@ -43,11 +42,6 @@
     // at their current complexity. Lower a ceiling, or remove it, as its
     // function gets simpler.
     "thresholdOverrides": [
-      {
-        "files": ["packages/pipelines/src/internal/database/sqlite/query.ts"],
-        "functions": ["compile"],
-        "maxCognitive": 16,
-      },
       {
         "files": ["packages/pipelines/src/internal/query/query.ts"],
         "functions": ["atPath"],
@@ -92,12 +86,10 @@
         "name": "worker-protocol",
         "patterns": ["packages/pipelines/src/internal/worker/protocol.ts"],
       },
-      { "name": "database", "patterns": ["packages/pipelines/src/internal/database/database.ts"] },
       {
-        "name": "sqlite",
-        "root": "packages/pipelines/src/internal/database/sqlite",
+        "name": "storage",
+        "root": "packages/pipelines/src/internal/storage",
         "patterns": ["**"],
-        "publicFiles": ["database.ts"],
       },
       {
         "name": "local-engine",
@@ -116,17 +108,15 @@
       // The engine contract names the pipeline and inbox types without loading them.
       { "from": "execution", "allow": [], "allowTypeOnly": ["pipelines-internal", "pipelines"] },
       { "from": "worker-protocol", "allow": ["execution"] },
-      // Only the local engine selects SQLite. Only SQLite imports the compiler.
-      // The database knows nothing of functions, plans or scheduling.
-      { "from": "database", "allow": ["execution"] },
-      { "from": "sqlite", "allow": ["database", "execution"] },
+      // Storage knows what a call is, but nothing of plans, workers or scheduling.
+      { "from": "storage", "allow": ["execution"] },
       {
         "from": "local-engine",
-        "allow": ["sqlite", "database", "pipelines-internal", "execution", "worker-protocol"],
+        "allow": ["storage", "pipelines-internal", "execution", "worker-protocol"],
       },
       {
         "from": "pipelines-internal",
-        "allow": ["execution", "worker-protocol", "database"],
+        "allow": ["execution", "worker-protocol", "storage"],
         "allowTypeOnly": ["pipelines"],
       },
       {
@@ -156,8 +146,7 @@
           "execution",
           "worker-protocol",
           "local-engine",
-          "database",
-          "sqlite",
+          "storage",
         ],
       },
     ],

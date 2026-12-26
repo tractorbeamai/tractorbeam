@@ -186,10 +186,14 @@ export const Input = (query: Query<Fields>) =>
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
   });
 
+/** The rows of an outbox's query as its deliveries record them. */
+export const encodeRows = ({ schema }: Query<Fields>, rows: readonly unknown[]) =>
+  Schema.encodeUnknownEffect(schema.pipe(Schema.toType, Schema.toCodecJson, Schema.Array))(rows);
+
 // The changes for rows that gained or lost this many copies.
 export function changes(
   { schema }: Query<Fields>,
-  rows: readonly { readonly row: unknown; readonly copies: number | null }[],
+  rows: readonly { readonly row: unknown; readonly copies: number }[],
 ) {
   const decode = schema.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeUnknownOption);
 
@@ -198,8 +202,8 @@ export function changes(
     const found = decode(row, { onExcessProperty: "error" });
 
     return Option.toArray(found).flatMap((row) =>
-      Array.from({ length: Math.abs(copies!) }, () => ({
-        _tag: copies! < 0 ? ("Remove" as const) : ("Insert" as const),
+      Array.from({ length: Math.abs(copies) }, () => ({
+        _tag: copies < 0 ? ("Remove" as const) : ("Insert" as const),
         row,
       })),
     );

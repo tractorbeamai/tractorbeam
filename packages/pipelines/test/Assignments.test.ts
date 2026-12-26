@@ -10,8 +10,8 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database } from "../src/internal/database/database.ts";
 import { layerAssignments, Unschedulable } from "../src/internal/local/engine.ts";
+import { Storage as Stored } from "../src/internal/storage/storage.ts";
 import { Client } from "../src/internal/worker/outbound.ts";
 import {
   Control,
@@ -422,12 +422,12 @@ function pauseFirstDecision() {
   let first = true;
 
   const Paused = Layer.effect(
-    Database,
-    Effect.map(Database, (db) =>
-      Database.of({
-        ...db,
-        rows: (view, ...order) =>
-          db.rows(view, ...order).pipe(
+    Stored,
+    Effect.map(Stored, (stored) =>
+      Stored.of({
+        ...stored,
+        listRows: (view) =>
+          stored.listRows(view).pipe(
             Effect.tap(() => {
               if (first && "id" in view && view.id === "policy") {
                 first = false;

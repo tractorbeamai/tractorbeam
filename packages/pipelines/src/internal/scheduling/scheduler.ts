@@ -5,13 +5,14 @@ import * as Equal from "effect/Equal";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 
-import type { Database } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
 import type * as PhysicalCall from "../execution/attempt.ts";
 import { Requirements } from "../fn.ts";
-import type { Assignments, Charge, Holders, Ledger } from "../local/assignments.ts";
 import { eq, type Fields, from, type Query, type Source, view } from "../query/query.ts";
 import { project } from "../query/value.ts";
+import type { Charge, Charges } from "../storage/assignments.ts";
+import type { Storage } from "../storage/storage.ts";
+import type { StorageError } from "../storage/transaction.ts";
 import type { Procedure } from "../worker/protocol.ts";
 import * as Resource from "./resource.ts";
 
@@ -93,18 +94,27 @@ type Budget = {
 // One policy's decision about a candidate, over the charges recorded so far.
 // `active` names the physical calls that hold a slot.
 const decide = Effect.fnUntraced(function* (
-  db: Database["Service"],
-  charges: Ledger,
+  { listRows }: Pick<Storage["Service"], "listRows">,
+  charges: Charges,
   tables: Budget["tables"],
   policy: Query<Fields>,
-  { active, pending, candidate, now }: Resource.Observation & { readonly active: Holders },
+  {
+    active,
+    pending,
+    candidate,
+    now,
+  }: Resource.Observation & { readonly active: readonly string[] },
 ) {
   const Input = Schema.Struct({ demand: charges.schema.fields.demand });
   const Clock = Schema.Struct({ now: Schema.Finite });
+  const Id = Schema.Struct({ id: Schema.String });
   const admitted = from(charges).select(({ grant, at, demand }) => ({ grant, at, demand }));
 
   const held = from(charges)
-    .whereExists(active, (charge, holder) => eq(charge.physicalCallId, holder.id))
+    .whereExists(
+      { id: "holders", schema: Id, values: active.map((id) => ({ id })) },
+      (charge, holder) => eq(charge.physicalCallId, holder.id),
+    )
     .select(({ grant, at, demand }) => ({ grant, at, demand }));
 
   const inputs = (demands: readonly unknown[]) => ({
@@ -120,7 +130,7 @@ const decide = Effect.fnUntraced(function* (
     [tables.clock.id, { schema: Clock, values: [{ now }] }],
   ]);
 
-  const rows = yield* db.rows(view("policy", policy, { sources }));
+  const rows = yield* listRows(view("policy", policy, { sources }));
 
   return yield* Effect.try({
     try: () => Resource.decision(rows),
@@ -129,11 +139,11 @@ const decide = Effect.fnUntraced(function* (
 }, EngineError.refail);
 
 export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
-  db: Database["Service"],
-  { ledgers }: Assignments,
+  storage: Pick<Storage["Service"], "listRows">,
+  charges: ReadonlyMap<string, Charges>,
   resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
   // The physical calls that hold a slot now.
-  active: () => Holders,
+  listHolders: Effect.Effect<readonly string[], StorageError>,
 ) {
   const requirements = new Map<
     string,
@@ -207,10 +217,11 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
     now: number,
   ) {
     const decisions: Resource.Decision[] = [];
+    const active = items[0].demands.size ? yield* listHolders : [];
 
     for (const [budget, { plans }] of items[0].demands) {
       const observation = {
-        active: active(),
+        active,
         now,
         candidate: items.map(({ demands }) => demands.get(budget)!.row),
         pending: pending.flatMap(({ demands }) => {
@@ -220,14 +231,14 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
       };
 
       for (const plan of plans) {
-        const charges = ledgers.get(budget.key)!;
-        const decision = yield* decide(db, charges, budget.tables, plan, observation);
+        const spent = charges.get(budget.key)!;
+        const decision = yield* decide(storage, spent, budget.tables, plan, observation);
         decisions.push(decision);
       }
     }
 
     return Resource.combine(decisions, now);
-  });
+  }, EngineError.refail);
 
   return { prepare, charge, weigh };
 });

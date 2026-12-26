@@ -79,17 +79,6 @@ export function expression<S extends Schema.Schema<unknown>, R extends string>(
 
 type Scalar = string | number | boolean;
 
-/** One value of this schema, built from its fields. */
-export const object = <S extends Schema.Schema<unknown>, R extends string>(
-  schema: S,
-  fields: Readonly<Record<string, Scalar | Expression<unknown, R>>>,
-) =>
-  expression<S, R>(schema, {
-    op: "object",
-    keys: Object.keys(fields),
-    args: Object.values(fields).map(operand),
-  });
-
 export type AggregateNode = {
   readonly op: "count" | "sum" | "min" | "max" | "avg" | "arrayAgg";
   readonly value: Node;
@@ -633,23 +622,18 @@ export type Source =
   | View<any>
   // Rows from outside the database. A number that varies, such as the time, belongs in
   // one: a literal would make the database compile the query again for each value.
-  | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] }
-  // Every row of each source, with duplicates. The schema names their shared columns.
-  | { readonly schema: Schema.Schema<any>; readonly unionAll: readonly Source[] }
-  // One row for each `key` among the views: the first one listed, taking the views in turn.
-  // A view lists its rows here in the order that `rows` returns them.
-  | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
-  // Each distinct `id` in `from`, and every one that rows of `join` lead to, from their
-  // `parent` to their `child`.
-  | { readonly withRecursive: { readonly from: Source; readonly join: Source } };
+  | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] };
 
-// What a call in a query reads: at most one value for each key.
+// What a call in a query reads: at most one row for each key, once its outcome is final. A
+// row that reads any other key waits.
 export type Lookup = {
   readonly key: KeyParts;
-  readonly recorded: Query<{ key: Schema.Schema<string>; value: Schema.Schema<any> }>;
-  // The keys whose value, or lack of one, is final. A row that reads any other
-  // key without a value waits.
-  readonly settled: Query<{ key: Schema.Schema<string> }>;
+  readonly answers: Query<{
+    key: Schema.Schema<string>;
+    // Whether it has a value.
+    succeeded: Schema.Schema<boolean>;
+    value: Schema.Schema<any>;
+  }>;
 };
 
 export interface View<A, F extends Fields = Fields> {
