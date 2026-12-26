@@ -6,8 +6,13 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution, logicalCallId, physicalCallId, physicalCalls } from "./execution/attempt.ts";
-import { type Retry, validateRetry } from "./execution/call.ts";
+import { type Retry, validateRetry } from "./execution/logicalCall.ts";
+import {
+  Execution,
+  logicalCallId,
+  physicalCallId,
+  physicalCalls,
+} from "./execution/physicalCall.ts";
 import {
   type Evaluation,
   invoke,

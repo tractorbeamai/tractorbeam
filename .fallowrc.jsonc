@@ -76,8 +76,8 @@
         "root": "packages/pipelines/src/internal",
         "patterns": [
           "engine.ts",
-          "execution/attempt.ts",
-          "execution/call.ts",
+          "execution/physicalCall.ts",
+          "execution/logicalCall.ts",
           "execution/replay.ts",
           "query/**",
         ],

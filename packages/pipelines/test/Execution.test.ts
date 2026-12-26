@@ -1,11 +1,9 @@
 import { expect, it } from "@effect/vitest";
 import * as Fn from "@tractorbeam/pipelines/Fn";
 import * as Effect from "effect/Effect";
-import * as Match from "effect/Match";
 import * as Schema from "effect/Schema";
 
-import * as PhysicalCall from "../src/internal/execution/attempt.ts";
-import type * as LogicalCall from "../src/internal/execution/call.ts";
+import * as PhysicalCall from "../src/internal/execution/physicalCall.ts";
 import { from } from "../src/internal/query/query.ts";
 import * as Pipeline from "../src/internal/registration/pipeline.ts";
 import * as PipelinePlan from "../src/internal/registration/plan.ts";
@@ -35,66 +33,59 @@ it.effect("the database allows only the attempt number that a call would start w
     yield* openAssignments(new Map());
     const history = yield* openPipeline(pipeline.name, plan.tables);
 
-    const statuses: readonly LogicalCall.Decision["status"][] = [
-      { _tag: "Queued" },
-      { _tag: "Retrying", error: "no" },
-      { _tag: "Suspended" },
-      { _tag: "Running" },
-      { _tag: "Stopped", reason: "no" },
-      { _tag: "Indeterminate" },
-      { _tag: "Failed", error: "no" },
-      { _tag: "Succeeded", value: 1 },
-    ];
+    // How each attempt ends, and the status that gives its logical call.
+    const cases = [
+      { status: { _tag: "Queued" } },
+      { ended: { status: "Failed", result: "no", retryAt: 0 }, status: { _tag: "Retrying" } },
+      { ended: { status: "Suspended" }, status: { _tag: "Suspended" } },
+      { ended: undefined, status: { _tag: "Running" } },
+      { ended: { status: "Indeterminate" }, status: { _tag: "Stopped", reason: "no" } },
+      { ended: { status: "Indeterminate" }, status: { _tag: "Indeterminate" } },
+      { ended: { status: "Failed", result: "no" }, status: { _tag: "Failed", error: "no" } },
+      { ended: { status: "Succeeded", result: 1 }, status: { _tag: "Succeeded", value: 1 } },
+    ] as const;
 
-    const ids = statuses.map((_, n) => uuid(n));
+    const ids = cases.map((_, n) => uuid(n));
 
     yield* transaction(
       Effect.gen(function* () {
         yield* history.setFunctions([{ id: Job.id, outbox: false }]);
 
-        for (const [n, status] of statuses.entries()) {
+        for (const [n, { status, ...started }] of cases.entries()) {
           const logicalCallId = uuid(n);
           const physicalCallId = uuid(100 + n);
-          const call = { logicalCallId, attempt: 1, readyAt: 0 };
 
-          yield* history.createCall({
-            ...call,
+          yield* history.createLogicalCall({
+            logicalCallId,
             functionId: Job.id,
             memoKey: uuid(n),
-            sequence: n,
             input: n,
             since: undefined,
+            readyAt: 0,
             trace: undefined,
           });
 
-          if (status._tag !== "Queued") {
-            const running = PhysicalCall.running(Job.id, physicalCallId, 0, [
-              { ...call, input: n, trace: undefined },
-            ]);
+          if ("ended" in started) {
+            yield* history.createPhysicalCall(
+              PhysicalCall.running(Job.id, physicalCallId, 0, [
+                { logicalCallId, input: n, attempt: 1, readyAt: 0, trace: undefined },
+              ]),
+            );
 
-            yield* history.createPhysicalCall(running);
-
-            if (status._tag !== "Running") {
-              const result = Match.value(status).pipe(
-                Match.tag("Succeeded", () => ({ _tag: "Success", success: 1 })),
-                Match.tag("Suspended", () => null),
-                Match.orElse(() => ({ _tag: "Failure", failure: "no" })),
-              );
-
-              yield* history.updatePhysicalCall({ ...running, status: "completed" }, [result]);
+            if (started.ended) {
+              yield* history.updatePhysicalCall(physicalCallId, 0, [started.ended]);
             }
           }
 
-          if (["Retrying", "Stopped", "Indeterminate", "Failed"].includes(status._tag)) {
-            yield* history.setDecision({ ...call, status }, status as Schema.Json);
+          if (status._tag === "Stopped") {
+            yield* history.setStopReason([logicalCallId], status.reason);
           }
 
-          // An answered request lets a suspended call resume.
+          // An answered request lets a suspended logical call resume.
           yield* history.createRequest({
             parentLogicalCallId: logicalCallId,
-            sequence: 0,
             physicalCallId,
-            childLogicalCallId: uuid(statuses.length - 1),
+            childLogicalCallId: uuid(cases.length - 1),
             request: { functionId: Job.id, input: 0 },
           });
         }
@@ -102,10 +93,10 @@ it.effect("the database allows only the attempt number that a call would start w
     );
 
     const { logicalCalls } = relations(pipeline.name);
-    const derived = yield* listRows(from(logicalCalls).select((call) => call));
+    const derived = yield* listRows(from(logicalCalls).select((row) => row));
 
     expect(derived.map(({ logicalCallId, status }) => [logicalCallId, status])).toEqual(
-      ids.map((id, n) => [id, statuses[n]]),
+      ids.map((id, n) => [id, cases[n]!.status]),
     );
 
     const ready = yield* history.listReadyAttempts([], 0);
@@ -116,8 +107,8 @@ it.effect("the database allows only the attempt number that a call would start w
       [uuid(2), 1],
     ]);
 
-    // Nothing uses the queued call, so it can only start while a query waits for it.
-    const idle = yield* history.listIdleCalls([]);
+    // Nothing uses the queued logical call, so it can only start while a query waits for it.
+    const idle = yield* history.listIdleLogicalCalls([]);
     const needed = yield* history.listReadyAttempts(idle, 0);
     expect(idle).toEqual([uuid(0)]);
     expect(needed.map(({ logicalCallId }) => logicalCallId)).toEqual([uuid(1), uuid(2)]);

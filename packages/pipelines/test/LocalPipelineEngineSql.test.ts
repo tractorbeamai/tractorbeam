@@ -474,7 +474,7 @@ for (const transport of ["local", "HTTP"]) {
           const history = yield* service.evaluate(physical);
 
           expect(history).toMatchObject([
-            { physicalCallId: first.physicalCallId, status: "indeterminate" },
+            { physicalCallId: first.physicalCallId, status: { _tag: "Indeterminate" } },
           ]);
 
           expect(executions).toHaveLength(2);
@@ -670,8 +670,8 @@ for (const [transport, interrupted] of [
             expect(
               physicalCalls.find((p) => p.physicalCallId === edge.physicalCallId),
             ).toMatchObject({
-              status: "completed",
-              calls: [{ logicalCallId: id, attempt: 1 }],
+              status: { _tag: "Completed" },
+              attempts: [{ logicalCallId: id, attempt: 1 }],
             });
           }
         }).pipe(Effect.provide(Engine));
@@ -1008,8 +1008,8 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
       const snapshot = yield* service.snapshot(unknown);
       expect(writes).toBe(1);
-      expect(calls).toMatchObject([{ status: "indeterminate" }]);
-      const id = calls[0]!.calls[0].logicalCallId;
+      expect(calls).toMatchObject([{ status: { _tag: "Indeterminate" } }]);
+      const id = calls[0]!.attempts[0].logicalCallId;
       expect(snapshot).toEqual([{ id }]);
     }).pipe(Effect.provide(Engine));
   }).pipe(Effect.provide(Sql));
@@ -1131,9 +1131,9 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
         const attempt = { logicalCallId: ids[i], attempt: i === 1 ? 2 : 1 };
         expect(execution.attempts).toMatchObject([attempt]);
         const call = calls.find((c) => c.physicalCallId === execution.physicalCallId)!;
-        expect(call).toMatchObject({ status: "completed", calls: [attempt] });
+        expect(call).toMatchObject({ status: { _tag: "Completed" }, attempts: [attempt] });
 
-        expect(call.calls[0].result).toEqual(
+        expect(call.attempts[0].result).toEqual(
           Option.some(i === 0 ? Result.fail("lost acknowledgement") : Result.succeed(undefined)),
         );
       }

@@ -51,7 +51,7 @@ export type Node =
   | { readonly memoKey: string; readonly argument: Node }
   | { readonly call: string; readonly argument: Node };
 
-// What a call's memo key covers: `prefix`, then the named input fields or the whole input.
+// What a logical call's memo key covers: `prefix`, then the named input fields or the whole input.
 export type KeyParts = {
   readonly prefix: readonly Schema.Json[];
   readonly fields?: readonly string[];
@@ -624,7 +624,7 @@ export type Source =
   // one: a literal would make the database compile the query again for each value.
   | { readonly schema: Schema.Schema<any>; readonly values: readonly unknown[] };
 
-// What a call in a query reads: at most one row for each key, once its outcome is final. A
+// What a function call in a query reads: at most one row for each key, once its outcome is final. A
 // row that reads any other key waits.
 export type Lookup = {
   readonly key: KeyParts;
@@ -1040,7 +1040,7 @@ export type Output<P extends Fields, F extends Fields> =
     };
 
 // Registration needs possible dependencies even for branches with no rows.
-// Only the database knows which calls a particular input actually demands.
+// Only the database knows which logical calls a particular input actually demands.
 export function calledFunctions({ [Plan]: { steps, select } }: Query<Fields>) {
   const names = new Set<string>();
 

@@ -55,6 +55,8 @@ export type Table<A> = {
   readonly id: string;
   readonly schema: Schema.Schema<A>;
   readonly key: readonly string[];
+  /** A column whose values, if any, are also distinct. */
+  readonly unique?: string;
 };
 
 const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
@@ -442,7 +444,7 @@ export const make = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, defin
       const found = yield* compileView(transient(lookup.answers), values);
       const value = encodeColumn("a.value", found.columns.get("value")!);
 
-      // A recorded JSON null is an answer. Only a call without one has a SQL null.
+      // A recorded JSON null is an answer. Only a logical call without one has a SQL null.
       answers.set(name, {
         recorded: {
           ...found,
@@ -625,14 +627,18 @@ export const make = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, defin
     /** Lets queries read a table or view that hand-written SQL defines. */
     defineRelation,
     /** Fails if the file already holds a table with other columns. */
-    defineTable: Effect.fnUntraced(function* ({ id, schema, key }: Table<any>) {
+    defineTable: Effect.fnUntraced(function* ({ id, schema, key, unique }: Table<any>) {
       const fields = Array.from(
         columnsOf(schema),
         ([name, kind]) => `${quoted(name)} ${types[kind]}`,
       );
 
-      const primary = `PRIMARY KEY (${key.map(quoted).join(", ")})`;
-      const exists = yield* define("TABLE", id, `(${[...fields, primary].join(", ")})`);
+      const constraints = [
+        `PRIMARY KEY (${key.map(quoted).join(", ")})`,
+        ...(unique === undefined ? [] : [`UNIQUE (${quoted(unique)})`]),
+      ];
+
+      const exists = yield* define("TABLE", id, `(${[...fields, ...constraints].join(", ")})`);
       defineRelation(id, schema, exists);
     }),
     /** Define views after their sources. A failing query fails when it's read. */

@@ -67,8 +67,8 @@ export const run = Effect.gen(function* () {
 
   const attempts = yield* pipeline.evaluate(
     Query.from(AnalyzeTrace.physicalCalls)
-      .unnest((p) => ({ call: p.calls }))
-      .select((p) => ({ attempt: p.call.attempt })),
+      .unnest((p) => ({ member: p.attempts }))
+      .select((p) => ({ attempt: p.member.attempt })),
   );
 
   // An insert is done once its changes are in the outbox. Wait for the writes too.

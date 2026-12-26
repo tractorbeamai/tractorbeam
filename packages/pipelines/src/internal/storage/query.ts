@@ -221,7 +221,7 @@ function arithmetic(op: "add" | "sub" | "mul" | "div", a: string, b: string) {
   return `(${real ? a : `CAST(${a} AS REAL)`} ${symbol} ${b})`;
 }
 
-// Only a call can withhold a value. Blobs are disjoint from every column encoding,
+// Only a function call can withhold a value. Blobs are disjoint from every column encoding,
 // including SQL NULL (a successful null). Neither marker escapes the current step.
 const pending = "x'00'";
 const ended = "x'01'";
@@ -566,7 +566,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     add(selectAll(include(names.answers(functionId, includeFailures))));
 
   // Name repeated operands once. A lifted computation must retain the guard of
-  // its branch, including when an earlier argument is still waiting for a call.
+  // its branch, including when an earlier argument is still waiting for an answer.
   function expr(root: Node, path: Scope, windows: ReadonlyMap<Node, Value>): Value {
     const bindings: string[] = [];
     let from = "";
@@ -585,7 +585,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     }
 
     function logical(args: readonly Node[], identity: number, guard?: string): Value {
-      // Plain comparisons have no calls or arithmetic to guard. SQLite can
+      // Plain comparisons have no function calls or arithmetic to guard. SQLite can
       // evaluate these directly, including the engine's status filters.
       if (args.every(simplePredicate)) {
         const terms = args.map((arg) => plain(read(arg)));
@@ -1129,7 +1129,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     }
   }
 
-  // Nested paths and call results have a JSON representation until the output
+  // Nested paths and answers have a JSON representation until the output
   // schema tells us which SQLite scalar to expose to the next view.
   function finish(): Compiled {
     for (const [name, kind] of output ?? []) {

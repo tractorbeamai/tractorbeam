@@ -79,8 +79,8 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       const attempts = yield* service.evaluate(
         Query.from(parent.physicalCalls)
-          .unnest((p) => ({ call: p.calls }))
-          .select((p) => ({ attempt: p.call.attempt })),
+          .unnest((p) => ({ member: p.attempts }))
+          .select((p) => ({ attempt: p.member.attempt })),
       );
 
       expect(rows).toEqual([{ id: 5 }]);
@@ -105,7 +105,7 @@ it.effect("a singleton batch rejects suspension without losing the assignment", 
     const { token } = yield* client.Acquire();
 
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.definition[RpcId]))(
-      Exit.succeed([{ _tag: "Suspended", calls: [{ functionId: "Child", input: "one" }] }]),
+      Exit.succeed([{ _tag: "Suspended", requests: [{ functionId: "Child", input: "one" }] }]),
     );
 
     const error = yield* Effect.flip(client.Complete({ token, exit }));

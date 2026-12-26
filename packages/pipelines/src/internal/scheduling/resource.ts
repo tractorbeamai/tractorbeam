@@ -6,7 +6,7 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { named } from "../engine.ts";
-import { Execution } from "../execution/attempt.ts";
+import { Execution } from "../execution/physicalCall.ts";
 import { calledFunctions, type Fields, inputs, type Query } from "../query/query.ts";
 import { Build, type Policy, policyTables, type Tables } from "./policy.ts";
 
@@ -30,7 +30,7 @@ export type Demand = {
   readonly plans: readonly Query<Fields>[];
 };
 
-// What a policy reads besides the charges on record and the calls that hold a slot.
+// What a policy reads besides the charges on record and the physical calls that hold a slot.
 export type Observation = {
   // Demands, one for each logical input.
   readonly pending: readonly unknown[];

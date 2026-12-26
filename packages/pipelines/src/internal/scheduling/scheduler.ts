@@ -6,7 +6,7 @@ import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 
 import { EngineError } from "../engine.ts";
-import type * as PhysicalCall from "../execution/attempt.ts";
+import type * as PhysicalCall from "../execution/physicalCall.ts";
 import { Requirements } from "../fn.ts";
 import { eq, type Fields, from, type Query, type Source, view } from "../query/query.ts";
 import { project } from "../query/value.ts";
@@ -16,39 +16,39 @@ import type { StorageError } from "../storage/transaction.ts";
 import type { Procedure } from "../worker/protocol.ts";
 import * as Resource from "./resource.ts";
 
-export type Item = Demand & { rpc: Procedure; call: PhysicalCall.Attempt };
+export type Item = Demand & { rpc: Procedure; attempt: PhysicalCall.Attempt };
 type Batch = Arr.NonEmptyReadonlyArray<Item>;
 
 const compareScores = Order.Array(Order.Number);
 
-// Pack adjacent calls only. The queue is finite, so flush a partial batch immediately.
+// Pack adjacent attempts only. The queue is finite, so flush a partial batch immediately.
 function batchAt(pending: readonly Item[], index: number) {
   const first = pending[index]!;
-  const calls: [Item, ...Item[]] = [first];
+  const selected: [Item, ...Item[]] = [first];
   const { batch } = Context.get(first.rpc.annotations, Requirements);
 
   if (!batch) {
-    return calls;
+    return selected;
   }
 
-  const key = batch.key && project(first.call.input, batch.key);
+  const key = batch.key && project(first.attempt.input, batch.key);
 
-  while (calls.length < batch.maxSize) {
-    const next = pending[index + calls.length];
+  while (selected.length < batch.maxSize) {
+    const next = pending[index + selected.length];
 
     if (
       !next ||
       first.pipeline !== next.pipeline ||
       first.rpc !== next.rpc ||
-      (batch.key && !Equal.equals(key, project(next.call.input, batch.key)))
+      (batch.key && !Equal.equals(key, project(next.attempt.input, batch.key)))
     ) {
       break;
     }
 
-    calls.push(next);
+    selected.push(next);
   }
 
-  return calls;
+  return selected;
 }
 
 export const fifo = Effect.fnUntraced(function* (
@@ -59,12 +59,12 @@ export const fifo = Effect.fnUntraced(function* (
   let high: readonly number[] | undefined;
 
   for (let i = 0; i < pending.length;) {
-    const calls = batchAt(pending, i);
-    let evaluation = yield* weigh(calls);
+    const selected = batchAt(pending, i);
+    let evaluation = yield* weigh(selected);
 
-    while (evaluation.status === "impossible" && calls.length > 1) {
-      calls.length = Math.floor(calls.length / 2);
-      evaluation = yield* weigh(calls);
+    while (evaluation.status === "impossible" && selected.length > 1) {
+      selected.length = Math.floor(selected.length / 2);
+      evaluation = yield* weigh(selected);
     }
 
     if (
@@ -72,10 +72,10 @@ export const fifo = Effect.fnUntraced(function* (
       (!high || compareScores(evaluation.scores ?? [], high) > 0)
     ) {
       high = evaluation.scores ?? [];
-      best = calls;
+      best = selected;
     }
 
-    i += calls.length;
+    i += selected.length;
   }
 
   return best;

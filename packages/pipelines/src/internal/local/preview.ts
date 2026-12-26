@@ -13,15 +13,15 @@ import * as Worker from "../worker/worker.ts";
 type Definition = { readonly id: string } & Required<Pipeline.Members>;
 
 type Preview = Effect.Success<typeof preview>;
-type Calls = PipelinePlan.History["logicalCalls"];
+type LogicalCalls = PipelinePlan.History["logicalCalls"];
 
-// How much of what these uses need is on record, and the calls still to create.
+// How much of what these uses need is on record, and the inputs without a logical call.
 const progress = Effect.fnUntraced(function* (
   storage: Preview,
   uses: readonly PipelinePlan.Uses[],
-  calls: Calls,
+  logicalCalls: LogicalCalls,
 ) {
-  // Different inputs can share a key. Execution creates their call from the first one listed.
+  // Different inputs can share a key. Execution creates their logical call from the first one listed.
   const demanded = new Map<string, { readonly input: unknown }>();
 
   for (const { view } of uses) {
@@ -33,7 +33,7 @@ const progress = Effect.fnUntraced(function* (
   }
 
   const recorded = yield* storage.listRows(
-    from(calls).select(({ memoKey, status }) => ({ key: memoKey, status: status._tag })),
+    from(logicalCalls).select(({ memoKey, status }) => ({ key: memoKey, status: status._tag })),
   );
 
   const counts = { answered: 0, unsuccessful: 0, pending: 0 };
@@ -90,7 +90,7 @@ const estimate = Effect.fnUntraced(function* (
   return Object.fromEntries(found.map(({ field, total }) => [field, total!]));
 });
 
-/** Distinct keys visible using only recorded answers. Later calls may depend on missing answers. */
+/** Distinct keys visible using only recorded answers. Later inputs may depend on missing answers. */
 export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   pipeline: Definition & Worker.Implemented,
   query?: Query<Fields>,
@@ -127,7 +127,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
 
         for (const name of histories.keys()) {
           if (!recorded && (!query || demanded.has(name))) {
-            changes.push({ kind: "New call history", name });
+            changes.push({ kind: "New logical call history", name });
           }
         }
 
@@ -156,7 +156,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);
 });
 
-/** Inspect stored outcomes without activating workers or recovering interrupted calls. */
+/** Inspect stored outcomes without activating workers or recovering interrupted physical calls. */
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
 
@@ -171,24 +171,27 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         yield* storage.openPipeline(pipeline.id, tables);
         const functions = [];
 
-        for (const [name, { logicalCalls, physicalCalls }] of histories) {
+        for (const [name, history] of histories) {
           const outcomes = yield* storage.listRows(
-            from(logicalCalls)
+            from(history.logicalCalls)
               .groupBy(({ status }) => ({ status: status._tag }))
-              .aggregate(() => ({ calls: count() })),
+              .aggregate(() => ({ logicalCalls: count() })),
           );
 
           const [starts] = yield* storage.listRows(
-            from(physicalCalls).aggregate(() => ({ total: count() })),
+            from(history.physicalCalls).aggregate(() => ({ total: count() })),
           );
 
-          const total = outcomes.reduce((sum, { calls }) => sum + calls, 0);
-          const succeeded = outcomes.find(({ status }) => status === "Succeeded")?.calls ?? 0;
-          const failed = outcomes.find(({ status }) => status === "Failed")?.calls ?? 0;
+          const total = outcomes.reduce((sum, { logicalCalls }) => sum + logicalCalls, 0);
+
+          const succeeded =
+            outcomes.find(({ status }) => status === "Succeeded")?.logicalCalls ?? 0;
+
+          const failed = outcomes.find(({ status }) => status === "Failed")?.logicalCalls ?? 0;
 
           functions.push({
             name,
-            calls: total,
+            logicalCalls: total,
             succeeded,
             failed,
             other: total - succeeded - failed,

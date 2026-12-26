@@ -437,12 +437,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const attempts = yield* service.evaluate(
         Query.from(score.physicalCalls)
-          .unnest((p) => ({ call: p.calls }))
+          .unnest((p) => ({ member: p.attempts }))
           .select((p) => ({
             physicalCallId: p.physicalCallId,
-            logicalCallId: p.call.logicalCallId,
-            attempt: p.call.attempt,
-            result: p.call.result,
+            logicalCallId: p.member.logicalCallId,
+            attempt: p.member.attempt,
+            result: p.member.result,
           })),
       );
 
@@ -450,7 +450,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
 
       expectRows(
-        physical.map((p) => p.calls.map((c) => inputs.get(c.logicalCallId)).sort()),
+        physical.map((p) => p.attempts.map((c) => inputs.get(c.logicalCallId)).sort()),
         batches.map((batch) => batch.toSorted()),
       );
 

@@ -261,7 +261,7 @@ const cli = Effect.gen(function* () {
       yield* Console.table(result.functions);
     }),
   ).pipe(
-    Command.withDescription("Inspect recorded calls without starting workers"),
+    Command.withDescription("Inspect recorded logical and physical calls without starting workers"),
     Command.withGlobalFlags([Json]),
   );
 

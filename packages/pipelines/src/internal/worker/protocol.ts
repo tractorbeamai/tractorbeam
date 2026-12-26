@@ -13,7 +13,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-import { executionFields, ParentSpan } from "../execution/attempt.ts";
+import { executionFields, ParentSpan } from "../execution/physicalCall.ts";
 import type { Results, Suspended } from "../execution/replay.ts";
 
 // The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
@@ -169,10 +169,10 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
 
   // Only report a procedure reply. Effect.exit would also capture transport
   // errors, local interruption and defects that may contain sensitive details.
-  const call = invoke(tag, input);
+  const reply = invoke(tag, input);
 
   const exit = yield* (
-    parent ? Effect.withParentSpan(call, Tracer.externalSpan(parent)) : call
+    parent ? Effect.withParentSpan(reply, Tracer.externalSpan(parent)) : reply
   ).pipe(
     Effect.map(Exit.succeed),
     Effect.catchTag("Rejected", (rejection) => rejection.pipe(Exit.fail, Effect.succeed)),

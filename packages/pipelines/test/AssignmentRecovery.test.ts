@@ -84,8 +84,8 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
     expect(running).toMatchObject([
       {
         physicalCallId,
-        status: "running",
-        calls: [{ ...attempts[0], result: Option.none() }],
+        status: { _tag: "Running" },
+        attempts: [{ ...attempts[0], result: Option.none() }],
       },
     ]);
 
@@ -98,8 +98,8 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
     expect(completed).toMatchObject([
       {
         physicalCallId,
-        status: "completed",
-        calls: [{ ...attempts[0], result: Option.some(Result.succeed(7)) }],
+        status: { _tag: "Completed" },
+        attempts: [{ ...attempts[0], result: Option.some(Result.succeed(7)) }],
       },
     ]);
 
@@ -164,7 +164,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     const grant = yield* client.Acquire();
     yield* client.Complete({ token: grant.token, exit: yield* reply(7) });
     const history = yield* service.evaluate(physicalCalls);
-    expect(history).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
+    expect(history).toMatchObject([{ status: { _tag: "Completed" }, attempts: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -224,7 +224,7 @@ it.effect("after receipt rollback and restart only the committed reply can repla
     const after = yield* service.snapshot(results);
     expect(after).toEqual([{ id: 7 }]);
     const calls = yield* service.evaluate(physicalCalls);
-    expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
+    expect(calls).toMatchObject([{ status: { _tag: "Completed" }, attempts: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -282,7 +282,10 @@ it.effect(
       expect(failure).toMatchObject({ cause: { reason: "InvalidBatch" } });
       yield* TestClock.adjust(80_000);
       const history = yield* service.evaluate(physicalCalls);
-      expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
+
+      expect(history).toMatchObject([
+        { status: { _tag: "Indeterminate" }, attempts: [{ attempt: 1 }] },
+      ]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -330,7 +333,11 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     expect(error).toEqual(StaleAssignment.make());
     yield* TestClock.adjust(0);
     const history = yield* service.evaluate(physicalCalls);
-    expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
+
+    expect(history).toMatchObject([
+      { status: { _tag: "Indeterminate" }, attempts: [{ attempt: 1 }] },
+    ]);
+
     const snapshot = yield* service.snapshot(results);
     expect(snapshot).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
@@ -343,12 +350,12 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     const waiting = yield* client.Acquire().pipe(Effect.forkChild);
     yield* TestClock.adjust(19_999);
     const running = yield* service.evaluate(physicalCalls);
-    expect(running).toMatchObject([{ status: "running" }]);
+    expect(running).toMatchObject([{ status: { _tag: "Running" } }]);
     yield* TestClock.adjust(1);
     const renewal = yield* Effect.flip(client.Renew(first));
     const expired = yield* service.evaluate(physicalCalls);
     expect(renewal).toEqual(StaleAssignment.make());
-    expect(expired).toMatchObject([{ status: "indeterminate" }]);
+    expect(expired).toMatchObject([{ status: { _tag: "Indeterminate" } }]);
 
     yield* TestClock.adjust(49_999);
     expect(waiting.pollUnsafe()).toBeUndefined();
@@ -430,7 +437,7 @@ it.effect("a batch leased before a redeploy keeps the children of every suspende
 
     yield* complete(grant.token, [
       Result.succeed(10),
-      { _tag: "Suspended", calls: [{ functionId: "Child", input: 2 }] },
+      { _tag: "Suspended", requests: [{ functionId: "Child", input: 2 }] },
     ]);
 
     const child = yield* client.Acquire();

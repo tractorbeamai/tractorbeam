@@ -39,7 +39,7 @@ export type Assignments = Effect.Success<ReturnType<typeof make>>;
 
 /**
  * Grants and settles the right to run physical calls, which every pipeline of an engine
- * shares. `demands` gives the schema of what a call can be charged for each resource.
+ * shares. `demands` gives the schema of what a logical call can be charged for each resource.
  */
 export const make = Effect.fnUntraced(function* (
   demands: ReadonlyMap<string, Schema.Schema<unknown>>,
@@ -90,7 +90,7 @@ export const make = Effect.fnUntraced(function* (
         }),
       ).pipe(Effect.catchTag("StorageError", Effect.die)),
     close,
-    // Closes a lease whose call no registered pipeline is running.
+    // Closes a lease whose physical call no registered pipeline is running.
     release: (lease: Lease) => transaction(close(lease)).pipe(EngineError.refail),
     // Records what a start spends. Joins the caller's transaction.
     reserve: Effect.fnUntraced(function* ({ lease, charges }: Grant) {

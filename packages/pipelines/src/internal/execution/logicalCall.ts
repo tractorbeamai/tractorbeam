@@ -1,12 +1,10 @@
 import * as Duration from "effect/Duration";
-import * as Inspectable from "effect/Inspectable";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
-import type { EngineError } from "../engine.ts";
 import { eq, from, type Query } from "../query/query.ts";
-import { logicalCallId, physicalCallId, type Reply } from "./attempt.ts";
-import { Call } from "./replay.ts";
+import { logicalCallId, physicalCallId, type Reply } from "./physicalCall.ts";
+import { Request } from "./replay.ts";
 
 // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
 export type Retry = {
@@ -42,8 +40,8 @@ const Status = Schema.TaggedUnion({
   Failed: { error: Schema.Unknown },
 });
 
-// One call to a function or one delivery to an outbox, as queries see it. An outbox calls
-// its writer like a function without an answer, and its deliveries never wait for calls.
+// One logical call to a function or one delivery to an outbox, as queries see it. An outbox
+// uses its writer like a function without an answer, and its deliveries never suspend.
 export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) {
   return Schema.Struct({
     // The function or outbox.
@@ -58,25 +56,17 @@ export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) 
 
 export const Stored = LogicalCall(Schema.Json, Status);
 
-// What the engine chose for a call when nothing else on record implies it: to retry, to
-// give up or to stop. It holds until a later attempt ends.
-export type Decision = {
-  readonly logicalCallId: string;
-  readonly attempt: number;
-  // When its next attempt can start, in milliseconds.
-  readonly readyAt: number;
-  readonly status: typeof Status.Type;
+/** How an attempt ended, and when its logical call can try again, if it can. */
+export type Settled = {
+  readonly status: "Succeeded" | "Failed" | "Suspended" | "Indeterminate";
+  readonly retryAt?: number;
 };
-
-type Attempted = Omit<Decision, "status">;
 
 export const Dependency = Schema.Struct({
   parentLogicalCallId: logicalCallId,
-  // The request's position among its parent's.
-  sequence: Schema.Int,
   physicalCallId,
   childLogicalCallId: logicalCallId,
-  request: Call,
+  request: Request,
 });
 export type Dependency = typeof Dependency.Type;
 
@@ -89,65 +79,49 @@ const delay = ({ initialDelay = 0, multiplier = 2, maxDelay }: Retry, attempts: 
     Number.MAX_SAFE_INTEGER,
   );
 
-const decide = (
-  { logicalCallId, attempt, readyAt }: Attempted,
-  status: Decision["status"],
-  at = readyAt,
-): Decision => ({ logicalCallId, attempt, readyAt: at, status });
-
 /**
- * What the engine decides when a physical call ends without an answer. A suspension
- * needs no decision, since its requests say what it waits for. Nothing else compares
- * attempts with the budget.
+ * How an attempt ended, given its reply, if there was one. Nothing else compares attempts
+ * with the budget.
  */
 export function settle(
-  call: Attempted,
+  attempt: number,
   reply: Reply | undefined,
   retry: Retry,
   at: number,
-): Decision | undefined {
-  if (Predicate.isTagged(reply, "Success") || Predicate.isTagged(reply, "Suspended")) {
-    return undefined;
+): Settled {
+  if (Predicate.isTagged(reply, "Success")) {
+    return { status: "Succeeded" };
   }
 
-  const failure = Predicate.isTagged(reply, "Failure") ? reply : undefined;
-
-  if (call.attempt < retry.maxAttempts) {
-    const error = failure ? failure.failure : "No acknowledgement";
-    return decide(call, Status.cases.Retrying.make({ error }), at + delay(retry, call.attempt));
+  if (Predicate.isTagged(reply, "Suspended")) {
+    return { status: "Suspended" };
   }
 
-  return decide(
-    call,
-    failure
-      ? Status.cases.Failed.make({ error: failure.failure })
-      : Status.cases.Indeterminate.make({}),
-  );
+  return again(attempt, reply ? "Failed" : "Indeterminate", retry, at);
 }
 
-/** Holds unfinished work until the pipeline is reopened. */
-export function stop(call: Attempted, { cause }: EngineError): Decision {
-  const reason = Inspectable.toStringUnknown(cause, 0);
-  return decide(call, Status.cases.Stopped.make({ reason }));
-}
+/** Tries an attempt without an answer again, if the budget allows it. */
+export const again = (
+  attempt: number,
+  status: "Failed" | "Indeterminate",
+  retry: Retry,
+  at: number,
+): Settled =>
+  attempt < retry.maxAttempts ? { status, retryAt: at + delay(retry, attempt) } : { status };
 
-/** A suspended call can never finish once a child it needs has no known result. */
-export const abandon = (call: Attempted): Decision =>
-  decide(call, Status.cases.Indeterminate.make({}));
-
-export type Calls = Query<Omit<ReturnType<typeof LogicalCall>["fields"], "functionId">>;
+export type LogicalCalls = Query<Omit<ReturnType<typeof LogicalCall>["fields"], "functionId">>;
 type DependencyTable = { kind: "table"; id: string; schema: typeof Dependency };
 
 // Stored rows as queries see them.
-export const visible = (calls: Calls) =>
-  from(calls).select(({ logicalCallId, input, memoKey, status }) => ({
+export const visible = (stored: LogicalCalls) =>
+  from(stored).select(({ logicalCallId, input, memoKey, status }) => ({
     logicalCallId,
     input,
     memoKey,
     status,
   }));
 
-export const visibleDependencies = (edges: DependencyTable, parents: Calls) =>
+export const visibleDependencies = (edges: DependencyTable, parents: LogicalCalls) =>
   from(edges)
     .whereExists(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
     .select((edge) => ({

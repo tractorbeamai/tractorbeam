@@ -26,7 +26,7 @@ const make = Effect.fnUntraced(function* (preview: boolean) {
     /** The operations on what every pipeline of an engine shares. */
     openAssignments: (demands: ReadonlyMap<string, Schema.Schema<unknown>>) =>
       Assignments.make(sql, define, views, demands),
-    /** The operations on one pipeline's inputs, calls and deliveries. */
+    /** The operations on one pipeline's inputs, logical and physical calls, and deliveries. */
     openPipeline: (pipeline: string, inboxes: readonly Table<any>[]) =>
       Effect.gen(function* () {
         for (const inbox of inboxes) {

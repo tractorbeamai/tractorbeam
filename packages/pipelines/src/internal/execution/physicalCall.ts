@@ -2,8 +2,7 @@ import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
-import * as Option from "effect/Option";
-import * as Result from "effect/Result";
+import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import type { EngineError } from "../engine.ts";
@@ -49,10 +48,10 @@ export function physicalCalls<const Id extends string, O extends Schema.Top, E e
     id,
     schema: Schema.Struct({
       physicalCallId,
-      status: Schema.Literals(["running", "completed", "indeterminate"]),
+      status: Schema.TaggedUnion({ Running: {}, Completed: {}, Indeterminate: {} }),
       authorizedAt: Schema.DateTimeUtc,
       completedAt: Schema.Option(Schema.DateTimeUtc),
-      calls: Schema.NonEmptyArray(
+      attempts: Schema.NonEmptyArray(
         Schema.Struct({
           logicalCallId,
           attempt: Schema.Int,
@@ -83,7 +82,7 @@ export const Outcome = Data.taggedEnum<Outcome>();
 
 export type Reply = Extract<Outcome, { _tag: "Replied" }>["replies"][number];
 
-// The reply to the call at this position in its batch, if the worker sent one.
+// The reply to the attempt at this position in its batch, if the worker sent one.
 export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
   Outcome.$is("Replied")(outcome) ? outcome.replies[index] : undefined;
 
@@ -93,56 +92,36 @@ export function PhysicalCall({ output, error }: { output: Schema.Top; error: Sch
   return Schema.Struct({ functionId: Schema.String, ...schema.fields });
 }
 
-export type PhysicalCall = ReturnType<typeof PhysicalCall>["Type"];
 export const Stored = PhysicalCall({ output: Schema.Json, error: Schema.Json });
-export type Running = PhysicalCall & { readonly status: "running" };
 
-export function running(
+/** A physical call that a worker hasn't reported on. */
+export type Running = {
+  readonly functionId: string;
+  readonly physicalCallId: string;
+  readonly authorizedAt: DateTime.Utc;
+  readonly attempts: Execution["Service"]["attempts"];
+};
+
+export const running = (
   functionId: string,
   physicalCallId: string,
   authorizedAt: number,
-  calls: Arr.NonEmptyReadonlyArray<Attempt>,
-): Running {
-  return {
-    functionId,
-    physicalCallId,
-    authorizedAt: DateTime.makeUnsafe(authorizedAt),
-    completedAt: Option.none(),
-    status: "running",
-    calls: Arr.map(calls, ({ logicalCallId, attempt }) => ({
-      logicalCallId,
-      attempt,
-      result: Option.none(),
-    })),
-  };
-}
+  attempts: Arr.NonEmptyReadonlyArray<Attempt>,
+): Running => ({
+  functionId,
+  physicalCallId,
+  authorizedAt: DateTime.makeUnsafe(authorizedAt),
+  attempts: Arr.map(attempts, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
+});
 
-export function finish(physicalCall: Running, outcome: Outcome, at: number): PhysicalCall {
-  const unknown = (): PhysicalCall => ({ ...physicalCall, status: "indeterminate" });
-
-  return Outcome.$match(outcome, {
-    Unknown: unknown,
-    Rejected: unknown,
-    Replied: ({ replies }): PhysicalCall => ({
-      ...physicalCall,
-      status: "completed",
-      completedAt: Option.some(DateTime.makeUnsafe(at)),
-      calls: Arr.map(physicalCall.calls, (call, index) => ({
-        ...call,
-        result: Option.liftPredicate(replies[index], Result.isResult),
-      })),
-    }),
-  });
-}
-
-// Stored calls as queries see them.
+// Stored physical calls as queries see them.
 export const visible = (
-  calls: Query<Omit<ReturnType<typeof PhysicalCall>["fields"], "functionId">>,
+  stored: Query<Omit<ReturnType<typeof PhysicalCall>["fields"], "functionId">>,
 ) =>
-  from(calls).select((call) => ({
-    physicalCallId: call.physicalCallId,
-    status: call.status,
-    authorizedAt: call.authorizedAt,
-    completedAt: call.completedAt,
-    calls: call.calls,
+  from(stored).select(({ physicalCallId, status, authorizedAt, completedAt, attempts }) => ({
+    physicalCallId,
+    status,
+    authorizedAt,
+    completedAt,
+    attempts,
   }));

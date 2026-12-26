@@ -2,7 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
-import { physicalCallId } from "../execution/attempt.ts";
+import { physicalCallId } from "../execution/physicalCall.ts";
 import { from } from "../query/query.ts";
 import { parse, stringify } from "../query/value.ts";
 import { quoted } from "./query.ts";
@@ -16,7 +16,7 @@ export type Lease = {
   readonly physicalCallId: string;
   readonly grant: number;
   readonly expires: number;
-  /** The call's deadline, if its function has a timeout. */
+  /** The physical call's deadline, if its function has a timeout. */
   readonly limit: number | null;
 };
 
@@ -43,7 +43,7 @@ export const make = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   define: Define,
   views: Views,
-  // What a call can be charged for each resource.
+  // What a logical call can be charged for each resource.
   demands: ReadonlyMap<string, Schema.Schema<unknown>>,
 ) {
   yield* define(

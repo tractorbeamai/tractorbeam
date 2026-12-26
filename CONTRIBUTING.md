@@ -29,7 +29,7 @@ Start with one file or a range of lines:
 
 ```sh
 pnpm run mutate --mutate packages/pipelines/src/Inbox.ts
-pnpm run mutate --mutate packages/pipelines/src/internal/execution/call.ts:20-29
+pnpm run mutate --mutate packages/pipelines/src/internal/execution/logicalCall.ts:20-29
 ```
 
 Open `reports/mutation/mutation.html` to inspect survivors. Add a test when a change affects a result, cost or failure a caller can observe. A timeout alone doesn't show that an assertion caught the change.

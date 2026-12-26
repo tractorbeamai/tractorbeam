@@ -5,8 +5,8 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { EngineError } from "../engine.ts";
-import * as PhysicalCall from "../execution/attempt.ts";
-import * as LogicalCall from "../execution/call.ts";
+import * as LogicalCall from "../execution/logicalCall.ts";
+import * as PhysicalCall from "../execution/physicalCall.ts";
 import * as Fn from "../fn.ts";
 import * as Outbox from "../outbox.ts";
 import {
@@ -36,7 +36,7 @@ export type Uses = {
   readonly view: View<Use>;
 };
 
-// A query with the calls it makes. A finite query settles each level before the next.
+// A query with the logical calls it makes. A finite query settles each level before the next.
 type Calling = {
   readonly view: View<unknown>;
   readonly levels: readonly (readonly Uses[])[];
@@ -66,17 +66,20 @@ function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][numbe
   const names = new Set(Object.keys(fields).map((key) => key.toLowerCase()));
   let prefix = "tb_";
 
-  while (names.has(`${prefix}since`) || names.has(`${prefix}index`)) {
+  while (["since", "index", "key"].some((name) => names.has(prefix + name))) {
     prefix += "_";
   }
 
   const position = `${prefix}since`;
   const offset = `${prefix}index`;
+  const inputKey = `${prefix}key`;
 
   const row = Schema.Struct({
     ...Rec.map(fields, Schema.toType),
     [position]: Schema.Int,
     [offset]: Schema.Int,
+    // Null for an inbox without keys.
+    [inputKey]: Schema.NullOr(Schema.String),
   });
 
   const events = {
@@ -84,16 +87,19 @@ function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][numbe
     id: name("inbox", id),
     schema: row,
     key: [position, offset],
+    unique: inputKey,
   };
 
   const event = Rec.map(fields, (field, key) => expression(field, { path: [key] }));
 
   return {
     table: events,
-    row: (since: number, index: number, value: unknown) => ({
+    keys: { id: events.id, key: inputKey, position },
+    row: (since: number, index: number, key: string | undefined, value: unknown) => ({
       ...(value as object),
       [position]: since,
       [offset]: index,
+      [inputKey]: key ?? null,
     }),
     all: from(events).select(() => event),
     // The rows that the inserts through a position added.
@@ -133,7 +139,6 @@ function history(
   outbox: boolean,
   { id, input, output, error, status }: Procedure,
 ) {
-  const result = Schema.Result(Schema.toType(output), Schema.toType(error));
   const logical = { ...logicalCalls, schema: LogicalCall.LogicalCall(input, status) };
   const physical = { ...physicalCalls, schema: PhysicalCall.PhysicalCall({ output, error }) };
 
@@ -141,11 +146,11 @@ function history(
     id,
     outbox,
     logicalCalls: from(logical)
-      .where((call) => eq(call.functionId, id))
-      .select((call) => call),
+      .where(({ functionId }) => eq(functionId, id))
+      .select((row) => row),
     physicalCalls: from(physical)
-      .where((call) => eq(call.functionId, id))
-      .select((call) => call),
+      .where(({ functionId }) => eq(functionId, id))
+      .select((row) => row),
     answers: from({
       ...answers,
       schema: Schema.Struct({ ...answers.schema.fields, value: Schema.toType(output) }),
@@ -153,8 +158,8 @@ function history(
       .where((answer) => eq(answer.functionId, id))
       .select(({ key, succeeded, value }) => ({ key, succeeded, value })),
     input: jsonOf(input),
-    result: jsonOf(result),
-    status: jsonOf(status),
+    output: jsonOf(output),
+    error: jsonOf(error),
   };
 }
 
@@ -307,7 +312,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     const sources = inputsThrough(position);
 
     // Earlier steps can create history. Freeze it only when its first reader runs,
-    // and keep that copy if the reader has to wait for a call.
+    // and keep that copy if the reader has to wait for an answer.
     const step = (id: string, reader: Query<Fields>) => {
       const reads = [...inputs(reader)].filter((name) => historyReads.has(name));
 
@@ -334,15 +339,15 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     return { result: result.view, steps: [...steps, result] };
   };
 
-  // The key under which a query looks up a call with this input. The database
+  // The key under which a query looks up a logical call with this input. The database
   // computes it, so that it always agrees with the keys in `Uses`.
   const memoKey = (functionId: string, input: unknown): View<{ readonly key: string }> => {
     const { input: schema } = functions.get(functionId)!;
-    const argument = { memoKey: functionId, argument: { path: ["call", "input"] } };
+    const argument = { memoKey: functionId, argument: { path: ["use", "input"] } };
 
     const source = {
-      schema: Schema.Struct({ call: Schema.Struct({ input: Schema.toType(schema) }) }),
-      values: [{ call: { input } }],
+      schema: Schema.Struct({ use: Schema.Struct({ input: Schema.toType(schema) }) }),
+      values: [{ use: { input } }],
     };
 
     return view(

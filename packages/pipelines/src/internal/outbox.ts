@@ -4,8 +4,8 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution, Outcome, physicalCalls } from "./execution/attempt.ts";
-import { type Calls, type Retry, validateRetry } from "./execution/call.ts";
+import { type LogicalCalls, type Retry, validateRetry } from "./execution/logicalCall.ts";
+import { Execution, Outcome, physicalCalls } from "./execution/physicalCall.ts";
 import {
   Change,
   type Expression,
@@ -211,7 +211,7 @@ export function changes(
 }
 
 // Stored deliveries as queries see them.
-export const visible = (deliveries: Calls) =>
+export const visible = (deliveries: LogicalCalls) =>
   from(deliveries).select(({ logicalCallId, input, attempt, status }) => ({
     deliveryId: logicalCallId,
     changes: (input as unknown as Record<"changes", Expression<unknown, "subquery">>).changes,
