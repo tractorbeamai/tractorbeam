@@ -168,68 +168,76 @@ it.effect(
   },
 );
 
-it.effect("lost renewal and completion replies replay only the original control requests", () =>
-  Effect.gen(function* () {
-    const renewals: string[] = [];
-    const reports: unknown[] = [];
-    const runs: string[] = [];
-    const started = yield* Deferred.make<void>();
-    const release = yield* Deferred.make<void>();
+it.effect.each(["dropped", "503"])(
+  "lost renewal and completion replies replay only the original control requests: %s",
+  (loss) =>
+    Effect.gen(function* () {
+      const renewals: string[] = [];
+      const reports: unknown[] = [];
+      const runs: string[] = [];
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
 
-    const worker = Worker.make(
-      EmbedTrace.toLayer((text) =>
-        Effect.gen(function* () {
-          runs.push(text);
-          yield* Deferred.succeed(started, undefined);
-          yield* Deferred.await(release);
-          return [text.length];
-        }),
-      ),
-    );
+      const worker = Worker.make(
+        EmbedTrace.toLayer((text) =>
+          Effect.gen(function* () {
+            runs.push(text);
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(release);
+            return [text.length];
+          }),
+        ),
+      );
 
-    const idle = yield* Deferred.make<void>();
+      const idle = yield* Deferred.make<void>();
 
-    const engine = WorkerProtocol.Control.toLayer({
-      Acquire: () =>
-        reports.length
-          ? Deferred.succeed(idle, undefined).pipe(Effect.andThen(Effect.never))
-          : claim(),
-      Renew: ({ token }) => Effect.sync(() => void renewals.push(token)),
-      Complete: (report) => Effect.sync(() => void reports.push(report)),
-    });
+      const engine = WorkerProtocol.Control.toLayer({
+        Acquire: () =>
+          reports.length
+            ? Deferred.succeed(idle, undefined).pipe(Effect.andThen(Effect.never))
+            : claim(),
+        Renew: ({ token }) => Effect.sync(() => void renewals.push(token)),
+        Complete: (report) => Effect.sync(() => void reports.push(report)),
+      });
 
-    const serve = yield* engineHttp(engine);
+      const serve = yield* engineHttp(engine);
 
-    const slot = yield* Worker.run(worker).pipe(
-      Effect.provide(Outbound),
-      Effect.provideService(FetchHttpClient.Fetch, (url, init) =>
-        serve(url, init).then((response) => {
-          if (renewals.length === 1) {
-            throw new Error("connection reset");
-          }
+      const slot = yield* Worker.run(worker).pipe(
+        Effect.provide(Outbound),
+        Effect.provideService(FetchHttpClient.Fetch, (url, init) =>
+          serve(url, init).then((response) => {
+            const lost = renewals.length === 1 || reports.length === 1;
 
-          if (reports.length === 1) {
-            return new Response(
-              new ReadableStream({ start: (c) => c.error(new Error("lost body")) }),
-            );
-          }
+            if (lost && loss === "503") {
+              return new Response("Unavailable", { status: 503 });
+            }
 
-          return response;
-        }),
-      ),
-      Effect.forkChild,
-    );
+            if (renewals.length === 1) {
+              throw new Error("connection reset");
+            }
 
-    yield* Deferred.await(started);
-    yield* TestClock.adjust(1500);
-    yield* Deferred.succeed(release, undefined);
-    yield* TestClock.adjust(5000);
-    yield* Deferred.await(idle);
-    yield* Fiber.interrupt(slot);
-    expect(runs).toEqual(["test"]);
-    expect(renewals).toEqual(["claim", "claim"]);
-    expect(reports).toEqual([{ token: "claim", exit: expect.anything() }, reports[0]]);
-  }),
+            if (reports.length === 1) {
+              return new Response(
+                new ReadableStream({ start: (c) => c.error(new Error("lost body")) }),
+              );
+            }
+
+            return response;
+          }),
+        ),
+        Effect.forkChild,
+      );
+
+      yield* Deferred.await(started);
+      yield* TestClock.adjust(1500);
+      yield* Deferred.succeed(release, undefined);
+      yield* TestClock.adjust(5000);
+      yield* Deferred.await(idle);
+      yield* Fiber.interrupt(slot);
+      expect(runs).toEqual(["test"]);
+      expect(renewals).toEqual(["claim", "claim"]);
+      expect(reports).toEqual([{ token: "claim", exit: expect.anything() }, reports[0]]);
+    }),
 );
 
 it.effect.each([
