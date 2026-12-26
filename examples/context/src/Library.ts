@@ -6,7 +6,7 @@ import { Pages, ReadPage } from "./Pages.ts";
 export const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
 
 export const Extract = Ai.generateObject("Extract", {
-  resources: [Ai.track(OpenAI)],
+  resources: [OpenAI],
   input: Schema.String,
   output: Schema.Struct({
     summary: Schema.String,

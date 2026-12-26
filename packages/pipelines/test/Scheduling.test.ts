@@ -9,6 +9,35 @@ import * as TestClock from "effect/testing/TestClock";
 import { combine } from "../src/internal/scheduling/resource.ts";
 import { makeQueue } from "./assignments.ts";
 
+it("requests can only read scalar expressions over their own input", () => {
+  const quota = Resource.make("Quota", { request: Schema.Struct({ pages: Schema.Int }) });
+  const count = Fn.make("Count", { input: Schema.Int, output: Schema.Int });
+  const run = (n: number) => Effect.succeed(n);
+  let saved: ReturnType<typeof quota.request>;
+
+  count.toLayer({
+    resources: (n) => {
+      saved = quota.request({ pages: Query.add(n, 1) });
+      return [saved];
+    },
+    run,
+  });
+
+  expect(() => count.toLayer({ resources: [saved], run })).toThrow(/another row/);
+  expect(() => count.toLayer({ resources: () => [saved], run })).toThrow(/another row/);
+
+  expect(() =>
+    count.toLayer({ resources: (n) => [quota.request({ pages: count.call(n) })], run }),
+  ).toThrow(/scalar/);
+
+  expect(() =>
+    count.toLayer({
+      resources: (n) => [quota.request({ pages: Query.count().over({ orderBy: n }) })],
+      run,
+    }),
+  ).toThrow(/scalar/);
+});
+
 it.effect("at the eligibility deadline, earlier preferences dominate and FIFO breaks ties", () =>
   Effect.gen(function* () {
     const scores = { priority: Schema.Int, affinity: Schema.Int };
@@ -17,7 +46,7 @@ it.effect("at the eligibility deadline, earlier preferences dominate and FIFO br
     const render = Fn.make("Render", {
       input: Schema.Struct({ id: Schema.String, ...scores }),
       output: Schema.String,
-      resources: [gpu.mapInput({ priority: "priority", affinity: "affinity" })],
+      resources: [gpu],
       run: ({ id }) => Effect.succeed(id),
     });
 

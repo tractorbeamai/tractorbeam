@@ -13,7 +13,7 @@ const EmbedTrace = Fn.make("EmbedTrace", {
 });
 
 export const EmbeddingsLive = EmbedTrace.toLayer({
-  resources: [Inference.mapInput({ tokens: "estimatedTokens" })],
+  resources: (row) => [Inference.request({ tokens: row.estimatedTokens })],
   batch: { maxSize: 32, maxWait: "100 millis" },
   run: (rows) => Effect.succeed(rows.map(({ text }) => Result.succeed([text.length]))),
 });

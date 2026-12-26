@@ -123,7 +123,7 @@ it.effect(
     Effect.gen(function* () {
       const retrying = EmbeddingsLive.definition.toLayer({
         retry: { maxAttempts: 2 },
-        resources: [Inference.mapInput({ tokens: "estimatedTokens" })],
+        resources: (row) => [Inference.request({ tokens: row.estimatedTokens })],
         run: ({ text }) => Effect.succeed([text.length]),
       });
 
@@ -276,7 +276,9 @@ it.effect("one decoded estimate can supply two request fields", () =>
     const fn = Fn.make("Count", {
       input: Schema.Struct({ estimate: Schema.FiniteFromString }),
       output: Schema.Finite,
-      resources: [quota.mapInput({ tokens: "estimate", bytes: "estimate" })],
+      resources: ({ estimate }) => [
+        quota.request({ tokens: estimate, bytes: Query.mul(estimate, 2) }),
+      ],
       run: ({ estimate }) => Effect.succeed(estimate),
     });
 
@@ -285,7 +287,7 @@ it.effect("one decoded estimate can supply two request fields", () =>
         quota.layer(
           Resource.policy(({ candidate }) =>
             Query.from(candidate).select(({ request }) => ({
-              fits: Query.or(Query.lt(request.tokens, 7), Query.lt(request.bytes, 7)),
+              fits: Query.or(Query.lt(request.tokens, 7), Query.lt(request.bytes, 14)),
             })),
           ),
         ),

@@ -19,9 +19,11 @@ const Count = Fn.make("Count", {
 const run = () => Effect.succeed(1);
 Count.toLayer({ resources: [Inference], run });
 // @ts-expect-error Token request is numeric.
-Count.toLayer({ resources: [Inference.mapInput({ tokens: "text" })], run });
+Count.toLayer({ resources: (row) => [Inference.request({ tokens: row.text })], run });
 // @ts-expect-error Missing field.
-Count.toLayer({ resources: [Inference.mapInput({ tokens: "missing" })], run });
+Count.toLayer({ resources: (row) => [Inference.request({ tokens: row.missing })], run });
+// @ts-expect-error A request must supply the token count.
+Inference.request({});
 // @ts-expect-error No implicit tokens field on a string.
 EmbedTrace.toLayer({ resources: [Inference], run: () => Effect.succeed([1]) });
 
@@ -29,9 +31,13 @@ class Model extends Context.Service<Model, number>()(
   "@tractorbeam/pipelines/test/Scheduling.types/Model",
 ) {}
 const gpu = Resource.make("GPU");
-const count = Count.toLayer({ resources: [Inference], run: () => Model });
 
-const limits = Resource.all<typeof Inference.request.fields>(
+const count = Count.toLayer({
+  resources: (row) => [gpu, Inference.request({ tokens: Query.add(row.tokens, 1) })],
+  run: () => Model,
+});
+
+const limits = Resource.all<typeof Inference.requestSchema.fields>(
   Resource.maxConcurrency(8),
   Resource.tokenBucket({ limit: 10, window: "1 second", tokens: (d) => d.tokens }),
 );

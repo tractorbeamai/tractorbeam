@@ -67,13 +67,13 @@ Read `logicalCalls` for the input and final outcome. To see whether an earlier t
 
 ## Track provider tokens
 
-If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account and use `Ai.track` to choose which one receives the provider's counts. The [document index](../../examples/context/src/Library.ts) uses this pattern:
+If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account with `usage: Ai.Usage` and include the account you use in the function's `resources`. The [document index](../../examples/context/src/Library.ts) uses this pattern:
 
 ```ts
 const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
 
 const Summarize = Ai.generateObject("Summarize", {
-  resources: [Ai.track(OpenAI)],
+  resources: [OpenAI],
   input: Schema.String,
   output: Schema.Struct({ summary: Schema.String }),
   prompt: (text) => Ai.prompt`Summarize this page: ${text}`,
@@ -87,7 +87,23 @@ const tokens = Query.from(OpenAI.usage)
   }));
 ```
 
-Provide `OpenAI.layer()` alongside your model service. The service selects the model and credentials. `Ai.track` calls [the resource's `recordUsage` method](engines.md#compare-requests-with-usage) for you. A function can use several resources for scheduling, but only one can receive automatic AI usage records. If the resource's `request` calls a field `tokens` and the function input calls it `estimatedTokens`, use `Ai.track(OpenAI.mapInput({ tokens: "estimatedTokens" }))`.
+Provide `OpenAI.layer()` alongside your model service. The service selects the model and credentials. `Ai.generateObject` and `Ai.embed` call [the resource's `recordUsage` method](engines.md#compare-requests-with-usage) for you. They look for the exported `Ai.Usage` schema itself. If no resource declares it as `usage`, the function records nothing automatically. If two declare it, the function definition fails because the account is ambiguous.
+
+To limit work before the provider responds, supply your own estimate as a nonnegative whole number of input tokens. `Ai.Request` defines the field; Tractorbeam doesn't tokenize the prompt. For example, a page can need both a processing slot and a share of the account's token budget:
+
+```ts
+const Slot = Resource.make("Slot");
+const Account = Resource.make("Account", { request: Ai.Request, usage: Ai.Usage });
+
+const Label = Ai.generateObject("Label", {
+  input: Schema.Struct({ text: Schema.String, estimate: Schema.Natural }),
+  output: Schema.Struct({ label: Schema.String }),
+  resources: (page) => [Slot, Account.request({ estimatedInputTokens: page.estimate })],
+  prompt: (page) => Ai.prompt`Label this page: ${page.text}`,
+});
+```
+
+Provide both layers and [set limits](engines.md#share-a-quota-across-functions) on them. For a token bucket, use `tokens: (request) => request.estimatedInputTokens`. The provider's counts go to `Account.usage` and leave the original estimate unchanged.
 
 `Ai.Usage` records `model`, `inputTokens` and `outputTokens` when available. `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `textTokens` and `reasoningTokens` break down those totals. Don't add the breakdowns to the totals. Missing fields are `null`. If the provider reports no counts, the call adds no row. A malformed answer can still contribute tokens before a retry succeeds. Reusing an answer adds none.
 
@@ -106,7 +122,7 @@ const searchable = Query.from(Failures).select((f) => ({
 
 Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
 
-`Ai.embed("Embed", { resources: [Ai.track(OpenAI)] })` records `inputTokens` once per provider batch. Tractorbeam groups up to 32 texts by default when tracking. Set `batch: { maxSize: 8, maxWait: 0 }` to use a smaller limit. With neither tracking nor an explicit batch, Effect handles batching.
+`Ai.embed("Embed", { resources: [OpenAI] })` records `inputTokens` once per provider batch. Tractorbeam groups up to 32 texts by default when recording usage. Set `batch: { maxSize: 8, maxWait: 0 }` to use a smaller limit. Without `Ai.Usage` or an explicit batch, Effect handles batching.
 
 Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. `Ai.embed` takes only the text as input, so switching the model service leaves the function name and input unchanged. Tractorbeam can still reuse a vector from the previous model for the same text.
 

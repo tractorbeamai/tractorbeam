@@ -35,7 +35,12 @@ import {
   type Query,
 } from "./query/query.ts";
 import { project } from "./query/value.ts";
-import { UsageObservers, type Requirement } from "./scheduling/resource.ts";
+import {
+  resolveResources,
+  UsageObservers,
+  type Resources,
+  type Requirement,
+} from "./scheduling/resource.ts";
 import { batchRpc, type PhysicalRpc, Rejected, response } from "./worker/protocol.ts";
 import * as Worker from "./worker/worker.ts";
 
@@ -70,9 +75,6 @@ export type ExecutionOptions = {
 };
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
-type Resources<I, Id extends string> = {
-  readonly resources?: readonly Requirement<NoInfer<I>, Id>[];
-};
 type Single<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
 type Batched<I, O, E, R, Id extends string = string> = ExecutionOptions &
@@ -429,7 +431,8 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     // scoped acquisition and idle teardown. Separate warm-worker placement from local reuse.
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
-    const { deterministic = false, batch, timeout, retry, resources } = handler;
+    const { deterministic = false, batch, timeout, retry } = handler;
+    const resources = resolveResources(input, handler.resources);
 
     if (retry) {
       validateRetry(name, retry);
@@ -437,7 +440,7 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
 
     const measurement = Schema.toType(
       Schema.Union(
-        (resources ?? []).map(({ name, usage }) =>
+        resources.map(({ name, usage }) =>
           Schema.Struct({
             resource: Schema.Literal(name),
             amount: usage.schema.fields.amount,
@@ -451,39 +454,36 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     ).annotate(Requirements, {
       deterministic,
       batch,
-      ...(resources && { resources: resources.map(({ key, fields }) => ({ key, fields })) }),
+      ...(resources.length > 0 && {
+        resources: resources.map(({ key, fields }) => ({ key, fields })),
+      }),
       ...(timeout !== undefined && { timeout }),
       retry: retry ?? defaultRetry,
     });
 
-    return Worker.handlerLayer(
-      definition,
-      rpc,
-      resources ?? [],
-      ({ reportUsage, ...assignment }) => {
-        const execute = Effect.scoped(executeBatch(handler, assignment));
+    return Worker.handlerLayer(definition, rpc, resources, ({ reportUsage, ...assignment }) => {
+      const execute = Effect.scoped(executeBatch(handler, assignment));
 
-        if (!reportUsage || !resources?.length) {
-          return execute;
-        }
+      if (!reportUsage || !resources.length) {
+        return execute;
+      }
 
-        const usage: Measurement[] = [];
-        return execute.pipe(
-          Effect.updateService(UsageObservers, (listeners) => [
-            (entry) => {
-              if (resources.some((r) => r.name === entry.resource)) {
-                usage.push({ resource: entry.resource, amount: entry.amount });
-              } else {
-                for (const observe of listeners) {
-                  observe(entry);
-                }
+      const usage: Measurement[] = [];
+      return execute.pipe(
+        Effect.updateService(UsageObservers, (listeners) => [
+          (entry) => {
+            if (resources.some((r) => r.name === entry.resource)) {
+              usage.push({ resource: entry.resource, amount: entry.amount });
+            } else {
+              for (const observe of listeners) {
+                observe(entry);
               }
-            },
-          ]),
-          Effect.map((replies) => (usage.length ? { replies, usage } : replies)),
-        );
-      },
-    );
+            }
+          },
+        ]),
+        Effect.map((replies) => (usage.length ? { replies, usage } : replies)),
+      );
+    });
   }
 
   return definition;

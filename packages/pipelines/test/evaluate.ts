@@ -3,7 +3,6 @@ import * as MutableHashSet from "effect/MutableHashSet";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
 import * as Rec from "effect/Record";
-import * as Result from "effect/Result";
 
 import {
   expressions,
@@ -15,6 +14,7 @@ import {
   type AggregateNode,
   type Node,
 } from "../src/internal/query/query.ts";
+import { finite, scalar } from "../src/internal/query/scalar.ts";
 import { encode, readPath } from "../src/internal/query/value.ts";
 
 // Why a call has no value: it may still answer, or it finished without one.
@@ -97,14 +97,6 @@ function accumulator(aggregate: AggregateNode) {
   };
 }
 
-function finite(op: string, value: number) {
-  if (!Number.isFinite(value)) {
-    throw new RangeError(`${op} must produce a finite number`);
-  }
-
-  return value;
-}
-
 type Order = readonly (number | bigint | string)[];
 
 // Every operator that ranks rows needs a total order, so replay and arrival
@@ -137,18 +129,6 @@ function rank<T extends { readonly order: Order }>(
   }
 
   return ranked;
-}
-
-// Scale before multiplying so even extreme finite vectors have a usable norm.
-function scaleVector(vector: readonly number[]) {
-  const scale = vector.reduce((max, n) => Math.max(max, Math.abs(n)), 0);
-
-  if (!scale || !Number.isFinite(scale)) {
-    throw new RangeError("cosineSimilarity needs finite nonzero vectors");
-  }
-
-  const values = vector.map((n) => n / scale);
-  return { values, squared: values.reduce((sum, n) => sum + n * n, 0) };
 }
 
 // Evaluate a snapshot. A missing outcome withholds the row, while a null field
@@ -236,62 +216,7 @@ export function evaluate(
       return reason;
     }
 
-    if (node.op === "object") {
-      return Object.fromEntries(node.keys.map((key, index) => [key, args[index]]));
-    }
-
-    const [a, b] = args as [number, number];
-
-    switch (node.op) {
-      case "eq":
-        return a === b;
-      case "inArray":
-        return args.slice(1).includes(a);
-      case "gt":
-        return a > b;
-      case "lt":
-        return a < b;
-      case "lte":
-        return a <= b;
-      case "add":
-        return finite(node.op, a + b);
-      case "sub":
-        return finite(node.op, a - b);
-      case "mul":
-        return finite(node.op, a * b);
-      case "div":
-        return b === 0 ? null : finite(node.op, a / b);
-      case "greatest":
-        return Math.max(a, b);
-      case "ceil":
-        return Math.ceil(a);
-      case "cosineSimilarity": {
-        const left = scaleVector(args[0] as number[]);
-        const right = scaleVector(args[1] as number[]);
-
-        if (left.values.length !== right.values.length) {
-          throw new RangeError("cosineSimilarity needs vectors of equal length");
-        }
-
-        let dot = 0;
-
-        for (let i = 0; i < left.values.length; i++) {
-          dot += left.values[i]! * right.values[i]!;
-        }
-
-        return dot / Math.sqrt(left.squared * right.squared);
-      }
-      case "isNotNull":
-        return a != null;
-      case "isNull":
-        return a === null;
-      case "isSome":
-        return Option.isOption(args[0]) && Option.isSome(args[0]);
-      case "isSuccess":
-        return Result.isResult(args[0]) && Result.isSuccess(args[0]);
-      case "isFailure":
-        return Result.isResult(args[0]) && Result.isFailure(args[0]);
-    }
+    return scalar(node, args);
   }
 
   // An absent optional field stays absent under its new name.

@@ -77,15 +77,13 @@ it("rejects ambiguous AI usage attribution", () => {
   const a = Resource.make("A", { usage: Ai.Usage });
   const b = Resource.make("B", { usage: Ai.Usage });
 
-  expect(() => Ai.embed("Embed", { resources: [Ai.track(a), Ai.track(b)] })).toThrow(
-    /one resource/,
-  );
+  expect(() => Ai.embed("Embed", { resources: [a, b] })).toThrow(/one resource/);
 });
 
 it.effect("records a provider batch once, even when several rows reuse its vectors", () =>
   Effect.gen(function* () {
     const account = Resource.make("Account", { usage: Ai.Usage });
-    const embed = Ai.embed("Embed", { resources: [Ai.track(account)] });
+    const embed = Ai.embed("Embed", { resources: [account] });
     const search = Pipeline.make("Search", { inboxes: [Traces], functions: [embed] });
     const sizes: number[] = [];
 
@@ -127,22 +125,27 @@ it.effect("records a provider batch once, even when several rows reuse its vecto
 it.effect("reports invalid answers and retries only to the bound resource", () =>
   Effect.gen(function* () {
     const account = Resource.make("Account", {
-      request: Schema.Struct({ tokens: Schema.Int }),
+      request: Ai.Request,
       usage: Ai.Usage,
     });
 
-    const other = Resource.make("Other", { usage: Ai.Usage });
+    const other = Resource.make("Other", { usage: Schema.Struct(Ai.Usage.fields) });
 
     const docs = Inbox.make("Docs", {
       schema: Schema.Struct({ text: Schema.String, estimate: Schema.Int }),
       initial: [{ text: "timeout", estimate: 120 }],
     });
 
+    let declarations = 0;
+
     const detect = Ai.generateObject("Detect", {
       input: docs.schema,
       output: Schema.Struct({ answer: Schema.Int }),
       retry: { maxAttempts: 2 },
-      resources: [other, Ai.track(account.mapInput({ tokens: "estimate" }))],
+      resources: (doc) => {
+        declarations++;
+        return [other, account.request({ estimatedInputTokens: doc.estimate })];
+      },
       prompt: (d) => Ai.prompt`${d.text}`,
     });
 
@@ -199,6 +202,7 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
 
     const first = yield* run;
     const reused = yield* run;
+    expect(declarations).toBe(1);
     expect(calls).toBe(2);
     expect(spans).toBe(2);
     expect(first.report.usage).toHaveLength(2);

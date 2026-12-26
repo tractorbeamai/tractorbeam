@@ -54,7 +54,11 @@ it.effect(
       const extract = Fn.make("Extract", {
         input: schema,
         output: Schema.String,
-        resources: [model.mapInput({ tokens: "estimate" })],
+        resources: (doc) => [
+          model.request({
+            tokens: Query.caseWhen(Query.gt(doc.estimate, 10), Query.add(doc.estimate, 3)).else(9),
+          }),
+        ],
         run: Effect.fnUntraced(function* ({ text }) {
           calls.push(text);
           yield* model.recordUsage({ tokens: text.length });
@@ -101,11 +105,11 @@ it.effect(
       expect(plan.functions).toMatchObject([{ name: "Extract", required: 1, answered: 0 }]);
 
       expect(plan.resources).toEqual([
-        { name: "Model", functionId: "Extract", inputs: 1, request: { tokens: 12 } },
+        { name: "Model", functionId: "Extract", inputs: 1, request: { tokens: 15 } },
       ]);
 
       const changed = yield* LocalPipelineEngine.plan(edited);
-      expect(changed.resources).toMatchObject([{ inputs: 2, request: { tokens: 21 } }]);
+      expect(changed.resources).toMatchObject([{ inputs: 2, request: { tokens: 24 } }]);
       const history = yield* LocalPipelineEngine.inspect(library);
 
       expect(history.functions).toMatchObject([

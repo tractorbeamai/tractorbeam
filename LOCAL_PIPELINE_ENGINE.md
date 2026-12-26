@@ -76,7 +76,7 @@ Pipelines registered with the same engine share its [resource limits](packages/p
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
-`Resource.make(name, { request })` declares an Effect service. `request` is a `Schema.Struct` describing one logical input's request, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or maps input fields with `Inference.mapInput({ tokens: "estimatedTokens" })`. A worker never acquires a resource inside `run`.
+`Resource.make(name, { request })` declares a shared budget. `request` is a `Schema.Struct` describing one logical input's request, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or projects a request with `resources: (row) => [Inference.request({ tokens: row.estimatedTokens })]`. Planning and scheduling evaluate the same expressions on decoded inputs. A worker never acquires a resource inside `run`.
 
 Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same request schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
 

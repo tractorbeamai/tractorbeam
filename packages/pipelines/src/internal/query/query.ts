@@ -169,7 +169,7 @@ export const avg = numeric("avg");
 type Scope = { readonly extends?: Scope };
 const scopes = new WeakMap<Node, Scope>();
 
-function requireScope(node: Node | AggregateNode, scope: Scope) {
+export function requireScope(node: Node | AggregateNode, scope: Scope) {
   if ("path" in node) {
     const origin = scopes.get(node);
     let current: Scope | undefined = scope;
@@ -208,8 +208,10 @@ function children(node: Node | AggregateNode): readonly (Node | AggregateNode)[]
   return "value" in node ? [node.value] : [];
 }
 
-function operand(value: Scalar | Expression<unknown, string>): Node {
-  return typeof value === "object" ? value[ExpressionTypeId].node : { literal: value };
+export function operand(value: Scalar | null | Expression<unknown, string>): Node {
+  return value !== null && typeof value === "object"
+    ? value[ExpressionTypeId].node
+    : { literal: value };
 }
 
 // Only direct column references carry a tuple path. The corresponding runtime
@@ -325,11 +327,7 @@ export function caseWhen<R extends string, const A extends Case<R>>(
 
       return expression<typeof schema, R>(schema, {
         op: "caseWhen",
-        args: [
-          test[ExpressionTypeId].node,
-          value === null ? { literal: null } : operand(value),
-          other === null ? { literal: null } : operand(other),
-        ],
+        args: [test[ExpressionTypeId].node, operand(value), operand(other)],
       });
     },
   };
@@ -395,7 +393,7 @@ function schemasOf<P extends Selection<string>>(fields: P) {
   ) as Selected<P>;
 }
 
-function column<R extends string, S extends Schema.Schema<unknown>>(
+export function column<R extends string, S extends Schema.Schema<unknown>>(
   schema: S,
   path: readonly string[],
   scope?: Scope,

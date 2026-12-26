@@ -9,7 +9,13 @@ import * as Schema from "effect/Schema";
 import type { Execution } from "./Execution.ts";
 import * as Fn from "./internal/fn.ts";
 import { type Children, mapField, readPath } from "./internal/query/value.ts";
-import type { Requirement } from "./internal/scheduling/resource.ts";
+import {
+  resolveResources,
+  type Requirement,
+  type Resources,
+} from "./internal/scheduling/resource.ts";
+
+export const Request = Schema.Struct({ estimatedInputTokens: Schema.Natural });
 
 const tokens = Schema.NullOr(Schema.Int);
 export const Usage = Schema.Struct({
@@ -24,28 +30,16 @@ export const Usage = Schema.Struct({
 });
 
 type RecordUsage = (usage: typeof Usage.Type) => Effect.Effect<void, never, Execution>;
-const ProviderUsage = Symbol("ProviderUsage");
-type Options<I, Id extends string> = Fn.ExecutionOptions & {
-  readonly resources?: readonly (Requirement<NoInfer<I>, Id> & {
-    readonly [ProviderUsage]?: RecordUsage;
-  })[];
-};
+type Options<I, Id extends string> = Fn.ExecutionOptions & Resources<I, Id>;
 
-/** Choose which resource records provider usage, independently of its input mapping. */
-export function track<I, Id extends string>(
-  resource: Requirement<I, Id, typeof Usage> & { readonly recordUsage: RecordUsage },
-) {
-  return { ...resource, [ProviderUsage]: resource.recordUsage };
-}
+function recorder(resources: readonly Requirement<never>[]): RecordUsage | undefined {
+  const tracked = resources.filter((r) => r.usageSchema === Usage);
 
-function recorder(resources: Options<never, string>["resources"]) {
-  const tracked = resources?.filter((r) => r[ProviderUsage]);
-
-  if (tracked && tracked.length > 1) {
-    throw new TypeError("Choose one resource to track AI usage");
+  if (tracked.length > 1) {
+    throw new TypeError("Only one resource can declare usage: Ai.Usage per AI function");
   }
 
-  return tracked?.[0]?.[ProviderUsage];
+  return tracked[0]?.recordUsage;
 }
 
 type Parts = Parameters<Telemetry.SpanTransformer>[0]["response"];
@@ -114,10 +108,12 @@ export function embed<const N extends string, Id extends string = never>(
   } = {},
 ) {
   const { batch, ...policy } = options;
-  const record = recorder(policy.resources);
+  const resources = resolveResources(Schema.String, policy.resources);
+  const record = recorder(resources);
 
   const definition = {
     ...policy,
+    resources,
     input: Schema.String,
     output: Schema.Array(Schema.Finite),
     error: Schema.Literal("InferenceFailed"),
@@ -210,7 +206,8 @@ export function generateObject<
     },
 ) {
   const { input, output, prompt: build, ...policy } = options;
-  const record = recorder(policy.resources);
+  const resources = resolveResources(input, policy.resources);
+  const record = recorder(resources);
   const source = Symbol(name);
 
   const ref = (schema: Schema.Schema<unknown>, path: string[]): Ref => ({
@@ -238,6 +235,7 @@ export function generateObject<
 
   return Fn.make(name, {
     ...policy,
+    resources,
     input,
     output,
     [Fn.Operation]: { name: "Ai.GenerateObject", config: { strings, paths } },

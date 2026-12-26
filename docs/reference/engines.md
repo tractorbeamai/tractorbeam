@@ -110,7 +110,7 @@ const Model = Resource.make("Model", {
 });
 ```
 
-Declare `resources: [Model.mapInput({ tokens: "estimatedTokens" })]` on the function and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.recordUsage({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `usage` schema, `recordUsage` accepts the same fields as `request`.
+Declare `resources: (row) => [Model.request({ tokens: row.estimatedTokens })]` on the function and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.recordUsage({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `usage` schema, `recordUsage` accepts the same fields as `request`. The [AI helpers](ai.md#track-provider-tokens) can record counts automatically.
 
 ```ts
 const totals = Query.from(Model.usage)
@@ -171,7 +171,32 @@ const InferenceLive = Inference.layer(
 );
 ```
 
-Provide `InferenceLive` to the local engine with `Layer.provide(InferenceLive)`. Each input supplies `tokens` and `organizationId`. If your input calls the estimate `estimatedTokens`, use `Inference.mapInput({ tokens: "estimatedTokens", organizationId: "organizationId" })` in the resources array. For limits that need no input fields, use `Resource.make("GPU")`.
+Provide `InferenceLive` to the local engine with `Layer.provide(InferenceLive)`. The array form reads `tokens` and `organizationId` directly from each input. When two functions have different inputs, they can still share the same quota. For example, one function has a token estimate and another estimates 300 tokens per page and needs a GPU slot:
+
+```ts
+const GPU = Resource.make("GPU");
+
+const Classify = Fn.make("Classify", {
+  input: Schema.Struct({ text: Schema.String, estimate: Schema.Natural, org: Schema.String }),
+  output: Schema.String,
+  resources: (row) => [Inference.request({ tokens: row.estimate, organizationId: row.org })],
+  run: ({ text }) => classify(text),
+});
+
+const Extract = Fn.make("Extract", {
+  input: Schema.Struct({ url: Schema.String, pages: Schema.Natural, owner: Schema.String }),
+  output: Schema.String,
+  resources: (doc) => [
+    GPU,
+    Inference.request({ tokens: Query.mul(doc.pages, 300), organizationId: doc.owner }),
+  ],
+  run: ({ url }) => extract(url),
+});
+```
+
+Here `classify` and `extract` return Effects from your application. Provide `GPU.layer(Resource.maxConcurrency(2))` alongside `InferenceLive` to allow two extractions at once. Both functions share the eight inference slots.
+
+Tractorbeam calls `resources` once when you define the implementation. Its argument contains expressions like those in `Query.select`. The list of resources stays fixed. Use scalar expressions such as `Query.caseWhen` to vary the amount per input. Requests can't call other functions, read another row or use window calculations. Planning and scheduling use the same expressions, once per logical input even in a batch.
 
 A batch of ten inputs takes one of the eight slots and counts as one request in the trailing minute. The bucket starts full, refills continuously and charges the sum of the ten estimates when the batch starts. Completion releases the slot. It doesn't refund tokens or requests. A retry spends capacity again. These are your estimates, independent of what the provider bills.
 

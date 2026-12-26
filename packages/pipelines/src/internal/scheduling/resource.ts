@@ -1,13 +1,24 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { named } from "../engine.ts";
+import { EngineError, named } from "../engine.ts";
 import { Execution, type Measurement, physicalCallId } from "../execution/attempt.ts";
-import { calledFunctions, type Fields, inputs, type Query } from "../query/query.ts";
+import {
+  calledFunctions,
+  column,
+  type Expression,
+  type Fields,
+  inputs,
+  type Node,
+  operand,
+  type Query,
+  requireScope,
+} from "../query/query.ts";
+import { scalar } from "../query/scalar.ts";
+import { mapField, readPath } from "../query/value.ts";
 import { Build, type Policy, policyTables, type Tables } from "./policy.ts";
 
 export type Evaluation =
@@ -69,6 +80,9 @@ function usageTable<S extends Schema.Top>(name: string, amount: S) {
   };
 }
 
+type Input<I> = Expression<I, "input"> &
+  ([I] extends [Record<string, unknown>] ? { readonly [K in keyof I]-?: Input<I[K]> } : unknown);
+
 export type Requirement<
   I,
   Id = string,
@@ -76,18 +90,91 @@ export type Requirement<
 > = {
   readonly name: string;
   readonly usage: ReturnType<typeof usageTable<Amount>>;
-  readonly project: (input: unknown) => Effect.Effect<unknown, Schema.SchemaError>;
+  readonly usageSchema: Amount | undefined;
+  recordUsage(amount: Amount["Type"]): Effect.Effect<void, never, Execution>;
+  readonly project: (input: unknown) => Effect.Effect<unknown, EngineError>;
   readonly key: string;
   readonly schema: Schema.Schema<unknown>;
-  readonly fields: Readonly<Record<string, string>>;
+  readonly fields: Readonly<Record<string, Node>>;
   readonly tables: Tables;
   readonly prepare: Effect.Effect<
-    (input: unknown) => Effect.Effect<Demand, Schema.SchemaError>,
+    (input: unknown) => Effect.Effect<Demand, EngineError>,
     never,
     Id
   >;
   readonly accepts?: (input: I) => void;
 };
+
+export type Resources<I, Id extends string> = {
+  readonly resources?:
+    | readonly Requirement<NoInfer<I>, Id>[]
+    | ((input: Input<NoInfer<I>>) => readonly Requirement<NoInfer<I>, Id>[]);
+};
+
+// AI helpers resolve requests before choosing a batch handler. Keep the validated
+// list intact when they pass it to Fn.make, without marking the caller's array.
+const Resolved = Symbol("Resolved");
+
+export function resolveResources<S extends Schema.Top, Id extends string>(
+  schema: S,
+  resources: Resources<S["Type"], Id>["resources"],
+) {
+  if (!resources) {
+    return [];
+  }
+
+  if (typeof resources !== "function" && Resolved in resources) {
+    return resources;
+  }
+
+  const scope = {};
+
+  const requirements =
+    typeof resources === "function"
+      ? resources(mapField(schema, (s, path) => column(s, path, scope)) as Input<S["Type"]>)
+      : resources;
+
+  for (const resource of requirements) {
+    for (const node of Object.values(resource.fields)) {
+      requireScope(node, scope);
+    }
+  }
+
+  return Object.assign([...requirements], { [Resolved]: true });
+}
+
+function compile(node: Node): (input: unknown) => unknown {
+  if ("path" in node) {
+    return (input) => readPath(input, node.path);
+  }
+
+  if ("literal" in node) {
+    return () => node.literal;
+  }
+
+  if (!("args" in node)) {
+    throw new TypeError("Resource requests can only use scalar input expressions");
+  }
+
+  const args = node.args.map(compile);
+
+  switch (node.op) {
+    case "caseWhen":
+      return (input) => args[args[0]!(input) === true ? 1 : 2]!(input);
+    case "coalesce":
+      return (input) => args[0]!(input) ?? args[1]!(input);
+    case "and":
+      return (input) => args.every((read) => read(input));
+    case "or":
+      return (input) => args.some((read) => read(input));
+    default:
+      return (input) =>
+        scalar(
+          node,
+          args.map((read) => read(input)),
+        );
+  }
+}
 
 export function make<N extends string, F extends Fields = {}, C extends Fields = F>(
   name: N,
@@ -98,7 +185,7 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
   const service = named<{ tables: Tables; plans: readonly Query<Fields>[] }>()("Resource", name);
   const key = service.key;
   const schema = options?.request ?? Schema.Struct({} as F);
-  const fields = Rec.map(schema.fields, (_, key) => key);
+  const fields = Rec.map(schema.fields, (_, key) => ({ path: [key] }));
   const tables = policyTables(key, schema);
   const ids = new Set<string>(Object.values(tables).map((table) => table.id));
   const request = Schema.toType(schema);
@@ -120,28 +207,24 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
     }
   });
 
-  function requirement<I>(fields: Readonly<Record<string, string>>): Requirement<
-    I,
-    Id,
-    typeof amountSchema
-  > & {
-    readonly recordUsage: typeof recordUsage;
-  } {
-    const columns = Object.entries(fields);
+  function requirement<I>(
+    fields: Readonly<Record<string, Node>>,
+  ): Requirement<I, Id, typeof amountSchema> {
+    const columns = Rec.map(fields, compile);
 
     const project = (input: unknown) =>
-      decode(
-        Object.fromEntries(
-          columns.map(([name, field]) => [
-            name,
-            Predicate.hasProperty(input, field) ? input[field] : undefined,
-          ]),
-        ),
-      );
+      Effect.flatMap(
+        Effect.try({
+          try: () => Rec.map(columns, (read) => read(input)),
+          catch: (cause) => EngineError.make({ cause }),
+        }),
+        decode,
+      ).pipe(EngineError.refail);
 
     return {
       name,
       recordUsage,
+      usageSchema: options?.usage,
       usage,
       project,
       key,
@@ -180,11 +263,12 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
   }
 
   return {
-    request: schema,
+    requestSchema: schema,
     layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
-    mapInput: <const M extends { [K in keyof D]: string }>(mapping: M) =>
-      requirement<{ [K in keyof D as M[K]]: D[K] }>(mapping),
+    request: (values: {
+      [K in keyof D]: Expression<D[K], "input"> | (D[K] & (string | number | boolean | null));
+    }) => requirement<unknown>(Rec.map(values, operand)),
   };
 }
 

@@ -337,7 +337,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       const demands = yield* Effect.result(budgets.prepare(functionId, call.input));
 
       if (Result.isFailure(demands)) {
-        refused.set({ pipeline, rpc, call }, EngineError.make({ cause: demands.failure }));
+        refused.set({ pipeline, rpc, call }, demands.failure);
       } else {
         items.push({ pipeline, rpc, call, demands: demands.success });
       }
