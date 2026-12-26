@@ -18,7 +18,6 @@ import {
   isSome,
   lte,
   min,
-  mul,
   or,
   sum,
   view,
@@ -53,12 +52,14 @@ const At = Schema.Struct({ at: Schema.Finite });
 
 const Attempt = Schema.Struct({ id: Schema.String, attempt: Schema.Int });
 
-// How one attempt at a call ended. The highest rank is the latest.
+// How one attempt at a call ended.
 const Ending = Schema.Struct({
   id: Schema.String,
   status: PhysicalCall.Stored.fields.status,
   result: PhysicalCall.Stored.fields.calls.value.fields.result,
-  rank: Schema.Int,
+  attempt: Schema.Int,
+  // Its place among the ends of one attempt.
+  order: Schema.Int,
 });
 
 /** One pipeline's work, as relations that the database derives. */
@@ -623,7 +624,8 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
       id: member.logicalCallId,
       status,
       result: member.result,
-      rank: add(mul(member.attempt, 2), 1),
+      attempt: member.attempt,
+      order: expression(Schema.Int, { literal: 1 }),
     }));
 
   // A suspended attempt runs again under the same number, so its end came later. It can
@@ -637,7 +639,8 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
       id: member.logicalCallId,
       status,
       result: member.result,
-      rank: mul(member.attempt, 2),
+      attempt: member.attempt,
+      order: expression(Schema.Int, { literal: 0 }),
     }))
     .distinct();
 
@@ -646,7 +649,7 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
   const last = from(endings)
     .distinctOn(
       (ending) => ending.id,
-      (ending) => [desc(ending.rank)],
+      (ending) => [desc(ending.attempt), desc(ending.order)],
     )
     .select((ending) => ending);
 
@@ -656,6 +659,6 @@ export function recoverable({ logicalCalls, physicalCalls }: PipelinePlan, { uns
       .where((call) => inArray(call.status._tag, ["Retrying", "Stopped"]))
       .whereExists(unsettled, (call, active) => eq(call.logicalCallId, active.logicalCallId))
       .leftJoin(last, (call, ending) => eq(call.logicalCallId, ending.id))
-      .select(({ left, right }) => ({ call: left, status: right.status, result: right.result })),
+      .select(({ left, right }) => ({ ...left, ended: right.status, result: right.result })),
   );
 }

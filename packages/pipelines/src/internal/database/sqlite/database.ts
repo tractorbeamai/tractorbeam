@@ -31,12 +31,16 @@ import {
   ViewError,
 } from "../database.ts";
 import {
+  cells,
   type Columns,
   compile,
-  decodeColumn,
+  type Compiled,
   encodeColumn,
+  extract,
   failure,
+  fromCells,
   type Kind,
+  nested,
   noSteps,
   number,
   pick,
@@ -44,9 +48,10 @@ import {
   quoted,
   reads,
   render,
-  row,
   type Statement,
+  stepOf,
   stepsOf,
+  subquery,
   union,
   type Wanted,
 } from "./query.ts";
@@ -114,7 +119,7 @@ type Shape = {
   readonly plan: Plan;
   readonly reads: ReadonlyMap<string, Wanted>;
   readonly columns: Columns;
-  last?: { readonly from: string; readonly statement: Statement };
+  last?: { readonly from: string; readonly statement: Compiled };
 };
 
 const shapes = memoize((_query: Query<any>) => new Map<string, Shape>());
@@ -148,21 +153,38 @@ function primaryKey(columns: Columns) {
   return key;
 }
 
-const extract = (payload: string, columns: Columns) =>
-  Array.from(
-    columns,
-    ([name, kind]) =>
-      `${decodeColumn(`(${payload} -> ${literal(`$.${stringify(name)}`)})`, kind)} AS ${quoted(name)}`,
-  ).join(", ");
+// Rows as SQLite holds them: one cell for each column, in the order of its schema. A cell
+// of kind `json` is JSON text, or `undefined` for an absent field.
+type Rows = readonly (readonly unknown[])[];
 
-// Rows held as JSON, one in each `r.value` that `from` reads. The limit removes nothing.
-// It keeps SQLite from merging this into a join, which would parse the rows again for
-// every row of the other side, and still lets it skip the columns that nothing reads.
-const listed = (from: string, columns: Columns): Statement => ({
-  sql: `(SELECT ${extract("r.value", columns) || "1"} FROM ${from} LIMIT -1)`,
-  columns,
-  steps: noSteps,
-});
+function toCells(row: object, columns: Columns, write: (value: unknown) => string) {
+  return Array.from(columns, ([name, kind]) => {
+    const value: unknown = Object.hasOwn(row, name) ? Reflect.get(row, name) : undefined;
+
+    if (kind === "json") {
+      return value === undefined ? "undefined" : write(value);
+    }
+
+    return typeof value === "boolean" ? Number(value) : (value ?? null);
+  });
+}
+
+// The same rows with only these columns, or undefined if SQLite would hold one differently.
+// Rows stay the text that SQLite wrote until something needs their values.
+function narrow(rows: string, from: Columns, to: Columns) {
+  const names = [...from.keys()];
+
+  if ([...to].some(([name, kind]) => from.get(name) !== kind)) {
+    return undefined;
+  }
+
+  if (stringify(names) === stringify([...to.keys()])) {
+    return rows;
+  }
+
+  const places = Array.from(to.keys(), (name) => names.indexOf(name));
+  return stringify((parse(rows) as Rows).map((row) => places.map((place) => row[place])));
+}
 
 const transient = memoize((query: Query<any>) => makeView("query", query));
 
@@ -208,13 +230,6 @@ function tablesOf(source: Source, found = new Set<string>(), seen = new Set<Sour
   return found;
 }
 
-// A source's rows as one JSON array.
-const collected = ({ sql, columns }: Statement, order: readonly string[] = []) => {
-  const by = order.length ? ` ORDER BY ${order.map((name) => `r.${quoted(name)}`).join()}` : "";
-  const rows = `group_concat(${row(columns, "r")}${by})`;
-  return `(SELECT '[' || coalesce(${rows}, '') || ']' FROM ${sql} AS r)`;
-};
-
 // The first row listed for each key. Collecting the arrays before anything scans them
 // matters: inside a scan SQLite may index a source first, which lists it in another order.
 function firstOf(sources: readonly Statement[], columns: Columns): Statement {
@@ -223,24 +238,28 @@ function firstOf(sources: readonly Statement[], columns: Columns): Statement {
     ["list", "json"],
   ]);
 
-  const members = sources.map((source, index) => ({
-    sql: `(SELECT ${index} AS source, ${collected(source)} AS list)`,
-    columns: lists,
-    steps: source.steps,
-  }));
+  const members = sources.map((source, index) => {
+    const rows = `FROM ${subquery(union([source], columns).sql)} AS r`;
+
+    return {
+      sql: `(SELECT ${index} AS source, (SELECT json_group_array(${cells(columns, "r")}) ${rows}) AS list)`,
+      columns: lists,
+      steps: source.steps,
+    };
+  });
+
+  const key = [...columns.keys()].indexOf("key");
 
   return {
     columns,
     steps: stepsOf(sources),
     sql: `(WITH _tb_lists AS MATERIALIZED (${union(members, lists).sql}),
       _tb_ranked AS (SELECT r.value, row_number() OVER (
-        PARTITION BY r.value ->> '$.key' ORDER BY l.source, r.key) AS place
+        PARTITION BY r.value ->> ${key} ORDER BY l.source, r.key) AS place
         FROM _tb_lists AS l CROSS JOIN json_each(l.list) AS r)
       SELECT ${extract("r.value", columns)} FROM _tb_ranked AS r WHERE r.place = 1)`,
   };
 }
-
-const subquery = (statement: Statement): Statement => ({ ...statement, sql: `(${statement.sql})` });
 
 // Tables need no services, which Table's contract states.
 const derived = memoize(
@@ -248,24 +267,42 @@ const derived = memoize(
     schema.pipe(Schema.toCodecJson, Schema.fromJsonString) as unknown as Schema.Codec<any, string>,
 );
 
+const jsonCodec = memoize(
+  (schema: Schema.Schema<any>) =>
+    Schema.toCodecJson(schema) as unknown as Schema.Codec<any, Schema.Json>,
+);
+
 const codec = <A>(schema: Schema.Schema<A>): Schema.Codec<A, string> => derived(schema);
 
 const listOf = memoize((schema: Schema.Schema<any>) => Schema.Array(schema));
 const rowsOf = <A>(schema: Schema.Schema<A>): Schema.Schema<readonly A[]> => listOf(schema);
 
-// The changes that turn one JSON array of rows into another. Numbering the copies
-// of each row matches duplicates one to one.
-const difference = `WITH
-  before AS MATERIALIZED (SELECT key, value, row_number() OVER (PARTITION BY value ORDER BY key) AS copy
-    FROM json_each(?1)),
-  after AS MATERIALIZED (SELECT key, value, row_number() OVER (PARTITION BY value ORDER BY key) AS copy
-    FROM json_each(?2)),
-  changes AS (
-    SELECT 'Remove' AS tag, key, value FROM before WHERE (value, copy) NOT IN (SELECT value, copy FROM after)
-    UNION ALL
-    SELECT 'Insert' AS tag, key, value FROM after WHERE (value, copy) NOT IN (SELECT value, copy FROM before))
-  SELECT CAST('[' || coalesce(group_concat('{"_tag":"' || tag || '","row":' || value || '}'
-    ORDER BY tag DESC, key), '') || ']' AS BLOB) AS rows FROM changes`;
+// The changes that turn some rows into others. Counting the copies of each row matches
+// duplicates one to one.
+function difference(before: Rows, after: Rows) {
+  const copies = new Map<string, number>();
+
+  for (const row of before) {
+    const key = stringify(row);
+    copies.set(key, (copies.get(key) ?? 0) + 1);
+  }
+
+  const unmatched = (row: readonly unknown[]) => {
+    const key = stringify(row);
+    const left = copies.get(key) ?? 0;
+    copies.set(key, Math.max(0, left - 1));
+    return left === 0;
+  };
+
+  const inserted = after.filter(unmatched);
+  // What no later row matched is still counted.
+  const removed = before.filter((row) => !unmatched(row));
+
+  return [
+    ...removed.map((row) => ({ tag: "Remove", row })),
+    ...inserted.map((row) => ({ tag: "Insert", row })),
+  ];
+}
 
 // SQLite's ->> turns a lone JSON surrogate into a three-byte sequence outside
 // UTF-8. Read the JSON as bytes so the driver can't replace it with U+FFFD.
@@ -288,7 +325,7 @@ function jsonText(bytes: Uint8Array) {
   return text + utf8.decode(bytes.subarray(start));
 }
 
-// Bind the key and one encoded row regardless of the number of columns. SQLite
+// Bind the key and the row's cells regardless of the number of columns. SQLite
 // requires a WHERE clause here to distinguish the upsert from a join condition.
 function upsert(id: string, key: string, columns: Columns) {
   const fields = extract("payload", columns);
@@ -357,8 +394,9 @@ function make(existing?: ReadonlySet<string>) {
     // `sql(name)` would split a name at its dots.
     const named = (name: string) => sql.literal(quoted(name));
 
-    // SQLite writes each number, so that equal values always have equal text.
-    const canonical = Effect.fnUntraced(function* (payload: string) {
+    // A function that writes this value's parts as JSON. SQLite writes each number, so
+    // that equal values always have equal text.
+    const canonical = Effect.fnUntraced(function* (value: unknown) {
       const found = new Set<number>();
 
       const visit = (item: unknown) => {
@@ -371,7 +409,6 @@ function make(existing?: ReadonlySet<string>) {
         }
       };
 
-      const value = parse(payload);
       visit(value);
 
       const numbers = [...found];
@@ -404,7 +441,7 @@ function make(existing?: ReadonlySet<string>) {
         return `{${fields.map(([key, field]) => `${stringify(key)}:${write(field)}`).join(",")}}`;
       };
 
-      return write(value);
+      return write;
     });
 
     // Binds one JSON array, however many values a statement has, since workerd allows
@@ -418,6 +455,13 @@ function make(existing?: ReadonlySet<string>) {
       return `?1, '$[${index < 0 ? values.push(json) - 1 : index}]'`;
     };
 
+    // Rows bound with every column in `all`, as a source with these columns.
+    const listed = (rows: string, values: string[] | undefined, columns: Columns, all = columns) =>
+      stepOf(
+        `SELECT ${extract("r.value", columns, all) || '1 AS "_empty"'} FROM json_each(${bind(rows, values)}) AS r`,
+        columns,
+      );
+
     // The rows of the defined views read since the last write. The permit keeps other
     // fibers from reading rows that a transaction might roll back.
     const computed = new Map<View<unknown>, string>();
@@ -428,7 +472,7 @@ function make(existing?: ReadonlySet<string>) {
     const compute = Effect.fnUntraced(function* (
       view: View<unknown>,
     ): Effect.fn.Return<string, DatabaseError | ViewError> {
-      const rows = computed.get(view) ?? (yield* payloadOf(view));
+      const rows = computed.get(view) ?? (yield* rowsIn(view));
       computed.set(view, rows);
       return rows;
     });
@@ -447,15 +491,13 @@ function make(existing?: ReadonlySet<string>) {
         if ("query" in source) {
           if (values && current.has(source)) {
             const rows = yield* compute(source);
-            return listed(
-              `json_each(${bind(rows, values)}) AS r`,
-              pick(columnsOf(source.schema), wanted),
-            );
+            const columns = columnsOf(source.schema);
+            return listed(rows, values, pick(columns, wanted), columns);
           }
 
           return (
             current.get(source) ??
-            (yield* compileView(source, values, wanted).pipe(Effect.map(subquery)))
+            (yield* compileView(source, values, wanted).pipe(Effect.map(nested)))
           );
         }
 
@@ -491,14 +533,15 @@ function make(existing?: ReadonlySet<string>) {
           };
         }
 
-        const rows = yield* Schema.encodeEffect(source.schema.pipe(rowsOf, codec))(
+        const encoded = yield* Schema.encodeEffect(source.schema.pipe(rowsOf, codec))(
           source.values,
-        ).pipe(Effect.flatMap(canonical), DatabaseError.refail);
+        ).pipe(DatabaseError.refail);
 
-        return listed(
-          `json_each(${bind(rows, values)}) AS r`,
-          pick(columnsOf(source.schema), wanted),
-        );
+        const rows = parse(encoded) as readonly object[];
+        const write = yield* canonical(rows).pipe(DatabaseError.refail);
+        const columns = pick(columnsOf(source.schema), wanted);
+        const written = rows.map((row) => toCells(row, columns, write));
+        return listed(stringify(written), values, columns);
       },
     );
 
@@ -511,26 +554,28 @@ function make(existing?: ReadonlySet<string>) {
     ): Effect.fn.Return<Statement, DatabaseError | ViewError> {
       const columns = pick(columnsOf(source.schema), wanted);
       const members: Statement[] = [];
-      const lists: string[] = [];
+      const shared: string[] = [];
 
       for (const member of source.unionAll) {
-        if (values && "query" in member && current.has(member)) {
-          const rows = yield* compute(member);
-          lists.push(rows.slice(1, -1));
+        const kept = values && "query" in member && current.has(member) ? member : undefined;
+        const found = kept && (yield* compute(kept));
+        const rows = found && narrow(found, columnsOf(kept.schema), columns);
+
+        if (rows) {
+          shared.push(rows.slice(1, -1));
         } else {
           const statement = yield* compileSource(member, values, wanted);
           members.push(statement);
         }
       }
 
-      if (lists.length) {
-        const rows = `[${lists.filter((list) => list).join()}]`;
-        members.push(listed(`json_each(${bind(rows, values)}) AS r`, columns));
+      if (shared.length || !members.length) {
+        const rows = `[${shared.filter((list) => list).join()}]`;
+        members.push(listed(rows, values, columns));
       }
 
-      return members.length
-        ? subquery(union(members, columns))
-        : listed("json_each('[]') AS r", columns);
+      const all = union(members, columns);
+      return { ...all, sql: subquery(all.sql) };
     });
 
     // A view's query as SQL, with everything it reads inlined or named.
@@ -538,7 +583,7 @@ function make(existing?: ReadonlySet<string>) {
       view: View<any>,
       values?: string[],
       wanted?: Wanted,
-    ): Effect.fn.Return<Statement, DatabaseError | ViewError> {
+    ): Effect.fn.Return<Compiled, DatabaseError | ViewError> {
       const shape = shapeOf(view, wanted);
       const { plan } = shape;
       const sources = new Map<string, Statement>();
@@ -546,7 +591,9 @@ function make(existing?: ReadonlySet<string>) {
       for (const [name, columns] of shape.reads) {
         const source = view.sources.get(name);
         const statement = yield* source ? compileSource(source, values, columns) : lookup(name);
-        sources.set(name, statement);
+        const read = pick(statement.columns, columns);
+        const partial = statement.partial === true || read.size < statement.columns.size;
+        sources.set(name, { ...statement, columns: read, partial });
       }
 
       // The columns matter too, since two kinds can share the same SQL.
@@ -606,37 +653,18 @@ function make(existing?: ReadonlySet<string>) {
       return statement;
     });
 
-    const payload = (statement: string, values: readonly unknown[]) =>
-      sql
-        .unsafe<{ rows: Uint8Array }>(statement, values)
-        .pipe(Effect.map(([found]) => jsonText(found!.rows)));
-
     const parameters = (values: readonly string[]) => (values.length ? [`[${values.join()}]`] : []);
 
-    const select = (
-      source: Statement,
-      values: readonly string[] = [],
-      order: readonly string[] = [],
-    ) =>
-      payload(
-        render({ ...source, sql: `SELECT CAST(${collected(source, order)} AS BLOB) AS rows` }),
-        parameters(values),
-      );
+    // The driver would replace a lone surrogate in text, so each row comes as bytes.
+    const select = (statement: string, values: readonly unknown[]) =>
+      sql
+        .unsafe<{ row: Uint8Array }>(statement, values)
+        .pipe(Effect.map((found) => `[${found.map(({ row }) => jsonText(row)).join()}]`));
 
-    const decode = <A>(schema: Schema.Schema<A>, payload: string) =>
-      Schema.decodeEffect(codec(schema))(payload);
-
-    const changesBetween = Effect.fnUntraced(function* <A>(
-      view: View<A>,
-      before: string,
-      after: string,
-    ) {
-      const changes = yield* payload(difference, [before, after]).pipe(DatabaseError.refail);
-
-      return yield* decode(view.schema.pipe(Change, Schema.Array), changes).pipe(
-        Effect.mapError((cause) => ViewError.make({ view: view.id, cause })),
-      );
-    });
+    const decode = <A>(
+      schema: Schema.Schema<A>,
+      value: unknown,
+    ): Effect.Effect<A, Schema.SchemaError> => Schema.decodeUnknownEffect(jsonCodec(schema))(value);
 
     const viewErrors = (view: View<any>) =>
       Effect.mapError((cause: SqlError.SqlError) => {
@@ -647,21 +675,24 @@ function make(existing?: ReadonlySet<string>) {
           : ViewError.make({ view: view.id, cause: new RangeError(reason) });
       });
 
-    const payloadOf = Effect.fnUntraced(function* (
+    const rowsIn = Effect.fnUntraced(function* (
       view: View<any>,
-      order?: readonly string[],
+      order: readonly string[] = [],
     ): Effect.fn.Return<string, DatabaseError | ViewError> {
       const values: string[] = [];
-      const source = yield* compileView(view, values).pipe(Effect.map(subquery));
-      return yield* select(source, values, order).pipe(viewErrors(view));
+      const { steps, rows } = yield* compileView(view, values);
+      const query = render({ steps, sql: rows(columnsOf(view.schema), order) });
+      return yield* select(query, parameters(values)).pipe(viewErrors(view));
     });
 
     const reads: Reads = {
       rows: Effect.fnUntraced(function* (source, ...order) {
         const view = Plan in source ? transient(source) : source;
-        const payload = yield* payloadOf(view, order);
+        const rows = yield* rowsIn(view, order);
+        const columns = columnsOf(view.schema);
+        const values = (parse(rows) as Rows).map((row) => fromCells(row, columns));
 
-        return yield* decode(source.schema.pipe(Schema.toType, rowsOf), payload).pipe(
+        return yield* decode(source.schema.pipe(Schema.toType, rowsOf), values).pipe(
           Effect.mapError((cause) =>
             Plan in source
               ? DatabaseError.make({ cause })
@@ -672,10 +703,13 @@ function make(existing?: ReadonlySet<string>) {
       get: Effect.fnUntraced(function* <A>(table: Table<A>, key: string) {
         const layout = yield* lookup(table.id);
 
-        const [found] = yield* sql<{ row: Uint8Array }>`
-          SELECT CAST(${sql.literal(row(layout.columns, "r"))} AS BLOB) AS row FROM ${named(table.id)} AS r WHERE ${named(layout.key)} = ${stringify(key)}`;
+        const rows = yield* select(
+          `SELECT CAST(${cells(layout.columns, "r")} AS BLOB) AS row FROM ${layout.sql} AS r WHERE ${quoted(layout.key)} = ?`,
+          [stringify(key)],
+        );
 
-        return found && (yield* decode(table.schema, jsonText(found.row)));
+        const [found] = parse(rows) as Rows;
+        return found && (yield* decode(table.schema, fromCells(found, layout.columns)));
       }, DatabaseError.refail),
     };
 
@@ -754,7 +788,7 @@ function make(existing?: ReadonlySet<string>) {
           yield* sql.unsafe(ddl);
         }
 
-        current.set(view, { ...statement, sql: quoted(name), steps: noSteps });
+        current.set(view, { columns: statement.columns, sql: quoted(name), steps: noSteps });
         break;
       }
     });
@@ -767,10 +801,20 @@ function make(existing?: ReadonlySet<string>) {
       subscribe: <A>(view: View<A>) =>
         reactivity.stream([...tablesOf(view)], Effect.void).pipe(
           Stream.mapAccumEffect(
-            (): string | undefined => undefined,
+            (): Rows | undefined => undefined,
             Effect.fnUntraced(function* (seen) {
-              const rows = yield* permit.withPermit(payloadOf(view));
-              const changes = yield* changesBetween(view, seen ?? "[]", rows);
+              const text = yield* permit.withPermit(rowsIn(view));
+              const rows = parse(text) as Rows;
+              const columns = columnsOf(view.schema);
+
+              const changes = yield* decode(
+                view.schema.pipe(Change, Schema.Array),
+                difference(seen ?? [], rows).map(({ tag, row }) => ({
+                  _tag: tag,
+                  row: fromCells(row, columns),
+                })),
+              ).pipe(Effect.mapError((cause) => ViewError.make({ view: view.id, cause })));
+
               return [rows, seen === undefined || changes.length ? [changes] : []] as const;
             }),
           ),
@@ -788,6 +832,7 @@ function make(existing?: ReadonlySet<string>) {
           sql: source,
           columns,
           steps: noSteps,
+          partial: true,
           key,
           put: upsert(id, key, columns),
         });
@@ -806,12 +851,14 @@ function make(existing?: ReadonlySet<string>) {
             ...reads,
             put: Effect.fnUntraced(function* (table, row) {
               const encoded = yield* Schema.encodeEffect(codec(table.schema))(row);
-              const payload = yield* canonical(encoded).pipe(DatabaseError.refail);
+              const value = parse(encoded) as object;
+              const write = yield* canonical(value).pipe(DatabaseError.refail);
               // JSON has no undefined, so where a schema also allows null, an
               // undefined value reads back as null.
-              const saved = yield* Schema.decodeEffect(codec(table.schema))(payload);
+              const saved = yield* Schema.decodeEffect(codec(table.schema))(write(value));
 
               const layout = yield* lookup(table.id);
+              const payload = stringify(toCells(value, layout.columns, write));
 
               yield* sql
                 .unsafe(layout.put, [stringify(table.key(saved)), payload])

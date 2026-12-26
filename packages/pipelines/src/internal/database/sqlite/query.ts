@@ -10,7 +10,7 @@ import {
   type Plan,
   type Step,
 } from "../../query/query.ts";
-import { encode, stringify } from "../../query/value.ts";
+import { encode, parse, stringify } from "../../query/value.ts";
 
 export type Kind = "number" | "string" | "boolean" | "json";
 export type Columns = ReadonlyMap<string, Kind>;
@@ -18,7 +18,13 @@ type Steps = ReadonlyMap<string, string>;
 
 // A query and the steps it reads, each after those it reads itself. A step's name comes
 // from its SQL, so queries combined into one statement compute a step they share once.
-export type Statement = { readonly sql: string; readonly columns: Columns; readonly steps: Steps };
+export type Statement = {
+  readonly sql: string;
+  readonly columns: Columns;
+  readonly steps: Steps;
+  /** Whether the SQL also has columns that aren't listed, such as a table's key. */
+  readonly partial?: boolean;
+};
 
 export const noSteps: Steps = new Map();
 
@@ -45,6 +51,24 @@ function digest(value: string) {
   b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
+
+/** Names a query, so that everything that reads it in one statement shares its rows. */
+export function stepOf(sql: string, columns: Columns, steps = noSteps): Statement {
+  const known = copied(sql);
+
+  if (known) {
+    return { sql: known, columns, steps };
+  }
+
+  const name = `_tb_${digest(sql)}`;
+  return { sql: name, columns, steps: new Map([...steps, [name, sql]]) };
+}
+
+// The step whose rows this query only copies.
+const copied = (sql: string) => /^SELECT \* FROM (_tb_[0-9a-z]+)$/.exec(sql)?.[1];
+
+/** A query as something to select from. */
+export const subquery = (sql: string) => copied(sql) ?? `(${sql})`;
 
 type Names = {
   readonly source: (name: string) => Statement;
@@ -78,8 +102,37 @@ export function encodeColumn(value: string, kind: Kind): string {
 // with, and an extracted value has none.
 const typed = (value: string, kind: Kind) => (kind === "string" ? `CAST(${value} AS TEXT)` : value);
 
-export const decodeColumn = (value: string, kind: Kind) =>
-  kind === "json" ? `coalesce(${value}, ${absent})` : typed(`(${value} ->> '$')`, kind);
+/** These columns of rows written as `cells`, whose JSON arrays hold every column in `all`. */
+export function extract(payload: string, columns: Columns, all = columns) {
+  const names = [...all.keys()];
+
+  return Array.from(
+    columns,
+    ([name, kind]) => `${typed(`${payload} ->> ${names.indexOf(name)}`, kind)} AS ${quoted(name)}`,
+  ).join(", ");
+}
+
+// SQLite remembers which text came from a JSON function, and would nest that in the array.
+const cell = ({ sql, kind }: Pick<Value, "sql" | "kind">) =>
+  kind === "json" ? `${sql} || ''` : sql;
+
+/** A row as a JSON array of its columns, each just as SQLite holds it. */
+export const cells = (columns: Columns, alias: string) =>
+  `json_array(${Array.from(references(columns, alias).values(), cell).join(", ")})`;
+
+/** A row read as `cells`, as the JSON value that its schema decodes. */
+export const fromCells = (row: readonly unknown[], columns: Columns) =>
+  Object.fromEntries(
+    Array.from(columns).flatMap(([name, kind], i) => {
+      const cell = row[i];
+
+      if (kind === "json") {
+        return cell === "undefined" ? [] : [[name, parse(String(cell))]];
+      }
+
+      return [[name, kind === "boolean" && cell !== null ? cell === 1 : cell]];
+    }),
+  );
 
 // Balance concatenation to stay under workerd's expression depth limit on wide rows.
 function concat(parts: readonly string[]): string {
@@ -91,35 +144,43 @@ function concat(parts: readonly string[]): string {
   return `(${concat(parts.slice(0, middle))} || ${concat(parts.slice(middle))})`;
 }
 
-export function row(columns: Columns, alias: string, nullable = false) {
-  return objectOf(references(columns, alias), nullable);
-}
-
 function objectOf(fields: Fields, nullable = false) {
-  if (!fields.size) {
+  const sorted = [...fields].sort(([a], [b]) => (a < b ? -1 : 1));
+  const first = sorted[0]?.[1];
+
+  if (!first) {
     return "'{}'";
   }
 
-  const parts = [...fields]
-    .sort(([a], [b]) => (a < b ? -1 : 1))
-    .map(([name, { sql, kind }]) => {
-      const value = encodeColumn(sql, kind);
-      const prefix = text(`,${stringify(name)}:`);
+  const optional = (v: Value) => v.kind === "json" && !nullable && v.json === undefined;
+  const head = optional(first) ? "," : "{";
 
-      if (kind !== "json") {
-        return `${prefix} || ${value}`;
-      }
+  const parts = sorted.map(([name, v], i) => {
+    const prefix = text(`${i ? "," : head}${stringify(name)}:`);
 
-      return nullable
-        ? `${prefix} || coalesce(nullif(${value}, ${absent}), 'null')`
-        : `CASE WHEN ${value} = ${absent} THEN '' ELSE ${prefix} || ${value} END`;
-    });
+    if (optional(v)) {
+      return `CASE WHEN ${v.sql} = ${absent} THEN '' ELSE ${prefix} || ${v.sql} END`;
+    }
 
-  return `('{' || substr(${concat(parts)}, 2) || '}')`;
+    const value =
+      v.kind === "json" && v.json === undefined
+        ? `coalesce(nullif(${json(v)}, ${absent}), 'null')`
+        : json(v);
+
+    return `${prefix} || ${value}`;
+  });
+
+  // Only an optional first field can leave a comma behind.
+  return optional(first)
+    ? `('{' || substr(${concat(parts)}, 2) || '}')`
+    : concat([...parts, "'}'"]);
 }
 
+const pathText = (path: readonly string[]) =>
+  text(`$${path.map((name) => `.${stringify(name)}`).join("")}`);
+
 const field = (input: string, path: readonly string[]) =>
-  `coalesce(${input} -> ${text(`$${path.map((name) => `.${stringify(name)}`).join("")}`)}, ${absent})`;
+  `coalesce(${input} -> ${pathText(path)}, ${absent})`;
 
 function keyText({ prefix, fields }: KeyParts, input: string) {
   const head = stringify(prefix).slice(0, -1);
@@ -135,13 +196,40 @@ export const failure = (error: unknown) =>
 const finite = (op: string, sql: string) =>
   `CASE WHEN abs(${sql}) = 9e999 THEN ${raise(`${op} must produce a finite number`)} ELSE ${sql} END`;
 
+function arithmetic(op: "add" | "sub" | "mul" | "div", a: string, b: string) {
+  const symbol = { add: "+", sub: "-", mul: "*", div: "/" }[op];
+  // One real operand makes the result real.
+  const real = [a, b].some((sql) => /^-?\d+\.0$/.test(sql));
+  return `(${real ? a : `CAST(${a} AS REAL)`} ${symbol} ${b})`;
+}
+
 // Only a call can withhold a value. Blobs are disjoint from every column encoding,
 // including SQL NULL (a successful null). Neither marker escapes the current step.
 const pending = "x'00'";
 const ended = "x'01'";
-type Value = { sql: string; kind: Kind; waits?: boolean };
-const json = (v: Value) => encodeColumn(v.sql, v.kind);
-const plain = (v: Value) => (v.kind === "json" ? `(nullif(${v.sql}, ${absent}) ->> '$')` : v.sql);
+type Value = {
+  sql: string;
+  kind: Kind;
+  waits?: boolean;
+  /** The same value as JSON, if that is a constant. */
+  json?: string;
+  /** Where a field of a JSON column is, to read it without its JSON. */
+  field?: { readonly input: string; readonly path: readonly string[] };
+};
+
+// The value once a step or a name holds it, so its SQL is only a reference.
+const moved = ({ kind, waits }: Value, sql: string): Value =>
+  waits ? { sql, kind, waits } : { sql, kind };
+
+const json = (v: Value) => v.json ?? encodeColumn(v.sql, v.kind);
+
+// A part of a JSON value as SQL, or null.
+const part = (v: Value, path: readonly string[] = []) =>
+  v.field
+    ? `(${v.field.input} ->> ${pathText([...v.field.path, ...path])})`
+    : `(nullif(${v.sql}, ${absent}) ->> ${pathText(path)})`;
+
+const plain = (v: Value) => (v.kind === "json" ? part(v) : v.sql);
 const ready = (v: Value) => `typeof(${v.sql}) <> 'blob'`;
 
 function literal(value: Extract<Node, { literal: unknown }>["literal"]): Value {
@@ -152,7 +240,9 @@ function literal(value: Extract<Node, { literal: unknown }>["literal"]): Value {
   if (typeof value === "string") {
     // SQL text can't spell every string.
     const plain = /^[ -~]*$/.test(value);
-    return { kind: "string", sql: plain ? text(value) : `(${text(stringify(value))} ->> '$')` };
+    return plain
+      ? { kind: "string", sql: text(value), json: text(stringify(value)) }
+      : { kind: "string", sql: `(${text(stringify(value))} ->> '$')` };
   }
 
   if (typeof value === "boolean") {
@@ -224,7 +314,9 @@ function pathOf(fields: Fields, [name, ...path]: readonly string[], whole = fiel
     return pathOf(sideOf(fields, name), path);
   }
 
-  return path.length ? { sql: field(value.sql, path), kind: "json" } : value;
+  return path.length
+    ? { sql: field(value.sql, path), kind: "json", field: { input: value.sql, path } }
+    : value;
 }
 
 // Values of different kinds compare as JSON.
@@ -278,16 +370,31 @@ function reduce({ op, distinct }: AggregateNode, v: Value, over = "", filter = "
   }
 
   const count = v.kind === "json" ? `nullif(nullif(${v.sql}, 'null'), ${absent})` : v.sql;
-  const input = op === "count" ? count : `CAST(${plain(v)} AS REAL)`;
+  const total = op === "sum" || op === "avg";
+  const operand = total ? `CAST(${plain(v)} AS REAL)` : plain(v);
+  const input = op === "count" ? count : operand;
   const sql = `${op}(${each}${input})${filter}${over}`;
-  return { kind: "number", sql: op === "count" ? sql : finite(op, sql) };
+  return { kind: "number", sql: total ? finite(op, sql) : sql };
 }
 
 type Scope = (path: readonly string[]) => Value;
 type Fields = Map<string, Value>;
 
-const projection = (fields: Fields) =>
-  [...fields].map(([name, v]) => `${v.sql} AS ${quoted(name)}`).join(", ") || '1 AS "_empty"';
+// `held` names every column of `t`, in order, if they are known.
+function projection(fields: Fields, held: readonly string[] = []) {
+  const entries = [...fields];
+
+  const whole =
+    held.length > 0 &&
+    held.every((name, i) => {
+      const entry = entries[i];
+      return entry?.[0] === name && entry[1].sql === `t.${quoted(name)}`;
+    });
+
+  const rest = whole ? entries.slice(held.length) : entries;
+  const listed = rest.map(([name, v]) => `${v.sql} AS ${quoted(name)}`);
+  return [...(whole ? ["t.*"] : []), ...listed].join(", ") || '1 AS "_empty"';
+}
 
 const columnsOf = (fields: Fields): Columns =>
   new Map([...fields].map(([name, v]) => [name, v.kind]));
@@ -336,38 +443,66 @@ function columnsIn(nodes: readonly Node[], found = new Set<string>()): Wanted {
 }
 
 /**
- * The same plan without the columns that its reader, or an `EXISTS` inside it, ignores.
- * Only plain columns go. An expression can fail or withhold a row.
+ * The same plan without the columns that nothing reads: not its reader, a later step or
+ * an `EXISTS`. Only plain columns go. An expression can fail or withhold a row.
  */
 export function prune(plan: Plan, wanted?: Wanted): Plan {
-  const kept = Object.entries(plan.select).filter(
-    ([name, node]) => !wanted || wanted.has(name) || !("path" in node),
-  );
+  const keep = (select: Plan["select"], needed: Wanted) =>
+    Object.fromEntries(
+      Object.entries(select).filter(
+        ([name, node]) => !needed || needed.has(name) || !("path" in node),
+      ),
+    );
 
-  return {
-    ...plan,
-    select: Object.fromEntries(kept),
-    steps: plan.steps.map((step) => {
-      if (!("join" in step)) {
-        return step;
-      }
+  const select = keep(plan.select, wanted);
+  let needed = columnsIn(Object.values(select));
 
-      const tests = step.join === "exists" || step.join === "notExists";
-      return { ...step, right: prune(step.right, tests ? columnsIn([step.on]) : undefined) };
-    }),
-  };
+  // From the last step to the first, since each needs what those after it read.
+  const steps = plan.steps.toReversed().map((step): Step => {
+    if ("select" in step) {
+      const kept = keep(step.select, needed);
+      needed = columnsIn(Object.values(kept));
+      return { select: kept };
+    }
+
+    // Comparing whole rows needs every column.
+    if ("distinct" in step) {
+      needed = undefined;
+      return step;
+    }
+
+    const own = columnsIn(expressions(step));
+
+    if ("groupBy" in step) {
+      needed = own;
+      return step;
+    }
+
+    needed = needed && own && new Set([...needed, ...own]);
+
+    if (!("join" in step)) {
+      return step;
+    }
+
+    const tests = step.join === "exists" || step.join === "notExists";
+    return { ...step, right: prune(step.right, tests ? own : needed) };
+  });
+
+  return { ...plan, select, steps: steps.toReversed() };
 }
 
 /** The columns that a plan reads from each of its sources. */
 export function reads(plan: Plan, found = new Map<string, Wanted>()): ReadonlyMap<string, Wanted> {
   const { from, steps, select } = plan;
 
-  // Comparing whole rows needs every column.
-  const whole = steps.some((step) => "distinct" in step);
+  // Only the steps through the first that makes its own columns read the source's.
+  const end = steps.findIndex((step) => "select" in step || "groupBy" in step);
+  const first = end < 0 ? [...steps, { select }] : steps.slice(0, end + 1);
 
-  const own = whole
+  // Comparing whole rows needs every column.
+  const own = first.some((step) => "distinct" in step)
     ? undefined
-    : columnsIn([...steps.flatMap(expressions), ...Object.values(select)]);
+    : columnsIn(first.flatMap(expressions));
 
   const others = found.get(from);
   found.set(from, found.has(from) ? own && others && new Set([...own, ...others]) : own);
@@ -381,7 +516,19 @@ export function reads(plan: Plan, found = new Map<string, Wanted>()): ReadonlyMa
   return found;
 }
 
-export function compile(plan: Plan, names: Names, output?: Columns): Statement {
+// Every row of a source, whose own query needs no other around it.
+const selectAll = (source: string) =>
+  source.startsWith("(SELECT ") ? source.slice(1, -1) : `SELECT * FROM ${source}`;
+
+/** A compiled query. */
+export type Compiled = Statement & {
+  /** What to select from instead, if the query only picks some of its columns. */
+  readonly origin: string | undefined;
+  /** The query with each row as a JSON array of these columns, in order of others. */
+  readonly rows: (columns: Columns, order: readonly string[]) => string;
+};
+
+export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
   const steps = new Map<string, string>();
   let used = 0;
   const fresh = () => `_tb${used++}`;
@@ -394,15 +541,11 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
     return statement.sql;
   };
 
-  const add = (sql: string) => {
-    const name = `_tb_${digest(sql)}`;
-    steps.set(name, sql);
-    return name;
-  };
+  const add = (sql: string) => include(stepOf(sql, new Map()));
 
   // Collect a function's answers once, or SQLite would search its history for every key.
   const answers = (functionId: string, includeFailures: boolean) =>
-    add(`SELECT * FROM ${include(names.answers(functionId, includeFailures))}`);
+    add(selectAll(include(names.answers(functionId, includeFailures))));
 
   // Name repeated operands once. A lifted computation must retain the guard of
   // its branch, including when an earlier argument is still waiting for a call.
@@ -420,7 +563,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
       );
 
       from = ` FROM ${source}`;
-      return { ...v, sql: name };
+      return moved(v, name);
     }
 
     function logical(args: readonly Node[], identity: number, guard?: string): Value {
@@ -431,9 +574,11 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
         return { kind: "boolean", sql: `(${terms.join(identity ? " AND " : " OR ")})` };
       }
 
-      let prior: Value = { kind: "boolean", sql: String(identity) };
+      const [first, ...rest] = args;
+      const start = read(first!, guard);
+      let prior = bind(given([start], "boolean", plain(start)), guard);
 
-      for (const arg of args) {
+      for (const arg of rest) {
         const more = `(${prior.sql} IS ${identity} OR ${prior.sql} IS ${ended})`;
         const next = read(arg, guard ? `(${guard}) AND ${more}` : more);
         const bool = given([next], "boolean", plain(next));
@@ -560,7 +705,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
       case "isSome":
       case "isSuccess":
       case "isFailure":
-        return bool(`nullif(${a.sql}, ${absent}) ->> '$._tag' IS ${text(op.slice(2))}`);
+        return bool(`${part(a, ["_tag"])} IS ${text(op.slice(2))}`);
       case "greatest":
         return num(`max(${x}, ${plain(b)})`);
       case "ceil":
@@ -570,10 +715,8 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
       case "add":
       case "sub":
       case "mul":
-      case "div": {
-        const symbol = { add: "+", sub: "-", mul: "*", div: "/" }[op];
-        return num(finite(op, `(CAST(${x} AS REAL) ${symbol} ${plain(b)})`));
-      }
+      case "div":
+        return num(finite(op, arithmetic(op, x, plain(b))));
       default:
         throw new Error(`Unexpected branch: ${op}`);
     }
@@ -582,25 +725,33 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
   // The query so far is `SELECT fields FROM from WHERE where`. A step that can fail, or
   // that computes a value, is stored, so that it sees exactly the rows of those before it.
   // The rest join the same SELECT, whose conditions SQLite can test in any order.
-  let from = `${include(names.source(plan.from))} AS t`;
-  let fields = references(names.source(plan.from).columns, "t");
+  const origin = names.source(plan.from);
+  let source = include(origin);
+  let from = `${source} AS t`;
+  let fields = references(origin.columns, "t");
+  let held = origin.partial ? [] : [...fields.keys()];
   let whole: ReadonlySet<string> = new Set(fields.keys());
   let where = "";
   let safe = true;
 
-  const read = (values: Fields) => `SELECT ${projection(values)} FROM ${from}${where}`;
+  function read(values: Fields) {
+    const columns = projection(values, held);
+    const copies = columns === "t.*" && from === `${source} AS t` && !where;
+    return copies ? selectAll(source) : `SELECT ${columns} FROM ${from}${where}`;
+  }
 
   const filter = (condition: string) => {
     where += `${where ? " AND" : " WHERE"} ${condition}`;
   };
 
-  function store(sql: string, columns = columnsOf(fields)) {
-    const name = add(sql);
-    from = `${name} AS t`;
+  // `stored` names the columns of the stored rows, which can have more than `columns`.
+  function store(sql: string, columns = columnsOf(fields), stored = [...columns.keys()]) {
+    source = add(sql);
+    held = stored;
+    from = `${source} AS t`;
     fields = references(columns, "t");
     where = "";
     safe = true;
-    return name;
   }
 
   // Conditions share a WHERE only if none can fail on a row that another drops.
@@ -645,32 +796,38 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
       inputs.set(v.name, v);
     }
 
-    const refs = parts.map((v) => {
-      const sql = temp();
-      inputs.set(sql, v);
-      return { ...v, sql };
+    // A column needs no copy.
+    const refs = parts.map((v, i) => {
+      if ("literal" in windowParts(node)[i]!) {
+        return v;
+      }
+
+      const known = [...inputs].find(([, input]) => input === v)?.[0];
+      const name = known ?? temp();
+      inputs.set(name, v);
+      return moved(v, quoted(name));
     });
 
-    let source = store(read(inputs));
+    store(read(inputs), columnsOf(fields), [...inputs.keys()]);
     const [p, o, v] = refs as [Value, Value, Value];
 
-    const known =
-      refs
-        .filter((r) => r.waits)
-        .map(ready)
-        .join(" AND ") || "1";
+    const known = refs
+      .filter((r) => r.waits)
+      .map(ready)
+      .join(" AND ");
 
-    const guarded = (r: Value) =>
-      r.waits ? { ...r, sql: `CASE WHEN ${known} THEN ${r.sql} END` } : r;
+    const guarded = (r: Value) => (r.waits ? moved(r, `CASE WHEN ${known} THEN ${r.sql} END`) : r);
 
     const by = order(guarded(o), "asc", "number");
-    const partition = `PARTITION BY ${known}, ${p.sql}`;
-    const over = ` OVER (${partition} ORDER BY ${by} ROWS UNBOUNDED PRECEDING)`;
+    const partition = `PARTITION BY ${known ? `${known}, ` : ""}${p.sql}`;
+    const over = " OVER running";
     const novel = temp();
 
     if (node.window.distinct) {
-      source = store(
+      store(
         `SELECT *, row_number() OVER (${partition}, ${v.sql} ORDER BY ${by}) AS ${novel} FROM ${source}`,
+        columnsOf(fields),
+        [...held, novel],
       );
     }
 
@@ -695,7 +852,13 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
     );
 
     const name = temp();
-    store(`SELECT *, ${checked.sql} AS ${name} FROM ${source}`);
+
+    store(
+      `SELECT *, ${checked.sql} AS ${name} FROM ${source} WINDOW running AS (${partition} ORDER BY ${by} ROWS UNBOUNDED PRECEDING)`,
+      columnsOf(fields),
+      [...held, name],
+    );
+
     windows.set(node, { ...checked, name, sql: `t.${name}` });
   }
 
@@ -719,7 +882,8 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
 
     if (step.join === "exists" || step.join === "notExists") {
       // SQLite indexes a stored relation once, but scans a subquery for every left row.
-      const stored = add(include(right));
+      const { sql } = nested(right);
+      const stored = sql.startsWith("_tb_") ? include({ ...right, sql }) : add(include(right));
 
       filter(
         `${step.join === "notExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${stored} AS ${alias} WHERE ${read(matches)})`,
@@ -739,18 +903,16 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
     const present = new Map(
       Array.from(matches, ([name, v]): [string, Value] => [
         name,
-        outer && v.kind === "json"
-          ? { ...v, sql: `coalesce(nullif(${v.sql}, ${absent}), 'null')` }
-          : v,
+        outer && v.kind === "json" ? moved(v, `coalesce(nullif(${v.sql}, ${absent}), 'null')`) : v,
       ]),
     );
 
-    from += ` ${step.join.toUpperCase()} JOIN (${include(right)}) AS ${alias} ON ${read(matches)}`;
+    from += ` ${step.join.toUpperCase()} JOIN ${include(nested(right))} AS ${alias} ON ${read(matches)}`;
 
     // The left side can itself be a join, whose sides stay nested when packed.
     fields = new Map([
       ...side("left", fields, rowOf(fields)),
-      ...side("right", present, row(right.columns, alias, outer)),
+      ...side("right", present, objectOf(matches, outer)),
     ]);
 
     whole = new Set(fields.keys());
@@ -775,10 +937,10 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
     const computed = !all.every(({ direct }) => direct);
 
     if (computed) {
-      store(read(inputs));
+      store(read(inputs), columnsOf(fields), [...inputs.keys()]);
     }
 
-    const values = all.map(({ v, name }) => (computed ? { ...v, sql: `t.${name}` } : v));
+    const values = all.map(({ v, name }) => (computed ? moved(v, `t.${name}`) : v));
     const partition = grouped ? [values[0]!] : [];
     const keys = grouped ? values.slice(1) : values;
 
@@ -807,9 +969,13 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
       ? `WHEN ${mixed.join(" OR ")} THEN ${raise(`${op} needs comparable values for each key`)} `
       : "";
 
-    store(`SELECT ${projection(fields)}, CASE ${comparable}WHEN count(*) OVER (PARTITION BY ${values.map((v) => v.sql).join(", ")}) > 1
+    store(
+      `SELECT ${projection(fields, held)}, CASE ${comparable}WHEN count(*) OVER (PARTITION BY ${values.map((v) => v.sql).join(", ")}) > 1
         THEN ${raise(`${op} needs a unique order`)} ELSE 1 END AS ${valid},
-        row_number() OVER (${groups}ORDER BY ${by}) AS ${place} FROM ${from}${where}`);
+        row_number() OVER (${groups}ORDER BY ${by}) AS ${place} FROM ${from}${where}`,
+      columnsOf(fields),
+      [...fields.keys(), valid, place],
+    );
 
     filter(`${valid} AND ${place} <= ${grouped ? 1 : step.limit}`);
   }
@@ -827,7 +993,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
 
       const name = temp();
       inputs.set(name, v);
-      return { ...v, sql: `t.${name}` };
+      return moved(v, `t.${name}`);
     };
 
     const result: Fields = new Map(Object.entries(step.groupBy).map(([k, n]) => [k, input(n)]));
@@ -838,11 +1004,11 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
     }
 
     if (!simple) {
-      store(read(inputs), new Map());
+      store(read(inputs), new Map(), [...inputs.keys()]);
 
       for (const [name, v] of inputs) {
         if (v.waits) {
-          filter(ready({ ...v, sql: `t.${name}` }));
+          filter(ready(moved(v, `t.${name}`)));
         }
       }
     }
@@ -860,13 +1026,14 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
 
     if (where || !direct(step.unnest, items)) {
       const name = temp();
-      store(read(new Map(fields).set(name, items)));
-      items = { ...items, sql: `t.${name}` };
+      const inputs = new Map(fields).set(name, items);
+      store(read(inputs), columnsOf(fields), [...inputs.keys()]);
+      items = moved(items, `t.${name}`);
     }
 
     const array = items.waits ? `CASE WHEN ${ready(items)} THEN ${items.sql} END` : items.sql;
     fields.set(step.as, { kind: "json", sql: `${items.sql} -> e.key` });
-    store(`SELECT ${projection(fields)} FROM ${from}, json_each(${array}) AS e`);
+    store(`SELECT ${projection(fields, held)} FROM ${from}, json_each(${array}) AS e`);
   }
 
   function project(select: Plan["select"], last: boolean) {
@@ -908,7 +1075,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
       store(read(fields));
 
       for (const [name, v] of waiting) {
-        filter(ready({ ...v, sql: `t.${quoted(name)}` }));
+        filter(ready(moved(v, `t.${quoted(name)}`)));
         safe = false;
       }
     }
@@ -927,7 +1094,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
     } else if ("unnest" in step) {
       unnest(step);
     } else if ("distinct" in step) {
-      store(`SELECT DISTINCT ${projection(fields)} FROM ${from}${where}`);
+      store(`SELECT DISTINCT ${projection(fields, held)} FROM ${from}${where}`);
     } else if ("join" in step) {
       join(step);
     } else if ("groupBy" in step) {
@@ -941,16 +1108,41 @@ export function compile(plan: Plan, names: Names, output?: Columns): Statement {
 
   // Nested paths and call results have a JSON representation until the output
   // schema tells us which SQLite scalar to expose to the next view.
-  for (const [name, kind] of output ?? []) {
-    const v = fields.get(name)!;
+  function finish(): Compiled {
+    for (const [name, kind] of output ?? []) {
+      const v = fields.get(name)!;
 
-    if (kind !== "json" && v.kind === "json") {
-      fields.set(name, { sql: typed(plain(v), kind), kind });
+      if (v.kind !== kind) {
+        fields.set(name, { sql: kind === "json" ? json(v) : typed(plain(v), kind), kind });
+      }
     }
+
+    const alone = from === `${source} AS t` && !where;
+    const picks = alone && [...fields].every(([name, v]) => v.sql === `t.${quoted(name)}`);
+
+    return {
+      sql: read(fields),
+      columns: columnsOf(fields),
+      steps,
+      origin: picks ? source : undefined,
+      rows: (columns, order) => {
+        const values = Array.from(columns.keys(), (name) => cell(fields.get(name)!));
+        const by = order.map((name) => fields.get(name)!.sql).join(", ");
+        return `SELECT CAST(json_array(${values.join(", ")}) AS BLOB) AS row FROM ${from}${where}${by && ` ORDER BY ${by}`}`;
+      },
+    };
   }
 
-  return { sql: read(fields), columns: columnsOf(fields), steps };
+  return finish();
 }
+
+/** A compiled query as something to select from, which can have more columns. */
+export const nested = ({ origin, sql, columns, steps }: Compiled): Statement => ({
+  sql: origin ?? subquery(sql),
+  columns,
+  steps,
+  partial: origin !== undefined,
+});
 
 // workerd allows five terms in one compound SELECT, but any number of nested ones.
 function unionAll(parts: readonly string[]): string {
@@ -974,8 +1166,11 @@ export const union = (sources: readonly Statement[], columns: Columns): Statemen
   steps: stepsOf(sources),
   sql: unionAll(
     sources.map((source) => {
-      if (encode([...source.columns]) === encode([...columns])) {
-        return `SELECT * FROM ${source.sql}`;
+      if (!source.partial && encode([...source.columns]) === encode([...columns])) {
+        // A compound can't be a member, since workerd limits the terms of one.
+        return source.sql.includes("UNION ALL")
+          ? `SELECT * FROM ${source.sql}`
+          : selectAll(source.sql);
       }
 
       const fields = Array.from(columns, ([name, kind]): [string, Value] => {
@@ -988,15 +1183,26 @@ export const union = (sources: readonly Statement[], columns: Columns): Statemen
   ),
 });
 
+const harmless = new Set([
+  "eq",
+  "inArray",
+  "gt",
+  "lt",
+  "lte",
+  "isNull",
+  "isNotNull",
+  "isSome",
+  "isSuccess",
+  "isFailure",
+  "and",
+  "or",
+]);
+
 // Whether a condition compares only columns and constants, which can't fail.
 function simplePredicate(node: Node): boolean {
   if ("path" in node || "literal" in node) {
     return true;
   }
 
-  return (
-    "op" in node &&
-    ["eq", "inArray", "gt", "lt", "lte", "isNull", "isNotNull", "and", "or"].includes(node.op) &&
-    node.args.every(simplePredicate)
-  );
+  return "op" in node && harmless.has(node.op) && node.args.every(simplePredicate);
 }
