@@ -59,11 +59,7 @@ export default class TriageObject extends Cloudflare.DurableObject<TriageObject>
       return {
         send: (failures: readonly (typeof Failures.schema.Type)[]) =>
           triage.evaluate(Failures.insert(failures)).pipe(Effect.orDie),
-        causes: () =>
-          triage.snapshot(Causes).pipe(
-            Effect.map(({ rows }) => rows),
-            Effect.orDie,
-          ),
+        causes: () => triage.snapshot(Causes).pipe(Effect.orDie),
         unclassified: () => triage.evaluate(Unclassified).pipe(Effect.orDie),
       };
     });

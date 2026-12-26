@@ -45,7 +45,7 @@ const demo = Effect.gen(function* () {
     }
   }
 
-  const { rows: mappings } = yield* app.snapshot(Themes);
+  const mappings = yield* app.snapshot(Themes);
   const shared = yield* app.evaluate(SharedTradeoffs);
   yield* Console.log({ reviews: reviews.length, labels: mappings.length });
   yield* Console.table(mappings.filter((m) => m.label !== m.theme));

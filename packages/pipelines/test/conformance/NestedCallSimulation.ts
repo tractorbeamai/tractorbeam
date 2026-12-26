@@ -182,7 +182,7 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
 
           const snapshot = yield* service.snapshot(Answers);
 
-          expect(multiset(snapshot.rows), report("Answers")).toEqual(
+          expect(multiset(snapshot), report("Answers")).toEqual(
             multiset(
               requests.flatMap((parent, id) => {
                 const text = parentValue(parent);

@@ -96,7 +96,7 @@ it.effect("an encoded engine exchanges domain rows without replaying source code
             return Object.assign(wait, { id });
           }),
         submit: () => Effect.succeed(Effect.succeed([{ count: 7, id: 1 }])),
-        snapshot: () => Effect.succeed({ cursor: "first", rows: [{ count: "7", id: 1 }] }),
+        snapshot: () => Effect.succeed([{ count: "7", id: 1 }]),
         subscribe: () => Stream.empty,
       }),
   });

@@ -163,64 +163,46 @@ describe("storage", () => {
       }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
-  it.effect.prop(
-    "removing one copy changes the total once, and overflow rolls back both views",
-    { n: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1000 })) },
-    ({ n }) =>
-      Effect.gen(function* () {
-        const db = yield* Database;
+  it.effect("an overflow fails the view that computes it, but not the write or other views", () =>
+    Effect.gen(function* () {
+      const db = yield* Database;
 
-        const charges = table("charges", Schema.Struct({ id: Schema.String, n: Schema.Finite }), {
-          key: (row) => row.id,
-        });
+      const charges = table("charges", Schema.Struct({ id: Schema.String, n: Schema.Finite }), {
+        key: (row) => row.id,
+      });
 
-        const amounts = Internal.view(
-          "amounts",
-          Query.from(charges).select(({ n }) => ({ n })),
-          { materialized: "every" },
-        );
+      const amounts = Internal.view(
+        "amounts",
+        Query.from(charges).select(({ n }) => ({ n })),
+      );
 
-        const total = Internal.view(
-          "total",
-          Internal.from(amounts).aggregate(({ n }) => ({ sum: Query.sum(n) })),
-          { materialized: "every" },
-        );
+      const total = Internal.view(
+        "total",
+        Internal.from(amounts).aggregate(({ n }) => ({ sum: Query.sum(n) })),
+      );
 
-        yield* db.defineTable(charges);
-        yield* db.defineView(amounts, [charges]);
-        yield* db.defineView(total, [charges]);
+      yield* db.defineTable(charges);
+      yield* db.defineView(amounts);
+      yield* db.defineView(total);
 
-        const pair = (n: number) =>
-          db.transaction(
-            Effect.gen(function* () {
-              const tx = yield* Transaction;
-              yield* tx.put(charges, { id: "a", n });
-              yield* tx.put(charges, { id: "b", n });
-            }),
-          );
-
-        yield* pair(n);
-        const before = yield* db.snapshot(total);
-        expect(before.rows).toEqual([{ sum: 2 * n }]);
-
-        const overflow = yield* Effect.flip(pair(Number.MAX_VALUE));
-
-        expect(overflow._tag).toBe("ViewError");
-        const unchanged = yield* db.snapshot(total);
-        expect(unchanged).toEqual(before);
-
-        const removed = yield* db.transaction(
+      const pair = (n: number) =>
+        db.transaction(
           Effect.gen(function* () {
             const tx = yield* Transaction;
-            yield* tx.delete(charges, "a");
-            return yield* tx.changes(amounts);
+            yield* tx.put(charges, { id: "a", n });
+            yield* tx.put(charges, { id: "b", n });
           }),
         );
 
-        expect(removed).toEqual([{ _tag: "Remove", row: { n } }]);
-        const after = yield* db.snapshot(total);
-        expect(after.rows).toEqual([{ sum: n }]);
-      }).pipe(Effect.provide(Layer.fresh(Storage))),
+      yield* pair(3);
+      const before = yield* db.rows(total);
+      expect(before).toEqual([{ sum: 6 }]);
+      yield* pair(Number.MAX_VALUE);
+      const overflow = yield* Effect.flip(db.rows(total));
+      expect(overflow._tag).toBe("ViewError");
+      const rows = yield* db.rows(amounts);
+      expect(rows).toEqual([{ n: Number.MAX_VALUE }, { n: Number.MAX_VALUE }]);
+    }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
   it.effect("concurrent transactions don't lose each other's writes", () =>
@@ -243,37 +225,41 @@ describe("storage", () => {
     }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
-  it.effect("a subscriber sees each commit without waiting for the clock", () =>
-    Effect.gen(function* () {
-      const db = yield* Database;
-      const jobsView = Internal.view("jobsView", all, { materialized: "every" });
-      yield* db.defineTable(jobs);
-      yield* db.defineView(jobsView, [jobs]);
+  it.effect(
+    "a subscriber sees the current rows, then each commit without waiting for the clock",
+    () =>
+      Effect.gen(function* () {
+        const db = yield* Database;
+        const jobsView = Internal.view("jobsView", all);
+        yield* db.defineTable(jobs);
+        yield* db.defineView(jobsView);
 
-      const put = (n: number) =>
-        db.transaction(
-          Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n })),
+        const put = (n: number) =>
+          db.transaction(
+            Effect.flatMap(Transaction, (tx) => tx.put(jobs, { id: "a", state: "done", n })),
+          );
+
+        yield* put(1);
+        const updates = yield* Queue.unbounded<unknown>();
+
+        yield* db.subscribe(jobsView).pipe(
+          Stream.runForEach((changes) => Queue.offer(updates, changes)),
+          Effect.forkScoped,
         );
 
-      yield* put(1);
-      const { cursor } = yield* db.snapshot(jobsView);
-      const frames = yield* Queue.unbounded<unknown>();
+        const first = yield* Queue.take(updates);
+        expect(first).toMatchObject([{ _tag: "Insert", row: { n: 1 } }]);
 
-      yield* db.subscribe(jobsView, cursor).pipe(
-        Stream.runForEach(({ changes }) => Queue.offer(frames, changes)),
-        Effect.forkScoped,
-      );
+        for (const n of [2, 3]) {
+          yield* put(n);
+          const changes = yield* Queue.take(updates);
 
-      for (const n of [2, 3]) {
-        yield* put(n);
-        const changes = yield* Queue.take(frames);
-
-        expect(changes).toMatchObject([
-          { _tag: "Remove", row: { n: n - 1 } },
-          { _tag: "Insert", row: { n } },
-        ]);
-      }
-    }).pipe(Effect.provide(Layer.fresh(Storage))),
+          expect(changes).toMatchObject([
+            { _tag: "Remove", row: { n: n - 1 } },
+            { _tag: "Insert", row: { n } },
+          ]);
+        }
+      }).pipe(Effect.provide(Layer.fresh(Storage))),
   );
 
   it.effect.prop(
@@ -311,25 +297,24 @@ describe("storage", () => {
   );
 });
 
-it.effect("a view that keeps its latest rows follows writes, rollbacks and redefinition", () =>
+it.effect("a defined view follows writes, rollbacks and redefinition", () =>
   Effect.gen(function* () {
     const Id = Schema.Struct({ id: Schema.String });
 
-    const keep = (state: Job["state"]) =>
+    const define = (state: Job["state"]) =>
       Internal.view(
-        "kept",
+        "defined",
         Query.from(jobs)
           .where((job) => eq(job.state, state))
           .select(({ id }) => ({ id })),
-        { materialized: true },
       );
 
-    // A union reads kept and computed members together, with every duplicate.
-    const twice = (kept: View<unknown>) => {
+    // A union reads defined and inlined members together, with every duplicate.
+    const twice = (defined: View<unknown>) => {
       const both = {
         id: "both",
         schema: Id,
-        unionAll: [kept, kept, Query.from(jobs).select(({ id }) => ({ id }))],
+        unionAll: [defined, defined, Query.from(jobs).select(({ id }) => ({ id }))],
       };
 
       return Internal.view(
@@ -341,14 +326,14 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
     const sorted = (rows: readonly { readonly id: string }[]) =>
       rows.map(({ id }) => id).toSorted();
 
-    const open = Effect.fnUntraced(function* (kept: View<unknown>) {
+    const open = Effect.fnUntraced(function* (defined: View<unknown>) {
       const db = yield* Database;
       yield* db.defineTable(jobs);
-      yield* db.defineView(kept, [jobs]);
+      yield* db.defineView(defined);
       return db;
     }, Effect.provide(SqlDatabase.layer));
 
-    const queued = keep("queued");
+    const queued = define("queued");
     const db = yield* open(queued);
 
     const write = Effect.gen(function* () {
@@ -375,8 +360,8 @@ it.effect("a view that keeps its latest rows follows writes, rollbacks and redef
     expect(committed).toEqual(staged);
     expect(sorted(afterCommit)).toEqual(staged[1]);
 
-    // Reopening with another query must not serve the rows kept for the old one.
-    const done = keep("done");
+    // Reopening with another query must not reuse the old definition.
+    const done = define("done");
     const reopened = yield* open(done);
     const redefined = yield* reopened.rows(twice(done));
     expect(sorted(redefined)).toEqual(["a", "a", "a", "b"]);
@@ -453,12 +438,12 @@ it.effect("reopening reuses installed views without replacing unrelated tables o
     const sql = yield* SqlClient.SqlClient;
     yield* sql`CREATE VIEW tb_view_0 AS SELECT 42 AS n`;
     yield* sql`CREATE TABLE tb_view_1 (n INTEGER)`;
-    const jobsView = Internal.view("jobsView", all, { materialized: "every" });
+    const jobsView = Internal.view("jobsView", all);
 
     const open = Effect.gen(function* () {
       const db = yield* Database;
       yield* db.defineTable(jobs);
-      yield* db.defineView(jobsView, [jobs]);
+      yield* db.defineView(jobsView);
       return db;
     }).pipe(Effect.provide(SqlDatabase.layer));
 
@@ -468,11 +453,11 @@ it.effect("reopening reuses installed views without replacing unrelated tables o
     yield* db.transaction(Effect.flatMap(Transaction, (tx) => tx.put(jobs, job)));
     const reopened = yield* open;
     const saved = yield* reopened.get(jobs, "a");
-    const snapshot = yield* reopened.snapshot(jobsView);
+    const rows = yield* reopened.rows(jobsView);
     const original = yield* sql`SELECT n FROM tb_view_0`;
     const after = yield* sql`SELECT name FROM sqlite_master ORDER BY name`;
     expect(saved).toEqual(job);
-    expect(snapshot.rows).toEqual([job]);
+    expect(rows).toEqual([job]);
     expect(original).toEqual([{ n: 42 }]);
     expect(after).toEqual(before);
   }).pipe(Effect.provide(Sql)),

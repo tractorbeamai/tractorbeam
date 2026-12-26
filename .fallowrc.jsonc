@@ -45,8 +45,8 @@
     "thresholdOverrides": [
       {
         "files": ["packages/pipelines/src/internal/database/sqlite/query.ts"],
-        "functions": ["query"],
-        "maxCognitive": 26,
+        "functions": ["compile"],
+        "maxCognitive": 16,
       },
       {
         "files": ["packages/pipelines/src/internal/query/query.ts"],

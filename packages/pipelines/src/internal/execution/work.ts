@@ -4,10 +4,13 @@ import {
   add,
   and,
   asc,
+  caseWhen,
+  Change,
   count,
   desc,
   eq,
   expression,
+  type Fields,
   from,
   gt,
   inArray,
@@ -17,8 +20,10 @@ import {
   min,
   mul,
   or,
+  sum,
   view,
   type Lookup,
+  type Query,
   type View,
 } from "../query/query.ts";
 import type { History, PipelinePlan, Use, Uses } from "../registration/plan.ts";
@@ -56,7 +61,7 @@ const Ending = Schema.Struct({
   rank: Schema.Int,
 });
 
-/** One pipeline's work, as relations that the database keeps current. */
+/** One pipeline's work, as relations that the database derives. */
 export type Work = Omit<ReturnType<typeof make>, "definitions">;
 
 /**
@@ -83,7 +88,6 @@ export function make(
       .where((call) => eq(call.status, "running"))
       .whereExists(procedures, (call, procedure) => eq(call.functionId, procedure.id))
       .select((call) => ({ id: call.physicalCallId })),
-    { materialized: true },
   );
 
   // The calls and deliveries without an outcome.
@@ -109,7 +113,6 @@ export function make(
         input: call.input,
         status: call.status._tag,
       })),
-    { materialized: true },
   );
 
   // Those whose outcome will never be known.
@@ -131,7 +134,6 @@ export function make(
         physicalCallId: edge.physicalCallId,
         child: edge.childLogicalCallId,
       })),
-    { materialized: true },
   );
 
   const suspended = from(unsettled)
@@ -183,7 +185,6 @@ export function make(
         (call) => [asc(call.sequence)],
       )
       .select((call) => ({ id: call.logicalCallId })),
-    { materialized: delivers },
   );
 
   const answered = from(waits)
@@ -196,7 +197,6 @@ export function make(
     from(suspended)
       .whereNotExists(answered, (call, { id }) => eq(call.id, id))
       .select((call) => call),
-    { materialized: true },
   );
 
   const demanded = {
@@ -215,7 +215,6 @@ export function make(
       .whereNotExists(requests, (call, edge) => eq(call.logicalCallId, edge.child))
       .whereNotExists(oldest, (call, { id }) => eq(call.logicalCallId, id))
       .select((call) => ({ id: call.logicalCallId })),
-    { materialized: true },
   );
 
   return {
@@ -531,6 +530,62 @@ export function pending({ view: usage }: Uses, { logicalCalls }: History, { sett
         (use, call) => eq(use.key, call.key),
       )
       .select(({ left, right }) => ({ key: left.key, input: left.input, id: right.id })),
+  );
+}
+
+/** The uses that have no call yet. */
+export function uncalled({ view: usage }: Uses, { calls }: Pick<PipelinePlan, "calls">) {
+  const schema = usage.query.schema as Schema.Struct<UseFields>;
+
+  return view(
+    "uncalled",
+    from({ kind: "view", id: usage.id, schema, source: usage })
+      .whereNotExists(calls, (use, call) => eq(use.key, call.memoKey))
+      .select((use) => ({ key: use.key, input: use.input })),
+  );
+}
+
+/**
+ * How these rows of an outbox's query differ from what its deliveries, sent or not, add
+ * up to. `copies` is negative for a row to remove.
+ */
+export function undelivered(
+  { id }: History,
+  { calls }: Pick<PipelinePlan, "calls">,
+  { schema }: Query<Fields>,
+  rows: readonly unknown[],
+) {
+  // The database writes a bound row exactly as it writes a delivered one, so equal rows
+  // have equal JSON. A delivered row can have the columns of an earlier query.
+  const Bound = Schema.Struct({ row: Schema.toType(schema), copies: Schema.Int });
+  const bound = { id: "bound", schema: Bound, values: rows.map((row) => ({ row, copies: 1 })) };
+
+  const current = from(bound).select(({ copies }) => ({
+    row: expression(Schema.Json, { path: ["row"] }),
+    copies,
+  }));
+
+  const delivered = from(calls)
+    .where((call) => eq(call.functionId, id))
+    .unnest(() => ({
+      change: expression(Schema.Json.pipe(Change, Schema.Array), { path: ["input", "changes"] }),
+    }))
+    .select(({ change }) => ({
+      row: expression(Schema.Json, { path: ["change", "row"] }),
+      copies: caseWhen(eq(change._tag, "Insert"), -1).else(1),
+    }));
+
+  const Copies = Schema.Struct({ row: Schema.Json, copies: Schema.Int });
+
+  const counted = from({ id: "both", schema: Copies, unionAll: [current, delivered] })
+    .groupBy((change) => ({ row: change.row }))
+    .aggregate((change) => ({ copies: sum(change.copies) }));
+
+  return view(
+    "undelivered",
+    from(counted)
+      .where((change) => eq(eq(change.copies, 0), false))
+      .select((change) => change),
   );
 }
 

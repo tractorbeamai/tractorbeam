@@ -63,10 +63,10 @@ it.effect("the database allows only the attempt number that a call would start w
       yield* db.defineTable(table);
     }
 
-    yield* db.defineView(logicalCalls.source, plan.tables);
+    yield* db.defineView(logicalCalls.source);
 
     for (const view of work.definitions) {
-      yield* db.defineView(view, plan.tables);
+      yield* db.defineView(view);
     }
 
     yield* db.transaction(

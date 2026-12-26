@@ -18,6 +18,7 @@ import {
   eq,
 } from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -25,6 +26,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -86,7 +88,7 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
         const service = yield* pipeline;
         yield* service.evaluate(Requests.insert([row]));
         const snapshot = yield* service.snapshot(sizes);
-        return snapshot.rows;
+        return snapshot;
       }).pipe(
         Effect.provide(Engine),
         Effect.provideService(FetchHttpClient.Fetch, (url, init) =>
@@ -355,7 +357,7 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
       return yield* service.snapshot(Results);
     }).pipe(Effect.provide(Engine));
 
-    expect(start.rows).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
+    expect(start).toEqual([{ analysis: "HELLO/1" }, { analysis: "HELLO/1" }]);
     expect(decodes).toBe(1);
 
     yield* Effect.gen(function* () {
@@ -368,15 +370,19 @@ it.effect("recovery removes one duplicate and reuses results regardless of deter
       );
 
       expect(calls).toEqual([{ status: { _tag: "Succeeded", value: "HELLO" } }]);
+      const updates = yield* Queue.unbounded<unknown>();
+
+      yield* service.subscribe(Results).pipe(
+        Stream.runForEach((changes) => Queue.offer(updates, changes)),
+        Effect.forkChild,
+      );
+
+      const analysis = { analysis: "HELLO/1" };
+      const first = yield* Queue.take(updates);
+      expect(first).toEqual([analysis, analysis].map((row) => ({ _tag: "Insert", row })));
       yield* service.evaluate(Events.insert([row(2, "deleted")]));
-
-      const changes = yield* service
-        .subscribe(Results, start.cursor)
-        .pipe(Stream.take(1), Stream.runCollect);
-
-      expect(changes[0]?.changes).toEqual([{ _tag: "Remove", row: { analysis: "HELLO/1" } }]);
-      const invalid = yield* service.subscribe(Results, "bad").pipe(Stream.runDrain, Effect.flip);
-      expect(invalid._tag).toBe("InvalidCursor");
+      const next = yield* Queue.take(updates);
+      expect(next).toEqual([{ _tag: "Remove", row: analysis }]);
     }).pipe(Effect.provide(Engine));
 
     expect(decodes).toBe(1);
@@ -648,7 +654,7 @@ for (const [transport, interrupted] of [
           yield* evaluation;
           const snapshot = yield* service.snapshot(results);
           const rows = yield* service.evaluate(calls);
-          expect(snapshot.rows).toEqual([{ text: "hello/1" }]);
+          expect(snapshot).toEqual([{ text: "hello/1" }]);
           expect(rows).toEqual([{ id, status: { _tag: "Succeeded", value: "hello/1" } }]);
           expect(reads).toBe(1);
           expect(attempts).toEqual([1, 2]);
@@ -949,7 +955,7 @@ it.effect("a view added on reopening calls its function for rows stored before i
     yield* Effect.gen(function* () {
       const service = yield* after;
       yield* service.evaluate(Requests.insert([{ id: "b", text: "goodbye" }]));
-      const { rows } = yield* service.snapshot(sizes);
+      const rows = yield* service.snapshot(sizes);
 
       expect(rows).toEqual([
         { id: "a", size: 5 },
@@ -1004,7 +1010,7 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       expect(writes).toBe(1);
       expect(calls).toMatchObject([{ status: "indeterminate" }]);
       const id = calls[0]!.calls[0].logicalCallId;
-      expect(snapshot.rows).toEqual([{ id }]);
+      expect(snapshot).toEqual([{ id }]);
     }).pipe(Effect.provide(Engine));
   }).pipe(Effect.provide(Sql));
 });
@@ -1268,9 +1274,131 @@ it.effect("runs a program that owns its storage and providers", () => {
   });
 });
 
-// SQLite limits how many subqueries one statement opens, so a query over every function
-// of a pipeline can work for two of them and fail for twenty. The statements depend on the
-// functions a pipeline declares, so only one needs any calls.
+// Deliveries are the only record of what a destination holds. A row that reads back
+// differently from how it was delivered would go out again on every commit.
+it.effect("an outbox delivers a row once, however hard its values are to store", () => {
+  const Values = Inbox.make("Values", {
+    schema: Schema.Struct({
+      id: Schema.String,
+      n: Schema.Finite,
+      note: Schema.NullOr(Schema.String),
+      big: Schema.BigInt,
+      bytes: Schema.Uint8Array,
+      nested: Schema.Struct({ "a.b": Schema.optionalKey(Schema.String), at: Schema.DateTimeUtc }),
+    }),
+  });
+
+  const Copy = Outbox.make("Copy", {
+    query: Query.from(Values).select((r) => ({ ...r, third: Query.div(r.n, 3) })),
+    to: () => Effect.void,
+  });
+
+  const pipeline = Pipeline.make("Values", { inboxes: [Values], outboxes: [Copy] });
+
+  const value = {
+    id: "\ud800",
+    n: 5e-324,
+    note: null,
+    big: 2n ** 80n,
+    bytes: new Uint8Array([0, 255]),
+    nested: { at: DateTime.makeUnsafe(5) },
+  };
+
+  const other = {
+    ...value,
+    id: "b",
+    n: 0.1,
+    nested: { "a.b": "\udfff\0", at: DateTime.makeUnsafe(6) },
+  };
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    yield* service.evaluate(Values.insert([value, value, other]));
+    yield* service.evaluate(Values.insert([{ ...value, id: "c" }]));
+
+    const deliveries = yield* service.evaluate(
+      Query.from(Copy.deliveries).select((r) => ({ changes: r.changes })),
+    );
+
+    const ids = deliveries.map(({ changes }) => changes.map(({ _tag, row }) => [_tag, row.id]));
+
+    expect(new Set(ids.map((group) => group.toSorted()))).toEqual(
+      new Set([
+        [
+          ["Insert", "b"],
+          ["Insert", "\ud800"],
+          ["Insert", "\ud800"],
+        ],
+        [["Insert", "c"]],
+      ]),
+    );
+  }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
+});
+
+it.effect(
+  "a changed outbox query delivers the difference, or starts afresh with new columns",
+  () => {
+    const Items = Inbox.make("Items", {
+      schema: Schema.Struct({ id: Schema.Int, kind: Schema.String }),
+    });
+
+    const received: (readonly Query.Change<unknown>[])[] = [];
+
+    // Reopens the pipeline with this query, inserts one item and waits for its delivery.
+    const reopen = <F extends Query.Fields>(query: Query.Query<F>, id: number) => {
+      const Copy = Outbox.make("Copy", {
+        query,
+        to: ({ changes }) => Effect.sync(() => received.push(changes)),
+      });
+
+      const pipeline = Pipeline.make("Items", { inboxes: [Items], outboxes: [Copy] });
+
+      return Effect.gen(function* () {
+        const service = yield* pipeline;
+        const sent = received.length;
+        yield* service.evaluate(Items.insert([{ id, kind: "k" }]));
+        yield* Effect.yieldNow.pipe(Effect.repeat({ until: () => received.length > sent }));
+        return received.slice(sent);
+      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline)));
+    };
+
+    const ids = Query.from(Items).select((r) => ({ id: r.id }));
+
+    const later = Query.from(Items)
+      .where((r) => Query.gt(r.id, 1))
+      .select((r) => ({ id: r.id }));
+
+    const both = Query.from(Items).select((r) => ({ id: r.id, kind: r.kind }));
+
+    return Effect.gen(function* () {
+      const first = yield* reopen(ids, 1);
+      const narrowed = yield* reopen(later, 2);
+      const widened = yield* reopen(both, 3);
+      const settled = yield* reopen(both, 4);
+      const dropped = yield* reopen(later, 5);
+      expect(first).toEqual([[{ _tag: "Insert", row: { id: 1 } }]]);
+
+      expect(narrowed).toEqual([
+        [
+          { _tag: "Remove", row: { id: 1 } },
+          { _tag: "Insert", row: { id: 2 } },
+        ],
+      ]);
+
+      expect(widened).toEqual([
+        [1, 2, 3].map((id) => ({ _tag: "Insert", row: { id, kind: "k" } })),
+      ]);
+
+      expect(settled).toEqual([[{ _tag: "Insert", row: { id: 4, kind: "k" } }]]);
+      // The deliveries with these columns left the destination with only the second item.
+      expect(dropped).toEqual([[3, 4, 5].map((id) => ({ _tag: "Insert", row: { id } }))]);
+    }).pipe(Effect.provide(Sql));
+  },
+);
+
+// SQLite limits how many tables one statement reads through its views, so a query over
+// every function of a pipeline can work for two of them and fail for twenty. The statements
+// depend on the functions a pipeline declares, so only one needs any calls.
 it.effect(
   "work over many functions and pipelines fits in Durable Object SQL limits",
   () =>
@@ -1327,7 +1455,7 @@ it.effect(
           yield* pipeline.evaluate(Numbers.insert([{ n: 1 }, { n: 1 }]));
 
           for (const [index, view] of views.entries()) {
-            const { rows } = yield* pipeline.snapshot(view);
+            const rows = yield* pipeline.snapshot(view);
             const row = { n: 1, scaled: 2 };
             expect(rows).toEqual(index === 1 ? [row, row] : []);
           }

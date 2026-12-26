@@ -22,12 +22,12 @@ const ByTrace = View.make("ByTrace", { query: analysisRows });
 
 pipeline
   .snapshot(ByTrace)
-  .pipe(Effect.map(({ rows }) => rows[0]?.traceId satisfies string | undefined));
+  .pipe(Effect.map((rows) => rows[0]?.traceId satisfies string | undefined));
 
-// @ts-expect-error Only a registered view has a readable cursor.
+// @ts-expect-error A query alone does not identify a snapshot.
 pipeline.snapshot(analysisRows);
 // @ts-expect-error A query alone does not identify a subscription.
-pipeline.subscribe(analysisRows, "start");
+pipeline.subscribe(analysisRows);
 
 Outbox.make("Log", {
   query: analysisRows,

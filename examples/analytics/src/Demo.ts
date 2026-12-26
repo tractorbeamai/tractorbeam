@@ -35,8 +35,8 @@ const demo = Effect.gen(function* () {
   );
 
   yield* Effect.log(failures);
-  const snapshot = yield* analytics.snapshot(Analyses);
-  yield* Effect.log(snapshot.rows);
+  const analyses = yield* analytics.snapshot(Analyses);
+  yield* Effect.log(analyses);
 
   // An insert finishes once its changes are in the outbox. Let the writes finish before exiting.
   yield* analytics

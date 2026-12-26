@@ -637,7 +637,7 @@ export type Source =
   // Every row of each source, with duplicates. The schema names their shared columns.
   | { readonly schema: Schema.Schema<any>; readonly unionAll: readonly Source[] }
   // One row for each `key` among the views: the first one listed, taking the views in turn.
-  // A view lists its rows here in the order that `rows` and `changes` return them.
+  // A view lists its rows here in the order that `rows` returns them.
   | { readonly schema: Schema.Schema<any>; readonly first: readonly View<any>[] }
   // Each distinct `id` in `from`, and every one that rows of `join` lead to, from their
   // `parent` to their `child`.
@@ -658,25 +658,14 @@ export interface View<A, F extends Fields = Fields> {
   readonly query: Query<F>;
   readonly sources: ReadonlyMap<string, Source>;
   readonly lookups: ReadonlyMap<string, Lookup>;
-  // Whether the database stores a defined view's rows. If not, each read computes them. With
-  // `true`, many reads share one computation, even within a transaction, until a table that
-  // the view reads changes. The others store versions: every transaction that writes to a
-  // table defined together with the view makes a new one. With `every`, a cursor can name a
-  // version, and the view has no rows before the first. `committed` drops all but the last,
-  // which is enough to tell what a transaction changes.
-  readonly materialized: boolean | "committed" | "every";
 }
 
 export function view<F extends Fields>(
   id: string,
   query: Query<F>,
-  {
-    sources = bindings(query[Plan]),
-    lookups = new Map(),
-    materialized = false,
-  }: Partial<View<unknown>> = {},
+  { sources = bindings(query[Plan]), lookups = new Map() }: Partial<View<unknown>> = {},
 ): View<Schema.Struct.Type<F>, F> {
-  return { id, schema: Schema.toType(query.schema), query, sources, lookups, materialized };
+  return { id, schema: Schema.toType(query.schema), query, sources, lookups };
 }
 
 // Application plans name their inputs. Engine queries can also bind them directly,
@@ -900,7 +889,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     input: Input<string, F>,
     test?: On<R, C, F>,
   ) {
-    const fields = ("materialized" in input ? input.query.schema : input.schema).fields;
+    const fields = ("query" in input ? input.query.schema : input.schema).fields;
 
     const right: Plan =
       Plan in input
@@ -1030,7 +1019,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 }
 
 export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
-  const schema = "materialized" in input ? input.query.schema : input.schema;
+  const schema = "query" in input ? input.query.schema : input.schema;
   // An empty path denotes the original input row, without the columns that unnest adds.
   const scope: Scope = {};
   const row = column<R, typeof schema>(schema, [], scope);

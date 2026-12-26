@@ -1,6 +1,6 @@
 # Follow changes to a query result
 
-To keep a dashboard up to date, you can load the current rows once and subscribe to changes. Each update tells you which rows to add and which to remove, so you don't have to reload the whole dashboard every time something changes.
+To keep a dashboard up to date, you can subscribe to a query result. You receive the current rows once, then the changes. Each update tells you which rows to add and which to remove, so you don't have to reload the whole dashboard every time something changes.
 
 Consider a support team that reviews rescheduled appointments. If an assistant tells a customer it moved their tour but both appointments are still booked, you'd like someone to review the conversation. If the booking system cancels the original tour a moment later, there's no reason to keep the reply in the review queue.
 
@@ -65,7 +65,7 @@ The audit needs the IDs to check the two appointments mentioned in a particular 
 
 ## Read a snapshot
 
-Register the query as a [view](reference/view.md) so you can load the count when a dashboard opens and follow changes afterward.
+Register the query as a [view](reference/view.md) so you can load the count at any time and follow changes to it.
 
 ```ts
 const Booked = View.make("Booked", { query: booked });
@@ -75,7 +75,7 @@ const Schedule = Pipeline.make("Schedule", {
 });
 ```
 
-Send both bookings together and wait for the view to catch up. A snapshot gives you the rows and a `cursor`, a bookmark for that version of the view.
+Send both bookings together and wait for the view to catch up. A snapshot gives you the rows.
 
 ```ts
 const load = Effect.gen(function* () {
@@ -89,30 +89,33 @@ const load = Effect.gen(function* () {
 });
 ```
 
-When we run `load`, `rows` contains `[{ status: "booked" }, { status: "booked" }]`. Each copy represents a different appointment. The number of copies of a row is its **multiplicity**. Here it's two, so `rows.length` gives us the right count. Converting the statuses to a set would lose one booking.
+When we run `load`, it returns `[{ status: "booked" }, { status: "booked" }]`. Each copy represents a different appointment. The number of copies of a row is its **multiplicity**. Here it's two, so the length of the list gives us the right count. Converting the statuses to a set would lose one booking.
 
-## Follow changes from the snapshot
+## Follow changes
 
 What if someone cancels a tour between the time the dashboard loads and the time it starts listening for updates? If we only listened for new changes, we'd miss the cancellation and keep showing two bookings.
 
-To try this, cancel the original tour and wait for the cancellation to take effect **before** opening the stream. Pass `start.cursor` to `subscribe` so Tractorbeam knows which version the dashboard already has.
+`subscribe` avoids that gap by sending the current rows first. Start the count at zero, add one for each `Insert` and subtract one for each `Remove`. To try it, cancel the original tour as soon as the first group arrives.
 
 ```ts
 const demo = Effect.gen(function* () {
   const schedule = yield* Schedule;
-  const start = yield* load;
+  yield* load;
   const cancellation = Tours.insert([{ id: "3pm", revision: 3, status: "canceled" }]);
-  yield* schedule.evaluate(cancellation);
 
-  let bookings = start.rows.length;
-  yield* schedule.subscribe(Booked, start.cursor).pipe(
-    Stream.take(1),
-    Stream.runForEach((frame) =>
-      Effect.sync(() => {
-        for (const change of frame.changes) {
+  let bookings = 0;
+  yield* schedule.subscribe(Booked).pipe(
+    Stream.take(2),
+    Stream.runForEach((changes) =>
+      Effect.gen(function* () {
+        for (const change of changes) {
           bookings += change._tag === "Insert" ? 1 : -1;
         }
-        console.log(frame.changes, bookings);
+        console.log(changes, bookings);
+
+        if (bookings === 2) {
+          yield* schedule.evaluate(cancellation);
+        }
       }),
     ),
   );
@@ -125,12 +128,16 @@ const live = LocalPipelineEngine.layerSql(Schedule).pipe(
 await Effect.runPromise(demo.pipe(Effect.provide(live)));
 ```
 
-Run `node examples/tour-audit/src/Changes.ts`. One `Remove` subtracts **one copy**, leaving one booking:
+Run `node examples/tour-audit/src/Changes.ts`. The first group holds both bookings. Then one `Remove` subtracts **one copy**, leaving one booking:
 
 ```text
+[
+  { _tag: 'Insert', row: { status: 'booked' } },
+  { _tag: 'Insert', row: { status: 'booked' } }
+] 2
 [ { _tag: 'Remove', row: { status: 'booked' } } ] 1
 ```
 
-The first frame includes the cancellation even though we subscribed afterward. `Stream.take(1)` stops the example there. For a live dashboard, keep listening and save each frame's cursor together with the updated count. That way, when you reconnect, you can pick up from the version your count represents.
+`Stream.take(2)` stops the example there. For a live dashboard, keep listening. If the dashboard disconnects, start the count at zero again with a new subscription, which begins with every current row.
 
-[Subscriptions](reference/pipeline.md#subscribe) report net changes. A frame can combine several commits, so a booking added and canceled between updates might never appear on the dashboard. That's fine for a current count. If you need to know every revision a booking went through, keep the inbox history.
+[Subscriptions](reference/pipeline.md#subscribe) report net changes. A group can combine several commits, so a booking added and canceled between updates might never appear on the dashboard. That's fine for a current count. If you need to know every revision a booking went through, keep the inbox history.

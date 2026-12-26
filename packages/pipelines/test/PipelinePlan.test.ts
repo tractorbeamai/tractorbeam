@@ -21,12 +21,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 it.effect("inspection, planning and registration reject incompatible tables before writing", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    yield* sql`CREATE TABLE "tb_versions" (view_id TEXT NOT NULL, revision INTEGER NOT NULL, row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision))`;
+    yield* sql`CREATE TABLE "tb_commit" (id INTEGER NOT NULL)`;
     const before = yield* sql`SELECT * FROM sqlite_master`;
     const library = Pipeline.make("Library", {});
 
     const failure = {
-      cause: { cause: "Incompatible SQLite schema for tb_versions; use a fresh database" },
+      cause: { cause: "Incompatible SQLite schema for tb_commit; use a fresh database" },
     };
 
     const inspection = yield* Effect.flip(LocalPipelineEngine.inspect(library));
@@ -105,7 +105,6 @@ it.effect(
       ]);
 
       const changed = yield* LocalPipelineEngine.plan(edited);
-      expect(changed.changes).toMatchObject([{ name: "Catalog" }]);
       expect(changed.resources).toMatchObject([{ inputs: 2, demand: { tokens: 21 } }]);
       const history = yield* LocalPipelineEngine.inspect(library);
       expect(history.functions).toMatchObject([{ calls: 0 }]);

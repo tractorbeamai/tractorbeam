@@ -107,7 +107,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   const logical = Pipeline.plan(pipeline.id, pipeline);
   const requirements = Worker.from(pipeline)[Worker.Resources];
   const planned = yield* Effect.fromResult(PipelinePlan.make(logical));
-  const { order, histories, views, tables } = planned;
+  const { order, histories, tables } = planned;
 
   if (query) {
     const reason = PipelinePlan.invalid(planned, query);
@@ -118,7 +118,6 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   }
 
   const targets = query ? planned.current(query) : order;
-  const read = new Set(targets.map(({ view }) => view));
 
   const demanded = Map.groupBy(
     targets.flatMap(({ levels }) => levels.flat()),
@@ -136,12 +135,6 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
         for (const name of histories.keys()) {
           if (!db.tables.has(planned.calls.id) && (!query || demanded.has(name))) {
             changes.push({ kind: "New call history", name });
-          }
-        }
-
-        for (const [name, { view }] of views) {
-          if (read.has(view) && !(yield* db.hasSnapshot(view.id))) {
-            changes.push({ kind: "No snapshot for this view definition", name });
           }
         }
 

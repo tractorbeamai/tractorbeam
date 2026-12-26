@@ -75,7 +75,7 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
         const service = yield* pipeline;
         yield* service.evaluate(requests.insert([row, row]));
         const snapshot = yield* service.snapshot(sizes);
-        return snapshot.rows.length;
+        return snapshot.length;
       }).pipe(
         Effect.provide(LocalPipelineEngine.layerSql(pipeline)),
         Pipeline.onEvent((event) => Effect.sync(() => events.push(event))),

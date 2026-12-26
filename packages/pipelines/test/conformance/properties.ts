@@ -351,7 +351,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
         yield* delivered(service, Out);
         const snapshot = yield* service.snapshot(Rows);
 
-        expect(multiset(snapshot.rows.map((r) => ({ id: r.id, out: r.out ?? null })))).toEqual(
+        expect(multiset(snapshot.map((r) => ({ id: r.id, out: r.out ?? null })))).toEqual(
           multiset(rows.map((r) => ({ id: r.id, out: r.data.field ?? null }))),
         );
 
@@ -423,7 +423,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
         const snapshot = yield* service.snapshot(results);
 
-        expect(multiset(snapshot.rows)).toEqual(
+        expect(multiset(snapshot)).toEqual(
           multiset(
             inputs.map((items) => ({
               text: items.includes("?")
@@ -537,12 +537,12 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           yield* first;
           yield* service.evaluate(source.insert(rows));
           const earlier = yield* service.snapshot(Doubled);
-          expect(earlier.rows).toEqual(Array(copies).fill({ value: 2 }));
+          expect(earlier).toEqual(Array(copies).fill({ value: 2 }));
           yield* Deferred.succeed(later, undefined);
           yield* next;
           const all = yield* service.snapshot(Doubled);
 
-          expect(multiset(all.rows)).toEqual(
+          expect(multiset(all)).toEqual(
             multiset([...Array(copies).fill({ value: 2 }), { value: 4 }]),
           );
         }).pipe(Effect.provide(engine(pipeline)));
@@ -632,15 +632,13 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
             yield* Deferred.await(blocked);
             yield* TestClock.adjust(1);
             yield* Deferred.succeed(release, undefined);
-            const { rows } = yield* Fiber.join(seen);
+            const rows = yield* Fiber.join(seen);
             expect(batches).toContain("2,3");
             expect(rows).toContainEqual({ value: 4 });
             yield* second;
             const all = yield* service.snapshot(Values);
 
-            expect(multiset(all.rows)).toEqual(
-              multiset([{ value: 4 }, { value: 5 }, { value: 6 }]),
-            );
+            expect(multiset(all)).toEqual(multiset([{ value: 4 }, { value: 5 }, { value: 6 }]));
           }).pipe(Effect.provide(engine(pipeline)));
         }),
     );
@@ -692,11 +690,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           expect(missing._tag).toBe("EngineError");
 
           if (installed) {
-            const snapshot = yield* service.snapshot(Scores);
-
-            const rejected = yield* service
-              .subscribe(alias, snapshot.cursor)
-              .pipe(Stream.runDrain, Effect.flip);
+            const rejected = yield* service.subscribe(alias).pipe(Stream.runDrain, Effect.flip);
 
             expect(rejected._tag).toBe("EngineError");
           }
@@ -758,9 +752,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           yield* service.evaluate(source.insert(rows));
           const snapshot = yield* service.snapshot(Scores);
 
-          expect(multiset(snapshot.rows)).toEqual(
-            multiset(rows.filter(({ id }) => failures[id]! < 3)),
-          );
+          expect(multiset(snapshot)).toEqual(multiset(rows.filter(({ id }) => failures[id]! < 3)));
 
           expect(attempts).toEqual(failures.map((count) => Math.min(3, count + 1)));
         }).pipe(Effect.provide(engine(pipeline)));
@@ -835,7 +827,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
           yield* Effect.asVoid(insert(2, false));
           const empty = yield* service.snapshot(results);
-          expect(empty.rows).toEqual([]);
+          expect(empty).toEqual([]);
           const again = yield* insert(3, true);
 
           if (inFlight) {
@@ -844,11 +836,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
           yield* again;
           const reused = yield* service.snapshot(results);
-          expect(reused.rows).toEqual([{ answer: 1 }]);
+          expect(reused).toEqual([{ answer: 1 }]);
           const fresh = yield* insert(4, true, `${observation}!`);
           yield* fresh;
           const updated = yield* service.snapshot(results);
-          expect(updated.rows).toEqual([{ answer: 2 }]);
+          expect(updated).toEqual([{ answer: 2 }]);
           expect(runs).toBe(2);
         }).pipe(Effect.provide(engine(pipeline)));
       }),
@@ -909,7 +901,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           yield* Deferred.await(started);
           const during = yield* service.snapshot(History);
           const { Running, Succeeded } = slow.logicalCalls.schema.fields.status.cases;
-          expect(during.rows).toEqual([{ status: Running.make({}) }]);
+          expect(during).toEqual([{ status: Running.make({}) }]);
           yield* service.evaluate(source.insert([]));
           const next = yield* service.evaluate(live.insert([{ value }]), { wait: false });
           const waiting = yield* next.pipe(Effect.forkChild);
@@ -919,11 +911,11 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const rows = yield* evaluation;
           yield* Fiber.join(waiting);
           const snapshot = yield* service.snapshot(Results);
-          expect(multiset(snapshot.rows)).toEqual(multiset([{ value }]));
-          expect(rows).toEqual(snapshot.rows);
+          expect(multiset(snapshot)).toEqual(multiset([{ value }]));
+          expect(rows).toEqual(snapshot);
           expect(calls).toBe(1);
           const after = yield* service.snapshot(History);
-          expect(multiset(after.rows)).toEqual(multiset([{ status: Succeeded.make({ value }) }]));
+          expect(multiset(after)).toEqual(multiset([{ status: Succeeded.make({ value }) }]));
         }).pipe(Effect.provide(engine(pipeline)));
       }),
   );
@@ -1031,16 +1023,16 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const first = yield* service.evaluate(source.insert(rows), { wait: false });
           yield* Deferred.await(started);
           const inFlight = yield* service.snapshot(Status);
-          expect(inFlight.rows).toEqual([{ status: "Running" }]);
+          expect(inFlight).toEqual([{ status: "Running" }]);
           const before = yield* service.snapshot(Results);
-          expect(before.rows).toEqual([]);
+          expect(before).toEqual([]);
           const evaluation = yield* service.evaluate(raw, { wait: false });
 
           const next = yield* service.evaluate(source.insert(rows), { wait: false });
           expect(next.id).not.toBe(first.id);
 
           const accepted = yield* service.snapshot(Raw);
-          expect(multiset(accepted.rows)).toEqual(multiset([...rows, ...rows]));
+          expect(multiset(accepted)).toEqual(multiset([...rows, ...rows]));
           yield* Deferred.succeed(release, undefined);
           yield* next;
           const pinned = yield* evaluation;
@@ -1048,7 +1040,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
           const repeated = yield* evaluation;
           expect(repeated).toEqual(pinned);
           const after = yield* service.snapshot(Results);
-          expect(after.rows).toEqual(accepted.rows);
+          expect(after).toEqual(accepted);
           expect(multiset(calls)).toEqual(multiset([value]));
         }).pipe(Effect.provide(engine(pipeline)));
       }),

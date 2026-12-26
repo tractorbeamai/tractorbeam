@@ -153,7 +153,7 @@ Registering `Totals` in the pipeline's `views` tells Tractorbeam to maintain tho
 
 ```diff
 -  const rows = yield* analytics.evaluate(classified);
-+  const { rows } = yield* analytics.snapshot(Totals);
++  const rows = yield* analytics.snapshot(Totals);
 ```
 
 You should see the same two calls and these totals, in either order:

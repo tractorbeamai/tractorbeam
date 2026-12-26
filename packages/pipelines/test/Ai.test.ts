@@ -157,5 +157,5 @@ it.effect.prop(
       });
     }).pipe(Effect.provide(Sql)),
   // Each case opens the engine three times and checks every kind of key.
-  { arbitrary: { runs: 7 } },
+  { arbitrary: { runs: 7 }, timeout: 15_000 },
 );

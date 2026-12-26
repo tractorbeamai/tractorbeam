@@ -46,17 +46,16 @@ const readTimeouts = Effect.gen(function* () {
 
 ## Follow changes
 
-Each snapshot includes a `cursor` that marks the version you read. Pass it to [subscribe](pipeline.md#subscribe) so that even a classification that finishes between the two calls can appear in your updates:
+Call [subscribe](pipeline.md#subscribe) to follow a view as more answers arrive. It gives you the current rows first, so a classification that finishes while you connect can't go missing:
 
 ```ts
 const follow = Effect.gen(function* () {
   const pipeline = yield* WithViews;
-  const { rows, cursor } = yield* pipeline.snapshot(Timeouts);
-  return { rows, updates: pipeline.subscribe(Timeouts, cursor) };
+  return pipeline.subscribe(Timeouts);
 });
 ```
 
-Start with `rows` and consume `updates` while the pipeline is running. Each frame tells you which rows to add or remove, so you don't have to fetch the whole list again. See [Follow changes to a query result](../changes.md) for how to apply each frame.
+Consume the stream while the pipeline is running. Each group tells you which rows to add or remove, so you don't have to fetch the whole list again. See [Follow changes to a query result](../changes.md) for how to apply each group.
 
 ## Query a view
 
