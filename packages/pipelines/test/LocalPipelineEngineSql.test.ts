@@ -111,9 +111,17 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
   }).pipe(Effect.provide(Sql)),
 );
 
-for (const reply of ["dropped body", "invalid JSON"]) {
+for (const [reply, status] of [
+  ["dropped body", "Succeeded"],
+  [502, "Succeeded"],
+  [503, "Succeeded"],
+  [504, "Succeeded"],
+  [401, "Stopped"],
+  [500, "Stopped"],
+  ["invalid JSON", "Stopped"],
+] as const) {
   it.effect(
-    `HTTP delivery retries a lost acknowledgement but rejects malformed replies: ${reply}`,
+    `HTTP delivery retries a lost acknowledgement but stops on any other bad reply: ${reply}`,
     () =>
       Effect.gen(function* () {
         const ids: string[] = [];
@@ -138,15 +146,12 @@ for (const reply of ["dropped body", "invalid JSON"]) {
         yield* Effect.gen(function* () {
           const service = yield* pipeline;
           yield* service.evaluate(Requests.insert([a]));
-          const stopped = reply === "invalid JSON";
 
           yield* service
             .evaluate(Query.from(sink.deliveries).select((d) => ({ tag: d.status._tag })))
-            .pipe(
-              Effect.repeat({ until: ([d]) => d?.tag === (stopped ? "Stopped" : "Succeeded") }),
-            );
+            .pipe(Effect.repeat({ until: ([d]) => d?.tag === status }));
 
-          if (stopped) {
+          if (status === "Stopped") {
             expect(ids).toHaveLength(1);
             return;
           }
@@ -159,6 +164,10 @@ for (const reply of ["dropped body", "invalid JSON"]) {
             serve(new Request(url, init)).then((response) => {
               if (ids.length !== 1) {
                 return response;
+              }
+
+              if (typeof reply === "number") {
+                return new Response("<html>Gateway error</html>", { status: reply });
               }
 
               if (reply === "invalid JSON") {
