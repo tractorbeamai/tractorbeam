@@ -16,6 +16,15 @@ import type { Views } from "./views.ts";
 /** One use of a function by a query. Equal keys share a logical call. */
 export type Use = { readonly key: string; readonly input: unknown };
 
+type NewLogicalCall = {
+  readonly logicalCallId: string;
+  readonly memoKey: string;
+  readonly functionId: string;
+  readonly input: Schema.Json;
+};
+
+type NewRequest = { readonly memoKey: string; readonly request: LogicalCall.Dependency["request"] };
+
 /** How one attempt of a physical call ended, with its answer or declared failure. */
 export type Ended = LogicalCall.Settled & { readonly result?: Schema.Json };
 
@@ -104,7 +113,6 @@ export const make = Effect.fnUntraced(function* (
 ) {
   const names = {
     functions: system("functions", pipeline),
-    inserts: system("inserts", pipeline),
     logicalCalls: system("logicalCalls", pipeline),
     logicalCallsByFunction: system("logicalCallsByFunction", pipeline),
     physicalCalls: system("physicalCalls", pipeline),
@@ -131,17 +139,6 @@ export const make = Effect.fnUntraced(function* (
     `(
   functionId TEXT PRIMARY KEY,
   outbox     INTEGER NOT NULL
-)`,
-  );
-
-  // Every accepted insert, even an empty one. Its rows and the logical calls they need
-  // carry its position.
-  yield* define(
-    "TABLE",
-    names.inserts,
-    `(
-  position INTEGER PRIMARY KEY,
-  id       TEXT NOT NULL
 )`,
   );
 
@@ -374,7 +371,6 @@ FROM ${q("logicalCallStatus")} AS s`,
   // `sql(name)` would split a name at its dots.
   const {
     functions,
-    inserts,
     logicalCalls,
     physicalCalls,
     attempts,
@@ -392,22 +388,11 @@ FROM ${q("logicalCallStatus")} AS s`,
   // The relations that show how a logical call ended.
   const outcome = [history.answers.id, history.logicalCalls.id, history.physicalCalls.id];
 
-  // The driver replaces a lone surrogate in bound text. JSON escapes it instead.
-  const text = (value: string) => sql`(${stringify(value)} ->> '$')`;
-
   return {
     /** Whether the file already holds this pipeline's history. */
     recorded,
 
     // ---- Creating logical calls and deliveries ----
-
-    /** The logical call for a key, if there is one. */
-    getLogicalCallByKey: Effect.fnUntraced(function* (key: string) {
-      const [found] = yield* sql<Pick<LogicalCallRow, "logicalCallId" | "since">>`
-        SELECT logicalCallId, since FROM ${logicalCalls} WHERE memoKey = ${text(key)}`;
-
-      return found;
-    }, StorageError.refail),
 
     /** The uses that have no logical call yet. This anti-join drives computation. */
     listMissingLogicalCalls: Effect.fnUntraced(function* <A extends Use>(uses: View<A>) {
@@ -425,54 +410,62 @@ FROM ${q("logicalCallStatus")} AS s`,
       );
     }),
 
-    /** Records a new logical call or delivery. */
-    createLogicalCall: Effect.fnUntraced(function* (logicalCall: {
-      readonly logicalCallId: string;
-      readonly memoKey: string;
-      readonly functionId: string;
-      readonly input: Schema.Json;
-      readonly since: number | undefined;
-      readonly readyAt: number;
-      readonly trace: typeof PhysicalCall.ParentSpan.Type | undefined;
-    }) {
-      const { logicalCallId, memoKey, functionId, since, readyAt, trace } = logicalCall;
-      const input = yield* views.toJson(logicalCall.input);
+    /**
+     * Records logical calls or deliveries, in order. A key that already has a logical call
+     * keeps it, and moves it to this position if that is earlier. Returns the ones that it
+     * created or moved.
+     */
+    createLogicalCalls: Effect.fnUntraced(function* (
+      created: readonly NewLogicalCall[],
+      since: number | undefined,
+      readyAt: number,
+      trace: typeof PhysicalCall.ParentSpan.Type | undefined,
+    ) {
+      const rows = yield* views.toJson(created);
 
-      yield* write(
-        sql`
+      const changed = yield* write(
+        sql<Pick<LogicalCallRow, "logicalCallId">>`
           INSERT INTO ${logicalCalls}
             (logicalCallId, memoKey, functionId, input, since, readyAt, trace)
-          VALUES (${logicalCallId}, ${text(memoKey)}, ${functionId}, ${input}, ${since ?? null},
-            ${readyAt}, ${trace ? stringify(trace) : null})`,
+          SELECT value ->> 'logicalCallId', value ->> 'memoKey', value ->> 'functionId',
+            value -> 'input', ${since ?? null}, ${readyAt}, ${trace ? stringify(trace) : null}
+          FROM json_each(${rows})
+          WHERE true
+          ORDER BY key
+          ON CONFLICT (memoKey) DO UPDATE SET since = excluded.since
+          WHERE excluded.since < coalesce(since, 9e999)
+          RETURNING logicalCallId`,
         history.logicalCalls.id,
       );
+
+      return ids(changed);
     }),
 
-    /** Moves a logical call to an earlier input that needs it too. */
-    updateLogicalCallPosition: (logicalCallId: string, since: number) =>
-      write(
-        sql`UPDATE ${logicalCalls} SET since = ${since} WHERE logicalCallId = ${logicalCallId}`,
-      ),
-
-    /** Links a suspended logical call to a child it asked for. */
-    createRequest: Effect.fnUntraced(function* (request: LogicalCall.Dependency) {
-      const { parentLogicalCallId, physicalCallId, childLogicalCallId } = request;
-      const asked = yield* views.toJson(request.request);
+    /** Links a suspended logical call to the children it asked for, in order. */
+    createRequests: Effect.fnUntraced(function* (
+      parentLogicalCallId: string,
+      physicalCallId: string,
+      requested: readonly NewRequest[],
+    ) {
+      const rows = yield* views.toJson(requested);
 
       yield* write(
         sql`
           INSERT INTO ${requests}
             (parentLogicalCallId, physicalCallId, childLogicalCallId, request)
-          VALUES (${parentLogicalCallId}, ${physicalCallId}, ${childLogicalCallId}, ${asked})`,
+          SELECT ${parentLogicalCallId}, ${physicalCallId}, l.logicalCallId, r.value -> 'request'
+          FROM json_each(${rows}) AS r
+          CROSS JOIN ${logicalCalls} AS l ON l.memoKey = r.value ->> 'memoKey'
+          ORDER BY r.key`,
         history.requests.id,
       );
     }),
 
-    /** Whether these children lead back to their parent. */
-    checkCycle: Effect.fnUntraced(function* (parent: string, children: readonly string[]) {
+    /** Whether a logical call's requests lead back to it. */
+    checkCycle: Effect.fnUntraced(function* (parent: string) {
       const [found] = yield* sql<{ cycle: number }>`
         WITH RECURSIVE reached (id) AS (
-          SELECT value FROM json_each(${stringify(children)})
+          SELECT childLogicalCallId FROM ${requests} WHERE parentLogicalCallId = ${parent}
           UNION
           SELECT r.childLogicalCallId
           FROM reached
@@ -701,16 +694,21 @@ FROM ${q("logicalCallStatus")} AS s`,
       );
     }),
 
-    /** Changes how a logical call's last attempt ended, and when it can retry, if it can. */
-    updateLastAttempt: (logicalCallId: string, { status, retryAt }: LogicalCall.Settled) =>
-      write(
+    /** Changes how these logical calls' last attempts ended, and when they can retry, if they can. */
+    updateLastAttempts: Effect.fnUntraced(function* (
+      ended: readonly (LogicalCall.Settled & { readonly logicalCallId: string })[],
+    ) {
+      yield* write(
         sql`
-          UPDATE ${attempts} SET status = ${status}, retryAt = ${retryAt ?? null}
+          UPDATE ${attempts} SET status = e.value ->> 'status', retryAt = e.value ->> 'retryAt'
+          FROM json_each(${stringify(ended)}) AS e
           WHERE sequence = (
-            SELECT max(sequence) FROM ${attempts} WHERE logicalCallId = ${logicalCallId}
+            SELECT max(a.sequence) FROM ${attempts} AS a
+            WHERE a.logicalCallId = e.value ->> 'logicalCallId'
           )`,
         ...outcome,
-      ),
+      );
+    }),
 
     /** Stops these logical calls until the pipeline reopens. */
     setStopReason: (logicalCallIds: readonly string[], reason: string) =>
@@ -723,30 +721,33 @@ FROM ${q("logicalCallStatus")} AS s`,
 
     // ---- Accepting inputs and waiting ----
 
-    /** The position of the last insert. */
-    getLastPosition: Effect.map(
-      StorageError.refail(
-        sql<{ position: number | null }>`SELECT max(position) AS position FROM ${inserts}`,
-      ),
-      ([found]) => found!.position ?? 0,
-    ),
+    /** The highest position among these inboxes' rows. */
+    getLastPosition: Effect.fnUntraced(function* (inboxes: Iterable<InputKeys>) {
+      let last = 0;
 
-    /** Records an insert. */
-    createInsert: (position: number, id: string) =>
-      write(sql`INSERT INTO ${inserts} (position, id) VALUES (${position}, ${id})`),
+      for (const { id, position } of inboxes) {
+        const [inbox, since] = [id, position].map((name) => sql.literal(quoted(name)));
 
-    /** The inserts that first accepted these keys, by each key's place in the list. */
-    listInputReceipts: Effect.fnUntraced(function* (
+        const [found] = yield* sql<{ position: number | null }>`
+          SELECT max(${since!}) AS position FROM ${inbox!}`;
+
+        last = Math.max(last, found!.position ?? 0);
+      }
+
+      return last;
+    }, StorageError.refail),
+
+    /** The positions of the inserts that first accepted these keys, by each key's place in the list. */
+    listInputPositions: Effect.fnUntraced(function* (
       { id, key, position }: InputKeys,
       keys: readonly (string | null)[],
     ) {
       const [inbox, inputKey, since] = [id, key, position].map((name) => sql.literal(quoted(name)));
 
-      return yield* sql<{ place: number; id: string; since: number }>`
-        SELECT k.key AS place, i.id, i.position AS since
+      return yield* sql<{ place: number; since: number }>`
+        SELECT k.key AS place, r.${since!} AS since
         FROM json_each(${stringify(keys)}) AS k
-        CROSS JOIN ${inbox!} AS r ON r.${inputKey!} = k.value
-        CROSS JOIN ${inserts} AS i ON i.position = r.${since!}`;
+        CROSS JOIN ${inbox!} AS r ON r.${inputKey!} = k.value`;
     }, StorageError.refail),
 
     /** The logical calls that inserts through a position still wait for. A delivery has no position. */

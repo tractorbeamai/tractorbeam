@@ -120,6 +120,29 @@ export function properties<E, R, SE>(
       }),
   );
 
+  it.effect(`${name}: functions that request each other fail instead of waiting forever`, () => {
+    const fields = { input: Schema.Int, output: Schema.Int };
+    // TypeScript can't infer the type of functions that refer to each other.
+    const typed = Fn.make("Typed", { ...fields, run: Effect.succeed });
+    const pong = Fn.make("Pong", { ...fields, run: (n): ReturnType<typeof typed> => ping(n) });
+    const ping = Fn.make("Ping", { ...fields, run: (n): ReturnType<typeof typed> => pong(n) });
+    const source = Inbox.make("Numbers", { schema: Schema.Struct({ n: Schema.Int }) });
+
+    const pipeline = Pipeline.make("Cycle", {
+      inboxes: [source],
+      functions: [ping, pong],
+      outboxes: [],
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(source.insert([{ n: 1 }]));
+      const query = Query.from(source).select((r) => ({ out: ping.call(r.n) }));
+      const failure = yield* Effect.flip(service.evaluate(query));
+      expect(String(failure.cause)).toContain("Cyclic logical call to Pong");
+    }).pipe(Effect.provide(engine(pipeline)), durable);
+  });
+
   it.effect(`${name}: an outbox that uses up its attempts stops without blocking another`, () =>
     Effect.gen(function* () {
       const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });

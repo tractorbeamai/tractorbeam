@@ -29,13 +29,14 @@ export class Transaction extends Context.Service<
 >()("@tractorbeam/pipelines/internal/storage/transaction") {}
 
 /** Runs a statement that changes these relations, as queries name them. */
-export const write = Effect.fnUntraced(function* (
-  statement: Statement.Statement<object>,
+export const write = Effect.fnUntraced(function* <A extends object>(
+  statement: Statement.Statement<A>,
   ...relations: readonly string[]
 ) {
   const { changed } = yield* Transaction;
-  yield* StorageError.refail(statement);
+  const rows = yield* StorageError.refail(statement);
   changed(relations);
+  return rows;
 });
 
 /**

@@ -55,15 +55,12 @@ it.effect("the database allows only the attempt number that a call would start w
           const logicalCallId = uuid(n);
           const physicalCallId = uuid(100 + n);
 
-          yield* history.createLogicalCall({
-            logicalCallId,
-            functionId: Job.id,
-            memoKey: uuid(n),
-            input: n,
-            since: undefined,
-            readyAt: 0,
-            trace: undefined,
-          });
+          yield* history.createLogicalCalls(
+            [{ logicalCallId, functionId: Job.id, memoKey: uuid(n), input: n }],
+            undefined,
+            0,
+            undefined,
+          );
 
           if ("ended" in started) {
             yield* history.createPhysicalCall(
@@ -80,14 +77,13 @@ it.effect("the database allows only the attempt number that a call would start w
           if (status._tag === "Stopped") {
             yield* history.setStopReason([logicalCallId], status.reason);
           }
+        }
 
-          // An answered request lets a suspended logical call resume.
-          yield* history.createRequest({
-            parentLogicalCallId: logicalCallId,
-            physicalCallId,
-            childLogicalCallId: uuid(cases.length - 1),
-            request: { functionId: Job.id, input: 0 },
-          });
+        // An answered request lets a suspended logical call resume.
+        for (const n of cases.keys()) {
+          yield* history.createRequests(uuid(n), uuid(100 + n), [
+            { memoKey: uuid(cases.length - 1), request: { functionId: Job.id, input: 0 } },
+          ]);
         }
       }),
     );

@@ -46,6 +46,8 @@ export const changed = (self: Revision, seen: number) =>
     Effect.asVoid,
   );
 
+type FunctionUse = Use & { readonly functionId: string };
+
 type Failure = EngineError | StorageError | ViewError | Schema.SchemaError;
 
 const error = (cause: unknown) => EngineError.make({ cause });
@@ -177,46 +179,41 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       Option.map(span, ({ traceId, spanId, sampled }) => ({ traceId, spanId, sampled })),
     );
 
+    // Equal keys share a logical call. One from an earlier position moves it there, so that
+    // input waits for it.
     const create = Effect.fnUntraced(function* (
-      functionId: string,
-      logicalCallId: string,
-      { key, input }: Use,
+      uses: readonly (FunctionUse & { readonly logicalCallId: string })[],
       since: number | undefined,
     ) {
-      yield* history.createLogicalCall({
-        logicalCallId,
-        memoKey: key,
-        functionId,
-        input: yield* historyOf(functionId).input.encode(input),
-        since,
-        readyAt,
-        trace,
-      });
+      const created = yield* Effect.forEach(
+        uses,
+        ({ logicalCallId, functionId, key, input }) =>
+          Effect.map(historyOf(functionId).input.encode(input), (input) => ({
+            logicalCallId,
+            memoKey: key,
+            functionId,
+            input,
+          })),
+        { concurrency: 1 },
+      );
+
+      return yield* history.createLogicalCalls(created, since, readyAt, trace);
     });
 
     return {
-      // The first use of a key creates its logical call. One from an earlier position moves it
-      // there, so that input waits for it.
-      need: Effect.fnUntraced(function* (functionId: string, use: Use, since: number | undefined) {
-        const existing = yield* history.getLogicalCallByKey(use.key);
-
-        if (!existing) {
-          const logicalCallId = SecureRandom.uuidV4Unsafe();
-          yield* create(functionId, logicalCallId, use, since);
-          return logicalCallId;
-        }
-
-        if (since !== undefined && since < (existing.since ?? Infinity)) {
-          yield* history.updateLogicalCallPosition(existing.logicalCallId, since);
-        }
-
-        return existing.logicalCallId;
-      }),
-      deliver: Effect.fnUntraced(function* (outbox: string, changes: readonly unknown[]) {
+      need: (uses: readonly FunctionUse[], since: number | undefined) =>
+        create(
+          uses.map((use) => ({ ...use, logicalCallId: SecureRandom.uuidV4Unsafe() })),
+          since,
+        ),
+      deliver: (functionId: string, changes: readonly unknown[]) => {
         const deliveryId = SecureRandom.uuidV4Unsafe();
-        const use = { key: deliveryId, input: { deliveryId, changes } };
-        yield* create(outbox, deliveryId, use, undefined);
-      }),
+        const input = { deliveryId, changes };
+        return create(
+          [{ logicalCallId: deliveryId, functionId, key: deliveryId, input }],
+          undefined,
+        );
+      },
     };
   });
 
@@ -230,26 +227,30 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     need: Creating["need"],
   ) {
     const { logicalCallId, functionId, since } = parent;
-    const children: string[] = [];
+    const requested = yield* Replay.requested(reply, plan.functions);
 
-    for (const { functionId, input } of yield* Replay.requested(reply, plan.functions)) {
-      const [found] = yield* storage.listRows(plan.memoKey(functionId, input));
-      const child = yield* need(functionId, { key: found!.key, input }, since ?? undefined);
-      children.push(child);
-    }
+    const children = yield* Effect.forEach(
+      requested,
+      ({ functionId, input }) =>
+        Effect.map(storage.listRows(plan.memoKey(functionId, input)), ([found]) => ({
+          functionId,
+          key: found!.key,
+          input,
+        })),
+      { concurrency: 1 },
+    );
 
-    if (yield* history.checkCycle(logicalCallId, children)) {
-      return yield* error(`Cyclic logical call to ${functionId}`);
-    }
+    yield* need(children, since ?? undefined);
 
     // Keeps request order even when different inputs share a child.
-    for (const [index, request] of reply.requests.entries()) {
-      yield* history.createRequest({
-        parentLogicalCallId: logicalCallId,
-        physicalCallId,
-        childLogicalCallId: children[index]!,
-        request,
-      });
+    yield* history.createRequests(
+      logicalCallId,
+      physicalCallId,
+      reply.requests.map((request, index) => ({ memoKey: children[index]!.key, request })),
+    );
+
+    if (yield* history.checkCycle(logicalCallId)) {
+      return yield* error(`Cyclic logical call to ${functionId}`);
     }
   });
 
@@ -258,9 +259,9 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const abandon = Effect.gen(function* () {
     const parents = yield* history.listAbandonedLogicalCalls;
 
-    for (const parent of parents) {
-      yield* history.updateLastAttempt(parent.logicalCallId, { status: "Indeterminate" });
-    }
+    yield* history.updateLastAttempts(
+      parents.map(({ logicalCallId }) => ({ logicalCallId, status: "Indeterminate" })),
+    );
 
     return parents;
   });
@@ -273,8 +274,13 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     // Registration orders each query after the logical calls whose history it reads.
     for (const { view, levels, outbox } of order) {
       for (const uses of levels.flat()) {
-        for (const use of yield* history.listMissingLogicalCalls(uses.view)) {
-          yield* need(uses.functionId, use, since);
+        const missing = yield* history.listMissingLogicalCalls(uses.view);
+
+        if (missing.length) {
+          yield* need(
+            missing.map((use) => ({ ...use, functionId: uses.functionId })),
+            since,
+          );
         }
       }
 
@@ -332,17 +338,9 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   // Creates the logical calls that a finite query uses, which have no input position. Installed
   // queries can read their history.
-  const request = Effect.fnUntraced(function* (
-    uses: readonly (Use & { readonly functionId: string })[],
-  ) {
+  const request = Effect.fnUntraced(function* (uses: readonly FunctionUse[]) {
     const create = yield* creating;
-
-    const ids = yield* Effect.forEach(
-      uses,
-      ({ functionId, ...use }) => create.need(functionId, use, undefined),
-      { concurrency: 1 },
-    );
-
+    const ids = yield* create.need(uses, undefined);
     yield* publish(create, undefined);
     return ids;
   });
@@ -354,7 +352,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   // whether it created any of them.
   const waitFor = Effect.fnUntraced(function* (level: readonly PipelinePlan.Uses[]) {
     const needs: string[] = [];
-    const missing: (Use & { readonly functionId: string })[] = [];
+    const missing: FunctionUse[] = [];
 
     for (const { functionId, view } of level) {
       const unanswered = yield* history.listUnansweredUses(view);
@@ -522,6 +520,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     untilReady,
   );
 
+  const getLastPosition = history.getLastPosition(
+    Array.from(plan.inboxes.values(), ({ keys }) => keys),
+  );
+
   const submit = Effect.fn(`${pipeline.name}.submit`, { captureStackTrace: false })(function* (
     query: Query<Fields>,
   ) {
@@ -531,7 +533,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       return yield* error(reason);
     }
 
-    const position = yield* history.getLastPosition;
+    const position = yield* getLastPosition;
     const { steps, result } = plan.finite(query, position);
 
     const read = Symbol();
@@ -592,27 +594,24 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         }
 
         yield* Effect.try({ try: () => encode(rows), catch: error });
-        const position = (yield* history.getLastPosition) + 1;
-        const receipt = { id: SecureRandom.uuidV4Unsafe(), since: position };
+        const last = yield* getLastPosition;
+        const position = last + 1;
 
-        const receipts = yield* history.listInputReceipts(
+        const known = yield* history.listInputPositions(
           target.keys,
           rows.map(({ key }) => key ?? null),
         );
 
-        const accepted = new Map(receipts.map(({ place, id, since }) => [place, { id, since }]));
+        const accepted = new Map(known.map(({ place, since }) => [place, since]));
         const keys = new Set<string>();
-        let latest: typeof receipt | undefined;
+        let latest: number | undefined;
         const added: ReturnType<typeof target.row>[] = [];
 
         for (const [place, { key, value }] of rows.entries()) {
           const earlier = accepted.get(place);
 
-          if (earlier) {
-            if (!latest || earlier.since > latest.since) {
-              latest = earlier;
-            }
-
+          if (earlier !== undefined) {
+            latest = Math.max(latest ?? 0, earlier);
             continue;
           }
 
@@ -629,15 +628,15 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
         // A replay can span several commits. Waiting through the latest covers
         // every requested record without picking up unrelated later work.
-        if (!added.length && latest) {
-          return { receipt: latest, created: false };
+        if (!added.length && latest !== undefined) {
+          return { since: latest, created: false };
         }
 
         // Even an empty insert can produce a first result, such as count() = 0.
-        yield* history.createInsert(position, receipt.id);
         yield* storage.createRows(target.table, added);
-        yield* advance({ position });
-        return { receipt, created: true };
+        const since = added.length ? position : last;
+        yield* advance({ position: since });
+        return { since, created: true };
       }),
     ).pipe(EngineError.refail);
 
@@ -652,17 +651,19 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       const recoverable = yield* history.listRecoverableLogicalCalls;
       const interrupted = yield* history.listInterruptedPhysicalCalls;
       const recovered: LogicalCallRow[] = [...recoverable];
+      const ended: (LogicalCall.Settled & { readonly logicalCallId: string })[] = [];
       let lost = false;
 
       // Applies the current retry policy, which can differ from the one before.
       for (const { functionId, logicalCallId, attempt, attemptStatus } of recoverable) {
         if (attemptStatus === "Failed" || attemptStatus === "Indeterminate") {
           const next = LogicalCall.again(attempt, attemptStatus, retry(functionId), now);
-          yield* history.updateLastAttempt(logicalCallId, next);
+          ended.push({ ...next, logicalCallId });
           lost ||= isLost(next);
         }
       }
 
+      yield* history.updateLastAttempts(ended);
       yield* history.deleteStopReasons;
 
       for (const running of interrupted) {
@@ -734,14 +735,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   yield* recover;
 
   const send = Effect.fnUntraced(function* (inbox: string, rows: readonly Pipeline.Input[]) {
-    const { receipt, created } = yield* accept(inbox, rows);
+    const { since, created } = yield* accept(inbox, rows);
 
     if (created) {
       yield* follow;
     }
 
-    return Object.assign(awaitThrough(receipt.since), {
-      id: receipt.id,
+    return Object.assign(awaitThrough(since), {
+      id: `${inbox}/${since}`,
     });
   });
 
