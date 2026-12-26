@@ -112,12 +112,10 @@ describe("broken promises", () => {
         yield* Deferred.await(embedding);
         yield* Deferred.succeed(newestRead, undefined);
 
-        yield* service
-          .snapshot(Texts)
-          .pipe(Effect.repeat({ until: ({ rows }) => rows.length === 2 }));
+        yield* service.snapshot(Texts).pipe(Effect.repeat({ until: (rows) => rows.length === 2 }));
 
         yield* finishDownstream(newest, embedded);
-        const { rows } = yield* service.snapshot(Current);
+        const rows = yield* service.snapshot(Current);
         expect(rows).toEqual([{ revision: 2, vector: "<hello>" }]);
         yield* stale;
       }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
@@ -175,10 +173,10 @@ describe("broken promises", () => {
 
         yield* service
           .snapshot(Counts)
-          .pipe(Effect.repeat({ until: ({ rows }) => rows[0]?.jobs === 2 }));
+          .pipe(Effect.repeat({ until: (rows) => rows[0]?.jobs === 2 }));
 
         yield* finishDownstream(a, labelled);
-        const { rows } = yield* service.snapshot(Labels);
+        const rows = yield* service.snapshot(Labels);
         expect(rows).toEqual([{ label: "some" }]);
         yield* b;
       }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
@@ -225,76 +223,14 @@ describe("broken promises", () => {
         yield* service.snapshot(Total).pipe(
           Effect.repeat({
             schedule: Schedule.spaced("5 millis"),
-            until: ({ rows }) => rows[0]?.score === 1,
+            until: (rows) => rows[0]?.score === 1,
           }),
         );
 
         yield* Deferred.succeed(scored, undefined);
         yield* a;
-        const { rows } = yield* service.snapshot(Share);
+        const rows = yield* service.snapshot(Share);
         expect(rows).toEqual([{ share: 1 }]);
-        yield* b;
-      }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
-    }),
-  );
-
-  // ENGINE.md: an insert's wait covers "downstream calls it unlocks". "a" alone would
-  // divide by zero, so only the position of the shared call says that "a" needs it.
-  it.effect("an insert waits for a call it reuses in a query that fails on its inputs alone", () =>
-    Effect.gen(function* () {
-      const scored = yield* Deferred.make<void>();
-      const started = yield* Deferred.make<void>();
-      const labelled = yield* Deferred.make<void>();
-
-      const Score = Fn.make("Score", {
-        input: Schema.String,
-        output: Schema.Finite,
-        run: (id) => (id === "a" ? Deferred.await(scored).pipe(Effect.as(0)) : Effect.succeed(1)),
-      });
-
-      const Label = Fn.make("Label", {
-        input: Schema.NullOr(Schema.Finite),
-        output: Schema.String,
-        run: (share) =>
-          Deferred.succeed(started, undefined).pipe(
-            Effect.andThen(Deferred.await(labelled)),
-            Effect.as(`share ${share}`),
-          ),
-      });
-
-      const Scores = View.make("Scores", {
-        query: Query.from(Jobs).select((job) => ({ score: Score.call(job.id) })),
-      });
-
-      const Total = View.make("Total", {
-        query: Query.from(Scores).aggregate((job) => ({ score: sum(job.score) })),
-      });
-
-      const Labels = View.make("Labels", {
-        query: Query.from(Scores)
-          .crossJoin(Total)
-          .select(({ right: all }) => ({
-            label: Label.call(div(coalesce(all.score, 1), coalesce(all.score, 1))),
-          })),
-      });
-
-      const pipeline = Pipeline.make("Labels", {
-        inboxes: [Jobs],
-        functions: [Score, Label],
-        views: [Scores, Total, Labels],
-        outboxes: [],
-      });
-
-      yield* Effect.gen(function* () {
-        const service = yield* pipeline;
-        const a = yield* service.evaluate(Jobs.insert([{ id: "a" }]), { wait: false });
-        const b = yield* service.evaluate(Jobs.insert([{ id: "b" }]), { wait: false });
-        yield* Deferred.await(started);
-        yield* Deferred.succeed(scored, undefined);
-        yield* service.snapshot(Scores).pipe(Effect.repeat({ until: (s) => s.rows.length === 2 }));
-        yield* finishDownstream(a, labelled);
-        const { rows } = yield* service.snapshot(Labels);
-        expect(rows).toEqual([{ label: "share 1" }, { label: "share 1" }]);
         yield* b;
       }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
     }),

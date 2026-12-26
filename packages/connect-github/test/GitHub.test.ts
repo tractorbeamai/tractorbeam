@@ -30,7 +30,7 @@ it.effect("GitHub edits produce distinct refresh inputs and only the function re
 
     for (const event of deliveries) {
       yield* triage.evaluate(Events.insert([event]));
-      const { rows } = yield* triage.snapshot(github.Issues);
+      const rows = yield* triage.snapshot(github.Issues);
       snapshots.push(rows);
     }
 

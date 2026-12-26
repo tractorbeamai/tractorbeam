@@ -18,14 +18,6 @@ export class EngineError extends Schema.TaggedError<EngineError>(
   }
 }
 
-// The engine cannot resume from this snapshot position.
-export class InvalidCursor extends Schema.TaggedError<InvalidCursor>(
-  "@tractorbeam/pipelines/PipelineEngine/InvalidCursor",
-)("InvalidCursor", { cause: Schema.optional(Schema.Defect()) }) {}
-
-export type Snapshot<A> = { readonly cursor: string; readonly rows: readonly A[] };
-export type Frame<A> = { readonly cursor: string; readonly changes: readonly Change<A>[] };
-
 // Each declaration gets a distinct service identity even when two share a client or row type.
 // The type identifier stays short; the runtime key follows the package's path scheme.
 export function named<A>() {
@@ -135,8 +127,8 @@ function makeEvaluate(impl: Pipeline.Encoded, inboxes: readonly Inbox[]) {
 
 /**
  * Builds a typed service from a trusted backend. The adapter checks row
- * shapes; the backend must bind them to the authorized pipeline, requested
- * query and correct cursor.
+ * shapes; the backend must bind them to the authorized pipeline and requested
+ * query.
  */
 export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
   PipelineEngine.of({
@@ -151,25 +143,14 @@ export const makeUnsafe = (backend: Encoded): PipelineEngine["Service"] =>
 
       return {
         evaluate: makeEvaluate(impl, inboxes),
-        snapshot: (view) =>
-          Effect.flatMap(
-            impl.snapshot(view.id),
-            Schema.decodeUnknownEffect(
-              Schema.Struct({
-                cursor: Schema.String,
-                rows: view.schema.pipe(Schema.toType, Schema.Array),
-              }),
-            ),
-          ),
-        subscribe: (view, after) => {
-          const decode = Schema.decodeUnknownEffect(
-            Schema.Struct({
-              cursor: Schema.String,
-              changes: view.schema.pipe(Change, Schema.Array),
-            }),
-          );
+        snapshot: (view) => {
+          const decode = view.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);
 
-          return impl.subscribe(view.id, after).pipe(Stream.mapEffect((frame) => decode(frame)));
+          return Effect.flatMap(impl.snapshot(view.id), decode);
+        },
+        subscribe: (view) => {
+          const decode = view.schema.pipe(Change, Schema.Array, Schema.decodeUnknownEffect);
+          return impl.subscribe(view.id).pipe(Stream.mapEffect((changes) => decode(changes)));
         },
       } satisfies Pipeline.Service;
     }),

@@ -3,7 +3,6 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
 
-import type { Frame, InvalidCursor, Snapshot } from "../engine.ts";
 import type { Change, Fields, Query, View } from "../query/query.ts";
 
 export class DatabaseError extends Schema.TaggedError<DatabaseError>(
@@ -60,11 +59,6 @@ export class Transaction extends Context.Service<
       row: A,
     ) => Effect.Effect<A, DatabaseError | Schema.SchemaError>;
     readonly delete: <A>(table: Table<A>, key: string) => Effect.Effect<void, DatabaseError>;
-    // How the rows of a view that keeps every version differ from before the
-    // transaction. Replacing one copy of a duplicated row removes just that copy.
-    readonly changes: <A>(
-      view: View<A>,
-    ) => Effect.Effect<readonly Change<A>[], DatabaseError | ViewError>;
   }
 >()("@tractorbeam/pipelines/internal/database/database/Transaction") {}
 
@@ -73,22 +67,14 @@ export class Database extends Context.Service<
   Reads & {
     // Fails if the database already holds a table with other columns.
     readonly defineTable: (table: Table<any>) => Effect.Effect<void, DatabaseError>;
-    // Define views after their sources. A write to any listed table invalidates the view,
-    // except that one keeping only its latest rows depends on just the tables it reads.
-    readonly defineView: (
-      view: View<unknown>,
-      tables: readonly Table<any>[],
-    ) => Effect.Effect<void, DatabaseError>;
-    // Commits the writes together with the views they change.
+    // Define views after their sources. A failing query fails when it's read.
+    readonly defineView: (view: View<unknown>) => Effect.Effect<void, DatabaseError>;
     readonly transaction: <A, E>(
       body: Effect.Effect<A, E, Transaction>,
     ) => Effect.Effect<A, E | DatabaseError | ViewError>;
-    // The rows of a view that keeps every version, with a cursor, then its net changes
-    // after that cursor.
-    readonly snapshot: <A>(view: View<A>) => Effect.Effect<Snapshot<A>, DatabaseError>;
+    // An insert of every current row, then the net changes since the last group.
     readonly subscribe: <A>(
       view: View<A>,
-      after: string,
-    ) => Stream.Stream<Frame<A>, DatabaseError | InvalidCursor>;
+    ) => Stream.Stream<readonly Change<A>[], DatabaseError | ViewError>;
   }
 >()("@tractorbeam/pipelines/internal/database/database") {}

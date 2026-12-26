@@ -6,11 +6,11 @@ import * as Predicate from "effect/Predicate";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
-import { InvalidCursor } from "../../engine.ts";
 import {
   type Source,
   type View,
@@ -166,25 +166,6 @@ const listed = (from: string, columns: Columns): Statement => ({
 
 const transient = memoize((query: Query<any>) => makeView("query", query));
 
-// Every view that a source reads, directly or through others.
-function upstream(source: Source, found = new Set<View<unknown>>()) {
-  const view = Plan in source ? transient(source) : source;
-
-  if ("query" in view) {
-    if (found.has(view)) {
-      return found;
-    }
-
-    found.add(view);
-  }
-
-  for (const read of readsOf(view)) {
-    upstream(read, found);
-  }
-
-  return found;
-}
-
 // What a source reads directly.
 function readsOf(source: Exclude<Source, Query<any>>): readonly Source[] {
   if ("query" in source) {
@@ -203,13 +184,29 @@ function readsOf(source: Exclude<Source, Query<any>>): readonly Source[] {
   return "withRecursive" in source ? [source.withRecursive.from, source.withRecursive.join] : [];
 }
 
-// Every table that a view reads, directly or through other views.
-const tablesOf = (view: View<unknown>) =>
-  new Set(
-    [...upstream(view)].flatMap(({ query, sources }) =>
-      [...inputs(query)].filter((name) => !sources.has(name)),
-    ),
-  );
+// Every table that a source reads, directly or through others.
+function tablesOf(source: Source, found = new Set<string>(), seen = new Set<Source>()) {
+  if (seen.has(source)) {
+    return found;
+  }
+
+  seen.add(source);
+  const view = Plan in source ? transient(source) : source;
+
+  if ("query" in view) {
+    for (const name of inputs(view.query)) {
+      if (!view.sources.has(name)) {
+        found.add(name);
+      }
+    }
+  }
+
+  for (const read of readsOf(view)) {
+    tablesOf(read, found, seen);
+  }
+
+  return found;
+}
 
 // A source's rows as one JSON array.
 const collected = ({ sql, columns }: Statement, order: readonly string[] = []) => {
@@ -244,12 +241,6 @@ function firstOf(sources: readonly Statement[], columns: Columns): Statement {
 }
 
 const subquery = (statement: Statement): Statement => ({ ...statement, sql: `(${statement.sql})` });
-
-const Cursor = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
-const decodeCursor = Schema.decodeUnknownEffect(Cursor);
-
-const encodeCursor = (viewId: string, revision: number) =>
-  Schema.encodeEffect(Cursor)([viewId, revision]).pipe(DatabaseError.refail);
 
 // Tables need no services, which Table's contract states.
 const derived = memoize(
@@ -336,9 +327,6 @@ function make(existing?: ReadonlySet<string>) {
         : Effect.fail(DatabaseError.make({ cause: `Unknown table: ${id}` }));
     };
 
-    // Keep registration order even when a transaction writes tables in a different order.
-    const installed = new Map<string, Set<View<unknown>>>();
-    const kept = new Set<View<unknown>>();
     const current = new Map<View<unknown>, Statement>();
 
     // Only open tables with the layout we would create.
@@ -362,12 +350,6 @@ function make(existing?: ReadonlySet<string>) {
         });
       }
     });
-
-    // Revision zero represents an empty snapshot and never goes on disk.
-    yield* ensureTable(
-      "tb_versions",
-      "view_id TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), row_data TEXT NOT NULL, PRIMARY KEY (view_id, revision)",
-    );
 
     // The latest transaction, so a commit whose reply was lost can be looked up.
     yield* ensureTable("tb_commit", "id TEXT NOT NULL");
@@ -425,98 +407,78 @@ function make(existing?: ReadonlySet<string>) {
       return write(value);
     });
 
-    // What a query that runs once can use, and a stored definition can't: the views
-    // whose kept rows are out of date, and values to bind.
-    type Run = { readonly stale: ReadonlySet<View<unknown>>; readonly values: string[] };
-
     // Binds one JSON array, however many values a statement has, since workerd allows
-    // only 100 parameters and 100 kB of text.
-    const bind = ({ values }: Run, json: string) => {
+    // only 100 parameters and 100 kB of text. A stored definition has no values to bind.
+    const bind = (json: string, values: string[] | undefined) => {
+      if (!values) {
+        return literal(json);
+      }
+
       const index = values.indexOf(json);
       return `?1, '$[${index < 0 ? values.push(json) - 1 : index}]'`;
     };
 
-    const isKept = (source: Source, { stale }: Run): source is View<unknown> =>
-      "query" in source && kept.has(source) && !stale.has(source);
+    // The rows of the defined views read since the last write. The permit keeps other
+    // fibers from reading rows that a transaction might roll back.
+    const computed = new Map<View<unknown>, string>();
 
-    // The latest version of each view. One statement can read any number of them,
-    // since SQLite limits how many subqueries a statement opens.
-    const latest = (views: readonly View<unknown>[], columns: Columns, run: Run) =>
-      listed(
-        `json_each(${bind(run, stringify(views.map(({ id }) => id)))}) AS k
-          CROSS JOIN tb_versions AS v ON v.view_id = k.value
-            AND v.revision = (SELECT max(revision) FROM tb_versions WHERE view_id = k.value)
-          CROSS JOIN json_each(v.row_data) AS r`,
-        columns,
-      );
-
-    // Reads the kept members together, and computes the rest.
-    const compileUnion = Effect.fnUntraced(function* (
-      { schema, unionAll: sources }: Extract<Source, { unionAll: unknown }>,
-      run: Run | undefined,
-      wanted: Wanted,
-    ) {
-      const columns = pick(columnsOf(schema), wanted);
-      const stored = run ? sources.filter((member) => isKept(member, run)) : [];
-      const members = run && stored.length ? [latest(stored, columns, run)] : [];
-
-      for (const member of sources) {
-        if (!run || !isKept(member, run)) {
-          const statement = yield* compileSource(member, run, wanted);
-          members.push(statement);
-        }
-      }
-
-      if (members.length === 1 && stored.length) {
-        return members[0]!;
-      }
-
-      return members.length
-        ? subquery(union(members, columns))
-        : listed("json_each('[]') AS r", columns);
+    // A defined view's rows. SQLite counts every table that a statement reads through its
+    // views, once for each time it does, and workerd allows 100. So each view runs alone,
+    // over the rows of those before it.
+    const compute = Effect.fnUntraced(function* (
+      view: View<unknown>,
+    ): Effect.fn.Return<string, DatabaseError | ViewError> {
+      const rows = computed.get(view) ?? (yield* payloadOf(view));
+      computed.set(view, rows);
+      return rows;
     });
 
     // A source as SQL, with at least the wanted columns.
     const compileSource: (
       source: Source,
-      run?: Run,
+      values?: string[],
       wanted?: Wanted,
-    ) => Effect.Effect<Statement, DatabaseError> = Effect.fnUntraced(
-      function* (source, run, wanted) {
+    ) => Effect.Effect<Statement, DatabaseError | ViewError> = Effect.fnUntraced(
+      function* (source, values, wanted) {
         if (Plan in source) {
-          return yield* compileSource(transient(source), run, wanted);
+          return yield* compileSource(transient(source), values, wanted);
         }
 
         if ("query" in source) {
-          if (run && isKept(source, run)) {
-            return latest([source], pick(columnsOf(source.schema), wanted), run);
+          if (values && current.has(source)) {
+            const rows = yield* compute(source);
+            return listed(
+              `json_each(${bind(rows, values)}) AS r`,
+              pick(columnsOf(source.schema), wanted),
+            );
           }
 
-          // An installed definition can't use the rows kept by the views it reads.
-          const reusable = run && [...upstream(source)].some((read) => isKept(read, run));
-
           return (
-            (reusable ? undefined : current.get(source)) ??
-            (yield* compileView(source, run, wanted).pipe(Effect.map(subquery)))
+            current.get(source) ??
+            (yield* compileView(source, values, wanted).pipe(Effect.map(subquery)))
           );
         }
 
         if ("unionAll" in source) {
-          return yield* compileUnion(source, run, wanted);
+          return yield* compileUnion(source, values, wanted);
         }
 
         if ("first" in source) {
-          const members = yield* Effect.forEach(source.first, (view) => compileSource(view, run), {
-            concurrency: 1,
-          });
+          const members = yield* Effect.forEach(
+            source.first,
+            (view) => compileSource(view, values),
+            {
+              concurrency: 1,
+            },
+          );
 
           return firstOf(members, columnsOf(source.schema));
         }
 
         if ("withRecursive" in source) {
           const { from, join } = source.withRecursive;
-          const start = yield* compileSource(from, run, new Set(["id"]));
-          const edges = yield* compileSource(join, run, new Set(["parent", "child"]));
+          const start = yield* compileSource(from, values, new Set(["id"]));
+          const edges = yield* compileSource(join, values, new Set(["parent", "child"]));
 
           return {
             columns: start.columns,
@@ -529,33 +491,61 @@ function make(existing?: ReadonlySet<string>) {
           };
         }
 
-        if (!run) {
-          return yield* DatabaseError.make({
-            cause: "An installed view can't read outside values",
-          });
-        }
-
         const rows = yield* Schema.encodeEffect(source.schema.pipe(rowsOf, codec))(
           source.values,
         ).pipe(Effect.flatMap(canonical), DatabaseError.refail);
 
-        return listed(`json_each(${bind(run, rows)}) AS r`, pick(columnsOf(source.schema), wanted));
+        return listed(
+          `json_each(${bind(rows, values)}) AS r`,
+          pick(columnsOf(source.schema), wanted),
+        );
       },
     );
+
+    // Every row of each member. Computed rows are read together, since each source counts
+    // toward SQLite's limit.
+    const compileUnion = Effect.fnUntraced(function* (
+      source: Extract<Source, { readonly unionAll: unknown }>,
+      values?: string[],
+      wanted?: Wanted,
+    ): Effect.fn.Return<Statement, DatabaseError | ViewError> {
+      const columns = pick(columnsOf(source.schema), wanted);
+      const members: Statement[] = [];
+      const lists: string[] = [];
+
+      for (const member of source.unionAll) {
+        if (values && "query" in member && current.has(member)) {
+          const rows = yield* compute(member);
+          lists.push(rows.slice(1, -1));
+        } else {
+          const statement = yield* compileSource(member, values, wanted);
+          members.push(statement);
+        }
+      }
+
+      if (lists.length) {
+        const rows = `[${lists.filter((list) => list).join()}]`;
+        members.push(listed(`json_each(${bind(rows, values)}) AS r`, columns));
+      }
+
+      return members.length
+        ? subquery(union(members, columns))
+        : listed("json_each('[]') AS r", columns);
+    });
 
     // A view's query as SQL, with everything it reads inlined or named.
     const compileView = Effect.fnUntraced(function* (
       view: View<any>,
-      run?: Run,
+      values?: string[],
       wanted?: Wanted,
-    ): Effect.fn.Return<Statement, DatabaseError> {
+    ): Effect.fn.Return<Statement, DatabaseError | ViewError> {
       const shape = shapeOf(view, wanted);
       const { plan } = shape;
       const sources = new Map<string, Statement>();
 
       for (const [name, columns] of shape.reads) {
         const source = view.sources.get(name);
-        const statement = yield* source ? compileSource(source, run, columns) : lookup(name);
+        const statement = yield* source ? compileSource(source, values, columns) : lookup(name);
         sources.set(name, statement);
       }
 
@@ -577,22 +567,22 @@ function make(existing?: ReadonlySet<string>) {
           return yield* DatabaseError.make({ cause: `Missing recorded results for ${name}` });
         }
 
-        const values = yield* compileView(transient(lookup.recorded), run);
-        const ended = yield* compileView(transient(lookup.settled), run);
+        const recorded = yield* compileView(transient(lookup.recorded), values);
+        const ended = yield* compileView(transient(lookup.settled), values);
 
         // A recorded JSON null is an answer. Only an unmatched key is terminally missing.
-        const value = encodeColumn("r.value", values.columns.get("value")!);
+        const value = encodeColumn("r.value", recorded.columns.get("value")!);
 
         answers.set(name, {
           recorded: {
-            ...values,
-            sql: `(SELECT r.key, ${value} AS value FROM (${values.sql}) AS r)`,
+            ...recorded,
+            sql: `(SELECT r.key, ${value} AS value FROM (${recorded.sql}) AS r)`,
           },
           settled: {
-            ...values,
-            steps: stepsOf([values, ended]),
+            ...recorded,
+            steps: stepsOf([recorded, ended]),
             sql: `(SELECT s.key AS key, CASE WHEN r.key IS NOT NULL THEN ${value} END AS value
-          FROM (${ended.sql}) AS s LEFT JOIN (${values.sql}) AS r ON r.key = s.key)`,
+          FROM (${ended.sql}) AS s LEFT JOIN (${recorded.sql}) AS r ON r.key = s.key)`,
           },
         });
       }
@@ -636,16 +626,6 @@ function make(existing?: ReadonlySet<string>) {
     const decode = <A>(schema: Schema.Schema<A>, payload: string) =>
       Schema.decodeEffect(codec(schema))(payload);
 
-    // One version of a view, or the latest. Revision 0 has no rows.
-    const load = Effect.fnUntraced(function* (view: View<any>, revision?: number) {
-      const [record] = yield* sql<{ revision: number; payload: string }>`
-        SELECT revision, row_data AS payload FROM tb_versions WHERE view_id = ${view.id}
-        ${revision === undefined ? sql`` : sql`AND revision = ${revision}`}
-        ORDER BY revision DESC LIMIT 1`;
-
-      return record ?? { revision: 0, payload: "[]" };
-    }, DatabaseError.refail);
-
     const changesBetween = Effect.fnUntraced(function* <A>(
       view: View<A>,
       before: string,
@@ -669,75 +649,17 @@ function make(existing?: ReadonlySet<string>) {
 
     const payloadOf = Effect.fnUntraced(function* (
       view: View<any>,
-      stale: Run["stale"],
       order?: readonly string[],
-    ) {
+    ): Effect.fn.Return<string, DatabaseError | ViewError> {
       const values: string[] = [];
-      const source = yield* compileSource(view, { stale, values });
-
+      const source = yield* compileView(view, values).pipe(Effect.map(subquery));
       return yield* select(source, values, order).pipe(viewErrors(view));
     });
 
-    // The statements that refresh a view when everything it reads is current.
-    const refreshes = new Map<View<unknown>, { sql: string; parameters: string[] }>();
-
-    const refreshOf = Effect.fnUntraced(function* (view: View<unknown>, stale: Run["stale"]) {
-      const reads = [...upstream(view)].filter((read) => read !== view);
-      const settled = !reads.some((read) => stale.has(read));
-      const found = settled && refreshes.get(view);
-
-      if (found) {
-        return found;
-      }
-
-      const values: string[] = [];
-      const run = { stale, values };
-      const source = yield* compileSource(view, run);
-      const id = `json_extract(${bind(run, stringify(view.id))})`;
-
-      const statement = {
-        sql: render({
-          ...source,
-          sql: `INSERT INTO tb_versions (view_id, revision, row_data) VALUES (${id}, 1, ${collected(source)})
-          ON CONFLICT (view_id, revision) DO UPDATE SET row_data = excluded.row_data`,
-        }),
-        parameters: parameters(values),
-      };
-
-      if (settled) {
-        refreshes.set(view, statement);
-      }
-
-      return statement;
-    });
-
-    // Stores a stale view's current rows as its latest version.
-    const refresh = Effect.fnUntraced(function* (view: View<unknown>, stale: Set<View<unknown>>) {
-      if (view.materialized === "every" || view.materialized === "committed") {
-        const payload = yield* payloadOf(view, stale);
-
-        yield* sql`INSERT INTO tb_versions (view_id, revision, row_data)
-          SELECT ${view.id}, COALESCE(MAX(revision), 0) + 1, ${payload}
-          FROM tb_versions WHERE view_id = ${view.id}`.pipe(DatabaseError.refail);
-
-        if (view.materialized === "committed") {
-          yield* sql`DELETE FROM tb_versions WHERE view_id = ${view.id}
-            AND revision < (SELECT max(revision) FROM tb_versions WHERE view_id = ${view.id})`.pipe(
-            DatabaseError.refail,
-          );
-        }
-      } else {
-        const statement = yield* refreshOf(view, stale);
-        yield* sql.unsafe(statement.sql, statement.parameters).pipe(viewErrors(view));
-      }
-
-      stale.delete(view);
-    });
-
-    const readsWith = (stale: Run["stale"] = new Set()): Reads => ({
+    const reads: Reads = {
       rows: Effect.fnUntraced(function* (source, ...order) {
         const view = Plan in source ? transient(source) : source;
-        const payload = yield* payloadOf(view, stale, order);
+        const payload = yield* payloadOf(view, order);
 
         return yield* decode(source.schema.pipe(Schema.toType, rowsOf), payload).pipe(
           Effect.mapError((cause) =>
@@ -755,7 +677,10 @@ function make(existing?: ReadonlySet<string>) {
 
         return found && (yield* decode(table.schema, jsonText(found.row)));
       }, DatabaseError.refail),
-    });
+    };
+
+    // One read can take several statements, so no transaction may land between them.
+    const permit = yield* Semaphore.make(1);
 
     let unknown: DatabaseError | undefined;
 
@@ -835,45 +760,20 @@ function make(existing?: ReadonlySet<string>) {
     });
 
     return Database.of({
-      ...readsWith(),
-      snapshot: Effect.fnUntraced(function* <A>(view: View<A>) {
-        const { revision, payload } = yield* load(view);
-        const rows = yield* decode(rowsOf(view.schema), payload);
-        return { rows, cursor: yield* encodeCursor(view.id, revision) };
-      }, DatabaseError.refail),
-      subscribe: <A>(view: View<A>, after: string) =>
-        Stream.unwrap(
-          Effect.gen(function* () {
-            const [viewId, revision] = yield* decodeCursor(after).pipe(
-              Effect.mapError((cause) => InvalidCursor.make({ cause })),
-            );
-
-            const start = yield* load(view, revision);
-
-            if (viewId !== view.id || start.revision !== revision) {
-              return yield* InvalidCursor.make();
-            }
-
-            // Look for a version only when the subscriber asks for more, so a slow one
-            // skips to the latest instead of queueing every version.
-            return reactivity.stream([view.id], Effect.void).pipe(
-              Stream.mapAccumEffect(
-                () => revision,
-                Effect.fnUntraced(function* (seen) {
-                  const latest = yield* load(view);
-
-                  if (latest.revision === seen) {
-                    return [seen, []] as const;
-                  }
-
-                  const previous = yield* load(view, seen);
-                  const cursor = yield* encodeCursor(view.id, latest.revision);
-                  const changes = yield* changesBetween(view, previous.payload, latest.payload);
-                  return [latest.revision, [{ cursor, changes }]] as const;
-                }, DatabaseError.refail),
-              ),
-            );
-          }),
+      rows: (source, ...order) => permit.withPermit(reads.rows(source, ...order)),
+      get: reads.get,
+      // Reads the view only when the subscriber asks for more, so a slow one skips to
+      // the latest rows instead of queueing every change.
+      subscribe: <A>(view: View<A>) =>
+        reactivity.stream([...tablesOf(view)], Effect.void).pipe(
+          Stream.mapAccumEffect(
+            (): string | undefined => undefined,
+            Effect.fnUntraced(function* (seen) {
+              const rows = yield* permit.withPermit(payloadOf(view));
+              const changes = yield* changesBetween(view, seen ?? "[]", rows);
+              return [rows, seen === undefined || changes.length ? [changes] : []] as const;
+            }),
+          ),
         ),
       defineTable: Effect.fnUntraced(function* ({ id, schema }) {
         const columns = columnsOf(schema);
@@ -892,69 +792,18 @@ function make(existing?: ReadonlySet<string>) {
           put: upsert(id, key, columns),
         });
       }, DatabaseError.refail),
-      defineView: Effect.fnUntraced(function* (view, sources) {
-        if (view.materialized === true) {
-          // Recompute on reopen because the query may have changed.
-          yield* refresh(view, new Set([view]));
-        } else {
-          yield* install(view);
-        }
-
-        if (!view.materialized) {
-          return;
-        }
-
-        kept.add(view);
-
-        // Rows kept in place change only with the tables they come from.
-        const written = view.materialized === true ? tablesOf(view) : sources.map(({ id }) => id);
-
-        for (const id of written) {
-          const views = installed.get(id) ?? new Set<View<unknown>>();
-          views.add(view);
-          installed.set(id, views);
-        }
-      }, DatabaseError.refail),
+      defineView: (view) => install(view).pipe(DatabaseError.refail),
       transaction: <A, E>(body: Effect.Effect<A, E, Transaction>) =>
         Effect.suspend(() => {
-          const stale = new Set<View<unknown>>();
-          const touched = new Set<View<unknown>>();
+          const touched = new Set<string>();
 
-          const touch = (table: string) => {
-            for (const view of installed.get(table) ?? []) {
-              touched.add(view);
-              stale.add(view);
-            }
+          const written = (table: string) => {
+            touched.add(table);
+            computed.clear();
           };
 
-          // The stale views, each after those it reads.
-          const outdated = () => [...kept].filter((view) => stale.has(view));
-          const current = readsWith(stale);
-
-          // Refreshes what many reads share before this one computes it again.
-          const share = Effect.fnUntraced(function* (view: Parameters<typeof upstream>[0]) {
-            const needed = upstream(view);
-
-            for (const source of outdated()) {
-              if (source.materialized === true && needed.has(source)) {
-                yield* refresh(source, stale);
-              }
-            }
-          });
-
           const tx = Transaction.of({
-            ...current,
-            rows: Effect.fnUntraced(function* (view, ...order) {
-              yield* share(view);
-              return yield* current.rows(view, ...order);
-            }),
-            // This transaction adds its versions last, so the latest is still the one before it.
-            changes: Effect.fnUntraced(function* (view) {
-              yield* share(view);
-              const after = yield* payloadOf(view, stale);
-              const before = yield* load(view);
-              return yield* changesBetween(view, before.payload, after);
-            }),
+            ...reads,
             put: Effect.fnUntraced(function* (table, row) {
               const encoded = yield* Schema.encodeEffect(codec(table.schema))(row);
               const payload = yield* canonical(encoded).pipe(DatabaseError.refail);
@@ -968,7 +817,7 @@ function make(existing?: ReadonlySet<string>) {
                 .unsafe(layout.put, [stringify(table.key(saved)), payload])
                 .pipe(DatabaseError.refail);
 
-              touch(table.id);
+              written(table.id);
               return saved;
             }),
             delete: Effect.fnUntraced(function* (table, key) {
@@ -978,27 +827,19 @@ function make(existing?: ReadonlySet<string>) {
                 DatabaseError.refail,
               );
 
-              touch(table.id);
+              written(table.id);
             }),
           });
-
-          const publish = Effect.suspend(() =>
-            Effect.forEach(outdated(), (view) => refresh(view, stale), {
-              concurrency: 1,
-              discard: true,
-            }),
-          );
 
           return transact(
             body.pipe(
               Effect.provideService(Transaction, tx),
-              Effect.tap(() => publish),
+              Effect.ensuring(Effect.sync(() => computed.clear())),
             ),
           ).pipe(
+            permit.withPermit,
             // Even a transaction that failed may have landed, and subscribers check.
-            Effect.ensuring(
-              Effect.suspend(() => reactivity.invalidate(Array.from(touched, ({ id }) => id))),
-            ),
+            Effect.ensuring(Effect.suspend(() => reactivity.invalidate([...touched]))),
           );
         }),
     });
@@ -1017,14 +858,5 @@ export const preview = Effect.fnUntraced(function* (definitions: readonly Table<
     yield* db.defineTable(table);
   }
 
-  const hasSnapshot = Effect.fnUntraced(function* (id: string) {
-    if (!tables.has("tb_versions")) {
-      return false;
-    }
-
-    const found = yield* sql`SELECT 1 FROM tb_versions WHERE view_id = ${id} LIMIT 1`;
-    return found.length > 0;
-  });
-
-  return { rows: db.rows, tables, hasSnapshot };
+  return { rows: db.rows, tables };
 });

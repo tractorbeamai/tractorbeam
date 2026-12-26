@@ -114,7 +114,7 @@ const program = Effect.gen(function* () {
   yield* library.evaluate(Documents.insert([{ id: "A", pages: ["map", "map"] }]));
   yield* library.evaluate(Documents.insert([{ id: "B", pages: ["map"] }]));
 
-  yield* Console.log((yield* library.snapshot(Texts)).rows);
+  yield* Console.log(yield* library.snapshot(Texts));
   yield* Console.log(yield* library.evaluate(Query.from(Extract.dependencies).select((d) => d)));
   const parents = yield* library.evaluate(Query.from(Extract.physicalCalls).select((p) => p));
   const children = yield* library.evaluate(Query.from(ReadPage.physicalCalls).select((p) => p));

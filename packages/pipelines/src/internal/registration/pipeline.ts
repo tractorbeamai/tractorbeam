@@ -11,9 +11,6 @@ import * as Struct from "effect/Struct";
 import type * as Inbox from "../../Inbox.ts";
 import type { View } from "../../View.ts";
 import {
-  type Frame,
-  type InvalidCursor,
-  type Snapshot,
   named,
   PipelineEngine,
   type Evaluate,
@@ -23,7 +20,7 @@ import {
 import type * as PhysicalCall from "../execution/attempt.ts";
 import * as Fn from "../fn.ts";
 import type * as Outbox from "../outbox.ts";
-import type { Fields, Query } from "../query/query.ts";
+import type { Change, Fields, Query } from "../query/query.ts";
 import { ConsumptionObservers, type Consumption } from "../scheduling/resource.ts";
 
 export type Members<
@@ -65,23 +62,19 @@ export interface Encoded {
   readonly submit: (
     query: Query<Fields>,
   ) => Effect.Effect<Evaluation<readonly unknown[]>, EngineError>;
-  readonly snapshot: (view: string) => Effect.Effect<Snapshot<unknown>, EngineError>;
-  readonly subscribe: (
-    view: string,
-    after: string,
-  ) => Stream.Stream<Frame<unknown>, EngineError | InvalidCursor>;
+  readonly snapshot: (view: string) => Effect.Effect<readonly unknown[], EngineError>;
+  readonly subscribe: (view: string) => Stream.Stream<readonly Change<unknown>[], EngineError>;
 }
 
 export interface Service {
   readonly evaluate: Evaluate;
   readonly snapshot: <F extends Fields>(
     view: View<F>,
-  ) => Effect.Effect<Snapshot<Schema.Struct.Type<F>>, ReadError>;
-  // Resume state by net changes. For every occurrence, query immutable event rows.
+  ) => Effect.Effect<readonly Schema.Struct.Type<F>[], ReadError>;
+  // Every current row, then net changes. For every occurrence, query immutable event rows.
   readonly subscribe: <F extends Fields>(
     view: View<F>,
-    after: string,
-  ) => Stream.Stream<Frame<Schema.Struct.Type<F>>, ReadError | InvalidCursor>;
+  ) => Stream.Stream<readonly Change<Schema.Struct.Type<F>>[], ReadError>;
 }
 
 function unique(kind: string, members: readonly { readonly id: string }[]) {

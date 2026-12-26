@@ -32,8 +32,6 @@ it.effect(
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const before = yield* service.snapshot(Bytes);
-
       yield* service.evaluate(Deliveries.insert([delivery]));
 
       yield* service.evaluate(
@@ -46,9 +44,7 @@ it.effect(
 
       const snapshot = yield* service.snapshot(Bytes);
 
-      expect(snapshot.rows).toEqual(
-        [3n, 5n, 6n].map((offset) => ({ body: delivery.body, offset })),
-      );
+      expect(snapshot).toEqual([3n, 5n, 6n].map((offset) => ({ body: delivery.body, offset })));
 
       const incompatible = {
         ...query,
@@ -65,14 +61,10 @@ it.effect(
       expect(mismatch._tag).toBe("SchemaError");
 
       const error = yield* service
-        .subscribe(WrongSchema, before.cursor)
+        .subscribe(WrongSchema)
         .pipe(Stream.take(1), Stream.runDrain, Effect.flip);
 
       expect(error._tag).toBe("SchemaError");
-
-      const expired = yield* service.subscribe(Bytes, "expired").pipe(Stream.runDrain, Effect.flip);
-
-      expect(expired._tag).toBe("InvalidCursor");
     }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
 );

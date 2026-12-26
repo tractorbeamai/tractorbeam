@@ -75,7 +75,7 @@ const program = Effect.gen(function* () {
     Failures.insert([...page, { traceId: "c", message: "Request timed out" }]),
   );
 
-  const { rows } = yield* analytics.snapshot(Totals);
+  const rows = yield* analytics.snapshot(Totals);
   yield* Console.log("totals", rows);
 
   const timeouts = yield* analytics.evaluate(

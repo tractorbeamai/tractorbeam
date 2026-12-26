@@ -62,7 +62,7 @@ export const run = Effect.gen(function* () {
     yield* pipeline.evaluate(Deliveries.insert(page));
   }
 
-  const { rows } = yield* pipeline.snapshot(Analyses);
+  const rows = yield* pipeline.snapshot(Analyses);
   const embeddings = yield* pipeline.snapshot(Embeddings);
 
   const attempts = yield* pipeline.evaluate(
@@ -81,5 +81,5 @@ export const run = Effect.gen(function* () {
       }),
     );
 
-  yield* print({ rows, embeddings: embeddings.rows, attempts });
+  yield* print({ rows, embeddings: embeddings, attempts });
 });

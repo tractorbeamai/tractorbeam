@@ -59,7 +59,7 @@ it.effect("a malformed webhook fails its own call without stopping subsequent de
         .select((call) => call.status.error),
     );
 
-    const { rows } = yield* service.snapshot(Traces);
+    const rows = yield* service.snapshot(Traces);
     expect(failures).toEqual([{ _tag: "InvalidTrace", deliveryId: "bad" }]);
     expect(rows).toEqual([{ id: "42", status: "ok", messages: "hi", durationMs: 2 }]);
   }).pipe(

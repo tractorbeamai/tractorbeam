@@ -99,7 +99,7 @@ const demo = Effect.gen(function* () {
   yield* Stream.runForEach(deliveries, (event) =>
     Effect.gen(function* () {
       yield* triage.evaluate(Deliveries.insert([event]));
-      const { rows } = yield* triage.snapshot(Backlog);
+      const rows = yield* triage.snapshot(Backlog);
       yield* Effect.log(`Backlog after ${event.id}`, rows);
     }),
   );

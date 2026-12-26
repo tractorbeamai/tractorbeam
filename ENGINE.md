@@ -23,7 +23,7 @@ const program = Effect.gen(function* () {
 });
 ```
 
-The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state, which failures it survives and which subscription positions it can resume. A committed input need not survive the loss of an in-memory database.
+The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state and which failures it survives. A committed input need not survive the loss of an in-memory database.
 
 A deployment is a concrete engine and its storage. The `Resource.make` name identifies one resource within that scope. All pipelines that require it compete for the same capacity. Two pipelines using the same model account share its request window even when they use different functions or workers. Sharing a resource grants no access to another pipeline's inputs, memoized answers or execution history. Reusing the same policy on two differently named resources creates independent budgets. An identical name in another deployment also has independent capacity.
 
@@ -41,11 +41,11 @@ For an insert, `wait: false` returns after the engine commits the batch. The def
 
 Derive completion from committed calls in that input prefix. The engine records a delivery in the same commit as the change it carries, so for an insert the delivery is done at that point. Writing it to the destination happens afterwards. A slow, failed or stopped delivery never holds or fails a wait. Applications follow it through `outbox.deliveries`.
 
-One worker reply can answer calls that different batches requested. An engine may count everything that follows from such a reply toward the earliest of those batches. A wait never ends before its own work does, but it can then also cover, or fail because of, work that a later batch unlocked.
+One worker reply can answer calls that different batches requested. An engine may count everything that follows from such a reply toward the earliest of those batches. A wait can then also cover, or fail because of, work that a later batch unlocked. It can end before a call that a later batch requested first, but only if an installed query fails when run over the wait's own inputs alone.
 
 Running `pipeline.evaluate(query)` captures finite inbox inputs and returns rows. With `wait: false` the query captures its inputs when started, not when awaited. A finite query settles upstream calls before consuming their aggregates, while a continuous view can publish intermediate aggregates. A new projection can dispatch expensive functions across the entire history. Its result stays private, but installed views and outboxes can observe the execution facts.
 
-Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending calls is valid even if inference takes twenty minutes. LocalPipelineEngine first evaluates installed queries at a new pipeline's first commit, normally an insert, so registration alone starts no calls or deliveries. Until then every view is empty, including a global aggregate.
+Registering a view or outbox requests continuous maintenance, even without a subscriber. `snapshot` reads an installed result and `subscribe` follows its changes. Neither waits for inference. A snapshot with pending calls is valid even if inference takes twenty minutes. A snapshot always gives the rows of the view's query, so a global aggregate has a row before the first insert. LocalPipelineEngine looks for calls and deliveries at a new pipeline's first commit, normally an insert, so registration alone starts neither.
 
 ## What every engine owes a pipeline
 
@@ -53,8 +53,8 @@ The programming model describes relations. Incremental maintenance is an executi
 
 - **Input:** `pipeline.evaluate(inbox.insert(rows))` validates the whole insert and commits new facts together. Without `key`, each occurrence counts. With `key`, the first accepted row per key wins within a pipeline and inbox, including repeats within one insert. When every key is already present, return the evaluation ID and wait boundary of the latest commit among those records.
 - **Execution:** Share active demand by function and key. Preserve committed outcomes for the engine's stated lifetime. Only `deterministic: true` allows the engine to reconstruct an outcome instead of retaining it. Neither handler placement nor batch composition may change the answer.
-- **Observation:** A snapshot pairs rows with an opaque position. Resuming from it yields batches of `Insert` and `Remove`, one per occurrence. Applying a frame to the preceding snapshot must give the snapshot at its cursor. Frames can combine commits but cannot split a replacement. Reject unavailable positions with `InvalidCursor`.
-- **Delivery:** An outbox requests change batches. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
+- **Observation:** A subscription starts with an `Insert` for every current row, then yields groups of `Insert` and `Remove`, one per occurrence. Applying the groups so far must give the rows of some commit. Groups can combine commits but cannot split a replacement.
+- **Delivery:** An outbox requests change batches. Together, the batches must add up to the rows of its query. Once committed, a delivery survives a later retraction within the engine's state lifetime. A retry must preserve the delivery ID and payload. A destination can receive the same write twice if its acknowledgment is lost. Consumers that need every occurrence should query immutable events with explicit identities rather than infer history from net changes.
 
 Engines can choose different batch boundaries, polling intervals, storage layouts and commit protocols. Their execution histories can differ. A query over physical calls reports the work the engine authorized. Equal application inputs alone do not imply equal attempt counts, costs or intermediate snapshots.
 
@@ -77,7 +77,7 @@ const current = Query.from(Events)
 | Programming model | The logical DAG, schemas, identities and duplicate semantics. A pipeline names even unused declarations. | [Pipeline](packages/pipelines/src/internal/registration/pipeline.ts), [Query](packages/pipelines/src/internal/query/query.ts), [Fn](packages/pipelines/src/internal/fn.ts), views, inboxes and outboxes |
 | Engine contract | Register a plan. Provide `Pipeline.Service` for `evaluate`, `snapshot` and `subscribe`. Preserve the semantics below across physical plans. | [PipelineEngine](packages/pipelines/src/internal/engine.ts) and its [schema checks](packages/pipelines/test/AnalyticsPipeline.test.ts) |
 | Engine implementation | Pick a physical plan, discover demand, admit and dispatch work, recover progress and publish results. Each backend chooses its own services. | [LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) checks the [scheduler’s](packages/pipelines/src/internal/scheduling/scheduler.ts) choice against shared [resource budgets](packages/pipelines/src/internal/scheduling/scheduler.ts), commits the physical call and dispatches it through Effect RPC. |
-| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine stores and evaluates snapshots in [SQLite](packages/pipelines/src/internal/database/sqlite/database.ts). |
+| Physical substrate | Evaluate and store the selected plan. The substrate needs no knowledge of functions, retries or workers. | LocalPipelineEngine stores facts and evaluates queries in [SQLite](packages/pipelines/src/internal/database/sqlite/database.ts). |
 
 Like Effect Workflow, the SDK distinguishes the backend service from the operations an application performs on one running instance. `register` is the handoff. A hosted adapter can delegate the whole plan to a remote service. A local adapter can drive execution from `evaluate`. Both can implement `PipelineEngine` without implementing a shared database API.
 
@@ -89,7 +89,7 @@ Applications choose a supported engine by providing a layer. `PipelineEngine` na
 
 `PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
 
-[LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) uses the SDK’s private [PipelineEngine.makeUnsafe](packages/pipelines/src/internal/engine.ts) adapter to check inbox rows before dispatch and decode collected rows, snapshots and change frames against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and cursor, which schema checks alone cannot establish.
+[LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) uses the SDK’s private [PipelineEngine.makeUnsafe](packages/pipelines/src/internal/engine.ts) adapter to check inbox rows before dispatch and decode collected rows, snapshots and changes against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and view, which schema checks alone cannot establish.
 
 A [worker](packages/pipelines/src/internal/worker/worker.ts) groups procedures in an Effect `RpcGroup`. Pass the implemented pipeline directly to host all its procedures. A dedicated HTTP endpoint can use `Worker.make(EmbedTrace.toLayer(...))` to host just the embedding function. The local assignment queue can send any procedure to any worker polling it, so each polling worker must implement every procedure in that queue.
 
@@ -137,7 +137,7 @@ Group keys become output columns alongside the metrics. With no input, grouped q
 
 `arrayAgg` preserves nulls and multiplicity. Grouped and global collections use canonical value order so equal multisets yield identical arrays and function keys. Window collections follow the window order. `distinct` keeps one copy of each value, including null, at its first position.
 
-Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `div` and overflowing totals in `sum` or `avg` fail evaluation at the operation. `when` evaluates only the selected branch, apart from windows. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
+Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `div` and overflowing totals in `sum` or `avg` fail evaluation at the operation. `caseWhen` evaluates only the selected branch, apart from windows. `cosineSimilarity` requires finite nonzero vectors of equal dimension; invalid operands fail evaluation.
 
 ## Fn maps values to values and preserves multiplicity
 
@@ -226,7 +226,7 @@ For example, passing `Date.now()` to a child on each replay can create a fresh m
 
 ## Check conformance at the pipeline boundary
 
-Run [PipelineEngineTest.suite](packages/pipelines/test/conformance/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/pipelines/test/conformance/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and insert wait boundaries. A subscription may reach the expected state in several frames. If its starting position has expired, the reader must be able to recover with a fresh snapshot.
+Run [PipelineEngineTest.suite](packages/pipelines/test/conformance/PipelineEngineTest.ts) and [PipelineEngineTest.properties](packages/pipelines/test/conformance/properties.ts) on every engine. They check observable results, including multiplicity, shared calls, retries and insert wait boundaries. A subscription may reach the expected state in several groups.
 
 For example, the shared suite appends a draft, a replacement, a late revision and a deletion. The event history contains four rows. The current relation ends empty. The replacement produces one removal and one insertion in the same delivery.
 
@@ -234,8 +234,8 @@ Register additional checks for the guarantees or comparisons you need:
 
 | Registration | What it checks |
 | --- | --- |
-| [PipelineEngineTest.durability](packages/pipelines/test/conformance/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive without requiring old cursors to remain readable. |
-| [LocalPipelineEngineTest.properties](packages/pipelines/test/conformance/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and full version retention, reopening its storage during a run. |
+| [PipelineEngineTest.durability](packages/pipelines/test/conformance/PipelineEngineTest.ts) | Rebuild the engine over the same storage. Verify accepted batches, recorded answers and acknowledged deliveries survive. |
+| [LocalPipelineEngineTest.properties](packages/pipelines/test/conformance/LocalPipelineEngineTest.ts) | Exercise LocalPipelineEngine’s concurrent dispatch, delivery backoff, exhaustion and subscriptions, reopening its storage during a run. |
 | [NestedCallSimulation.suite](packages/pipelines/test/conformance/NestedCallSimulation.ts) | Run generated graphs of nested calls under seeded fiber orders while leaves fail, time out and retry. Every call must reach the outcome its graph determines. |
 | [SqliteComparison.suite](packages/pipelines/test/conformance/SqliteComparison.ts) | Compare generated queries in the common SQL subset against SQL generated separately from the engine's compiler. Resolve disagreements against the relational rules above and the [query reference](docs/reference/query.md). |
 

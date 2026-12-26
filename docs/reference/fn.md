@@ -132,7 +132,7 @@ The engine retries only declared failures and unknown results with budget left. 
 
 Handler defects and protocol errors leave the affected calls `Stopped` until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
 
-An answer can also make a view or outbox query fail, for example when the query multiplies a score past the largest number it can represent. The engine reports an `EngineError` and stops the calls that returned the answer. Other calls and pipelines keep running. Handle the value in the query with [`when`](query.md#scalar-operators) or a filter before reopening the pipeline.
+An answer can also make a view or outbox query fail, for example when the query multiplies a score past the largest number it can represent. The engine reports an `EngineError` and stops the calls that returned the answer. Other calls and pipelines keep running. Handle the value in the query with [`caseWhen`](query.md#scalar-operators) or a filter before reopening the pipeline.
 
 ## When to declare a function deterministic
 

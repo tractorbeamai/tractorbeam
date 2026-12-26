@@ -29,10 +29,10 @@ A change applies to one occurrence. If two documents have the same title, deleti
 
 Suppose you load a list of documents and then start listening for edits. Someone renames a document between those two operations. The list you loaded still has the old title, and if you listen only for future edits you'll never see the rename.
 
-A snapshot of a view gives you the rows and a **cursor**, a position in the history of that result. Subscribe from the cursor and Tractorbeam will include changes since the snapshot, including that rename.
+Subscribing to a view closes that gap. You first receive every current row, then the changes since, so there is no moment when an edit can go missing.
 
-Each update you receive is a **frame**: a group of changes and a new cursor. A rename's removal and insertion arrive together. Apply both before showing the new list so readers never see the document disappear between titles. If you save the list, save the new cursor with it so you know where to resume.
+Changes arrive in groups. A rename's removal and insertion arrive together. Apply both before showing the new list so readers never see the document disappear between titles. If you lose the connection, subscribe again and replace your list with the first group.
 
-A document can change several times between frames. If someone renames it and then restores the original title, the net change can be empty. For an audit log that needs every edit, read the original events instead.
+A document can change several times between groups. If someone renames it and then restores the original title, the net change can be empty. For an audit log that needs every edit, read the original events instead.
 
-Try [following a changing result](../changes.md) or see [subscribe](../reference/pipeline.md#subscribe) for how to resume.
+Try [following a changing result](../changes.md) or see [subscribe](../reference/pipeline.md#subscribe) for the details.

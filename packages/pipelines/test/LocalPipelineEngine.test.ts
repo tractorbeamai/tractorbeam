@@ -117,13 +117,13 @@ it.effect(
 
       yield* Deferred.await(started);
       yield* Deferred.succeed(allowFirst, undefined);
-      yield* service.snapshot(texts).pipe(Effect.repeat({ until: (s) => s.rows.length === 2 }));
+      yield* service.snapshot(texts).pipe(Effect.repeat({ until: (s) => s.length === 2 }));
       const wait = yield* Effect.forkChild(first, { startImmediately: true });
       expect(wait.pollUnsafe()).toBeUndefined();
       yield* Deferred.succeed(release, undefined);
       yield* first;
       const snapshot = yield* service.snapshot(embeddings);
-      expect(snapshot.rows).toHaveLength(2);
+      expect(snapshot).toHaveLength(2);
       expect(calls).toBe(1);
     }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(Sql))));
   },
@@ -169,7 +169,7 @@ it.effect.each([
       expect(batches.toSorted()).toEqual(expected);
       const snapshot = yield* service.snapshot(Labeled);
 
-      expect(snapshot.rows).toEqual([
+      expect(snapshot).toEqual([
         { id: "a", label: "A" },
         { id: "a", label: "A" },
         { id: "b", label: "B" },
@@ -302,7 +302,7 @@ it.effect(
 
       yield* engine.evaluate(Events.insert([x, z]));
       const snapshot = yield* engine.snapshot(Latest);
-      expect(snapshot.rows).toEqual(expect.arrayContaining([{ id: "a" }, { id: "b" }]));
+      expect(snapshot).toEqual(expect.arrayContaining([{ id: "a" }, { id: "b" }]));
     }).pipe(Effect.provide(Live));
   },
 );
@@ -406,7 +406,7 @@ it.effect(
 
       expect(calls).toEqual(["hello", "pass"]);
       const snapshot = yield* engine.snapshot(Scores);
-      expect(snapshot.rows).toEqual([{ text: "pass" }]);
+      expect(snapshot).toEqual([{ text: "pass" }]);
     }).pipe(Effect.provide(Live));
   },
 );

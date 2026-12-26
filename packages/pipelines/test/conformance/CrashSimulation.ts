@@ -299,7 +299,6 @@ export function suite<E, SE>(
         // What the application was told, across every life.
         const evaluations = new Map<string, string>();
         const sent = new Set<string>();
-        const snapshots: { cursor: string; rows: readonly unknown[]; life: number }[] = [];
         let confirmed = false;
 
         // Storage dies with the process. A crash just before COMMIT rolls the
@@ -430,11 +429,7 @@ export function suite<E, SE>(
               } else if (action === 2 && sent.size) {
                 yield* attempt(insert(c.item(batches.filter((b) => sent.has(b.id)))));
               } else if (action === 3) {
-                const exit = yield* attempt(service.snapshot(Output));
-
-                if (Exit.isSuccess(exit)) {
-                  snapshots.push({ ...exit.value, life: current.index });
-                }
+                yield* attempt(service.snapshot(Output));
               } else if (action === 4 && due(swarm.betweenCommits)) {
                 stats.kills++;
                 crash("between commits");
@@ -502,35 +497,19 @@ export function suite<E, SE>(
         // what storage retained.
         const final: Life = { index: life.index + 1, started: false, crashed: false, healed: true };
         life = final;
-        let resumed = false;
 
         const observed = yield* Effect.gen(function* () {
           const service = yield* pipeline;
           const output = yield* service.snapshot(Output);
           const scores = yield* service.snapshot(Scores);
 
-          // A cursor from any earlier life still resumes to the latest rows.
-          for (const start of snapshots) {
-            if (start.cursor === output.cursor) {
-              continue;
-            }
+          const [current] = yield* service
+            .subscribe(Output)
+            .pipe(Stream.take(1), Stream.runCollect);
 
-            const frames = yield* service.subscribe(Output, start.cursor).pipe(
-              Stream.takeUntil((frame) => frame.cursor === output.cursor),
-              Stream.runCollect,
-            );
-
-            resumed = true;
-
-            const rebuilt = frames.reduce(
-              (current, frame) => apply(current, frame.changes),
-              start.rows,
-            );
-
-            expect(multiset(rebuilt), report(`Resuming a cursor from life ${start.life}`)).toEqual(
-              multiset(output.rows),
-            );
-          }
+          expect(multiset(apply([], current!)), report("A new subscriber's rows")).toEqual(
+            multiset(output),
+          );
 
           const scoreCalls = yield* service.evaluate(
             Query.from(Score.logicalCalls).select((r) => ({ key: r.memoKey, status: r.status })),
@@ -551,11 +530,11 @@ export function suite<E, SE>(
         const expected = normalize(sqlite(generated.sql, left, right), generated.columns);
 
         expect(
-          normalize(observed.output.rows as never, generated.columns),
+          normalize(observed.output as never, generated.columns),
           report("Output after recovery"),
         ).toEqual(expected);
 
-        expect(multiset(observed.scores.rows), report("Scores after recovery")).toEqual(
+        expect(multiset(observed.scores), report("Scores after recovery")).toEqual(
           multiset(left.map((r) => ({ id: r.id, score: r.v * 10 }))),
         );
 
@@ -606,7 +585,7 @@ export function suite<E, SE>(
         );
 
         expect(multiset(rebuiltOutput), report("Deliveries applied once each")).toEqual(
-          multiset(observed.output.rows),
+          multiset(observed.output),
         );
 
         sometimes(stats.before > 0, "a crash rolled back a commit");
@@ -637,7 +616,6 @@ export function suite<E, SE>(
         sometimes(stats.healedRestarted, "faults stopped just after a restart");
         sometimes(declined.size > 0, "a declared failure was retried");
         sometimes(confirmed, "a resent batch returned its original evaluation");
-        sometimes(resumed, "a cursor from an earlier life resumed");
       }).pipe(simulate(seed, strategy)),
     60_000,
   );

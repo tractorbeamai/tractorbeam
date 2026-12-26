@@ -127,13 +127,13 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     yield* db.defineTable(table);
   }
 
-  yield* db.defineView(plan.logicalCalls.source, plan.tables);
+  yield* db.defineView(plan.logicalCalls.source);
 
   for (const view of [
     ...order.flatMap(({ view, levels }) => [view, ...levels.flat().map((uses) => uses.view)]),
     ...(histories.size ? work.definitions : []),
   ]) {
-    yield* db.defineView(view, plan.tables);
+    yield* db.defineView(view);
   }
 
   // Tells observers about a physical call that this pipeline started or finished.
@@ -294,15 +294,18 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     // Registration orders each query after the calls whose history it reads.
     for (const { view, levels, outbox } of order) {
       for (const uses of levels.flat()) {
-        for (const change of yield* tx.changes(uses.view)) {
-          if (Predicate.isTagged(change, "Insert")) {
-            yield* need({ functionId: uses.functionId, ...change.row }, since);
-          }
+        for (const use of yield* tx.rows(Work.uncalled(uses, plan))) {
+          yield* need({ functionId: uses.functionId, ...use }, since);
         }
       }
 
+      // Also refuses an answer that leaves a view impossible to compute.
+      const rows = yield* tx.rows(view);
+
       if (outbox !== undefined) {
-        const changes = yield* tx.changes(view);
+        const differences = Work.undelivered(historyOf(outbox), plan, view.query, rows);
+        const found = yield* tx.rows(differences, "copies");
+        const changes = Outbox.changes(view.query, found);
 
         if (changes.length) {
           yield* deliver(outbox, changes);
@@ -343,7 +346,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     const causes = [...calls, ...abandoned];
 
     // A worker can answer calls from several inputs together. Everything that
-    // follows counts toward the earliest, so no wait ends before its work does.
+    // follows counts toward the earliest, so none of them stops waiting too soon.
     const earliest = Math.min(...causes.map(({ since }) => since ?? Infinity));
     yield* publish(create, position ?? (Number.isFinite(earliest) ? earliest : undefined));
     yield* create.finish;
@@ -735,16 +738,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const snapshot = (id: string) => {
     const installed = plan.views.get(id);
     return installed
-      ? db.snapshot(installed.view).pipe(EngineError.refail)
+      ? db.rows(installed.view).pipe(EngineError.refail)
       : Effect.fail(error(`Unknown view: ${id}`));
   };
 
-  const subscribe = (id: string, after: string) => {
+  const subscribe = (id: string) => {
     const installed = plan.views.get(id);
     return installed
-      ? db
-          .subscribe(installed.view, after)
-          .pipe(Stream.mapError((e) => (Predicate.isTagged(e, "DatabaseError") ? error(e) : e)))
+      ? db.subscribe(installed.view).pipe(Stream.mapError(error))
       : Stream.fail(error(`Unknown view: ${id}`));
   };
 

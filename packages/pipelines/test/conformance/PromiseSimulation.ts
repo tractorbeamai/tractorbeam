@@ -533,7 +533,7 @@ export function suite<E, SE>(
             return Predicate.isTagged(status, "Succeeded") ? [{ id, vector: status.value }] : [];
           });
 
-          const { rows } = yield* service.snapshot(Current);
+          const rows = yield* service.snapshot(Current);
 
           check(
             "rows",

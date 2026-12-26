@@ -302,7 +302,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   const calling = (
     id: string,
     query: Query<Fields>,
-    options: Pick<View<unknown>, "sources" | "materialized">,
+    sources: ReadonlyMap<string, Source>,
   ): Calling => {
     const uses = demand(query[Plan]).map(({ functionId, level, uses }, index) => {
       const schema = Schema.Struct({ key: Schema.String, input: functions.get(functionId)!.input });
@@ -310,32 +310,19 @@ export function make(pipeline: Pipeline.LogicalPlan) {
       return {
         functionId,
         level,
-        view: view(
-          `${id}/uses/${index}`,
-          { schema, [Plan]: uses },
-          {
-            ...options,
-            lookups,
-            // Only a view's own rows have cursors.
-            materialized: options.materialized === "every" ? "committed" : options.materialized,
-          },
-        ),
+        view: view(`${id}/uses/${index}`, { schema, [Plan]: uses }, { sources, lookups }),
       };
     });
 
     const levels = [...Map.groupBy(uses, ({ level }) => level)].sort(([a], [b]) => a - b);
     return {
-      view: view(id, query, { ...options, lookups }),
+      view: view(id, query, { sources, lookups }),
       levels: levels.map(([, uses]) => uses),
     };
   };
 
-  // A name covers the query too, so a cursor can't resume a different one.
   const install = (kind: string, { id, query }: { id: string; query: Query<Fields> }) =>
-    calling(name(kind, id, encode(query[Plan])), query, {
-      sources,
-      materialized: kind === "outbox" ? "committed" : "every",
-    });
+    calling(name(kind, id), query, sources);
 
   const views = new Map(pipeline.views.map((item) => [item.id, install("view", item)]));
 
@@ -372,7 +359,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   const current = (query: Query<Fields>) => [
     ...upstream(query).values(),
-    calling("current", query, { sources, materialized: false }),
+    calling("current", query, sources),
   ];
 
   const inputsThrough = (position: number) =>
@@ -387,10 +374,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     }
 
     for (const [name, { view }] of upstream(target.query)) {
-      sources.set(name, { ...view, sources, materialized: false });
+      sources.set(name, { ...view, sources });
     }
 
-    return { ...target, sources, materialized: false };
+    return { ...target, sources };
   };
 
   const finite = (query: Query<Fields>, position: number) => {
@@ -411,7 +398,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
         }
       });
 
-      return { ...calling(id, reader, { sources, materialized: false }), pin };
+      return { ...calling(id, reader, sources), pin };
     };
 
     const steps = Array.from(upstream(query), ([name, { view }]) => {

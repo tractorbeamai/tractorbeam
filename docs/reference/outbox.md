@@ -51,6 +51,12 @@ Unlike a [subscription](pipeline.md#subscribe), an outbox keeps separate commits
 
 Each outbox delivers in commit order, one delivery at a time. A slow destination holds up later deliveries to that outbox. Other outboxes and function calls can proceed independently. There is no built-in delivery timeout. Bound the destination request inside `to` if it could hang.
 
+## Change the query
+
+The engine works out each delivery by comparing the query's current rows with everything the outbox has delivered. If you change a filter and [reopen the pipeline with its history](engines.md#storage-and-recovery), the next delivery removes the rows that no longer match and inserts the new ones.
+
+If you add, remove or retype a column, the old rows no longer have the shape your handler expects. The next delivery inserts every current row in the new shape, without removing the old ones. Clear the destination first, or give the outbox a new name and a new destination.
+
 ## Handle a lost acknowledgement
 
 Suppose a database commits a review item, then the connection drops before your handler receives the reply. The engine can't tell whether the write succeeded. Make it safe to deliver the same changes twice:

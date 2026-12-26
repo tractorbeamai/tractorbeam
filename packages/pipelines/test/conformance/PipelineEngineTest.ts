@@ -70,16 +70,28 @@ function replica<A>(initial: readonly A[] = []) {
 
 type Replica<A> = ReturnType<typeof replica<A>>;
 
-// Waits until the frames reach the last committed state. Frames may arrive
-// in any grouping, so callers commit each state they want to observe.
-const follow = <A, E>(view: Replica<A>, frames: Stream.Stream<PipelineEngine.Frame<A>, E>) =>
+// Waits until the changes reach the last committed state. They may arrive in
+// any grouping, so callers commit each state they want to observe.
+const follow = <A, E>(view: Replica<A>, updates: Stream.Stream<readonly Query.Change<A>[], E>) =>
   view.current()
     ? Effect.void
-    : frames.pipe(
-        Stream.takeUntil((frame) => view.apply(frame.changes)),
+    : updates.pipe(
+        Stream.takeUntil((changes) => view.apply(changes)),
         Stream.runDrain,
         Effect.tap(() => Effect.sync(() => expect(view.current()).toBe(true))),
       );
+
+// Subscribes in the background, so a test can follow one subscription across commits.
+const subscribed = Effect.fnUntraced(function* <A, E>(changes: Stream.Stream<A, E>) {
+  const queue = yield* Queue.unbounded<A>();
+
+  yield* changes.pipe(
+    Stream.runForEach((change) => Queue.offer(queue, change)),
+    Effect.forkChild,
+  );
+
+  return Stream.fromQueue(queue);
+});
 
 // A destination deduplicates deliveries by ID, which must keep their payload.
 function destination<A>() {
@@ -398,17 +410,17 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const snapshot = yield* service.snapshot(sizes);
       const queried = yield* service.evaluate(values);
-      expectRows(snapshot.rows, [{ size: 5 }, { size: 4 }]);
-      expectRows(queried, snapshot.rows);
+      expectRows(snapshot, [{ size: 5 }, { size: 4 }]);
+      expectRows(queried, snapshot);
       yield* delivered(service, Results);
-      expectRows(results.rows(), snapshot.rows);
+      expectRows(results.rows(), snapshot);
 
       const rejected = yield* service.snapshot(failed);
       const reported = yield* service.evaluate(errors);
-      expect(rejected.rows).toMatchObject([{ input: "bad", error: { invalid: "bad" } }]);
-      expect(reported).toEqual(rejected.rows);
+      expect(rejected).toMatchObject([{ input: "bad", error: { invalid: "bad" } }]);
+      expect(reported).toEqual(rejected);
       yield* delivered(service, Failures);
-      expect(failures.rows()).toEqual(rejected.rows);
+      expect(failures.rows()).toEqual(rejected);
 
       const missing = Query.from(Requests)
         .join(failed, (r, c) => Query.eq(score.memoKey(r.text), c.key))
@@ -608,12 +620,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const service = yield* pipeline;
       yield* service.evaluate(Requests.insert([a, b]));
       const empty = yield* service.snapshot(Summary);
-      expect(empty.rows).toEqual([{ rows: 2, matched: 0, prices: 0, total: null, unique: null }]);
+      expect(empty).toEqual([{ rows: 2, matched: 0, prices: 0, total: null, unique: null }]);
 
       yield* service.evaluate(Events.insert([row(3, "x"), row(3, "y"), row(8, "z", "c")]));
 
       const result = yield* service.snapshot(Summary);
-      expect(result.rows).toEqual([{ rows: 3, matched: 2, prices: 1, total: 6, unique: 3 }]);
+      expect(result).toEqual([{ rows: 3, matched: 2, prices: 1, total: 6, unique: 3 }]);
 
       const unique = yield* service.evaluate(
         Query.from(joined)
@@ -750,7 +762,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const before = yield* service.snapshot(Totals);
 
-      expectRows(before.rows, [
+      expectRows(before, [
         { label: "x", copies: 2, total: 7, first: 2, last: 5 },
         { label: "y", copies: 1, total: 1, first: 1, last: 1 },
       ]);
@@ -758,7 +770,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       yield* service.evaluate(Events.insert([row(6, "y"), row(7, "deleted", "b")]));
 
       const after = yield* service.snapshot(Totals);
-      expect(after.rows).toEqual([{ label: "y", copies: 2, total: 7, first: 1, last: 6 }]);
+      expect(after).toEqual([{ label: "y", copies: 2, total: 7, first: 1, last: 6 }]);
       const all = yield* service.evaluate(summary);
       expect(all).toEqual([{ copies: 5, ids: 3, total: 21, first: 1, last: 7 }]);
     }).pipe(Effect.provide(layer(pipeline)));
@@ -805,15 +817,15 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const service = yield* pipeline;
       yield* service.evaluate(Requests.insert([a, b]));
       const before = yield* service.snapshot(Texts);
-      yield* mirror.follow(before.rows);
+      yield* mirror.follow(before);
       expect(calls).toEqual([]);
       const result = { cached: "HELLO", other: "HELLO" };
       const first = yield* service.evaluate(query);
       const installed = yield* service.snapshot(History);
       const observed = yield* service.evaluate(history);
       const { Succeeded } = Cached.logicalCalls.schema.fields.status.cases;
-      expect(installed.rows).toEqual([{ status: Succeeded.make({ value: result.cached }) }]);
-      expect(observed).toEqual(installed.rows);
+      expect(installed).toEqual([{ status: Succeeded.make({ value: result.cached }) }]);
+      expect(observed).toEqual(installed);
       const second = yield* service.evaluate(query);
       expect(first).toEqual([result, result]);
       expect(second).toEqual([result, result]);
@@ -838,7 +850,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expectRows(expanded, [...original, ...original, ...original]);
 
       const after = yield* service.snapshot(Texts);
-      expectRows(after.rows, before.rows);
+      expectRows(after, before);
       const unpublished = yield* Effect.flip(service.snapshot(View.make("Unpublished", { query })));
       const unknown = yield* Effect.flip(service.evaluate(current.select((r) => ({ id: r.id }))));
       expect(unpublished._tag).toBe("EngineError");
@@ -864,8 +876,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const empty = yield* service.snapshot(Latest);
-      const resumed = replica(empty.rows);
+      const live = replica<{ value: string }>();
+      const updates = yield* subscribed(service.subscribe(Latest));
 
       // "late" arrives after "published" but sorts before it.
       for (const [at, value, expected] of [
@@ -876,26 +888,21 @@ export function suite<E>(name: string, engine: Engine<E>) {
         yield* service.evaluate(Events.insert([row(at, value)]));
 
         const state = yield* service.snapshot(Latest);
-        expect(state.rows).toEqual([{ value: expected }]);
-        resumed.commit(state.rows);
-        yield* mirror.follow(state.rows);
+        expect(state).toEqual([{ value: expected }]);
+        live.commit(state);
+        yield* follow(live, updates);
+        yield* mirror.follow(state);
       }
-
-      yield* follow(resumed, service.subscribe(Latest, empty.cursor)).pipe(
-        Effect.catchTag("InvalidCursor", () =>
-          Effect.map(service.snapshot(Latest), ({ rows }) =>
-            expectRows(rows, [{ value: "published" }]),
-          ),
-        ),
-      );
 
       yield* service.evaluate(Events.insert([row(4, "deleted")]));
 
       const final = yield* service.snapshot(Latest);
       const log = yield* service.snapshot(History);
-      expect(final.rows).toEqual([]);
-      expectRows(log.rows, [{ at: 1 }, { at: 2 }, { at: 3 }, { at: 4 }]);
-      yield* mirror.follow(final.rows);
+      expect(final).toEqual([]);
+      expectRows(log, [{ at: 1 }, { at: 2 }, { at: 3 }, { at: 4 }]);
+      live.commit(final);
+      yield* follow(live, updates);
+      yield* mirror.follow(final);
     }).pipe(Effect.provide(layer(pipeline)));
   });
 
@@ -1031,7 +1038,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         yield* second.evaluate(Requests.insert([b]));
         yield* first.evaluate(Requests.insert([{ id: "c", text: "hello" }]));
         const snapshot = yield* second.snapshot(Ids);
-        expectRows(snapshot.rows, [{ id: "a" }, { id: "b" }, { id: "c" }]);
+        expectRows(snapshot, [{ id: "a" }, { id: "b" }, { id: "c" }]);
         yield* delivered(first, Out);
         expect(received).toEqual(["a", "b", "c"]);
 
@@ -1077,7 +1084,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(String(failure.cause)).toMatch(/finite/);
       yield* healthy.evaluate(Requests.insert([a]));
       const snapshot = yield* healthy.snapshot(Sizes);
-      expect(snapshot.rows).toEqual([{ size: 5 }]);
+      expect(snapshot).toEqual([{ size: 5 }]);
     }).pipe(Effect.provide(Live));
   });
 
@@ -1337,7 +1344,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       yield* service.evaluate(Events.insert([row(3, "dropped", "b")]));
       expect(runs).toEqual(["busy", "read", "dropped"]);
       const snapshot = yield* service.snapshot(Results);
-      expectRows(snapshot.rows, [{ value: "busy" }, { value: "dropped" }]);
+      expectRows(snapshot, [{ value: "busy" }, { value: "dropped" }]);
     }).pipe(Effect.provide(Live));
   });
 
@@ -1379,7 +1386,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       yield* engine.evaluate(Requests.insert([{ id: "c", text: "other" }]));
 
       const snapshot = yield* engine.snapshot(Pairs);
-      expect(snapshot.rows).toEqual(Array(3).fill({ left: "left", right: "right" }));
+      expect(snapshot).toEqual(Array(3).fill({ left: "left", right: "right" }));
       expect(calls.toSorted()).toEqual(["left", "right"]);
     }).pipe(Effect.provide(layer(pipeline)));
   });
@@ -1411,41 +1418,39 @@ export function suite<E>(name: string, engine: Engine<E>) {
       yield* engine.evaluate(Events.insert(events));
       const start = yield* engine.snapshot(Scores);
 
-      expectRows(start.rows, [
+      expectRows(start, [
         { id: "a", score: 1 },
         { id: "b", score: 1 },
       ]);
 
+      const live = replica<(typeof start)[number]>();
+      const updates = yield* subscribed(engine.subscribe(Scores));
+      live.commit(start);
+      yield* follow(live, updates);
       yield* engine.evaluate(Events.insert([row(2, "deleted")]));
 
-      const resumed = replica(start.rows);
       const removed = yield* engine.snapshot(Scores);
-      expect(removed.rows).toEqual([{ id: "b", score: 1 }]);
-      resumed.commit(removed.rows);
-
-      yield* follow(resumed, engine.subscribe(Scores, start.cursor)).pipe(
-        Effect.catchTag("InvalidCursor", () =>
-          Effect.map(engine.snapshot(Scores), ({ rows }) => expectRows(rows, removed.rows)),
-        ),
-      );
+      expect(removed).toEqual([{ id: "b", score: 1 }]);
+      live.commit(removed);
+      yield* follow(live, updates);
 
       yield* engine.evaluate(Events.insert([row(2, "deleted", "b")]));
 
       const empty = yield* engine.snapshot(Scores);
-      expect(empty.rows).toEqual([]);
+      expect(empty).toEqual([]);
       expect(runs).toBe(1);
 
       yield* engine.evaluate(Events.insert([row(3, "hello")]));
 
       const again = yield* engine.snapshot(Scores);
-      expect(again.rows).toEqual([{ id: "a", score: 1 }]);
+      expect(again).toEqual([{ id: "a", score: 1 }]);
       const history = yield* engine.evaluate(Query.from(Score.logicalCalls).select((c) => c));
       expect(history).toHaveLength(1);
     }).pipe(Effect.provide(layer(pipeline)));
   });
 }
 
-/** Rebuild the engine over the same storage without assuming any cursor retention period. */
+/** Rebuild the engine over the same storage. */
 export function durability<R, E, SE>(
   name: string,
   engine: PipelineLayer<R, E>,
@@ -1502,12 +1507,12 @@ export function durability<R, E, SE>(
           yield* retry;
           expect(retry.id).toBe(original);
           const reopened = yield* service.snapshot(scores);
-          expect(reopened.rows).toEqual([{ id: "a", score: 1 }]);
+          expect(reopened).toEqual([{ id: "a", score: 1 }]);
           expect(deliveries).toHaveLength(1);
           yield* service.evaluate(Requests.insert([a, b]));
           const updated = yield* service.snapshot(scores);
 
-          expectRows(updated.rows, [
+          expectRows(updated, [
             { id: "a", score: 1 },
             { id: "b", score: 1 },
           ]);

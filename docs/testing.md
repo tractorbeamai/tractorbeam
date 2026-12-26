@@ -91,7 +91,7 @@ it.effect("two traces share one classification even after a duplicate insert", (
     const next = Failures.insert([{ traceId: "b", message: "Request timed out" }]);
     yield* analytics.evaluate(next);
 
-    const { rows } = yield* analytics.snapshot(Totals);
+    const rows = yield* analytics.snapshot(Totals);
     expect(rows).toEqual([{ reason: "timeout", failures: 2 }]);
 
     const attempts = yield* analytics.evaluate(

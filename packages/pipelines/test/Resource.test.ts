@@ -101,7 +101,7 @@ for (const limit of [1, 2]) {
         yield* Deferred.succeed(release, undefined);
         yield* done;
         const snapshot = yield* service.snapshot(results);
-        expect(snapshot.rows).toEqual(rows);
+        expect(snapshot).toEqual(rows);
       }).pipe(
         Effect.provide(
           LocalPipelineEngine.layerSql(pipeline).pipe(

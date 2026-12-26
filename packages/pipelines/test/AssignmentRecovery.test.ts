@@ -105,7 +105,7 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
     ]);
 
     const snapshot = yield* service.snapshot(results);
-    expect(snapshot.rows).toEqual([{ id: 7 }]);
+    expect(snapshot).toEqual([{ id: 7 }]);
     const stale = yield* Effect.flip(client.Renew(grant));
     expect(stale).toEqual(StaleAssignment.make());
   }).pipe(Effect.scoped, Effect.provide(Sql)),
@@ -178,7 +178,7 @@ it.effect("a start that storage can't even record as stopped fails the wait", ()
       wait: false,
     });
 
-    yield* sql`CREATE TRIGGER reject_all BEFORE INSERT ON tb_versions
+    yield* sql`CREATE TRIGGER reject_all BEFORE INSERT ON tb_commit
       BEGIN SELECT RAISE(ABORT, 'disk full'); END`;
 
     yield* client.Acquire().pipe(Effect.exit, Effect.forkChild);
@@ -202,7 +202,7 @@ it.effect("after receipt rollback and restart only the committed reply can repla
       const attempt = yield* Effect.exit(client.Complete(completion));
       expect(Exit.isFailure(attempt)).toBe(true);
       const before = yield* service.snapshot(results);
-      expect(before.rows).toEqual([]);
+      expect(before).toEqual([]);
       yield* sql`DROP TRIGGER reject_receipt`;
     }).pipe(Effect.scoped);
 
@@ -223,7 +223,7 @@ it.effect("after receipt rollback and restart only the committed reply can repla
 
     expect(conflict).toEqual(StaleAssignment.make());
     const after = yield* service.snapshot(results);
-    expect(after.rows).toEqual([{ id: 7 }]);
+    expect(after).toEqual([{ id: 7 }]);
     const calls = yield* service.evaluate(physicalCalls);
     expect(calls).toMatchObject([{ status: "completed", calls: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
@@ -265,8 +265,8 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
     yield* done;
     const original = yield* Context.get(owner, pipeline).snapshot(results);
     const competing = yield* service.snapshot(results);
-    expect(original.rows).toEqual([{ id: 7 }]);
-    expect(competing.rows).toEqual([{ id: 8 }]);
+    expect(original).toEqual([{ id: 7 }]);
+    expect(competing).toEqual([{ id: 8 }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -333,7 +333,7 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     const history = yield* service.evaluate(physicalCalls);
     expect(history).toMatchObject([{ status: "indeterminate", calls: [{ attempt: 1 }] }]);
     const snapshot = yield* service.snapshot(results);
-    expect(snapshot.rows).toEqual([]);
+    expect(snapshot).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -367,7 +367,7 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     yield* client.Complete({ token: second.token, exit: yield* reply(7) });
     yield* service.evaluate(jobs.insert([{ id: 7 }]));
     const snapshot = yield* service.snapshot(results);
-    expect(snapshot.rows).toEqual([{ id: 7 }]);
+    expect(snapshot).toEqual([{ id: 7 }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -440,7 +440,7 @@ it.effect("a batch leased before a redeploy keeps the children of every suspende
     const parent = yield* client.Acquire();
     expect(parent).toMatchObject({ tag: "Parent", payload: { inputs: [2] } });
     yield* complete(parent.token, [Result.succeed(20)]);
-    const { rows } = yield* service.snapshot(Totals);
+    const rows = yield* service.snapshot(Totals);
 
     expect(rows).toEqual([
       { id: 1, total: 10 },

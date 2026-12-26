@@ -46,7 +46,7 @@ const batch = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const program = Effect.gen(function* () {
   const scores = yield* Scores;
   yield* scores.evaluate(Reports.insert(batch));
-  const { rows } = yield* scores.snapshot(Classified);
+  const rows = yield* scores.snapshot(Classified);
   const results = new Map(
     rows
       .filter((r) => r.kind === "result")

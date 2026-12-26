@@ -78,7 +78,7 @@ const program = Effect.gen(function* () {
   ]);
 
   yield* analytics.evaluate(batch);
-  const { rows } = yield* analytics.snapshot(Totals);
+  const rows = yield* analytics.snapshot(Totals);
   console.log(rows);
 });
 

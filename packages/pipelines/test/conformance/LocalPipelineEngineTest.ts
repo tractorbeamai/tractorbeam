@@ -25,13 +25,13 @@ import {
   sqlite,
 } from "./generatedQueries.ts";
 import type { Engine } from "./properties.ts";
-import { apply, multiset } from "./rows.ts";
+import { apply, encode, multiset } from "./rows.ts";
 
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 
 /**
  * Checks LocalPipelineEngine's concurrent dispatch, delivery policy and
- * full version history, and reopens its storage during a run.
+ * subscriptions, and reopens its storage during a run.
  */
 export function properties<E, R, SE>(
   name: string,
@@ -282,17 +282,30 @@ export function properties<E, R, SE>(
           });
 
         const evaluationIds: string[] = [];
-        const snapshots: { cursor: string; rows: readonly unknown[] }[] = [];
+        const snapshots: (readonly unknown[])[] = [];
 
         const run = (from: number, to: number) =>
           Effect.gen(function* () {
             const service = yield* pipeline;
+            const updates = yield* Queue.unbounded<readonly Query.Change<unknown>[]>();
+            let seen: readonly unknown[] = [];
+
+            yield* service.subscribe(Output).pipe(
+              Stream.runForEach((changes) => Queue.offer(updates, changes)),
+              Effect.forkChild,
+            );
 
             for (const [index, item] of appends.slice(from, to).entries()) {
               const evaluationId = yield* append(service, item);
               const snapshot = yield* service.snapshot(Output).pipe(Effect.orDie);
               evaluationIds.push(evaluationId);
               snapshots.push(snapshot);
+
+              // A subscriber reaches each result by its changes alone.
+              while (encode(multiset(seen)) !== encode(multiset(snapshot))) {
+                const changes = yield* Queue.take(updates);
+                seen = apply(seen, changes);
+              }
 
               // An empty write has no record keys to retry.
               const earlier = Math.floor((from + index) / 2);
@@ -302,11 +315,9 @@ export function properties<E, R, SE>(
 
                 expect(again, context).toBe(evaluationIds[earlier]);
                 const after = yield* service.snapshot(Output).pipe(Effect.orDie);
-                expect(multiset(after.rows), context).toEqual(multiset(snapshot.rows));
+                expect(multiset(after), context).toEqual(multiset(snapshot));
               }
             }
-
-            return service;
           });
 
         const Engine = engine(pipeline);
@@ -315,31 +326,12 @@ export function properties<E, R, SE>(
         yield* Effect.gen(function* () {
           yield* run(0, lifetime).pipe(Effect.provide(Engine));
 
-          yield* Effect.gen(function* () {
-            const service = yield* run(lifetime, appends.length);
-            const last = snapshots.at(-1)!;
-
-            // The snapshot store retains every version, even across a reopen.
-            for (const start of snapshots) {
-              if (start.cursor === last.cursor) {
-                continue;
-              }
-
-              const frames = yield* service.subscribe(Output, start.cursor).pipe(
-                Stream.takeUntil((frame) => frame.cursor === last.cursor),
-                Stream.runCollect,
-              );
-
-              expect(frames.at(-1)?.cursor, context).toBe(last.cursor);
-              const rows = frames.reduce((rows, frame) => apply(rows, frame.changes), start.rows);
-              expect(multiset(rows), context).toEqual(multiset(last.rows));
-            }
-          }).pipe(Effect.provide(Engine));
+          yield* run(lifetime, appends.length).pipe(Effect.provide(Engine));
         }).pipe(durable);
 
         const last = snapshots.at(-1)!;
         const expected = normalize(sqlite(generated.sql, left, right), generated.columns);
-        expect(normalize(last.rows as never, generated.columns), context).toEqual(expected);
+        expect(normalize(last as never, generated.columns), context).toEqual(expected);
 
         // A retried delivery keeps its ID and payload. Distinct deliveries, in
         // order, rebuild the materialized result from nothing, so a destination
@@ -352,9 +344,7 @@ export function properties<E, R, SE>(
           received.set(deliveryId, changes);
         }
 
-        expect(multiset(apply([], [...received.values()].flat())), context).toEqual(
-          multiset(last.rows),
-        );
+        expect(multiset(apply([], [...received.values()].flat())), context).toEqual(multiset(last));
 
         // Durable outcomes survive batches and restarts: no argument runs twice.
         expect(new Set(calls).size, `${context}\n\nDouble ran twice for one input`).toBe(

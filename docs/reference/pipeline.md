@@ -142,50 +142,47 @@ const timeouts = Effect.gen(function* () {
 ### snapshot
 
 ```ts
-analytics.snapshot(view): Effect<{ cursor: string; rows }, EngineError | SchemaError>
+analytics.snapshot(view): Effect<rows, EngineError | SchemaError>
 ```
 
 Use `snapshot` to show a dashboard immediately, even while classification is running. It reads the available rows of a registered [view](view.md) without calling any function or waiting for pending work. A snapshot just after an insert with `wait: false` can omit messages still awaiting classification.
 
-On a new pipeline, every view is empty until the engine accepts the first insert into any of its inboxes. This includes a view that counts all rows: its snapshot has no rows at first, then always has one. To get a count of zero before any data arrives, evaluate the query directly.
-
 The engine looks up the view by name. An unknown name fails with `EngineError` even if its query matches a registered view or outbox. Use `analytics.evaluate(totals)` to evaluate a query directly.
 
-Rows have no defined order. The `cursor` is an opaque string marking the position of this snapshot. Pass it unchanged to `subscribe` on the same view. Don't parse it or compare cursors to decide which result is newer.
+Rows have no defined order.
 
 ### subscribe
 
 ```ts
-analytics.subscribe(view, after): Stream<{ cursor: string; changes }, EngineError | SchemaError | InvalidCursor>
+analytics.subscribe(view): Stream<changes, EngineError | SchemaError>
 ```
 
-The totals might change between loading the dashboard and starting the subscription. Pass the snapshot's `cursor` as `after` so the stream includes the net changes to that view since the snapshot.
+Use `subscribe` to keep a dashboard up to date without reloading it. The stream first gives you every current row as an `Insert`, then the changes as they happen. Start from an empty list and apply each group, and you won't miss a change between loading the rows and following them.
 
-Each **frame** contains a group of `Insert` and `Remove` changes, one per row occurrence, and a new cursor. Apply the whole group before saving the cursor. If you save it halfway through a replacement and then reconnect, you could miss the new row. A frame can combine several commits, but never splits a replacement.
+Each group contains `Insert` and `Remove` changes, one per row occurrence. Apply the whole group before showing the result. A group can combine several commits, but never splits a replacement. The first group is empty if the view has no rows yet. Later groups always contain a change.
 
-A frame can have an empty `changes` array, for example while classification is running. To wait for the first visible change on a fresh pipeline, filter those frames out:
+To wait for the first visible change on a fresh pipeline, filter out the empty group:
 
 ```ts
 import * as Stream from "effect/Stream";
 
 const firstChange = Effect.gen(function* () {
   const analytics = yield* Analytics;
-  const start = yield* analytics.snapshot(Totals);
   const batch = Failures.insert([{ traceId: "d", message: "Disk full" }]);
   yield* analytics.evaluate(batch, { wait: false }).pipe(Effect.asVoid);
-  return yield* analytics.subscribe(Totals, start.cursor).pipe(
-    Stream.filter((frame) => frame.changes.length > 0),
+  return yield* analytics.subscribe(Totals).pipe(
+    Stream.filter((changes) => changes.length > 0),
     Stream.take(1),
     Stream.runCollect,
   );
 });
 ```
 
-The example stops after one visible change because the stream doesn't end on its own. For a live dashboard, save each cursor with the state it represents, even for empty frames. Resume from that cursor on the same view and storage.
+The example stops after one group because the stream doesn't end on its own.
 
-An engine can preserve your results across a restart without retaining every cursor. If the stream fails with `InvalidCursor`, replace your state with a fresh snapshot and subscribe from there.
+A subscription can't resume. If your application disconnects, replace its rows with the first group of a new subscription. To send another system only what it hasn't received, across restarts, use an [outbox](outbox.md).
 
-Net changes can cancel out: a row inserted and removed between two frames does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows. See [Changing results](../changes.md).
+Net changes can cancel out: a row inserted and removed between two groups does not appear. When every event matters, append each event as its own row with an explicit identity and query those rows. See [Changing results](../changes.md).
 
 ## Errors
 
@@ -193,4 +190,3 @@ Net changes can cancel out: a row inserted and removed between two frames does n
 | --- | --- |
 | `EngineError` | A row fails its inbox schema, a query reads an unknown input, a handler throws, or storage fails. `cause` holds the detail. |
 | `SchemaError` | A result does not decode with the query's schema. |
-| `InvalidCursor` | `subscribe` receives a cursor the engine cannot resume from. |

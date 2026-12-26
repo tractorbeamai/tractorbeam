@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Inspectable from "effect/Inspectable";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -184,6 +185,26 @@ export const Input = (query: Query<Fields>) =>
     deliveryId: Schema.String,
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
   });
+
+// The changes for rows that gained or lost this many copies.
+export function changes(
+  { schema }: Query<Fields>,
+  rows: readonly { readonly row: unknown; readonly copies: number | null }[],
+) {
+  const decode = schema.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeUnknownOption);
+
+  return rows.flatMap(({ row, copies }) => {
+    // The query had other columns when it delivered this row, so it can't remove it now.
+    const found = decode(row, { onExcessProperty: "error" });
+
+    return Option.toArray(found).flatMap((row) =>
+      Array.from({ length: Math.abs(copies!) }, () => ({
+        _tag: copies! < 0 ? ("Remove" as const) : ("Insert" as const),
+        row,
+      })),
+    );
+  });
+}
 
 // Stored deliveries as queries see them.
 export const visible = (deliveries: Calls) =>
