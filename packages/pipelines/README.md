@@ -104,7 +104,7 @@ Then read [what Tractorbeam is for](https://github.com/tractorbeamai/tractorbeam
 |            |                                                                                    |
 | ---------- | ---------------------------------------------------------------------------------- |
 | Node.js    | 24 and 26. Every change is tested against both.                                    |
-| Effect     | 4.2.1 or later in version 4, as a peer dependency. Install it beside this package. |
+| Effect     | 4.2.2 or later in version 4, as a peer dependency. Install it beside this package. |
 | TypeScript | `strict`, with `nodenext` or `bundler` module resolution                           |
 | Modules    | ESM only                                                                           |
 

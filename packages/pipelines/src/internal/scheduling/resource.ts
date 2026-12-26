@@ -67,7 +67,7 @@ export const UsageObservers = Context.Reference<readonly ((entry: Usage) => void
   { defaultValue: () => [] },
 );
 
-function usageTable<S extends Schema.Top>(name: string, amount: S) {
+export function usageTable<S extends Schema.Top>(name: string, amount: S) {
   return {
     kind: "table" as const,
     id: `@tractorbeam/pipelines/Resource/${name}/usage`,

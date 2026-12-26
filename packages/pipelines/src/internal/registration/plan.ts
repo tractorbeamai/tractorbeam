@@ -3,6 +3,7 @@ import * as Graph from "effect/Graph";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 
 import { type Reads, table } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
@@ -227,9 +228,37 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
   };
 }
 
-export type Resources = ReadonlyMap<string, readonly Requirement<never>[]>;
+export type UsageSource = Pick<Requirement<never>, "name" | "usage">;
+export type Resources = ReadonlyMap<string, readonly UsageSource[]>;
 
-function measurements(name: Name, resource: Requirement<never>) {
+// Inspection can run without the worker. Even a field with only null observations
+// needs its declared numeric type to distinguish an unknown total from a label.
+export function usageCatalog(pipeline: string) {
+  return table(
+    `tb_usage/${escape(pipeline)}`,
+    Schema.Struct({
+      functionId: Schema.String,
+      resources: Schema.Array(
+        Schema.Struct({ name: Schema.String, fields: Schema.Array(Schema.String) }),
+      ),
+    }),
+    { key: ({ functionId }) => functionId },
+  );
+}
+
+function numeric(ast: SchemaAST.AST): boolean {
+  return (
+    SchemaAST.isNumber(ast) ||
+    (SchemaAST.isLiteral(ast) && typeof ast.literal === "number") ||
+    (SchemaAST.isUnion(ast) && ast.types.every((t) => SchemaAST.isNull(t) || numeric(t)))
+  );
+}
+
+export function numericFields(amount: Schema.Struct<Fields>) {
+  return Object.keys(amount.fields).filter((key) => numeric(amount.fields[key]!.ast));
+}
+
+function measurements(name: Name, resource: UsageSource) {
   const { amount, ...metadata } = resource.usage.schema.fields;
 
   const schema = Schema.Struct({
@@ -261,6 +290,7 @@ export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new 
   const inboxes = new Map(pipeline.inboxes.map((item) => [item.id, inbox(name, item)]));
   const functions = new Map(pipeline.functions.map((fn) => [fn.id, fn]));
   const tables = execution(system);
+  const catalog = usageCatalog(pipeline.name);
 
   const histories = new Map(
     [
@@ -467,6 +497,7 @@ export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new 
     clock,
     receipts,
     ...tables,
+    catalog,
     usage,
     inboxes,
     functions,
@@ -482,6 +513,7 @@ export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new 
     tables: [
       clock,
       receipts,
+      catalog,
       ...Array.from(inboxes.values(), ({ table }) => table),
       ...usage.values(),
       ...tables.tables,

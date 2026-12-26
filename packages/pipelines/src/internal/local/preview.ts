@@ -1,7 +1,6 @@
 import type * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { preview } from "../database/sqlite/database.ts";
@@ -19,7 +18,7 @@ import {
 } from "../query/query.ts";
 import * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
-import type { Requirement } from "../scheduling/resource.ts";
+import { type Requirement, usageTable } from "../scheduling/resource.ts";
 import * as Worker from "../worker/worker.ts";
 
 type Definition = { readonly id: string } & Required<Pipeline.Members>;
@@ -174,18 +173,11 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);
 });
 
-function numeric(ast: SchemaAST.AST): boolean {
-  return (
-    SchemaAST.isNumber(ast) ||
-    (SchemaAST.isUnion(ast) && ast.types.every((t) => SchemaAST.isNull(t) || numeric(t)))
-  );
-}
-
 /** Inspect stored outcomes without activating workers or recovering interrupted calls. */
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
 
-  const resources = new Map<string, readonly Requirement<never>[]>();
+  const resources = new Map<string, readonly PipelinePlan.UsageSource[]>();
 
   for (const fn of pipeline.functions) {
     const layer = "definition" in fn ? fn : fn.Live;
@@ -195,13 +187,31 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
     }
   }
 
-  const { histories, tables, usage } = yield* Effect.fromResult(
-    PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline), resources),
-  );
-
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
+        const catalog = PipelinePlan.usageCatalog(pipeline.id);
+        const stored = yield* preview([catalog]);
+
+        for (const row of yield* stored.rows(from(catalog).select((row) => row))) {
+          if (!resources.has(row.functionId)) {
+            resources.set(
+              row.functionId,
+              row.resources.map(({ name, fields }) => {
+                const amount = Schema.Struct(
+                  Object.fromEntries(fields.map((field) => [field, Schema.NullOr(Schema.Finite)])),
+                );
+
+                return { name, usage: usageTable(name, amount) };
+              }),
+            );
+          }
+        }
+
+        const { histories, tables, usage } = yield* Effect.fromResult(
+          PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline), resources),
+        );
+
         const db = yield* preview(tables);
         const functions = [];
 
@@ -219,11 +229,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
         const totals = [];
 
         for (const [resource, rows] of usage) {
-          for (const [field, schema] of Object.entries(rows.schema.fields.amount.fields)) {
-            if (!numeric(schema.ast)) {
-              continue;
-            }
-
+          for (const field of PipelinePlan.numericFields(rows.schema.fields.amount)) {
             const [result] = yield* db.rows(
               from(rows).aggregate(({ amount }) => {
                 const value = amount[field] as Expression<number | null, string>;

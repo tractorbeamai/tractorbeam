@@ -87,7 +87,7 @@ const tokens = Query.from(OpenAI.usage)
   }));
 ```
 
-Provide `OpenAI.layer()` alongside your model service. The service selects the model and credentials. `Ai.generateObject` and `Ai.embed` call [the resource's `recordUsage` method](engines.md#compare-requests-with-usage) for you. They look for the exported `Ai.Usage` schema itself. If no resource declares it as `usage`, the function records nothing automatically. If two declare it, the function definition fails because the account is ambiguous.
+Provide `OpenAI.layer()` alongside your model service. The service selects the model and credentials. `Ai.generateObject` and explicitly batched `Ai.embed` calls use [the resource's `recordUsage` method](engines.md#compare-requests-with-usage) for you. They look for the exported `Ai.Usage` schema itself. If no resource declares it as `usage`, the function records nothing automatically. If two declare it, the function definition fails because the account is ambiguous.
 
 To limit work before the provider responds, supply your own estimate as a nonnegative whole number of input tokens. `Ai.Request` defines the field; Tractorbeam doesn't tokenize the prompt. For example, a page can need both a processing slot and a share of the account's token budget:
 
@@ -122,7 +122,9 @@ const searchable = Query.from(Failures).select((f) => ({
 
 Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
 
-`Ai.embed("Embed", { resources: [OpenAI] })` records `inputTokens` once per provider batch. Tractorbeam groups up to 32 texts by default when recording usage. Set `batch: { maxSize: 8, maxWait: 0 }` to use a smaller limit. Without `Ai.Usage` or an explicit batch, Effect handles batching.
+By default, Effect groups embedding requests according to the model's `batchKey`. Its single-text response contains a vector without token counts, so `Ai.embed` adds no usage rows in this mode.
+
+To record `inputTokens` once per batch, use `Ai.embed("Embed", { resources: [OpenAI], batch: { maxSize: 8, maxWait: 0 } })`. Tractorbeam sends each batch directly to `embedMany`, bypassing the model's grouping rules. Use this only when the texts can share a provider request. A failed request fails every input in the batch. Set `maxSize: 1` to record usage while keeping requests separate.
 
 Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. `Ai.embed` takes only the text as input, so switching the model service leaves the function name and input unchanged. Tractorbeam can still reuse a vector from the previous model for the same text.
 

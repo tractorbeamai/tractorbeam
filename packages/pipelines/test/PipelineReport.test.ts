@@ -8,6 +8,7 @@ import {
   Query,
   Resource,
   View,
+  Worker,
 } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -90,6 +91,47 @@ it.effect("queries each resource report once across retries and reopening", () =
       measured: 2,
       total: 0,
     });
+  }).pipe(Effect.provide(Sql)),
+);
+
+it.effect("inspection finds stored usage without the worker implementation", () =>
+  Effect.gen(function* () {
+    const meter = Resource.make("Pages/100%", {
+      usage: Schema.Struct({ pages: Schema.Int, cents: Schema.NullOr(Schema.Int) }),
+    });
+
+    const docs = Inbox.make("Docs", { initial: [{ pages: 4 }] });
+    const read = Fn.make("Read", { input: Schema.Int, output: Schema.Int });
+
+    const worker = Worker.make(
+      read.toLayer({
+        resources: [meter],
+        run: (pages) => Effect.as(meter.recordUsage({ pages, cents: null }), pages),
+      }),
+    );
+
+    const pipeline = Pipeline.make("Books/1", { inboxes: [docs], functions: [read] });
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(Query.from(docs).select((doc) => ({ pages: read.call(doc.pages) })));
+    }).pipe(
+      Effect.provide(
+        pipeline.layer.pipe(
+          Layer.provide(LocalPipelineEngine.layerSql(worker)),
+          Layer.provide(meter.layer()),
+        ),
+      ),
+    );
+
+    const inspection = yield* LocalPipelineEngine.inspect(pipeline);
+
+    expect(inspection.usage).toEqual(
+      expect.arrayContaining([
+        { resource: meter.name, field: "pages", records: 1, measured: 1, total: 4 },
+        { resource: meter.name, field: "cents", records: 1, measured: 0, total: null },
+      ]),
+    );
   }).pipe(Effect.provide(Sql)),
 );
 

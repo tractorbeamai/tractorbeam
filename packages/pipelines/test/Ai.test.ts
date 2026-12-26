@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query, Resource } from "@tractorbeam/pipelines";
+import * as AiError from "effect/ai/AiError";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Prompt from "effect/ai/Prompt";
@@ -80,10 +81,50 @@ it("rejects ambiguous AI usage attribution", () => {
   expect(() => Ai.embed("Embed", { resources: [a, b] })).toThrow(/one resource/);
 });
 
-it.effect("records a provider batch once, even when several rows reuse its vectors", () =>
+it.effect("usage recording respects the embedding model's request isolation", () =>
   Effect.gen(function* () {
     const account = Resource.make("Account", { usage: Ai.Usage });
     const embed = Ai.embed("Embed", { resources: [account] });
+    const texts = Inbox.make("Texts", { initial: [{ text: "good" }, { text: "bad" }] });
+    const search = Pipeline.make("Search", { inboxes: [texts], functions: [embed] });
+
+    const model = yield* EmbeddingModel.make({
+      batchKey: () => Symbol(),
+      embedMany: ({ inputs }) =>
+        inputs.includes("bad")
+          ? Effect.fail(
+              AiError.make({
+                module: "Test",
+                method: "embedMany",
+                reason: AiError.InvalidOutputError.make({ description: "Bad input" }),
+              }),
+            )
+          : Effect.succeed({ results: inputs.map(() => [1]), usage: { inputTokens: 3 } }),
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* search;
+
+      const rows = yield* service.evaluate(
+        Query.from(texts).select((t) => ({ text: t.text, vector: embed.call(t.text) })),
+      );
+
+      expect(rows).toEqual([{ text: "good", vector: [1] }]);
+      const usage = yield* service.evaluate(Query.from(account.usage).select((u) => u.amount));
+      expect(usage).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(search).pipe(Layer.provide([Sql, account.layer()])),
+      ),
+      Effect.provideService(EmbeddingModel.EmbeddingModel, model),
+    );
+  }),
+);
+
+it.effect("records a provider batch once, even when several rows reuse its vectors", () =>
+  Effect.gen(function* () {
+    const account = Resource.make("Account", { usage: Ai.Usage });
+    const embed = Ai.embed("Embed", { resources: [account], batch: { maxSize: 8, maxWait: 0 } });
     const search = Pipeline.make("Search", { inboxes: [Traces], functions: [embed] });
     const sizes: number[] = [];
 
@@ -172,7 +213,11 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
           },
         ]),
       streamText: () => Stream.empty,
-    });
+    }).pipe(
+      Effect.provideService(Telemetry.CurrentSpanTransformer, () => {
+        spans++;
+      }),
+    );
 
     const run = Effect.gen(function* () {
       const service = yield* pipeline;
@@ -194,9 +239,6 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
         ),
       ),
       Effect.provideService(LanguageModel.LanguageModel, model),
-      Effect.provideService(Telemetry.CurrentSpanTransformer, () => {
-        spans++;
-      }),
       Pipeline.withReport,
     );
 

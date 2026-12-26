@@ -658,6 +658,20 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       const calls: LogicalCall.LogicalCall[] = [];
       let lost = false;
 
+      for (const functionId of plan.functions.keys()) {
+        const resources = engine.resources.get(functionId) ?? [];
+
+        if (resources.length) {
+          yield* tx.put(plan.catalog, {
+            functionId,
+            resources: resources.map(({ name, usage }) => ({
+              name,
+              fields: PipelinePlan.numericFields(usage.schema.fields.amount),
+            })),
+          });
+        }
+      }
+
       // Applies the current retry policy, which can replace an earlier decision.
       const again = Effect.fnUntraced(function* (
         call: LogicalCall.LogicalCall,

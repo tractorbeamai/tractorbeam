@@ -85,7 +85,7 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "effect": "^4.2.1"
+    "effect": "^4.2.2"
   },
   "engines": {
     "node": ">=24"

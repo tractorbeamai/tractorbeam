@@ -140,7 +140,7 @@ it("packs the SDK and its matching guides without local project state", () => {
 
   const { dependencies, peerDependencies, license } = JSON.parse(packed("package.json"));
   expect(license).toBe("Apache-2.0");
-  expect(peerDependencies).toStrictEqual({ effect: "^4.2.1" });
+  expect(peerDependencies).toStrictEqual({ effect: "^4.2.2" });
 
   expect(Object.keys(dependencies)).toStrictEqual(["@effect/platform-node-shared"]);
 

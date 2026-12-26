@@ -1,8 +1,7 @@
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
-import * as Telemetry from "effect/ai/Telemetry";
+import type * as Response from "effect/ai/Response";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -42,7 +41,7 @@ function recorder(resources: readonly Requirement<never>[]): RecordUsage | undef
   return tracked[0]?.recordUsage;
 }
 
-type Parts = Parameters<Telemetry.SpanTransformer>[0]["response"];
+type Parts = readonly (Response.PartEncoded | Response.Part<{}>)[];
 
 function measurement(parts: Parts) {
   const finish = parts.find((part) => part.type === "finish");
@@ -77,16 +76,21 @@ const measured = Effect.fnUntraced(function* <A extends { content: Parts }, E, R
 ) {
   // The finish part arrives before structured output validation can reject a paid answer.
   let usage: typeof Usage.Type | undefined;
-  const previous = yield* Effect.serviceOption(Telemetry.CurrentSpanTransformer);
 
   const result = yield* request.pipe(
-    Effect.provideService(Telemetry.CurrentSpanTransformer, (event) => {
-      if (Option.isSome(previous)) {
-        previous.value(event);
-      }
-
-      usage = measurement(event.response);
-    }),
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- The observer belongs to this request alone.
+    Effect.provide(
+      // oxlint-disable-next-line effecttsgo/experimental-api-usage -- This hook composes with existing telemetry before decoding.
+      LanguageModel.layerProviderTransformer({
+        generateText: (send) =>
+          Effect.tap(send, (parts) =>
+            Effect.sync(() => {
+              usage = measurement(parts);
+            }),
+          ),
+        streamText: (stream) => stream,
+      }),
+    ),
     Effect.result,
   );
 
@@ -120,11 +124,11 @@ export function embed<const N extends string, Id extends string = never>(
     [Fn.Operation]: { name: "Ai.Embed" },
   };
 
-  // Effect's single-input resolver shares batches but drops the batch's usage.
-  if (record || batch) {
+  // Only an explicit batch may bypass the model's single-input resolver and its batchKey.
+  if (batch) {
     return Fn.make(name, {
       ...definition,
-      batch: batch ?? { maxSize: 32, maxWait: 0 },
+      batch,
       run: (texts) =>
         Effect.gen(function* () {
           const model = yield* EmbeddingModel.EmbeddingModel;

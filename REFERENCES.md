@@ -41,7 +41,7 @@ Consider `Fn.all([read(a), read(b), read(a)])`. The worker can discover both dis
 
 ## Which responsibilities belong to Effect?
 
-The implementation links target Effect 4.2.1, the version in the [workspace catalog](pnpm-workspace.yaml).
+The implementation links target Effect 4.2.1. The [workspace catalog](pnpm-workspace.yaml) pins Effect 4.2.2 for its [provider transformer](https://github.com/Effect-TS/effect/blob/41ae3ce37fa43400c9ec758dfaaaa07ee7708e82/packages/effect/src/ai/LanguageModel.ts#L858-L969), which observes usage before structured output validation.
 
 - [ManagedRuntime](https://github.com/Effect-TS/effect/blob/97bb35b0d030a3423dd7ddb3517adfe7a1e4592b/packages/effect/src/ManagedRuntime.ts) and [LayerMap](https://github.com/Effect-TS/effect/blob/97bb35b0d030a3423dd7ddb3517adfe7a1e4592b/packages/effect/src/LayerMap.ts). A warm worker can reuse a service or acquire one by key. Test the same handler with a fresh runtime on every physical call to catch dependencies on process-local state. A cached model client can disappear; a pinned child result must survive.
 - [Scheduler](https://github.com/Effect-TS/effect/blob/97bb35b0d030a3423dd7ddb3517adfe7a1e4592b/packages/effect/src/Scheduler.ts) and [Schedule](https://github.com/Effect-TS/effect/blob/97bb35b0d030a3423dd7ddb3517adfe7a1e4592b/packages/effect/src/Schedule.ts). Distinguish running fiber tasks from deciding when to retry. Neither answers Tractorbeam's placement question: which pending calls fit together on an available worker? Draining a local scheduler cannot establish that a distributed computation has finished.
