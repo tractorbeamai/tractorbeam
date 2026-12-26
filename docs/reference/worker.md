@@ -100,7 +100,7 @@ The polling examples use an in-memory host built with private SDK modules. Resta
 
 If the connection drops while a function is running, Tractorbeam may have no way to tell whether the function finished. The original request may already have reached your provider. A timeout can't cancel a charge or undo a write.
 
-A `502`, `503` or `504` response counts as a lost connection, because a gateway can return one while your function keeps running. The attempt counts, and the engine tries again if the retry policy allows it. Any other HTTP error, such as `401` or `500`, leaves the call [`Stopped`](fn.md#inspect-missing-results) until you fix the endpoint and reopen the pipeline.
+A `502`, `503` or `504` response counts as a lost connection, because a gateway can return one while your function keeps running. So do Cloudflare's `520` to `524`, such as the `524` it returns when a worker takes longer than 125 seconds to reply. The attempt counts, and the engine tries again if the retry policy allows it. Any other HTTP error, such as `401` or `500`, leaves the call [`Stopped`](fn.md#inspect-missing-results) until you fix the endpoint and reopen the pipeline.
 
 An outbound worker retries a lost renewal or completion acknowledgement with the same assignment token. Resending a result doesn't invoke the handler again. Supervise `Worker.run` so you can restart it if a connection error ends the loop. Without an available worker, pending calls can wait indefinitely, even when you set a function timeout.
 

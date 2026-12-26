@@ -118,8 +118,11 @@ for (const [reply, status] of [
   [502, "Succeeded"],
   [503, "Succeeded"],
   [504, "Succeeded"],
+  [520, "Succeeded"],
+  [524, "Succeeded"],
   [401, "Stopped"],
   [500, "Stopped"],
+  [525, "Stopped"],
   ["invalid JSON", "Stopped"],
 ] as const) {
   it.effect(
