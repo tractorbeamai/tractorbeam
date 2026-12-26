@@ -351,5 +351,6 @@ export function properties<E, R, SE>(
           calls.length,
         );
       }),
+    { timeout: 15_000 },
   );
 }

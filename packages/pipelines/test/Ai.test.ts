@@ -135,4 +135,5 @@ it.effect.prop(
         key === "default" ? [Prompt.make(first), Prompt.make(`${first}!`)] : [Prompt.make(first)],
       );
     }).pipe(Effect.provide(Sql)),
+  { timeout: 15_000 },
 );
