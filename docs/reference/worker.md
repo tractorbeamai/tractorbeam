@@ -71,7 +71,7 @@ const Engine = LocalPipelineEngine.layerSql(Analytics, protocol).pipe(
 );
 ```
 
-For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how an engine in a Durable Object reaches a private Worker over a service binding.
+For a private endpoint, supply an HTTP client that has access to it. The [Cloudflare example](../../examples/cloudflare-push-workers/README.md) shows how an engine in a Durable Object reaches a private Worker over a service binding. For a public endpoint, authenticate each request. The [Vercel example](../../examples/vercel-worker/README.md) shares a generated secret between the engine and a Vercel Function.
 
 `WorkerHttp.toHttpEffect` returns an Effect HTTP app, and `WorkerHttp.toWebHandler` returns a Web `Request` handler. Both acquire the handlers in the current scope, so keep the scope open while you serve. With `@effect/platform-node`:
 

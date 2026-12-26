@@ -1,0 +1,8 @@
+{
+  "extends": [
+    "@tractorbeam/typescript-config/cloudflare-workers",
+    "@tractorbeam/typescript-config/effect",
+    "@tractorbeam/typescript-config/strictest"
+  ],
+  "include": ["**/*.ts"]
+}

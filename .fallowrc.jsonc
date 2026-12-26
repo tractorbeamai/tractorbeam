@@ -8,6 +8,8 @@
     "packages/*/test/*.types.ts",
     // The CLI loads these examples by convention.
     "examples/*/tractorbeam.run.ts",
+    // VercelProvider.ts bundles this handler by path.
+    "examples/vercel-worker/src/ClassifierHandler.ts",
     "scripts/test/providers.mjs",
     "scripts/test/fixtures/*.ts",
     // Harbor runs the reference solution and verifier in a trial directory.
