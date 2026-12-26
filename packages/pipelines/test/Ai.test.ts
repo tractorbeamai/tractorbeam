@@ -6,6 +6,7 @@ import * as Prompt from "effect/ai/Prompt";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -76,43 +77,55 @@ it.effect.prop(
   {
     trace: Arbitrary.schema(Traces.schema),
     question: Arbitrary.schema(Schema.String),
-    key: Arbitrary.schema(Schema.Literals(["default", "input", "id"])),
     reverse: Arbitrary.schema(Schema.Boolean),
   },
-  ({ trace, question, key, reverse }) =>
+  ({ trace, question, reverse }) =>
     Effect.gen(function* () {
       const prompts: Prompt.Prompt[] = [];
 
+      // Each answer is the position of the prompt that produced it.
       const model = yield* LanguageModel.make({
         generateText: ({ prompt }) =>
           Effect.sync(() => {
-            prompts.push(prompt);
-            return [{ type: "text" as const, text: `{"answer":${prompts.length}}` }];
+            const answer = prompts.push(prompt) - 1;
+            return [{ type: "text" as const, text: `{"answer":${answer}}` }];
           }),
         streamText: () => Stream.empty,
       });
 
       const run = (instruction: string) => {
-        const detect = Ai.generateObject("Detect", {
-          input: Traces.schema,
-          output: Schema.Struct({ answer: Schema.Int }),
-          ...(key === "default" ? {} : { key: key === "input" ? key : (["id"] as const) }),
-          prompt: (t) =>
-            Ai.prompt`${reverse ? t.id : t.details.text}:${t.details.text} ${instruction}`,
-        });
+        const detect = <N extends string>(name: N, key?: "input" | readonly ["id"]) =>
+          Ai.generateObject(name, {
+            input: Traces.schema,
+            output: Schema.Struct({ answer: Schema.Int }),
+            ...(key && { key }),
+            prompt: (t) =>
+              Ai.prompt`${name} ${reverse ? t.id : t.details.text}:${t.details.text} ${instruction}`,
+          });
+
+        const byPrompt = detect("ByPrompt");
+        const byInput = detect("ByInput", "input");
+        const byId = detect("ById", ["id"]);
 
         const pipeline = Pipeline.make("Review", {
           inboxes: [Traces],
-          functions: [detect],
+          functions: [byPrompt, byInput, byId],
           outboxes: [],
         });
 
         return Effect.gen(function* () {
           const service = yield* pipeline;
           yield* service.evaluate(Traces.insert([trace]));
-          return yield* service.evaluate(
-            Query.from(Traces).select((t) => ({ result: detect.call(t) })),
+
+          const [row] = yield* service.evaluate(
+            Query.from(Traces).select((t) => ({
+              ByPrompt: byPrompt.call(t),
+              ByInput: byInput.call(t),
+              ById: byId.call(t),
+            })),
           );
+
+          return Record.map(row!, ({ answer }) => prompts[answer]);
         }).pipe(
           Effect.provide(LocalPipelineEngine.layerSql(pipeline)),
           Effect.provideService(LanguageModel.LanguageModel, model),
@@ -121,18 +134,28 @@ it.effect.prop(
 
       const initial = yield* run(question);
       const restored = yield* run(question);
+      expect(prompts).toHaveLength(3);
       const changed = yield* run(`${question}!`);
-      expect(initial).toEqual([{ result: { answer: 1 } }]);
-      expect(restored).toEqual(initial);
-      expect(changed).toEqual([{ result: { answer: key === "default" ? 2 : 1 } }]);
+      expect(prompts).toHaveLength(4);
 
       const quote = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
       const left = yield* quote(reverse ? trace.id : trace.details.text);
       const right = yield* quote(trace.details.text);
-      const first = `${left}:${right} ${question}`;
+      const sent = (name: string) => Prompt.make(`${name} ${left}:${right} ${question}`);
 
-      expect(prompts).toEqual(
-        key === "default" ? [Prompt.make(first), Prompt.make(`${first}!`)] : [Prompt.make(first)],
-      );
+      expect(initial).toEqual({
+        ByPrompt: sent("ByPrompt"),
+        ByInput: sent("ByInput"),
+        ById: sent("ById"),
+      });
+
+      expect(restored).toEqual(initial);
+
+      expect(changed).toEqual({
+        ...initial,
+        ByPrompt: Prompt.make(`ByPrompt ${left}:${right} ${question}!`),
+      });
     }).pipe(Effect.provide(Sql)),
+  // Each case opens the engine three times and checks every kind of key.
+  { arbitrary: { runs: 7 } },
 );
