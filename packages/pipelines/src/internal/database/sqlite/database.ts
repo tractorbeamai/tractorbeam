@@ -37,13 +37,16 @@ import {
   encodeColumn,
   failure,
   type Kind,
+  noSteps,
   number,
   pick,
   prune,
   quoted,
   reads,
+  render,
   row,
   type Statement,
+  stepsOf,
   union,
   type Wanted,
 } from "./query.ts";
@@ -158,6 +161,7 @@ const extract = (payload: string, columns: Columns) =>
 const listed = (from: string, columns: Columns): Statement => ({
   sql: `(SELECT ${extract("r.value", columns) || "1"} FROM ${from} LIMIT -1)`,
   columns,
+  steps: noSteps,
 });
 
 const transient = memoize((query: Query<any>) => makeView("query", query));
@@ -225,10 +229,12 @@ function firstOf(sources: readonly Statement[], columns: Columns): Statement {
   const members = sources.map((source, index) => ({
     sql: `(SELECT ${index} AS source, ${collected(source)} AS list)`,
     columns: lists,
+    steps: source.steps,
   }));
 
   return {
     columns,
+    steps: stepsOf(sources),
     sql: `(WITH _tb_lists AS MATERIALIZED (${union(members, lists).sql}),
       _tb_ranked AS (SELECT r.value, row_number() OVER (
         PARTITION BY r.value ->> '$.key' ORDER BY l.source, r.key) AS place
@@ -237,7 +243,7 @@ function firstOf(sources: readonly Statement[], columns: Columns): Statement {
   };
 }
 
-const subquery = ({ sql, columns }: Statement): Statement => ({ sql: `(${sql})`, columns });
+const subquery = (statement: Statement): Statement => ({ ...statement, sql: `(${statement.sql})` });
 
 const Cursor = Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.Int]));
 const decodeCursor = Schema.decodeUnknownEffect(Cursor);
@@ -425,7 +431,10 @@ function make(existing?: ReadonlySet<string>) {
 
     // Binds one JSON array, however many values a statement has, since workerd allows
     // only 100 parameters and 100 kB of text.
-    const bind = ({ values }: Run, json: string) => `?1, '$[${values.push(json) - 1}]'`;
+    const bind = ({ values }: Run, json: string) => {
+      const index = values.indexOf(json);
+      return `?1, '$[${index < 0 ? values.push(json) - 1 : index}]'`;
+    };
 
     const isKept = (source: Source, { stale }: Run): source is View<unknown> =>
       "query" in source && kept.has(source) && !stale.has(source);
@@ -511,6 +520,7 @@ function make(existing?: ReadonlySet<string>) {
 
           return {
             columns: start.columns,
+            steps: stepsOf([start, edges]),
             sql: `(WITH RECURSIVE
             _tb_edges AS MATERIALIZED (SELECT parent, child FROM ${edges.sql}),
             _tb_reached(id) AS (SELECT id FROM ${start.sql}
@@ -550,13 +560,15 @@ function make(existing?: ReadonlySet<string>) {
       }
 
       // The columns matter too, since two kinds can share the same SQL.
-      const from = stringify(Array.from(sources.values(), (s) => [s.sql, ...s.columns]));
+      const from = stringify(
+        Array.from(sources.values(), (s) => [s.sql, ...s.steps.keys(), ...s.columns]),
+      );
 
       if (!view.lookups.size && shape.last?.from === from) {
         return shape.last.statement;
       }
 
-      const answers = new Map<string, { recorded: string; settled: string }>();
+      const answers = new Map<string, { recorded: Statement; settled: Statement }>();
 
       for (const name of calledFunctions(view.query)) {
         const lookup = view.lookups.get(name);
@@ -572,9 +584,16 @@ function make(existing?: ReadonlySet<string>) {
         const value = encodeColumn("r.value", values.columns.get("value")!);
 
         answers.set(name, {
-          recorded: `(SELECT r.key, ${value} AS value FROM (${values.sql}) AS r)`,
-          settled: `(SELECT s.key AS key, CASE WHEN r.key IS NOT NULL THEN ${value} END AS value
+          recorded: {
+            ...values,
+            sql: `(SELECT r.key, ${value} AS value FROM (${values.sql}) AS r)`,
+          },
+          settled: {
+            ...values,
+            steps: stepsOf([values, ended]),
+            sql: `(SELECT s.key AS key, CASE WHEN r.key IS NOT NULL THEN ${value} END AS value
           FROM (${ended.sql}) AS s LEFT JOIN (${values.sql}) AS r ON r.key = s.key)`,
+          },
         });
       }
 
@@ -608,7 +627,11 @@ function make(existing?: ReadonlySet<string>) {
       source: Statement,
       values: readonly string[] = [],
       order: readonly string[] = [],
-    ) => payload(`SELECT CAST(${collected(source, order)} AS BLOB) AS rows`, parameters(values));
+    ) =>
+      payload(
+        render({ ...source, sql: `SELECT CAST(${collected(source, order)} AS BLOB) AS rows` }),
+        parameters(values),
+      );
 
     const decode = <A>(schema: Schema.Schema<A>, payload: string) =>
       Schema.decodeEffect(codec(schema))(payload);
@@ -673,8 +696,11 @@ function make(existing?: ReadonlySet<string>) {
       const id = `json_extract(${bind(run, stringify(view.id))})`;
 
       const statement = {
-        sql: `INSERT INTO tb_versions (view_id, revision, row_data) VALUES (${id}, 1, ${collected(source)})
+        sql: render({
+          ...source,
+          sql: `INSERT INTO tb_versions (view_id, revision, row_data) VALUES (${id}, 1, ${collected(source)})
           ON CONFLICT (view_id, revision) DO UPDATE SET row_data = excluded.row_data`,
+        }),
         parameters: parameters(values),
       };
 
@@ -790,7 +816,7 @@ function make(existing?: ReadonlySet<string>) {
 
       while (true) {
         const name = `tb_view_${index++}`;
-        const ddl = `CREATE VIEW ${quoted(name)} AS ${statement.sql}`;
+        const ddl = `CREATE VIEW ${quoted(name)} AS ${render(statement)}`;
 
         const [found] = yield* sql<{ sql: string }>`SELECT sql FROM sqlite_master
           WHERE type IN ('table', 'view', 'index') AND name = ${name} COLLATE NOCASE`;
@@ -803,7 +829,7 @@ function make(existing?: ReadonlySet<string>) {
           yield* sql.unsafe(ddl);
         }
 
-        current.set(view, { sql: quoted(name), columns: statement.columns });
+        current.set(view, { ...statement, sql: quoted(name), steps: noSteps });
         break;
       }
     });
@@ -857,7 +883,14 @@ function make(existing?: ReadonlySet<string>) {
         yield* ensureTable(id, [`${quoted(key)} TEXT PRIMARY KEY NOT NULL`, ...fields].join(", "));
 
         const source = tableSource(id, columns, existing);
-        tables.set(id, { sql: source, columns, key, put: upsert(id, key, columns) });
+
+        tables.set(id, {
+          sql: source,
+          columns,
+          steps: noSteps,
+          key,
+          put: upsert(id, key, columns),
+        });
       }, DatabaseError.refail),
       defineView: Effect.fnUntraced(function* (view, sources) {
         if (view.materialized === true) {

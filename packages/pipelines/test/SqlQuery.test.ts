@@ -13,7 +13,9 @@ import { Database, table, Transaction } from "../src/internal/database/database.
 // fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
 import {
   compile,
+  noSteps,
   quoted,
+  render,
   row as encodeRow,
   type Columns,
   type Kind,
@@ -72,17 +74,24 @@ it.prop(
       const statement = compile(plan, {
         source: (name) => ({
           sql: name,
+          steps: noSteps,
           columns: new Map([
             ["id", "number"],
             ["n", "number"],
           ]),
         }),
-        answers: (name) => `(SELECT key, value FROM answers WHERE name = '${name}')`,
+        answers: (name) => ({
+          sql: `(SELECT key, value FROM answers WHERE name = '${name}')`,
+          columns: new Map(),
+          steps: noSteps,
+        }),
         key: (name) => ({ prefix: [name] }),
       });
 
       const actual = db
-        .prepare(`SELECT ${encodeRow(statement.columns, "t")} AS row FROM (${statement.sql}) AS t`)
+        .prepare(
+          `SELECT ${encodeRow(statement.columns, "t")} AS row FROM (${render(statement)}) AS t`,
+        )
         .all();
 
       const parsed = actual.map(({ row }) => encode(parse(String(row))));
@@ -162,12 +171,12 @@ function runInObject(
     }
 
     const sql = compile(query[Plan], {
-      source: (name) => ({ sql: quoted(name), columns: sources.get(name)! }),
-      answers: (name) => name,
+      source: (name) => ({ sql: quoted(name), columns: sources.get(name)!, steps: noSteps }),
+      answers: (name) => ({ sql: name, columns: new Map(), steps: noSteps }),
       key: (name) => ({ prefix: [name] }),
     });
 
-    db.exec(`CREATE VIEW results AS ${sql.sql}`);
+    db.exec(`CREATE VIEW results AS ${render(sql)}`);
     return db
       .prepare(`SELECT ${encodeRow(sql.columns, "t")} AS row FROM results AS t ORDER BY row`)
       .all()
