@@ -119,3 +119,10 @@ const decodeJson = Schema.decodeResult(json);
 export const stringify = (value: unknown) => Result.getOrThrow(encodeJson(value));
 export const parse = (text: string) => Result.getOrThrow(decodeJson(text));
 export const encode = (value: unknown) => stringify(pack(value));
+
+/**
+ * An object with its keys in the order that canonical JSON writes them. JavaScript puts
+ * keys that look like numbers first, so SQL that writes JSON must take its order from here.
+ */
+export const sortKeys = <A>(entries: Iterable<readonly [string, A]>): Record<string, A> =>
+  Object.fromEntries([...entries].sort(([a], [b]) => (a < b ? -1 : 1)));

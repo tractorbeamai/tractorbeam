@@ -20,7 +20,7 @@ import {
   Plan,
   type Query,
 } from "../query/query.ts";
-import { parse, stringify } from "../query/value.ts";
+import { parse, sortKeys, stringify } from "../query/value.ts";
 import {
   type Columns,
   compile,
@@ -238,6 +238,9 @@ function difference(before: Rows, after: Rows) {
   ];
 }
 
+// Puts a number in JSON exactly as written. TypeScript has no type for `JSON.rawJSON` yet.
+const { rawJSON: rawJson } = JSON as typeof JSON & { rawJSON: (text: string) => unknown };
+
 // SQLite's ->> turns a lone JSON surrogate into a three-byte sequence outside
 // UTF-8. Read the JSON as bytes so the driver can't replace it with U+FFFD.
 const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -312,24 +315,23 @@ export const make = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, defin
       }
     }
 
-    const write = (item: unknown): string => {
+    const ordered = (item: unknown): unknown => {
       if (typeof item === "number") {
-        return texts.get(item) ?? String(item);
+        const text = texts.get(item);
+        return text === undefined ? item : rawJson(text);
       }
 
       if (Array.isArray(item)) {
-        return `[${item.map(write).join(",")}]`;
+        return item.map(ordered);
       }
 
-      if (item === null || typeof item !== "object") {
-        return stringify(item);
-      }
-
-      const fields = Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1));
-      return `{${fields.map(([key, field]) => `${stringify(key)}:${write(field)}`).join(",")}}`;
+      return Predicate.isObject(item)
+        ? sortKeys(Object.entries(item).map(([key, field]) => [key, ordered(field)] as const))
+        : item;
     };
 
-    return write;
+    // Encodes the whole value at once, since each use of the codec has a cost.
+    return (item: unknown) => stringify(ordered(item));
   });
 
   // Binds one JSON array, however many values a statement has, since workerd allows
