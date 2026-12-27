@@ -56,8 +56,7 @@ The example starts with empty memory on every run. With [persistent storage](ref
 | --- | --- |
 | Add another dashboard using the same function and input | It can reuse the answer. |
 | Replace a provider or edit a `Fn` handler without changing its input or key | It can still reuse the old answer. |
-| Edit an `Ai.generateObject` prompt with the default key | The template changes the key. The next query needs a fresh answer. |
-| Edit that prompt with `key: "input"` | The template is excluded. The same input reuses the old outcome. |
+| Edit an `Ai.generateObject` prompt | The next query needs a fresh answer, even with `key: "input"` or an explicit field list. |
 
 For a versioned classifier, pass `{ message, version }` to the function and use both fields in its key. Make the handler use the requested version. Keep `traceId` outside the input if it doesn't affect the answer. Start with fresh storage when changing the input schema. Tractorbeam doesn't migrate stored declarations.
 

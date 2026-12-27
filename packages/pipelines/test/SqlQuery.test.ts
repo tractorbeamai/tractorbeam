@@ -232,10 +232,10 @@ it("runs four dependent windows under Durable Object SQL limits", () => {
 });
 
 it("computes the token bucket refill under Durable Object SQL limits", () => {
-  const demand = Schema.Struct({ tokens: Schema.Int });
-  const sources = policyTables("quota", demand);
+  const request = Schema.Struct({ tokens: Schema.Int });
+  const sources = policyTables("quota", request);
 
-  const bucket = tokenBucket<typeof demand.fields>({
+  const bucket = tokenBucket<typeof request.fields>({
     limit: 4,
     window: 1000,
     tokens: (d) => d.tokens,
@@ -246,8 +246,15 @@ it("computes the token bucket refill under Durable Object SQL limits", () => {
   // Three tokens spent at 1000 leave one. The next token arrives at 1250.
   expect(
     runInObject(query!, {
-      [sources.candidate.id]: [{ demand: { tokens: 2 } }],
-      [sources.admitted.id]: [{ grant: 1, at: 1000, demand: { tokens: 3 } }],
+      [sources.batch.id]: [{ request: { tokens: 2 } }],
+      [sources.physicalCalls.id]: [
+        {
+          physicalCallId: "a",
+          startedAt: 1000,
+          attempts: [{ request: { tokens: 1 } }, { request: { tokens: 1 } }],
+        },
+        { physicalCallId: "b", startedAt: 1000, attempts: [{ request: { tokens: 1 } }] },
+      ],
     }),
   ).toEqual([{ fits: true, readyAt: 1250 }]);
 });

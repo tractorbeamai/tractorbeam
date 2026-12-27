@@ -90,26 +90,26 @@ Pipelines registered with the same engine share its [resource limits](packages/p
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
-`Resource.make(name, { demand })` declares an Effect service. `demand` is a `Schema.Struct` describing one logical input's demand, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or maps input fields with `Inference.require({ tokens: "estimatedTokens" })`. A worker never acquires a resource inside `run`.
+`Resource.make(name, { request })` declares a shared budget. `request` is a `Schema.Struct` describing one logical input's request, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or projects a request with `resources: (row) => [Inference.request({ tokens: row.estimatedTokens })]`. Planning and scheduling evaluate the same expressions on decoded inputs. A worker never acquires a resource inside `run`.
 
-Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same demand schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
+Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same request schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
 
-The engine projects and validates the demand of each input when a free slot looks for work, and stops a logical call whose demand is invalid. It checks capacity again at admission and charges only the inputs it dispatches.
+The engine projects and validates the request of each input when a free slot looks for work, and stops a logical call whose request is invalid. It checks capacity again at admission and charges only the inputs it dispatches.
+
+For a pipeline reading `R.physicalCalls`, match the charges to that pipeline's physical calls and ordered attempts. Each start has one row with `physicalCallId`, `functionId`, `startedAt`, `status`, `attempts` and `usage`. Each attempt pairs its `logicalCallId` and `attempt` number with the original `request`. The accepted reply supplies an independent array of typed amounts. `R.usage` exposes those amounts as `{ physicalCallId, functionId, sequence, amount }`. A lost reply leaves the charges intact and the array empty, not a measurement of zero.
 
 ### Policies query the engine's accounting rows
 
-Each policy builds a query over five inputs. `candidate` contains the proposed batch and `clock` holds one observation of `now`. `pending` contains one demand per queued logical input. `admitted` records each demand with its grant number and admission time in milliseconds. `active` contains only grants that still hold a slot. Redelivery adds a fresh grant. Completion removes its rows from `active` and preserves them in `admitted`.
+Each policy sees the shared budget across pipelines. `batch` and `queued` contain one `{ request }` per proposed and queued input respectively. `clock` holds one observation of `now` in milliseconds. `physicalCalls` contains one `{ physicalCallId, startedAt, attempts: [{ request }] }` per start. `running` contains just the calls that still hold a slot. Completion removes a call from `running` but preserves it in `physicalCalls`. A retry adds a new physical call.
 
 ```ts
-const concurrency = Resource.policy(({ active }) => {
-  const occupancy = Query.from(active).aggregate((a) => ({
-    slots: Query.count(Query.distinct(a.grant)),
-  }));
+const concurrency = Resource.policy(({ running }) => {
+  const occupancy = Query.from(running).aggregate(() => ({ slots: Query.count() }));
   return Query.from(occupancy).select((r) => ({ eligible: Query.lt(r.slots, 8) }));
 });
 ```
 
-The [built-in policies](packages/pipelines/src/internal/scheduling/policy.ts) use the same query operators. The token bucket groups charges by grant and sums them in reverse grant order to find when the bucket will be full. The local engine runs each policy in its database, over every charge on record.
+The [built-in policies](packages/pipelines/src/internal/scheduling/policy.ts) use the same query operators. A concurrency limit counts physical calls directly. A token bucket needs the sum of the requests in each call's `attempts`, even for calls that never return usage.
 
 ### The scheduler selects one batch per free slot
 
@@ -121,9 +121,9 @@ Only the engine can admit work. Selection and encoding can suspend, so the write
 
 For outside-TI, supply time as data. A policy emits `readyAt` as an absolute timestamp. The latest bound for a candidate becomes its `recheckAt`. The engine waits for a queue change, lease expiry or the earliest future deadline across candidates. A custom scheduler that returns `undefined` without evaluating any candidates relies on queue changes or lease expiry. Timers only request another observation. Shifting all input streams by one logical step, including clock observations, must shift derived selections by one step without changing them. Committed reservations enter the next step as facts.
 
-Each physical call occupies a slot and charges usage. Resuming after a reported suspension continues the same logical attempt with a new physical ID. Even a graceful shutdown can follow an external side effect, so the engine never refunds a start.
+Each physical call occupies a slot and charges the requested amounts. Resuming after a reported suspension continues the same logical attempt with a new physical ID. Even a graceful shutdown can follow an external side effect, so the engine never refunds a start.
 
-On open, the engine loads [charges, outbound leases and reports](packages/pipelines/src/internal/storage/assignments.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP physical calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds demand or guarantees exactly-once external effects.
+On open, the engine loads [charges, outbound leases and reports](packages/pipelines/src/internal/storage/assignments.ts) before admitting work. A lease holds capacity even when its pipeline hasn't registered. The worker can renew it while waiting for registration. If the lease expires first, the engine releases the slot and reconciles the interrupted attempt when the pipeline opens. Local and direct HTTP physical calls lose their reply channel on restart, so the engine releases their slots immediately. No restart refunds capacity already spent or guarantees exactly-once external effects.
 
 ### A lease gives an outbound worker the right to report one physical call
 

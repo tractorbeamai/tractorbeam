@@ -123,7 +123,7 @@ it.effect(
     Effect.gen(function* () {
       const retrying = EmbeddingsLive.definition.toLayer({
         retry: { maxAttempts: 2 },
-        resources: [Inference.require({ tokens: "estimatedTokens" })],
+        resources: (row) => [Inference.request({ tokens: row.estimatedTokens })],
         run: ({ text }) => Effect.succeed([text.length]),
       });
 
@@ -267,25 +267,27 @@ it.effect("calls from separate inserts share a batch that continues the first in
   }),
 );
 
-it.effect("one decoded estimate can supply two demand fields", () =>
+it.effect("one decoded estimate can supply two request fields", () =>
   Effect.gen(function* () {
     const quota = Resource.make("Quota", {
-      demand: Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
+      request: Schema.Struct({ tokens: Schema.FiniteFromString, bytes: Schema.Finite }),
     });
 
     const fn = Fn.make("Count", {
       input: Schema.Struct({ estimate: Schema.FiniteFromString }),
       output: Schema.Finite,
-      resources: [quota.require({ tokens: "estimate", bytes: "estimate" })],
+      resources: ({ estimate }) => [
+        quota.request({ tokens: estimate, bytes: Query.mul(estimate, 2) }),
+      ],
       run: ({ estimate }) => Effect.succeed(estimate),
     });
 
     const queue = yield* Assignments.makeQueue(Worker.make(fn)).pipe(
       Effect.provide(
         quota.layer(
-          Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ demand }) => ({
-              fits: Query.or(Query.lt(demand.tokens, 7), Query.lt(demand.bytes, 7)),
+          Resource.policy(({ batch }) =>
+            Query.from(batch).select(({ request }) => ({
+              fits: Query.or(Query.lt(request.tokens, 7), Query.lt(request.bytes, 14)),
             })),
           ),
         ),
@@ -354,7 +356,7 @@ it.effect(
   "hard limits override preference, and interrupting a waiter leaves queued and active work intact",
   () =>
     Effect.gen(function* () {
-      const pool = Resource.make("Pool", { demand: Schema.Struct({ tokens: Schema.Finite }) });
+      const pool = Resource.make("Pool", { request: Schema.Struct({ tokens: Schema.Finite }) });
 
       const single = Fn.make("Single", {
         input: Schema.Struct({ tokens: Schema.Finite }),
@@ -368,10 +370,10 @@ it.effect(
           Layer.merge(
             Inference.layer(Resource.maxConcurrency(1)),
             pool.layer(
-              Resource.policy(({ candidate }) =>
-                Query.from(candidate).select(({ demand }) => ({
-                  eligible: Query.lt(demand.tokens, 5),
-                  score: demand.tokens,
+              Resource.policy(({ batch }) =>
+                Query.from(batch).select(({ request }) => ({
+                  eligible: Query.lt(request.tokens, 5),
+                  score: request.tokens,
                 })),
               ),
             ),
@@ -485,11 +487,11 @@ it.effect("a window closing during selection lets the next eligible batch run", 
     const queue = yield* Assignments.makeQueue(worker, storage).pipe(
       Effect.provide(
         Inference.layer(
-          Resource.policy(({ candidate, clock }) =>
+          Resource.policy(({ batch, clock }) =>
             Query.from(clock)
-              .crossJoin(candidate)
+              .crossJoin(batch)
               .select(({ left, right }) => ({
-                eligible: Query.or(Query.eq(right.demand.tokens, 2), Query.lt(left.now, 50)),
+                eligible: Query.or(Query.eq(right.request.tokens, 2), Query.lt(left.now, 50)),
               })),
           ),
         ),
@@ -605,6 +607,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     const inputs = [
       { organizationId: "a", documentId: "locked", prefix: "warm" },
       { organizationId: "a", documentId: "other", prefix: "warm" },
+      { organizationId: "a", documentId: "extra", prefix: "warm" },
       { organizationId: "b", documentId: "locked", prefix: "warm" },
       { organizationId: "b", documentId: "cold", prefix: "cold" },
       { organizationId: "b", documentId: "hot", prefix: "warm" },
@@ -614,7 +617,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     const first = yield* engine.Acquire();
     expect(first.payload).toMatchObject({ inputs: [inputs[0]] });
     const second = yield* engine.Acquire();
-    expect(second.payload).toMatchObject({ inputs: [inputs[4]] });
+    expect(second.payload).toMatchObject({ inputs: [inputs[5]] });
     const third = yield* engine.Acquire();
     expect(third.payload).toMatchObject({ inputs: [inputs[1]] });
 
@@ -623,7 +626,8 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     );
 
     yield* engine.Complete({ token: first.token, exit });
+    // No time elapsed. B still gets the next turn ahead of A's earlier queued input.
     const fourth = yield* engine.Acquire();
-    expect(fourth.payload).toMatchObject({ inputs: [inputs[2]] });
+    expect(fourth.payload).toMatchObject({ inputs: [inputs[3]] });
   }),
 );

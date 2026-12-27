@@ -1,18 +1,159 @@
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
+import type * as Response from "effect/ai/Response";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import type { Execution } from "./Execution.ts";
 import * as Fn from "./internal/fn.ts";
 import { type Children, mapField, readPath } from "./internal/query/value.ts";
+import {
+  resolveResources,
+  type Requirement,
+  type Resources,
+} from "./internal/scheduling/resource.ts";
 
-export function embed<const N extends string>(name: N, options: Fn.ExecutionOptions = {}) {
-  return Fn.make(name, {
-    ...options,
+export const Request = Schema.Struct({ estimatedInputTokens: Schema.Natural });
+
+const tokens = Schema.NullOr(Schema.Int);
+export const Usage = Schema.Struct({
+  model: Schema.NullOr(Schema.String),
+  inputTokens: Schema.NullOr(Schema.Finite),
+  uncachedInputTokens: tokens,
+  cacheReadTokens: tokens,
+  cacheWriteTokens: tokens,
+  outputTokens: tokens,
+  textTokens: tokens,
+  reasoningTokens: tokens,
+});
+
+type RecordUsage = (usage: typeof Usage.Type) => Effect.Effect<void, never, Execution>;
+type Options<I, Id extends string> = Fn.ExecutionOptions & Resources<I, Id>;
+
+function recorder(resources: readonly Requirement<never>[]): RecordUsage | undefined {
+  const tracked = resources.filter((r) => r.usageSchema === Usage);
+
+  if (tracked.length > 1) {
+    throw new TypeError("Only one resource can declare usage: Ai.Usage per AI function");
+  }
+
+  return tracked[0]?.recordUsage;
+}
+
+type Parts = readonly (Response.PartEncoded | Response.Part<{}>)[];
+
+function measurement(parts: Parts) {
+  const finish = parts.find((part) => part.type === "finish");
+
+  if (!finish) {
+    return;
+  }
+
+  const { inputTokens, outputTokens } = finish.usage;
+
+  const counts = {
+    inputTokens: inputTokens.total ?? null,
+    uncachedInputTokens: inputTokens.uncached ?? null,
+    cacheReadTokens: inputTokens.cacheRead ?? null,
+    cacheWriteTokens: inputTokens.cacheWrite ?? null,
+    outputTokens: outputTokens.total ?? null,
+    textTokens: outputTokens.text ?? null,
+    reasoningTokens: outputTokens.reasoning ?? null,
+  };
+
+  if (Object.values(counts).every((n) => n === null)) {
+    return;
+  }
+
+  const metadata = parts.find((part) => part.type === "response-metadata");
+  return { model: metadata?.modelId ?? null, ...counts };
+}
+
+const measured = Effect.fnUntraced(function* <A extends { content: Parts }, E, R>(
+  request: Effect.Effect<A, E, R>,
+  record: RecordUsage,
+) {
+  // The finish part arrives before structured output validation can reject a paid answer.
+  let usage: typeof Usage.Type | undefined;
+
+  const result = yield* request.pipe(
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- The observer belongs to this request alone.
+    Effect.provide(
+      // oxlint-disable-next-line effecttsgo/experimental-api-usage -- This hook composes with existing telemetry before decoding.
+      LanguageModel.layerProviderTransformer({
+        generateText: (send) =>
+          Effect.tap(send, (parts) =>
+            Effect.sync(() => {
+              usage = measurement(parts);
+            }),
+          ),
+        streamText: (stream) => stream,
+      }),
+    ),
+    Effect.result,
+  );
+
+  if (Result.isSuccess(result)) {
+    usage ??= measurement(result.success.content);
+  }
+
+  if (usage) {
+    yield* record(usage);
+  }
+
+  return yield* Effect.fromResult(result);
+});
+
+export function embed<const N extends string, Id extends string = never>(
+  name: N,
+  options: Options<string, Id> & {
+    readonly batch?: NonNullable<Fn.Handler<string, unknown, never>["batch"]>;
+  } = {},
+) {
+  const { batch, ...policy } = options;
+  const resources = resolveResources(Schema.String, policy.resources);
+  const record = recorder(resources);
+
+  const definition = {
+    ...policy,
+    resources,
     input: Schema.String,
     output: Schema.Array(Schema.Finite),
     error: Schema.Literal("InferenceFailed"),
     [Fn.Operation]: { name: "Ai.Embed" },
+  };
+
+  // Only an explicit batch may bypass the model's single-input resolver and its batchKey.
+  if (batch) {
+    return Fn.make(name, {
+      ...definition,
+      batch,
+      run: (texts) =>
+        Effect.gen(function* () {
+          const model = yield* EmbeddingModel.EmbeddingModel;
+          const { embeddings, usage } = yield* model.embedMany(texts);
+
+          if (record && usage.inputTokens !== undefined) {
+            yield* record({
+              model: null,
+              inputTokens: usage.inputTokens,
+              uncachedInputTokens: null,
+              cacheReadTokens: null,
+              cacheWriteTokens: null,
+              outputTokens: null,
+              textTokens: null,
+              reasoningTokens: null,
+            });
+          }
+
+          return embeddings.map(({ vector }) => Result.succeed(vector));
+        }).pipe(Effect.mapError(() => "InferenceFailed" as const)),
+    });
+  }
+
+  return Fn.make(name, {
+    ...definition,
     run: (text) =>
       EmbeddingModel.EmbeddingModel.use((model) => model.embed(text)).pipe(
         Effect.mapBoth({
@@ -60,14 +201,17 @@ export function generateObject<
   const N extends string,
   I extends Schema.Codec<unknown>,
   O extends Schema.Codec<Record<string, unknown>>,
+  Id extends string = never,
 >(
   name: N,
-  options: Fn.ExecutionOptions &
+  options: Options<I["Type"], Id> &
     Pick<Fn.Options<I, O, never>, "input" | "output" | "key"> & {
       prompt: (input: Input<I>) => ReturnType<typeof prompt>;
     },
 ) {
   const { input, output, prompt: build, ...policy } = options;
+  const resources = resolveResources(input, policy.resources);
+  const record = recorder(resources);
   const source = Symbol(name);
 
   const ref = (schema: Schema.Schema<unknown>, path: string[]): Ref => ({
@@ -95,6 +239,7 @@ export function generateObject<
 
   return Fn.make(name, {
     ...policy,
+    resources,
     input,
     output,
     [Fn.Operation]: { name: "Ai.GenerateObject", config: { strings, paths } },
@@ -109,12 +254,13 @@ export function generateObject<
           text += json + strings[i + 1]!;
         }
 
-        const response = yield* LanguageModel.generateObject({
+        const request = LanguageModel.generateObject({
           objectName: name,
           schema: output,
           prompt: text,
         });
 
+        const response = yield* record ? measured(request, record) : request;
         return response.value;
       }).pipe(Effect.mapError(() => "InferenceFailed" as const)),
   });

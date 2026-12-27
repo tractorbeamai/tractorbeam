@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { Execution, Fn, Pipeline, Worker, WorkerHttp } from "@tractorbeam/pipelines";
+import { Execution, Fn, Pipeline, Resource, Worker, WorkerHttp } from "@tractorbeam/pipelines";
 import * as Arr from "effect/Array";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -290,6 +290,72 @@ it.effect.each([
       expect(attempts).toBe(requests);
     }),
 );
+
+it.effect("worker replies retain recorded usage on failure, suspension and defect", () => {
+  const meter = Resource.make("Meter", { usage: Schema.Struct({ pages: Schema.Int }) });
+  const child = Fn.make("Child", { input: Schema.String, output: Schema.String });
+
+  const measured = Fn.make("Measured", {
+    input: Schema.String,
+    output: Schema.String,
+    error: Schema.String,
+    resources: [meter],
+    run: Effect.fnUntraced(function* (input) {
+      yield* meter.recordUsage({ pages: 2 });
+
+      if (input === "fail") {
+        return yield* Effect.fail("failed");
+      }
+
+      if (input === "die") {
+        return yield* Effect.die("private diagnostic");
+      }
+
+      return yield* child(input);
+    }),
+  });
+
+  return Effect.gen(function* () {
+    const client = yield* RpcTest.makeClient(Worker.make(measured)[Rpcs]);
+
+    const codec = measured.Live[RpcId].successSchema.pipe(
+      Schema.toCodecJson,
+      Schema.fromJsonString,
+    );
+
+    const run = Effect.fnUntraced(function* (input: string) {
+      const reply = yield* client.Measured({
+        ...assignmentIds(),
+        reportUsage: true,
+        inputs: [input],
+      });
+
+      const encoded = yield* Schema.encodeEffect(codec)(reply);
+      expect(encoded).not.toContain("private diagnostic");
+      const decoded = yield* Schema.decodeEffect(codec)(encoded);
+      return WorkerProtocol.unpack(decoded);
+    });
+
+    const usage = [{ resource: "Meter", amount: { pages: 2 } }];
+    const failure = yield* run("fail");
+    const suspended = yield* run("suspend");
+    const defect = yield* run("die");
+
+    expect(failure).toMatchObject({
+      _tag: "Replied",
+      replies: [Result.fail("failed")],
+      usage,
+    });
+
+    expect(suspended).toMatchObject({
+      _tag: "Replied",
+      replies: [{ _tag: "Suspended", requests: [{ functionId: "Child", input: "suspend" }] }],
+      usage,
+    });
+
+    expect(defect).toMatchObject({ _tag: "Rejected", usage });
+  }).pipe(Effect.provide(measured.Live));
+});
 
 it.effect("a handler defect stays out of the completion RPC", () => {
   const worker = Worker.make(EmbedTrace.toLayer(() => Effect.die("private diagnostic")));

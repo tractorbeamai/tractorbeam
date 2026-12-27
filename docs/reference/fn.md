@@ -62,9 +62,11 @@ Suppose three traces contain the same message. You want to keep all three trace 
 
 Within a pipeline, the function ID and **memo key** identify that logical call across queries, views, outboxes and parent functions. Different functions never share results. Choose what goes into the key:
 
-- Omit `key` to include the full input. For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer), the prompt template also matters.
-- `key: "input"` uses the full input even if you change the prompt.
-- `key: ["model", "text"]` uses just those fields, ignoring the prompt and other fields such as `requestId`. `key: []` gives every input the same key.
+- Omit `key` or set `key: "input"` to include the full input.
+- `key: ["model", "text"]` selects those fields and ignores others such as `requestId`.
+- `key: []` selects no input fields. Use it only when every input is interchangeable.
+
+For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer), the prompt template is always part of the memo key, regardless of which input fields you select.
 
 The engine can run the handler with any input that has the key. If you leave out `requestId`, for example, the answer must be correct regardless of which request the engine picks.
 
@@ -182,6 +184,34 @@ The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `
 - `Succeeded` carries the function's output in `status.value`, even when that value is `null`.
 - `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
 - `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.
+
+### Count attempts and retries
+
+If three messages travel in one batch and one needs a retry, the worker receives two batches. The classifier has three logical calls and four attempts. To check those counts across the stored history, evaluate `Fn.profile(Classify)` or use it in a query:
+
+```ts
+const retried = Query.from(Fn.profile(Classify))
+  .where((p) => Query.gt(p.retries, 0))
+  .select((p) => ({ logicalCalls: p.logicalCalls, attempts: p.attempts, retries: p.retries }));
+```
+
+The profile returns one row, with zeros before the first logical call. `logicalCalls` includes work still waiting for a first attempt. `succeeded` and `failed` count final outcomes. `other` counts every remaining status, including `Indeterminate`. `physicalCalls` counts batches, including those still running. `attempts` counts distinct pairs of logical call ID and attempt number. `retries` counts the pairs with an attempt number above one.
+
+To find the messages that needed another try, expand the batches and keep each retry once before looking up its input:
+
+```ts
+const retriedAttempts = Query.from(Classify.physicalCalls)
+  .unnest((p) => ({ member: p.attempts }))
+  .where((p) => Query.gt(p.member.attempt, 1))
+  .select((p) => ({ logicalCallId: p.member.logicalCallId, attempt: p.member.attempt }))
+  .distinct();
+
+const retries = Query.from(retriedAttempts)
+  .join(Classify.logicalCalls, (a, c) => eq(a.logicalCallId, c.logicalCallId))
+  .select(({ left, right }) => ({ message: right.input, attempt: left.attempt }));
+```
+
+The `distinct()` matters when a parent resumes after a child answers. One attempt can span several physical calls, all with the same logical call ID and attempt number.
 
 ### See what happened to each input
 

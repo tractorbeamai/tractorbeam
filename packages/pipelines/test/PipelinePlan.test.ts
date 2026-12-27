@@ -48,16 +48,20 @@ it.effect(
       const sql = yield* SqlClient.SqlClient;
       const schema = Schema.Struct({ text: Schema.String, estimate: Schema.Int });
       const pages = Inbox.make("Pages", { schema });
-      const model = Resource.make("Model", { demand: Schema.Struct({ tokens: Schema.Int }) });
+      const model = Resource.make("Model", { request: Schema.Struct({ tokens: Schema.Int }) });
       const calls: string[] = [];
 
       const extract = Fn.make("Extract", {
         input: schema,
         output: Schema.String,
-        resources: [model.require({ tokens: "estimate" })],
+        resources: (doc) => [
+          model.request({
+            tokens: Query.caseWhen(Query.gt(doc.estimate, 10), Query.add(doc.estimate, 3)).else(9),
+          }),
+        ],
         run: Effect.fnUntraced(function* ({ text }) {
           calls.push(text);
-          yield* model.consume({ tokens: text.length });
+          yield* model.recordUsage({ tokens: text.length });
           return text;
         }),
       });
@@ -101,13 +105,17 @@ it.effect(
       expect(plan.functions).toMatchObject([{ name: "Extract", required: 1, answered: 0 }]);
 
       expect(plan.resources).toEqual([
-        { name: "Model", functionId: "Extract", inputs: 1, demand: { tokens: 12 } },
+        { name: "Model", functionId: "Extract", inputs: 1, request: { tokens: 15 } },
       ]);
 
       const changed = yield* LocalPipelineEngine.plan(edited);
-      expect(changed.resources).toMatchObject([{ inputs: 2, demand: { tokens: 21 } }]);
+      expect(changed.resources).toMatchObject([{ inputs: 2, request: { tokens: 24 } }]);
       const history = yield* LocalPipelineEngine.inspect(library);
-      expect(history.functions).toMatchObject([{ logicalCalls: 0 }]);
+
+      expect(history.functions).toMatchObject([
+        { logicalCalls: 0, physicalCalls: 0, attempts: 0, retries: 0 },
+      ]);
+
       expect(calls).toEqual([]);
       yield* sql`PRAGMA query_only = OFF`;
 
@@ -118,15 +126,27 @@ it.effect(
 
       expect(value).toEqual([{ answer: "solar" }, { answer: "solar" }]);
       expect(calls).toEqual(["solar"]);
-      expect(report.consumption).toMatchObject([{ resource: "Model", amount: { tokens: 5 } }]);
+      expect(report.usage).toMatchObject([{ resource: "Model", amount: { tokens: 5 } }]);
       const remaining = yield* LocalPipelineEngine.plan(edited);
 
-      expect(remaining.resources).toMatchObject([{ inputs: 1, demand: { tokens: 9 } }]);
+      expect(remaining.resources).toMatchObject([{ inputs: 1, request: { tokens: 9 } }]);
+      yield* sql`PRAGMA query_only = ON`;
+      const stored = yield* LocalPipelineEngine.inspect(library);
+
+      expect(stored.functions).toMatchObject([
+        { logicalCalls: 1, physicalCalls: 1, attempts: 1, retries: 0 },
+      ]);
+
+      expect(stored.usage).toEqual([
+        { resource: "Model", field: "tokens", records: 1, measured: 1, total: 5 },
+      ]);
+
+      expect(calls).toEqual(["solar"]);
     }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );
 
 // Only numbers count, so neither a group nor a string in `extra` may add to a total.
-const demand = Schema.Struct({
+const request = Schema.Struct({
   group: Schema.String,
   tokens: Schema.Finite,
   extra: Schema.Union([Schema.Finite, Schema.String, Schema.Null]),
@@ -134,7 +154,7 @@ const demand = Schema.Struct({
 
 const Texts = Inbox.make("Texts", {
   schema: Schema.Struct({
-    ...demand.fields,
+    ...request.fields,
     reader: Schema.String,
   }),
 });
@@ -157,7 +177,7 @@ it.effect.prop(
   },
   Effect.fnUntraced(
     function* ({ rows, evaluated }) {
-      const model = Resource.make("Model", { demand });
+      const model = Resource.make("Model", { request });
       const slots = Resource.make("Slots");
 
       const score = Fn.make("Score", {
@@ -237,12 +257,12 @@ it.effect.prop(
                 name: "Model",
                 functionId: "Score",
                 inputs: created.length,
-                demand: {
+                request: {
                   tokens: total(created.map(({ tokens }) => tokens)),
                   ...(extras.length && { extra: total(extras) }),
                 },
               },
-              { name: "Slots", functionId: "Score", inputs: created.length, demand: {} },
+              { name: "Slots", functionId: "Score", inputs: created.length, request: {} },
             ]
           : [],
       );
@@ -259,7 +279,7 @@ it.effect.prop(
 
 it.effect("a resource total that overflows fails the plan, as sum fails a query", () =>
   Effect.gen(function* () {
-    const model = Resource.make("Model", { demand });
+    const model = Resource.make("Model", { request });
 
     const score = Fn.make("Score", {
       input: Texts.schema,

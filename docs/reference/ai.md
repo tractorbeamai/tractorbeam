@@ -43,19 +43,11 @@ Before you run a prompt over your data, check what each substitution sends to th
 
 ## Choose when a prompt edit needs a fresh answer
 
-If you clarify the detector's instructions, should it review all the old sessions again? By default, the next query that needs those answers asks again. If you want to keep earlier answers, choose an explicit key from the start.
+If you clarify the detector's instructions, the next query that needs those answers asks again. The prompt's literal text and the input paths you insert always participate in the **memo key**, even with `key: "input"` or `key: []`.
 
-Within a function, calls with the same **memo key** share the running call or its stored outcome. By default, both the whole input and the prompt template must match. Changing the instruction or the fields you insert asks a new question. Changing an input field that the prompt omits also requests a new answer.
+`key` selects which input values must also match to share a running call or a stored outcome. Suppose the input contains `id` and `details`, but the prompt only uses `details`. With the default key or `key: "input"`, a different `id` requests a new answer. With `key: ["details"]`, two sessions with identical details can share the answer to the same prompt.
 
-An explicit `key` leaves the template out. For example, suppose a function takes `id` and `details` and you reopen the same pipeline with a changed instruction:
-
-| `key`     | What must match          | Same input, edited prompt       |
-| --------- | ------------------------ | ------------------------------- |
-| Omitted   | Whole input and template | Ask again                       |
-| `"input"` | Whole input              | Reuse the stored outcome        |
-| `["id"]`  | Only the top-level `id`  | Reuse even if `details` changed |
-
-Use a field list only if those fields identify interchangeable inputs. `key: []` shares one outcome across all inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, include the model version in the input and in any explicit field list.
+Use a field list only if those fields identify interchangeable inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, include the model version in the input and in any explicit field list.
 
 ## Inspect a failed answer
 
@@ -64,6 +56,49 @@ A missing answer is different from `detected: false`. A successful negative answ
 Read `logicalCalls` for the input and final outcome. To see whether an earlier try failed before the model returned a valid answer, [inspect the results in `physicalCalls`](fn.md#see-what-happened-to-each-input). Reading history doesn't request another inference.
 
 `Ai.generateObject` reports typed input encoding and model errors, including invalid structured output, as `"InferenceFailed"`. After retries, calls with the same key share the stored failure too.
+
+## Track provider tokens
+
+If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account with `usage: Ai.Usage` and include the account you use in the function's `resources`. The [document index](../../examples/context/src/Library.ts) uses this pattern:
+
+```ts
+const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
+
+const Summarize = Ai.generateObject("Summarize", {
+  resources: [OpenAI],
+  input: Schema.String,
+  output: Schema.Struct({ summary: Schema.String }),
+  prompt: (text) => Ai.prompt`Summarize this page: ${text}`,
+});
+
+const tokens = Query.from(OpenAI.physicalCalls)
+  .unnest((c) => ({ amount: c.usage }))
+  .groupBy((c) => ({ functionId: c.functionId }))
+  .aggregate((c) => ({
+    input: Query.sum(c.amount.inputTokens),
+    output: Query.sum(c.amount.outputTokens),
+  }));
+```
+
+Provide `OpenAI.layer()` alongside your model service. The service selects the model and credentials. `Ai.generateObject` and explicitly batched `Ai.embed` calls use [the resource's `recordUsage` method](engines.md#compare-requests-with-usage) for you. They look for the exported `Ai.Usage` schema itself. If no resource declares it as `usage`, the function records nothing automatically. If two declare it, the function definition fails because the account is ambiguous.
+
+To limit work before the provider responds, supply your own estimate as a nonnegative whole number of input tokens. `Ai.Request` defines the field; Tractorbeam doesn't tokenize the prompt. For example, a page can need both a processing slot and a share of the account's token budget:
+
+```ts
+const Slot = Resource.make("Slot");
+const Account = Resource.make("Account", { request: Ai.Request, usage: Ai.Usage });
+
+const Label = Ai.generateObject("Label", {
+  input: Schema.Struct({ text: Schema.String, estimate: Schema.Natural }),
+  output: Schema.Struct({ label: Schema.String }),
+  resources: (page) => [Slot, Account.request({ estimatedInputTokens: page.estimate })],
+  prompt: (page) => Ai.prompt`Label this page: ${page.text}`,
+});
+```
+
+Provide both layers and [set limits](engines.md#share-a-quota-across-functions) on them. For a token bucket, use `tokens: (request) => request.estimatedInputTokens`. In `Account.physicalCalls`, each attempt's `request.estimatedInputTokens` keeps the estimate. The `usage` array holds provider measurements for the call. [Aggregate the arrays separately](engines.md#compare-requests-with-usage) to avoid counting a batch total once per input.
+
+`Ai.Usage` records `model`, `inputTokens` and `outputTokens` when available. `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `textTokens` and `reasoningTokens` break down those totals. Don't add the breakdowns to the totals. Missing fields are `null`. If the provider reports no counts, the physical call still appears with `usage: []`. Neither means zero tokens. A malformed answer can still contribute tokens before a retry succeeds. Reusing an answer adds none.
 
 ## Embed text for search
 
@@ -79,6 +114,10 @@ const searchable = Query.from(Failures).select((f) => ({
 ```
 
 Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
+
+By default, Effect groups embedding requests according to the model's `batchKey`. Its single-text response contains a vector without token counts, so `Ai.embed` adds no usage rows in this mode.
+
+To record `inputTokens` once per batch, use `Ai.embed("Embed", { resources: [OpenAI], batch: { maxSize: 8, maxWait: 0 } })`. Tractorbeam sends each batch directly to `embedMany`, bypassing the model's grouping rules. Use this only when the texts can share a provider request. A failed request fails every input in the batch. Set `maxSize: 1` to record usage while keeping requests separate.
 
 Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. `Ai.embed` takes only the text as input, so switching the model service leaves the function name and input unchanged. Tractorbeam can still reuse a vector from the previous model for the same text.
 

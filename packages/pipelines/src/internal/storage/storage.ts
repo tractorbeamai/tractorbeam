@@ -27,13 +27,17 @@ const make = Effect.fnUntraced(function* (preview: boolean) {
     openAssignments: (demands: ReadonlyMap<string, Schema.Schema<unknown>>) =>
       Assignments.make(sql, define, views, demands),
     /** The operations on one pipeline's inputs, logical and physical calls, and deliveries. */
-    openPipeline: (pipeline: string, inboxes: readonly Table<any>[]) =>
+    openPipeline: (
+      pipeline: string,
+      tables: readonly Table<any>[],
+      resources?: History.ResourceHistory,
+    ) =>
       Effect.gen(function* () {
-        for (const inbox of inboxes) {
-          yield* defineTable(inbox);
+        for (const table of tables) {
+          yield* defineTable(table);
         }
 
-        return yield* History.make(sql, define, views, pipeline);
+        return yield* History.make(sql, define, views, pipeline, resources);
       }),
   };
 });

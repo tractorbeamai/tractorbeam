@@ -1,9 +1,12 @@
-import { Ai, count, distinct, eq, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import { Ai, count, distinct, eq, Pipeline, Query, Resource, View } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 import { Pages, ReadPage } from "./Pages.ts";
 
+export const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
+
 export const Extract = Ai.generateObject("Extract", {
+  resources: [OpenAI],
   input: Schema.String,
   output: Schema.Struct({
     summary: Schema.String,

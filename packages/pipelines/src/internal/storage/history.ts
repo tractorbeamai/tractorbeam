@@ -9,6 +9,7 @@ import * as LogicalCall from "../execution/logicalCall.ts";
 import * as PhysicalCall from "../execution/physicalCall.ts";
 import type { View } from "../query/query.ts";
 import { parse, stringify } from "../query/value.ts";
+import { chargeTable } from "./assignments.ts";
 import { quoted } from "./query.ts";
 import { type Define, StorageError, write } from "./transaction.ts";
 import type { Views } from "./views.ts";
@@ -104,12 +105,21 @@ const running = Effect.fnUntraced(function* (row: RunningRow) {
   return physicalCall;
 }, StorageError.refail);
 
+export type ResourceHistory = ReadonlyMap<
+  string,
+  {
+    physicalCalls: { id: string; schema: Schema.Schema<unknown> };
+    observations: { id: string };
+  }
+>;
+
 /** The tables, views and operations behind one pipeline's logical and physical calls. */
 export const make = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   define: Define,
   views: Views,
   pipeline: string,
+  resources: ResourceHistory = new Map(),
 ) {
   const names = {
     functions: system("functions", pipeline),
@@ -369,6 +379,34 @@ FROM ${q("logicalCallStatus")} AS s`,
     views.defineRelation(id, schema, recorded);
   }
 
+  // A batch has one request per member but any number of observations. Aggregate
+  // the two independently, including starts for which no worker ever replied.
+  const resourceCalls: string[] = [];
+
+  for (const [name, { physicalCalls, observations }] of resources) {
+    const charges = quoted(chargeTable(`@tractorbeam/pipelines/Resource/${name}`));
+
+    const exists = yield* define(
+      "VIEW",
+      physicalCalls.id,
+      `AS
+SELECT p.physicalCallId, p.functionId, p.authorizedAt AS startedAt, p.status,
+  '[' || group_concat(
+    '{"attempt":' || a.attempt || ',"logicalCallId":"' || a.logicalCallId || '","request":' || c.request || '}',
+    ',' ORDER BY c.member) || ']' AS attempts,
+  (SELECT '[' || coalesce(group_concat(u.amount, ',' ORDER BY u.sequence), '') || ']'
+   FROM ${quoted(observations.id)} AS u WHERE u.physicalCallId = p.physicalCallId) AS usage
+FROM ${charges} AS c
+JOIN ${q("attempts")} AS a ON a.physicalCallId = c.physicalCallId AND a.member = c.member
+JOIN ${quoted(history.physicalCalls.id)} AS p ON p.physicalCallId = c.physicalCallId
+WHERE c.pipeline = '${pipeline.replaceAll("'", "''")}'
+GROUP BY p.physicalCallId`,
+    );
+
+    views.defineRelation(physicalCalls.id, physicalCalls.schema, exists);
+    resourceCalls.push(physicalCalls.id);
+  }
+
   // `sql(name)` would split a name at its dots.
   const {
     functions,
@@ -387,7 +425,12 @@ FROM ${q("logicalCallStatus")} AS s`,
     rows.map(({ logicalCallId }) => logicalCallId);
 
   // The relations that show how a logical call ended.
-  const outcome = [history.answers.id, history.logicalCalls.id, history.physicalCalls.id];
+  const outcome = [
+    history.answers.id,
+    history.logicalCalls.id,
+    history.physicalCalls.id,
+    ...resourceCalls,
+  ];
 
   return {
     /** Whether the file already holds this pipeline's history. */
@@ -657,6 +700,7 @@ FROM ${q("logicalCallStatus")} AS s`,
           ORDER BY key`,
         history.logicalCalls.id,
         history.physicalCalls.id,
+        ...resourceCalls,
       );
     }),
 

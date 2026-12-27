@@ -476,6 +476,19 @@ export function suite<E>(name: string, engine: Engine<E>) {
       // Three logical calls; the two "bad" rows share one key.
       expect(new Set(attempts.map((c) => c.logicalCallId)).size).toBe(3);
       expect(batches.every((batch) => batch.length <= 3)).toBe(true);
+      const profile = yield* service.evaluate(Fn.profile(score));
+
+      expect(profile).toEqual([
+        {
+          logicalCalls: 3,
+          succeeded: 2,
+          failed: 1,
+          other: 0,
+          physicalCalls: batches.length,
+          attempts: 5,
+          retries: 2,
+        },
+      ]);
     }).pipe(Effect.provide(layer(pipeline)));
   });
 
@@ -1124,6 +1137,19 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(sizes).toEqual([{ size: 5 }]);
       expect(doubles).toEqual([{ double: 10 }]);
       expect(runs).toBe(1);
+
+      const attempts = yield* service.evaluate(
+        Query.from(double.physicalCalls)
+          .unnest((call) => ({ member: call.attempts }))
+          .select(({ member }) => ({ attempt: member.attempt })),
+      );
+
+      expect(attempts).toEqual([{ attempt: 1 }, { attempt: 1 }]);
+      const profile = yield* service.evaluate(Fn.profile(double));
+
+      expect(profile).toMatchObject([
+        { logicalCalls: 1, attempts: 1, retries: 0, physicalCalls: 2 },
+      ]);
     }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))))));
   });
 
@@ -1217,7 +1243,11 @@ export function suite<E>(name: string, engine: Engine<E>) {
   );
 
   it.effect(`${name}: pipelines share a resource budget but isolate keyed rows and answers`, () => {
-    const account = Resource.make("ModelAccount");
+    const account = Resource.make("ModelAccount", {
+      request: Schema.Struct({ document: Schema.String }),
+      usage: Schema.Struct({ pages: Schema.Int }),
+    });
+
     const other = Resource.make("OtherAccount");
 
     const options = {
@@ -1226,7 +1256,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
       run: () => Clock.currentTimeMillis,
     };
 
-    const classify = Fn.make("Classify", { ...options, resources: [account] });
+    const classify = Fn.make("Classify", {
+      ...options,
+      resources: (document) => [account.request({ document })],
+      run: () => Effect.andThen(account.recordUsage({ pages: 3 }), Clock.currentTimeMillis),
+    });
+
     const embed = Fn.make("Embed", { ...options, resources: [other] });
     const members = { inboxes: [Requests], functions: [classify, embed], outboxes: [] };
     const East = Pipeline.make("East", members);
@@ -1271,6 +1306,22 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const reused = yield* east.evaluate(query);
       expect(second).toEqual([{ at: start + 1000 }]);
       expect(reused).toEqual(first);
+
+      const history = Query.from(account.physicalCalls).select((call) => call);
+      const eastCalls = yield* east.evaluate(history);
+      const westCalls = yield* west.evaluate(history);
+
+      expect(eastCalls).toMatchObject([
+        {
+          functionId: "Classify",
+          status: { _tag: "Completed" },
+          attempts: [{ attempt: 1, request: { document: a.id } }],
+          usage: [{ pages: 3 }],
+        },
+      ]);
+
+      expect(westCalls).toHaveLength(1);
+      expect(westCalls[0]!.physicalCallId).not.toEqual(eastCalls[0]!.physicalCallId);
     }).pipe(Effect.provide(Live));
   });
 

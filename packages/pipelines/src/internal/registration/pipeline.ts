@@ -21,7 +21,7 @@ import type * as PhysicalCall from "../execution/physicalCall.ts";
 import * as Fn from "../fn.ts";
 import type * as Outbox from "../outbox.ts";
 import type { Change, Fields, Query } from "../query/query.ts";
-import { ConsumptionObservers, type Consumption } from "../scheduling/resource.ts";
+import { UsageObservers, type Usage } from "../scheduling/resource.ts";
 
 export type Members<
   Inboxes extends readonly Inbox.Any[] = readonly Inbox.Any[],
@@ -176,7 +176,7 @@ type Counts = Replies & {
 
 export type Report = Counts & {
   readonly functions: readonly (Counts & { pipeline: string; functionId: string })[];
-  readonly consumption: readonly Consumption[];
+  readonly usage: readonly Usage[];
 };
 
 export type Observer = (event: Event) => Effect.Effect<void>;
@@ -213,12 +213,12 @@ export const withReport = <A, E, R>(
     const functions: Array<ReturnType<typeof counts> & { pipeline: string; functionId: string }> =
       [];
 
-    const consumption: Consumption[] = [];
+    const usage: Usage[] = [];
 
     const value = yield* self.pipe(
-      Effect.updateService(ConsumptionObservers, (listeners) => [
+      Effect.updateService(UsageObservers, (listeners) => [
         ...listeners,
-        (entry) => consumption.push(entry),
+        (entry) => usage.push(entry),
       ]),
       onEvent((event) =>
         Effect.sync(() => {
@@ -247,7 +247,7 @@ export const withReport = <A, E, R>(
       ),
     );
 
-    return { value, report: { ...total, functions, consumption } };
+    return { value, report: { ...total, functions, usage } };
   });
 
 export function emit(

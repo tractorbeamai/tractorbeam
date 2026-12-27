@@ -9,15 +9,44 @@ import * as TestClock from "effect/testing/TestClock";
 import { combine } from "../src/internal/scheduling/resource.ts";
 import { makeQueue } from "./assignments.ts";
 
+it("requests can only read scalar expressions over their own input", () => {
+  const quota = Resource.make("Quota", { request: Schema.Struct({ pages: Schema.Int }) });
+  const count = Fn.make("Count", { input: Schema.Int, output: Schema.Int });
+  const run = (n: number) => Effect.succeed(n);
+  let saved: ReturnType<typeof quota.request>;
+
+  count.toLayer({
+    resources: (n) => {
+      saved = quota.request({ pages: Query.add(n, 1) });
+      return [saved];
+    },
+    run,
+  });
+
+  expect(() => count.toLayer({ resources: [saved], run })).toThrow(/another row/);
+  expect(() => count.toLayer({ resources: () => [saved], run })).toThrow(/another row/);
+
+  expect(() =>
+    count.toLayer({ resources: (n) => [quota.request({ pages: count.call(n) })], run }),
+  ).toThrow(/scalar/);
+
+  expect(() =>
+    count.toLayer({
+      resources: (n) => [quota.request({ pages: Query.count().over({ orderBy: n }) })],
+      run,
+    }),
+  ).toThrow(/scalar/);
+});
+
 it.effect("at the eligibility deadline, earlier preferences dominate and FIFO breaks ties", () =>
   Effect.gen(function* () {
     const scores = { priority: Schema.Int, affinity: Schema.Int };
-    const gpu = Resource.make("GPU", { demand: Schema.Struct(scores) });
+    const gpu = Resource.make("GPU", { request: Schema.Struct(scores) });
 
     const render = Fn.make("Render", {
       input: Schema.Struct({ id: Schema.String, ...scores }),
       output: Schema.String,
-      resources: [gpu.require({ priority: "priority", affinity: "affinity" })],
+      resources: [gpu],
       run: ({ id }) => Effect.succeed(id),
     });
 
@@ -27,11 +56,13 @@ it.effect("at the eligibility deadline, earlier preferences dominate and FIFO br
           Resource.policy(({ clock }) =>
             Query.from(clock).select(({ now }) => ({ readyAt: Query.greatest(now, 713) })),
           ),
-          Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ demand }) => ({ score: demand.priority })),
+          Resource.policy(({ batch, queued }) =>
+            Query.from(queued)
+              .whereExists(batch, (q, b) => Query.lte(q.request.priority, b.request.priority))
+              .aggregate(() => ({ score: Query.count() })),
           ),
-          Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ demand }) => ({ score: demand.affinity })),
+          Resource.policy(({ batch }) =>
+            Query.from(batch).select(({ request }) => ({ score: request.affinity })),
           ),
         ),
       ),

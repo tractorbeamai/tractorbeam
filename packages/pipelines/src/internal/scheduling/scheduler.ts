@@ -8,7 +8,17 @@ import * as Schema from "effect/Schema";
 import { EngineError } from "../engine.ts";
 import type * as PhysicalCall from "../execution/physicalCall.ts";
 import { Requirements } from "../fn.ts";
-import { eq, type Fields, from, type Query, type Source, view } from "../query/query.ts";
+import {
+  arrayAgg,
+  eq,
+  expression,
+  type Fields,
+  from,
+  operand,
+  type Query,
+  type Source,
+  view,
+} from "../query/query.ts";
 import { project } from "../query/value.ts";
 import type { Charge, Charges } from "../storage/assignments.ts";
 import type { Storage } from "../storage/storage.ts";
@@ -91,42 +101,50 @@ type Budget = {
   key: string;
 };
 
-// One policy's decision about a candidate, over the charges recorded so far.
-// `active` names the physical calls that hold a slot.
+// One policy's decision about a batch, over the charges recorded so far.
 const decide = Effect.fnUntraced(function* (
   { listRows }: Pick<Storage["Service"], "listRows">,
   charges: Charges,
   tables: Budget["tables"],
   policy: Query<Fields>,
-  {
-    active,
-    pending,
-    candidate,
-    now,
-  }: Resource.Observation & { readonly active: readonly string[] },
+  { holders, queued, batch, now }: Resource.Observation & { readonly holders: readonly string[] },
 ) {
-  const Input = Schema.Struct({ demand: charges.schema.fields.demand });
+  const Input = Schema.Struct({ request: charges.schema.fields.request });
   const Clock = Schema.Struct({ now: Schema.Finite });
   const Id = Schema.Struct({ id: Schema.String });
-  const admitted = from(charges).select(({ grant, at, demand }) => ({ grant, at, demand }));
 
-  const held = from(charges)
+  const orderedCalls = from(charges)
+    .groupBy(({ grant, physicalCallId, startedAt }) => ({ grant, physicalCallId, startedAt }))
+    .aggregate(({ request }) => ({
+      attempts: arrayAgg(
+        expression(Input, { op: "object", keys: ["request"], args: [operand(request)] }),
+      ),
+    }));
+
+  const physicalCalls = from(orderedCalls).select(({ physicalCallId, startedAt, attempts }) => ({
+    physicalCallId,
+    startedAt,
+    attempts,
+  }));
+
+  const running = from(physicalCalls)
     .whereExists(
-      { id: "holders", schema: Id, values: active.map((id) => ({ id })) },
-      (charge, holder) => eq(charge.physicalCallId, holder.id),
+      { id: "holders", schema: Id, values: holders.map((id) => ({ id })) },
+      (call, holder) => eq(call.physicalCallId, holder.id),
     )
-    .select(({ grant, at, demand }) => ({ grant, at, demand }));
+    .select((call) => call);
 
-  const inputs = (demands: readonly unknown[]) => ({
+  const inputs = (requests: readonly unknown[]) => ({
     schema: Input,
-    values: demands.map((demand) => ({ demand })),
+    values: requests.map((request) => ({ request })),
   });
 
   const sources = new Map<string, Source>([
-    [tables.admitted.id, admitted],
-    [tables.active.id, view("active", held)],
-    [tables.pending.id, inputs(pending)],
-    [tables.candidate.id, inputs(candidate)],
+    [tables.orderedCalls.id, orderedCalls],
+    [tables.physicalCalls.id, physicalCalls],
+    [tables.running.id, view("running", running)],
+    [tables.queued.id, inputs(queued)],
+    [tables.batch.id, inputs(batch)],
     [tables.clock.id, { schema: Clock, values: [{ now }] }],
   ]);
 
@@ -190,7 +208,7 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
     items: Arr.NonEmptyReadonlyArray<Demand>,
     physicalCallId: string,
     grant: number,
-    at: number,
+    startedAt: number,
   ) => {
     const { pipeline, demands } = items[0];
 
@@ -200,10 +218,10 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
         items.map(({ demands }, member) => ({
           grant,
           member,
-          at,
+          startedAt,
           pipeline,
           physicalCallId,
-          demand: demands.get(budget)!.row,
+          request: demands.get(budget)!.row,
         })),
       ]),
     );
@@ -217,14 +235,14 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
     now: number,
   ) {
     const decisions: Resource.Decision[] = [];
-    const active = items[0].demands.size ? yield* listHolders : [];
+    const holders = items[0].demands.size ? yield* listHolders : [];
 
     for (const [budget, { plans }] of items[0].demands) {
       const observation = {
-        active,
+        holders,
         now,
-        candidate: items.map(({ demands }) => demands.get(budget)!.row),
-        pending: pending.flatMap(({ demands }) => {
+        batch: items.map(({ demands }) => demands.get(budget)!.row),
+        queued: pending.flatMap(({ demands }) => {
           const demand = demands.get(budget);
           return demand ? [demand.row] : [];
         }),

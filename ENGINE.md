@@ -114,14 +114,22 @@ The engine commits each start before dispatch and each result before acknowledge
 | --- | --- | --- |
 | Work becomes necessary | The logical call or delivery and its input, including any dependency that blocks it | Pending work can be derived again. It has spent no capacity. |
 | Before a worker can run | One physical call ID, ordered logical inputs and attempt numbers, authority to complete, expiry and all resource reservations together | The attempt counts. Recover the outstanding reservation before admitting competing work. Never infer that an unacknowledged assignment was unused. |
-| Before acknowledging a report | Validate current authority and input correspondence. Commit the reply, its effects on logical calls or deliveries, release of occupancy and a receipt together. | A repeat of the accepted report gets the same acknowledgement without executing again. A conflicting or superseded report cannot overwrite it. |
-| Authority expires without a report | Close the physical call without a known result and release occupancy once. Retain consumed demand. | Retry only with budget left, a new physical call and fresh admission. A late worker cannot change the result. |
+| Before acknowledging a report | Validate current authority and input correspondence. Commit the reply, reported usage, effects on logical calls or deliveries, release of occupancy and a receipt together. | A repeat of the accepted report gets the same acknowledgement without executing again or duplicating usage. A conflicting or superseded report cannot overwrite it. |
+| Authority expires without a report | Close the physical call without a known result and release occupancy once. Keep the resource charges. | Retry only with budget left, a new physical call and fresh admission. A late worker cannot change the result. |
 
 The scheduler proposes a batch. Only the engine can grant it, after rechecking that the work is still pending, the worker can run it and all resources allow it at the same observation. Never hold a storage transaction open across a physical call. A deployment can optimize local dispatch only if it preserves these boundaries.
 
-Keep authority private. Applications should be able to answer three questions with ordinary queries: which work is waiting and why, which physical call spent capacity, and which result did the engine accept? Use the same physical call ID in resource history and execution history. Count a batch once for concurrency and once per input for demand. Neither number establishes what a provider billed.
+Keep authority private. Applications should be able to answer three questions with ordinary queries: which work is waiting and why, which physical call spent capacity, and which result did the engine accept? Use the same physical call ID in resource history and execution history. Count a batch once for concurrency and once per input for requested quantities. Neither number establishes what a provider billed.
 
 Test the boundaries by interrupting the engine on both sides of each commit. Race two workers for the last slot, restart with a full slot and an empty token bucket, lose a completion acknowledgement, and submit a stale result after reassignment. Assert execution history, capacity and observable results together. A successful replay of a suspended parent uses a new physical call within the same logical attempt. Retrying an outbox write preserves its delivery ID. Neither mechanism guarantees that an external side effect happened only once.
+
+## Resource history belongs to a pipeline, limits to a deployment
+
+For each declared resource `R`, `R.physicalCalls` is the pipeline's canonical history of physical calls that used it. Each start adds one row with `physicalCallId`, `functionId`, `startedAt`, `status`, `attempts` and `usage`. The status tag is `Running`, `Completed` or `Indeterminate`. Each ordered attempt carries `{ logicalCallId, attempt, request }`. Preserve the request charged at start and the raw typed amounts reported in `usage`, including repeated observations. Reading history creates no demand.
+
+`R.usage` exposes one row per observation as `{ physicalCallId, functionId, sequence, amount }`. An empty `usage` array produces no rows here. It says nothing about the amount spent. A null measurement is unknown; a reported zero is known. Aggregate requests and observations independently by physical call ID. Expanding both arrays together multiplies each observation by the batch size.
+
+Policies see the resource across pipelines. `batch` and `queued` have one `{ request }` per proposed or queued input. `physicalCalls` has one `{ physicalCallId, startedAt, attempts: [{ request }] }` per start, and `running` keeps only those still occupying capacity. `clock` supplies one `{ now }` observation. A policy can count slots without expanding attempts or sum requested quantities without consulting provider usage.
 
 ## Query results preserve occurrences
 
@@ -141,13 +149,13 @@ Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `d
 
 ## Fn maps values to values and preserves multiplicity
 
-Within an authorized pipeline, [Fn](packages/pipelines/src/internal/fn.ts) prefixes the memo key with the function ID. The default key includes the whole input and, for curated functions, the function tag and static configuration. For example, a detector's template text and input paths participate in the key before a worker renders a transcript. An explicit `key` replaces this default: `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` makes every input interchangeable. These explicit choices allow reuse across prompt edits.
+Within an authorized pipeline, [Fn](packages/pipelines/src/internal/fn.ts) prefixes the memo key with the function ID. `key` selects the input fields: omitted or `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` selects none. Curated functions also include their tag and static configuration. For `Ai.generateObject`, the template text and input paths participate in every key, even `key: "input"` and `key: []`.
 
 Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a logical call or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code.
 
 Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engine sees both functions and waits for a successful render before requesting analysis. A worker can run arbitrary TypeScript in `Render`, and `Analyze` can key on the resulting string. A helper called inside a handler shares that handler's retry and recovery boundary.
 
-Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a prompt or model identifier in `key` when a change should invalidate reuse.
+Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a model version in the selected fields when changing the provider should invalidate reuse.
 
 A logical call ID stays stable across retries. A physical call ID identifies one authorized batch. Each row of `Fn.physicalCalls` lists the logical calls it served in `attempts`, with an attempt number and optional result for each. Its `status._tag` is `Running`, `Completed` or `Indeterminate`. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
 

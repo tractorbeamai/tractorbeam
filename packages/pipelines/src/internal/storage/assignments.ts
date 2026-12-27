@@ -20,17 +20,19 @@ export type Lease = {
   readonly limit: number | null;
 };
 
-const charges = (resource: string, demand: Schema.Schema<unknown>) => ({
+export const chargeTable = (resource: string) => `tb_charges/${resource}`;
+
+const charges = (resource: string, request: Schema.Schema<unknown>) => ({
   kind: "table" as const,
-  id: `tb_charges/${resource}`,
+  id: chargeTable(resource),
   schema: Schema.Struct({
     grant: Schema.Int,
     // The input's position in its batch.
     member: Schema.Int,
     pipeline: Schema.String,
     physicalCallId,
-    at: Schema.Finite,
-    demand,
+    startedAt: Schema.Finite,
+    request,
   }),
   key: ["grant", "member"],
 });
@@ -75,10 +77,10 @@ export const make = Effect.fnUntraced(function* (
   for (const table of tables.values()) {
     yield* views.defineTable(table);
 
-    // Fails if the resource's demand schema changed.
+    // Fails if the resource's request schema changed.
     yield* views.listRows(
       from(table)
-        .select(({ demand }) => ({ demand }))
+        .select(({ request }) => ({ request }))
         .distinct(),
     );
   }

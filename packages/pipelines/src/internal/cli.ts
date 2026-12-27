@@ -165,8 +165,8 @@ const showPlan = Effect.fnUntraced(function* (app: Commands, query?: Query<Field
 
   for (const resource of result.resources) {
     yield* Console.log(
-      `${resource.name} · ${resource.functionId} · estimated demand`,
-      resource.demand,
+      `${resource.name} · ${resource.functionId} · requested totals`,
+      resource.request,
     );
   }
 
@@ -259,9 +259,16 @@ const cli = Effect.gen(function* () {
 
       yield* Console.log(`${result.pipeline} · Stored history`);
       yield* Console.table(result.functions);
+
+      if (result.usage.length) {
+        yield* Console.log("Resource usage · Reported amounts only");
+        yield* Console.table(result.usage);
+      }
     }),
   ).pipe(
-    Command.withDescription("Inspect recorded logical and physical calls without starting workers"),
+    Command.withDescription(
+      "Inspect recorded logical and physical calls and resource usage without starting workers",
+    ),
     Command.withGlobalFlags([Json]),
   );
 

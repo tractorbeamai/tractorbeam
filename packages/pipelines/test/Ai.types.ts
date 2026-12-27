@@ -1,8 +1,30 @@
-import { Ai } from "@tractorbeam/pipelines";
+import { Ai, Query, Resource } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 const input = Schema.Struct({ trace: Schema.Struct({ text: Schema.String }) });
 const output = Schema.Struct({ detected: Schema.Boolean });
+
+const account = Resource.make("Account", {
+  request: Ai.Request,
+  usage: Ai.Usage,
+});
+
+Ai.embed("Fixed", { resources: () => [account.request({ estimatedInputTokens: 100 })] });
+// @ts-expect-error A text input cannot supply the account's token estimate.
+Ai.embed("Embed", { resources: [account] });
+
+Query.from(account.usage).aggregate((c) => ({
+  input: Query.sum(c.amount.inputTokens),
+  // @ts-expect-error Model IDs aren't counts.
+  model: Query.sum(c.amount.model),
+}));
+
+Ai.generateObject("Mapped", {
+  input: Schema.Struct({ text: Schema.String, estimate: Schema.Int }),
+  output,
+  resources: (row) => [account.request({ estimatedInputTokens: row.estimate })],
+  prompt: (row) => Ai.prompt`${row.text}`,
+});
 
 Ai.generateObject("Detect", {
   input,

@@ -4,6 +4,7 @@ import type * as Fn from "./internal/fn.ts";
 
 export {
   make,
+  profile,
   all,
   type Any,
   type Fn,

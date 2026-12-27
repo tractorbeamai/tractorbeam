@@ -24,6 +24,7 @@ import { encode } from "../query/value.ts";
 import { emit, type Observer } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
+import type { UsageObservers } from "../scheduling/resource.ts";
 import type { Lease } from "../storage/assignments.ts";
 import type { LogicalCallRow, Ready, Use } from "../storage/history.ts";
 import type { Storage } from "../storage/storage.ts";
@@ -72,6 +73,8 @@ type Engine = {
   storage: Storage["Service"];
   assignments: Assignments;
   observers: readonly Observer[];
+  usageObservers: typeof UsageObservers.Service;
+  resources: PipelinePlan.Resources;
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   wake: Effect.Effect<void>;
@@ -118,10 +121,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
     }).pipe(Effect.raceFirst(engine.stopped));
 
-  const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
+  const plan = yield* PipelinePlan.withHistory(storage, pipeline, engine.resources);
   const { histories, order } = plan;
 
-  const history = yield* storage.openPipeline(pipeline.name, plan.tables);
+  const history = yield* storage.openPipeline(pipeline.name, plan.tables, plan.resourceHistory);
 
   const installed = order.flatMap(({ levels }) => levels.flat());
 
@@ -428,6 +431,17 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         const ids = membersOf(running);
         const lost = yield* end(running, at, known);
 
+        if ("usage" in known && known.usage) {
+          for (const [resource, entries] of Map.groupBy(known.usage, (entry) => entry.resource)) {
+            const { observations } = plan.resourceHistory.get(resource)!;
+
+            yield* storage.createRows(
+              observations,
+              entries.map(({ amount }, sequence) => ({ physicalCallId, sequence, amount })),
+            );
+          }
+        }
+
         // Its logical calls can't go on until the pipeline reopens.
         if (PhysicalCall.Outcome.$is("Rejected")(known)) {
           yield* history.setStopReason(ids, stopReason(known.error));
@@ -648,6 +662,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         Array.from(histories.values(), ({ id, outbox }) => ({ id, outbox })),
       );
 
+      yield* plan.registerResources;
+
       const recoverable = yield* history.listRecoverableLogicalCalls;
       const interrupted = yield* history.listInterruptedPhysicalCalls;
       const recovered: LogicalCallRow[] = [...recoverable];
@@ -710,10 +726,29 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const settle = (...[running, outcome, at, completion]: Parameters<typeof finish>) =>
     finish(running, outcome, at, completion).pipe(
+      Effect.as(outcome),
       Effect.catchTag("EngineError", (error) =>
-        finish(running, PhysicalCall.Outcome.Rejected({ error }), at, completion),
+        Effect.gen(function* () {
+          const rejected = PhysicalCall.Outcome.Rejected({
+            error,
+            ...("usage" in outcome && outcome.usage && { usage: outcome.usage }),
+          });
+
+          yield* finish(running, rejected, at, completion);
+          return rejected;
+        }),
       ),
-      Effect.andThen(report(running, outcome)),
+      Effect.flatMap((committed) => {
+        if ("usage" in committed) {
+          for (const entry of committed.usage ?? []) {
+            for (const observe of engine.usageObservers) {
+              observe({ ...entry, physicalCallId: running.physicalCallId });
+            }
+          }
+        }
+
+        return report(running, committed);
+      }),
       Effect.andThen(follow),
       EngineError.refail,
     );

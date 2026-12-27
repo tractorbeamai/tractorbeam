@@ -28,6 +28,7 @@ import { Requirements } from "../fn.ts";
 import type { Fields, Query } from "../query/query.ts";
 import { Observers } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
+import { UsageObservers } from "../scheduling/resource.ts";
 import { resourceBudgets, fifo, type Item } from "../scheduling/scheduler.ts";
 import type { Lease } from "../storage/assignments.ts";
 import * as Storage from "../storage/storage.ts";
@@ -36,7 +37,8 @@ import {
   Rejected,
   type Procedure,
   Control,
-  exitCodec,
+  decodeCompletion,
+  unpack,
   InvalidCompletion,
   lostReply,
 } from "../worker/protocol.ts";
@@ -200,10 +202,15 @@ function payload(physicalCallId: string, batch: Arr.NonEmptyReadonlyArray<Physic
 
   return Effect.succeed({
     physicalCallId,
+    reportUsage: true,
     attempts: Arr.map(batch, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
     inputs: Arr.map(batch, ({ input }) => input),
     ...(results && { results }),
   });
+}
+
+function validReplyCount(outcome: ReturnType<typeof unpack>, inputs: number) {
+  return PhysicalCall.Outcome.$is("Rejected")(outcome) || outcome.replies.length === inputs;
 }
 
 // A defect reaches the caller as the cause of an EngineError.
@@ -226,8 +233,9 @@ function makeInvoker<R extends Rpc.Any>(
 
     const reply = client(rpc._tag, input).pipe(
       Effect.flatMap(Schema.decodeEffect(rpc.successSchema)),
+      Effect.map(unpack),
       Effect.filterOrFail(
-        (replies) => replies.length === input.inputs.length,
+        (outcome) => validReplyCount(outcome, input.inputs.length),
         () => Rejected.make({ reason: "WrongResultCount" }),
       ),
       Effect.catchTag("RpcClientError", (error) =>
@@ -250,9 +258,7 @@ function makeInvoker<R extends Rpc.Any>(
         : PhysicalCall.Outcome.Rejected({ error: failure(exit.cause) });
     }
 
-    return exit.value === undefined
-      ? PhysicalCall.Outcome.Unknown()
-      : PhysicalCall.Outcome.Replied({ replies: exit.value });
+    return exit.value ?? PhysicalCall.Outcome.Unknown();
   });
 }
 
@@ -262,6 +268,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
   const storage = yield* Storage.Storage;
   const observers = yield* Observers;
+  const usageObservers = yield* UsageObservers;
 
   const assignments = yield* Assignments.make(
     new Map([...worker[Worker.Resources].values()].flat().map(({ key, schema }) => [key, schema])),
@@ -333,7 +340,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       const demands = yield* Effect.result(budgets.prepare(row.functionId, attempt.input));
 
       if (Result.isFailure(demands)) {
-        refused.set({ pipeline: name, rpc, attempt }, EngineError.make({ cause: demands.failure }));
+        refused.set({ pipeline: name, rpc, attempt }, demands.failure);
       } else {
         items.push({ pipeline: name, rpc, attempt, demands: demands.success });
       }
@@ -601,24 +608,11 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         }
 
         const rpc = yield* lookup(physicalCall.functionId);
+        const outcome = yield* decodeCompletion(rpc, exit);
 
-        const reply = yield* Schema.decodeEffect(exitCodec(rpc))(exit).pipe(
-          Effect.mapError((cause) => InvalidCompletion.make({ cause })),
-        );
-
-        if (Exit.isFailure(reply)) {
-          if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
-            return yield* InvalidCompletion.make();
-          }
-        } else if (reply.value.length !== physicalCall.attempts.length) {
+        if (!validReplyCount(outcome, physicalCall.attempts.length)) {
           return yield* InvalidCompletion.make();
         }
-
-        const outcome = Exit.isSuccess(reply)
-          ? PhysicalCall.Outcome.Replied({ replies: reply.value })
-          : PhysicalCall.Outcome.Rejected({
-              error: EngineError.make({ cause: Cause.squash(reply.cause) }),
-            });
 
         return yield* exclusive(
           Effect.gen(function* () {
@@ -688,6 +682,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         storage,
         assignments,
         observers,
+        usageObservers,
+        resources: worker[Worker.Resources],
         scope,
         exclusive,
         wake,

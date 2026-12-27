@@ -1,8 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query } from "@tractorbeam/pipelines";
+import { LocalPipelineEngine, Ai, Inbox, Pipeline, Query, Resource } from "@tractorbeam/pipelines";
+import * as AiError from "effect/ai/AiError";
 import * as EmbeddingModel from "effect/ai/EmbeddingModel";
 import * as LanguageModel from "effect/ai/LanguageModel";
 import * as Prompt from "effect/ai/Prompt";
+import * as Telemetry from "effect/ai/Telemetry";
 import * as Arbitrary from "effect/Arbitrary";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -72,8 +74,195 @@ it.effect("two traces with the same text share one embedding", () =>
   }),
 );
 
+it("rejects ambiguous AI usage attribution", () => {
+  const a = Resource.make("A", { usage: Ai.Usage });
+  const b = Resource.make("B", { usage: Ai.Usage });
+
+  expect(() => Ai.embed("Embed", { resources: [a, b] })).toThrow(/one resource/);
+});
+
+it.effect("usage recording respects the embedding model's request isolation", () =>
+  Effect.gen(function* () {
+    const account = Resource.make("Account", { usage: Ai.Usage });
+    const embed = Ai.embed("Embed", { resources: [account] });
+    const texts = Inbox.make("Texts", { initial: [{ text: "good" }, { text: "bad" }] });
+    const search = Pipeline.make("Search", { inboxes: [texts], functions: [embed] });
+
+    const model = yield* EmbeddingModel.make({
+      batchKey: () => Symbol(),
+      embedMany: ({ inputs }) =>
+        inputs.includes("bad")
+          ? Effect.fail(
+              AiError.make({
+                module: "Test",
+                method: "embedMany",
+                reason: AiError.InvalidOutputError.make({ description: "Bad input" }),
+              }),
+            )
+          : Effect.succeed({ results: inputs.map(() => [1]), usage: { inputTokens: 3 } }),
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* search;
+
+      const rows = yield* service.evaluate(
+        Query.from(texts).select((t) => ({ text: t.text, vector: embed.call(t.text) })),
+      );
+
+      expect(rows).toEqual([{ text: "good", vector: [1] }]);
+      const usage = yield* service.evaluate(Query.from(account.usage).select((u) => u.amount));
+      expect(usage).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(search).pipe(Layer.provide([Sql, account.layer()])),
+      ),
+      Effect.provideService(EmbeddingModel.EmbeddingModel, model),
+    );
+  }),
+);
+
+it.effect("records a provider batch once, even when several rows reuse its vectors", () =>
+  Effect.gen(function* () {
+    const account = Resource.make("Account", { usage: Ai.Usage });
+    const embed = Ai.embed("Embed", { resources: [account], batch: { maxSize: 8, maxWait: 0 } });
+    const search = Pipeline.make("Search", { inboxes: [Traces], functions: [embed] });
+    const sizes: number[] = [];
+
+    const model = yield* EmbeddingModel.make({
+      embedMany: ({ inputs }) =>
+        Effect.sync(() => {
+          sizes.push(inputs.length);
+          return {
+            results: inputs.map((text) => [text.length]),
+            usage: { inputTokens: sizes.length === 1 ? 17 : undefined },
+          };
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const service = yield* search;
+
+      yield* service.evaluate(
+        Traces.insert(["a", "bbb", "a"].map((text, i) => ({ id: String(i), details: { text } }))),
+      );
+
+      const query = Query.from(Traces).select((t) => ({ vector: embed.call(t.details.text) }));
+      const vectors = yield* service.evaluate(query);
+      expect(vectors.map((v) => v.vector[0]).toSorted()).toEqual([1, 1, 3]);
+      yield* service.evaluate(Traces.insert([{ id: "new", details: { text: "more" } }]));
+      yield* service.evaluate(query);
+      const rows = yield* service.evaluate(Query.from(account.usage).select((c) => c.amount));
+      expect(sizes).toEqual([2, 1]);
+      expect(rows).toMatchObject([{ inputTokens: 17, outputTokens: null, model: null }]);
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(search).pipe(Layer.provide([Sql, account.layer()])),
+      ),
+      Effect.provideService(EmbeddingModel.EmbeddingModel, model),
+    );
+  }),
+);
+
+it.effect("reports invalid answers and retries only to the bound resource", () =>
+  Effect.gen(function* () {
+    const account = Resource.make("Account", {
+      request: Ai.Request,
+      usage: Ai.Usage,
+    });
+
+    const other = Resource.make("Other", { usage: Schema.Struct(Ai.Usage.fields) });
+
+    const docs = Inbox.make("Docs", {
+      schema: Schema.Struct({ text: Schema.String, estimate: Schema.Int }),
+      initial: [{ text: "timeout", estimate: 120 }],
+    });
+
+    let declarations = 0;
+
+    const detect = Ai.generateObject("Detect", {
+      input: docs.schema,
+      output: Schema.Struct({ answer: Schema.Int }),
+      retry: { maxAttempts: 2 },
+      resources: (doc) => {
+        declarations++;
+        return [other, account.request({ estimatedInputTokens: doc.estimate })];
+      },
+      prompt: (d) => Ai.prompt`${d.text}`,
+    });
+
+    const pipeline = Pipeline.make("Review", { inboxes: [docs], functions: [detect] });
+    let calls = 0;
+    let spans = 0;
+
+    const model = yield* LanguageModel.make({
+      generateText: () =>
+        Effect.sync(() => [
+          { type: "response-metadata" as const, modelId: "test-model" },
+          { type: "text" as const, text: ++calls === 1 ? "{}" : '{"answer":1}' },
+          {
+            type: "finish" as const,
+            reason: "stop" as const,
+            usage: {
+              inputTokens: { total: 13, uncached: 9, cacheRead: 4, cacheWrite: 0 },
+              outputTokens: {
+                total: calls === 1 ? undefined : 5,
+                text: undefined,
+                reasoning: undefined,
+              },
+            },
+          },
+        ]),
+      streamText: () => Stream.empty,
+    }).pipe(
+      Effect.provideService(Telemetry.CurrentSpanTransformer, () => {
+        spans++;
+      }),
+    );
+
+    const run = Effect.gen(function* () {
+      const service = yield* pipeline;
+
+      const results = yield* service.evaluate(
+        Query.from(docs).select((row) => ({ result: detect.call(row) })),
+      );
+
+      expect(results).toEqual([{ result: { answer: 1 } }]);
+
+      const untracked = yield* service.evaluate(Query.from(other.usage).select((c) => c.amount));
+
+      expect(untracked).toEqual([]);
+      return yield* service.evaluate(Query.from(account.usage).select((c) => c.amount));
+    }).pipe(
+      Effect.provide(
+        LocalPipelineEngine.layerSql(pipeline).pipe(
+          Layer.provide([account.layer(), other.layer()]),
+        ),
+      ),
+      Effect.provideService(LanguageModel.LanguageModel, model),
+      Pipeline.withReport,
+    );
+
+    const first = yield* run;
+    const reused = yield* run;
+    expect(declarations).toBe(1);
+    expect(calls).toBe(2);
+    expect(spans).toBe(2);
+    expect(first.report.usage).toHaveLength(2);
+    expect(reused.report.usage).toEqual([]);
+    expect(reused.value).toHaveLength(2);
+
+    expect(reused.value).toContainEqual(
+      expect.objectContaining({ model: "test-model", outputTokens: null, cacheWriteTokens: 0 }),
+    );
+
+    expect(reused.value).toContainEqual(
+      expect.objectContaining({ inputTokens: 13, cacheReadTokens: 4, outputTokens: 5 }),
+    );
+  }).pipe(Effect.provide(Sql)),
+);
+
 it.effect.prop(
-  "a changed prompt reuses a stored answer only with an explicit input key",
+  "a changed prompt invalidates stored answers for default, whole-input and field keys",
   {
     trace: Arbitrary.schema(Traces.schema),
     question: Arbitrary.schema(Schema.String),
@@ -136,7 +325,7 @@ it.effect.prop(
       const restored = yield* run(question);
       expect(prompts).toHaveLength(3);
       const changed = yield* run(`${question}!`);
-      expect(prompts).toHaveLength(4);
+      expect(prompts).toHaveLength(6);
 
       const quote = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
       const left = yield* quote(reverse ? trace.id : trace.details.text);
@@ -152,8 +341,9 @@ it.effect.prop(
       expect(restored).toEqual(initial);
 
       expect(changed).toEqual({
-        ...initial,
         ByPrompt: Prompt.make(`ByPrompt ${left}:${right} ${question}!`),
+        ByInput: Prompt.make(`ByInput ${left}:${right} ${question}!`),
+        ById: Prompt.make(`ById ${left}:${right} ${question}!`),
       });
     }).pipe(Effect.provide(Sql)),
   // Each case opens the engine three times and checks every kind of key.

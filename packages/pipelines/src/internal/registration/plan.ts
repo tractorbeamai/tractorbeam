@@ -3,6 +3,7 @@ import * as Graph from "effect/Graph";
 import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 
 import { EngineError } from "../engine.ts";
 import * as LogicalCall from "../execution/logicalCall.ts";
@@ -25,6 +26,7 @@ import {
   type View,
   view,
 } from "../query/query.ts";
+import { type Requirement, resourcePhysicalCalls, usageTable } from "../scheduling/resource.ts";
 import { relations, type Use } from "../storage/history.ts";
 import type { Storage } from "../storage/storage.ts";
 import { demand } from "./demand.ts";
@@ -163,8 +165,116 @@ function history(
   };
 }
 
+export type UsageSource = Pick<Requirement<never>, "name" | "usage" | "physicalCalls">;
+export type Resources = ReadonlyMap<string, readonly UsageSource[]>;
+
+// Inspection can run without the worker. Even a field with only null observations
+// needs its declared numeric type to distinguish an unknown total from a label.
+function usageCatalog(pipeline: string) {
+  return {
+    kind: "table" as const,
+    id: `tb_usage/${escape(pipeline)}`,
+    schema: Schema.Struct({
+      functionId: Schema.String,
+      name: Schema.String,
+      fields: Schema.Array(Schema.String),
+    }),
+    key: ["functionId", "name"],
+  };
+}
+
+function numeric(ast: SchemaAST.AST): boolean {
+  return (
+    SchemaAST.isNumber(ast) ||
+    (SchemaAST.isLiteral(ast) && typeof ast.literal === "number") ||
+    (SchemaAST.isUnion(ast) &&
+      ast.types.every((t) => SchemaAST.isNull(t) || SchemaAST.isUndefined(t) || numeric(t)))
+  );
+}
+
+function numericFields(amount: Schema.Struct<Fields>) {
+  return Object.keys(amount.fields).filter((key) => numeric(amount.fields[key]!.ast));
+}
+
+// A worker can move to a new resource. Keep earlier observations readable without
+// applying the new worker's request expressions to historical inputs.
+export const withHistory = Effect.fnUntraced(function* (
+  storage: Storage["Service"],
+  pipeline: Pipeline.LogicalPlan,
+  declared: Resources,
+) {
+  const catalog = usageCatalog(pipeline.name);
+  yield* storage.defineTable(catalog);
+  const stored = yield* storage.listRows(from(catalog).select((row) => row));
+  const resources = new Map(declared);
+  const added = [];
+
+  for (const { id } of pipeline.functions) {
+    for (const { name, usage } of declared.get(id) ?? []) {
+      if (!stored.some((row) => row.functionId === id && row.name === name)) {
+        added.push({ functionId: id, name, fields: numericFields(usage.schema.fields.amount) });
+      }
+    }
+  }
+
+  for (const { functionId, name, fields } of stored) {
+    const known = resources.get(functionId) ?? [];
+
+    if (known.some((resource) => resource.name === name)) {
+      continue;
+    }
+
+    const options = { parseOptions: { onExcessProperty: "preserve" as const } };
+
+    const amount = Schema.Struct(
+      Object.fromEntries(
+        fields.map((field) => [field, Schema.Finite.pipe(Schema.NullOr, Schema.optionalKey)]),
+      ),
+    ).annotate(options);
+
+    resources.set(functionId, [
+      ...known,
+      {
+        name,
+        usage: usageTable(name, amount),
+        physicalCalls: resourcePhysicalCalls(name, Schema.Struct({}).annotate(options), amount),
+      },
+    ]);
+  }
+
+  const plan = yield* Effect.fromResult(make(pipeline, resources));
+  return {
+    ...plan,
+    registerResources: added.length ? storage.createRows(catalog, added) : Effect.void,
+  };
+});
+
+function resourceRelations(name: Name, resource: UsageSource) {
+  const { amount, physicalCallId, sequence } = resource.usage.schema.fields;
+  return {
+    fields: numericFields(amount),
+    physicalCalls: {
+      ...resource.physicalCalls,
+      id: name("resourcePhysicalCalls", resource.name),
+      schema: Schema.Struct(Rec.map(resource.physicalCalls.schema.fields, Schema.toType)),
+    },
+    observations: {
+      kind: "table" as const,
+      id: name("usage", resource.name),
+      schema: Schema.Struct({
+        physicalCallId,
+        sequence,
+        amount: Schema.Struct(Rec.map(amount.fields, Schema.toType)).annotate({
+          parseOptions: { onExcessProperty: "preserve" },
+        }),
+      }),
+      key: ["physicalCallId", "sequence"],
+    },
+  };
+}
+
 /** The relations and queries a pipeline declares, in the order to evaluate them. */
-export function make(pipeline: Pipeline.LogicalPlan) {
+export function make(pipeline: Pipeline.LogicalPlan, resources: Resources = new Map()) {
   const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
 
   const inboxes = new Map(pipeline.inboxes.map((item) => [item.id, inbox(name, item)]));
@@ -195,8 +305,29 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   );
 
   const historyReads = new Map<string, Query<Fields>>();
+  const resourceHistory = new Map<string, ReturnType<typeof resourceRelations>>();
 
   for (const fn of pipeline.functions) {
+    for (const resource of resources.get(fn.id) ?? []) {
+      if (!resourceHistory.has(resource.name)) {
+        const relations = resourceRelations(name, resource);
+        const { physicalCalls, observations } = relations;
+        resourceHistory.set(resource.name, relations);
+
+        historyReads.set(
+          resource.physicalCalls.id,
+          from(physicalCalls).select((row) => row),
+        );
+
+        historyReads.set(
+          resource.usage.id,
+          from(observations)
+            .join(stored.physicalCalls, (u, p) => eq(u.physicalCallId, p.physicalCallId))
+            .select(({ left, right }) => ({ ...left, functionId: right.functionId })),
+        );
+      }
+    }
+
     const { logicalCalls, physicalCalls } = histories.get(fn.id)!;
     historyReads.set(fn.logicalCalls.id, LogicalCall.visible(logicalCalls));
 
@@ -264,7 +395,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     ...pipeline.outboxes.map((outbox) => ({ ...install("outbox", outbox), outbox: outbox.id })),
   ];
 
-  const order = ordered(pipeline, plans, views);
+  const order = ordered(pipeline, plans, views, resources);
 
   // Settle each view once, before its readers, in first-use order.
   const upstream = (query: Query<Fields>) => {
@@ -362,6 +493,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   return Result.map(order, (order) => ({
     id: pipeline.name,
+    resourceHistory,
     inboxes,
     functions,
     histories,
@@ -373,7 +505,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     finite,
     current,
     memoKey,
-    tables: Array.from(inboxes.values(), ({ table }) => table),
+    tables: [
+      ...Array.from(inboxes.values(), ({ table }) => table),
+      ...Array.from(resourceHistory.values(), ({ observations }) => observations),
+    ],
   }));
 }
 
@@ -382,6 +517,7 @@ function ordered(
   pipeline: Pipeline.LogicalPlan,
   plans: readonly Installed[],
   views: ReadonlyMap<string, Calling>,
+  resources: Resources,
 ): Result.Result<readonly Installed[], EngineError> {
   // The views and outboxes that each name in a query depends on. A function's
   // history depends on everything that calls the function.
@@ -407,6 +543,12 @@ function ordered(
 
     for (const { id } of [fn.logicalCalls, fn.physicalCalls, fn.dependencies]) {
       producers.set(id, callers);
+    }
+
+    for (const { usage, physicalCalls } of resources.get(fn.id) ?? []) {
+      for (const { id } of [usage, physicalCalls]) {
+        producers.set(id, [...(producers.get(id) ?? []), ...callers]);
+      }
     }
   }
 

@@ -13,13 +13,33 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-import { executionFields, ParentSpan } from "../execution/physicalCall.ts";
+import { EngineError } from "../engine.ts";
+import {
+  executionFields,
+  type Measurement,
+  Outcome,
+  ParentSpan,
+} from "../execution/physicalCall.ts";
 import type { Results, Suspended } from "../execution/replay.ts";
 
 // The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
 export class Rejected extends Schema.TaggedError<Rejected>(
   "@tractorbeam/pipelines/WorkerProtocol/Rejected",
 )("Rejected", { reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]) }) {}
+
+type Replies<O, E> = readonly (Result.Result<O, E> | typeof Suspended.Type)[];
+type Response<O, E> =
+  | Replies<O, E>
+  | { readonly replies: Replies<O, E>; readonly usage: readonly Measurement[] }
+  | { readonly defect: true; readonly usage: readonly Measurement[] };
+
+export const unpack = <O, E>(response: Response<O, E>) =>
+  "defect" in response
+    ? Outcome.Rejected({
+        error: EngineError.make({ cause: "Handler defect" }),
+        usage: response.usage,
+      })
+    : Outcome.Replied("replies" in response ? response : { replies: response });
 
 // One RPC represents one physical call. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
@@ -36,12 +56,21 @@ export type PhysicalRpc<
   Schema.Codec<
     Schema.Struct.Type<typeof executionFields> & {
       readonly results?: typeof Results.Type | undefined;
+      readonly reportUsage?: boolean;
       readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
     }
   >,
-  Schema.Codec<readonly (Result.Result<O, E> | typeof Suspended.Type)[]>,
+  Schema.Codec<Response<O, E>>,
   typeof Rejected
 >;
+
+export function response<S extends Schema.Top>(replies: S, measurement: Schema.Codec<Measurement>) {
+  return Schema.Union([
+    replies,
+    Schema.Struct({ replies, usage: Schema.Array(measurement) }),
+    Schema.Struct({ defect: Schema.Literal(true), usage: Schema.NonEmptyArray(measurement) }),
+  ]);
+}
 
 export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
   name: N,
@@ -50,14 +79,19 @@ export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
     output: Schema.Schema<O>;
     error: Schema.Schema<E>;
   },
+  measurement: Schema.Codec<Measurement> = Schema.Never,
 ) {
   return Rpc.make(name, {
     payload: {
       ...executionFields,
+      reportUsage: Schema.optionalKey(Schema.Boolean),
       results: Schema.optionalKey(Schema.Never),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
-    success: Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+    success: response(
+      Schema.Array(Schema.Result(Schema.toType(fn.output), Schema.toType(fn.error))),
+      measurement,
+    ),
     error: Rejected,
   });
 }
@@ -102,6 +136,22 @@ export const Control = RpcGroup.make(
 );
 
 export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
+
+export const decodeCompletion = Effect.fnUntraced(function* (rpc: Procedure, exit: Schema.Json) {
+  const reply = yield* Schema.decodeEffect(exitCodec(rpc))(exit).pipe(
+    Effect.mapError((cause) => InvalidCompletion.make({ cause })),
+  );
+
+  if (Exit.isSuccess(reply)) {
+    return unpack(reply.value);
+  }
+
+  if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
+    return yield* InvalidCompletion.make();
+  }
+
+  return Outcome.Rejected({ error: EngineError.make({ cause: Cause.squash(reply.cause) }) });
+});
 
 // The peer may have handled the request: the connection or body was lost, or a
 // gateway answered for it. Cloudflare uses 520 to 524 when it can't reach a server

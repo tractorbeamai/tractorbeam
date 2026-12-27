@@ -10,6 +10,7 @@ import { type Retry, validateRetry } from "./execution/logicalCall.ts";
 import {
   Execution,
   logicalCallId,
+  type Measurement,
   physicalCallId,
   physicalCalls,
 } from "./execution/physicalCall.ts";
@@ -20,10 +21,27 @@ import {
   Results,
   Suspended,
 } from "./execution/replay.ts";
-import { ExpressionTypeId, expression, type Expression, type KeyParts } from "./query/query.ts";
+import {
+  ExpressionTypeId,
+  expression,
+  type Expression,
+  type KeyParts,
+  from,
+  count,
+  eq,
+  gt,
+  sub,
+  caseWhen,
+  type Query,
+} from "./query/query.ts";
 import { project } from "./query/value.ts";
-import type { Requirement } from "./scheduling/resource.ts";
-import { batchRpc, type PhysicalRpc, Rejected } from "./worker/protocol.ts";
+import {
+  resolveResources,
+  UsageObservers,
+  type Resources,
+  type Requirement,
+} from "./scheduling/resource.ts";
+import { batchRpc, type PhysicalRpc, Rejected, response } from "./worker/protocol.ts";
 import * as Worker from "./worker/worker.ts";
 
 export { all } from "./execution/replay.ts";
@@ -57,9 +75,6 @@ export type ExecutionOptions = {
 };
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
-type Resources<I, Id extends string> = {
-  readonly resources?: readonly Requirement<NoInfer<I>, Id>[];
-};
 type Single<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
 type Batched<I, O, E, R, Id extends string = string> = ExecutionOptions &
@@ -82,7 +97,7 @@ export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema
   error?: E;
   [Operation]?: { readonly name: string; readonly config?: Schema.JsonObject };
   // Equal keys within this function must designate interchangeable inputs.
-  // Explicit keys omit static configuration. An empty projection gives one key for all rows.
+  // A projection selects input fields only. The operation and its configuration always count.
   key?: "input" | Key<NoInfer<I["Type"]>>;
 };
 
@@ -136,14 +151,72 @@ function historyTables<
   } as const;
 }
 
+type Batches<O extends Schema.Top, E extends Schema.Top> = Query<
+  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "attempts">
+>;
+
+// A parent can resume in another physical call without spending another attempt.
+function byAttempt<O extends Schema.Top, E extends Schema.Top>(batches: Batches<O, E>) {
+  return from(batches)
+    .unnest((batch) => ({ member: batch.attempts }))
+    .groupBy(({ member }) => ({ logicalCallId: member.logicalCallId, attempt: member.attempt }))
+    .aggregate(() => ({ physicalCalls: count() }));
+}
+
+/** One row of cumulative execution counts. */
+export function profile<
+  N extends string,
+  I extends Schema.Top,
+  O extends Schema.Top,
+  E extends Schema.Top,
+>(fn: Fn<N, I, O, E>) {
+  return summarize(
+    from(fn.logicalCalls).select(({ status }) => ({ tag: status._tag })),
+    from(fn.physicalCalls).select(({ attempts }) => ({ attempts })),
+  );
+}
+
+export function summarize<O extends Schema.Top, E extends Schema.Top>(
+  outcomes: Query<{ tag: Schema.Schema<string> }>,
+  batches: Batches<O, E>,
+) {
+  const logical = from(outcomes).aggregate(({ tag }) => ({
+    logicalCalls: count(),
+    succeeded: count(caseWhen(eq(tag, "Succeeded"), 1).else(null)),
+    failed: count(caseWhen(eq(tag, "Failed"), 1).else(null)),
+  }));
+
+  const totals = from(byAttempt(batches)).aggregate(({ attempt }) => ({
+    attempts: count(),
+    retries: count(caseWhen(gt(attempt, 1), 1).else(null)),
+  }));
+
+  const starts = from(batches).aggregate(() => ({ physicalCalls: count() }));
+
+  return from(logical)
+    .crossJoin(starts)
+    .crossJoin(totals)
+    .select(({ left, right }) => ({
+      logicalCalls: left.left.logicalCalls,
+      succeeded: left.left.succeeded,
+      failed: left.left.failed,
+      other: sub(sub(left.left.logicalCalls, left.left.succeeded), left.left.failed),
+      physicalCalls: left.right.physicalCalls,
+      attempts: right.attempts,
+      retries: right.retries,
+    }));
+}
+
 function single<N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
+  measurement: Schema.Codec<Measurement> = Schema.Never,
 ) {
   const rpc = batchRpc(name, fn);
+  const replies = Schema.Array(Schema.Union([rpc.successSchema.members[0].value, Suspended]));
   return rpc
     .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
-    .setSuccess(Schema.Array(Schema.Union([rpc.successSchema.value, Suspended])));
+    .setSuccess(response(replies, measurement));
 }
 
 interface Contract<
@@ -170,11 +243,10 @@ export interface Logical extends Contract {
 export function keyParts(fn: Logical): KeyParts {
   const operation = fn[Operation];
 
-  if (fn.key === undefined && operation) {
-    return { prefix: [fn.id, operation.name, operation.config ?? null] };
-  }
-
-  return { prefix: [fn.id], ...(Array.isArray(fn.key) && { fields: fn.key }) };
+  return {
+    prefix: operation ? [fn.id, operation.name, operation.config ?? null] : [fn.id],
+    ...(Array.isArray(fn.key) && { fields: fn.key }),
+  };
 }
 
 export interface Fn<
@@ -348,25 +420,63 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     // scoped acquisition and idle teardown. Separate warm-worker placement from local reuse.
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
-    const { deterministic = false, batch, timeout, retry, resources } = handler;
+    const { deterministic = false, batch, timeout, retry } = handler;
+    const resources = resolveResources(input, handler.resources);
 
     if (retry) {
       validateRetry(name, retry);
     }
 
+    const measurement = Schema.toType(
+      Schema.Union(
+        resources.map(({ name, usage }) =>
+          Schema.Struct({
+            resource: Schema.Literal(name),
+            amount: usage.schema.fields.amount,
+          }),
+        ),
+      ),
+    );
+
     const rpc: PhysicalRpc<N, S, O["Type"], E> = (
-      batch ? batchRpc(name, logical) : definition[Worker.RpcId]
+      batch ? batchRpc(name, logical, measurement) : single(name, logical, measurement)
     ).annotate(Requirements, {
       deterministic,
       batch,
-      ...(resources && { resources: resources.map(({ key, fields }) => ({ key, fields })) }),
+      ...(resources.length > 0 && {
+        resources: resources.map(({ key, fields }) => ({ key, fields })),
+      }),
       ...(timeout !== undefined && { timeout }),
       retry: retry ?? defaultRetry,
     });
 
-    return Worker.handlerLayer(definition, rpc, resources ?? [], (assignment) =>
-      Effect.scoped(executeBatch(handler, assignment)),
-    );
+    return Worker.handlerLayer(definition, rpc, resources, ({ reportUsage, ...assignment }) => {
+      const execute = Effect.scoped(executeBatch(handler, assignment));
+
+      if (!reportUsage || !resources.length) {
+        return execute;
+      }
+
+      const usage: Measurement[] = [];
+      return execute.pipe(
+        Effect.updateService(UsageObservers, (listeners) => [
+          (entry) => {
+            if (resources.some((r) => r.name === entry.resource)) {
+              usage.push({ resource: entry.resource, amount: entry.amount });
+            } else {
+              for (const observe of listeners) {
+                observe(entry);
+              }
+            }
+          },
+        ]),
+        Effect.map((replies) => (usage.length ? { replies, usage } : replies)),
+        // A worker can report incurred costs without exposing a private diagnostic.
+        Effect.catchDefect((defect) =>
+          usage.length ? Effect.succeed({ defect: true as const, usage }) : Effect.die(defect),
+        ),
+      );
+    });
   }
 
   return definition;

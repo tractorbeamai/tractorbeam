@@ -71,12 +71,15 @@ export type Attempt = {
   results?: typeof Results.Type;
 };
 
+export type Measurement = { readonly resource: string; readonly amount: unknown };
+
 export type Outcome = Data.TaggedEnum<{
   Replied: {
     readonly replies: readonly (Result.Result<unknown, unknown> | typeof Suspended.Type)[];
+    readonly usage?: readonly Measurement[];
   };
   Unknown: {};
-  Rejected: { readonly error: EngineError };
+  Rejected: { readonly error: EngineError; readonly usage?: readonly Measurement[] };
 }>;
 export const Outcome = Data.taggedEnum<Outcome>();
 

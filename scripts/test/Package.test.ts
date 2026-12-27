@@ -140,7 +140,7 @@ it("packs the SDK and its matching guides without local project state", () => {
 
   const { dependencies, peerDependencies, license } = JSON.parse(packed("package.json"));
   expect(license).toBe("Apache-2.0");
-  expect(peerDependencies).toStrictEqual({ effect: "^4.2.1" });
+  expect(peerDependencies).toStrictEqual({ effect: "^4.2.2" });
 
   expect(Object.keys(dependencies)).toStrictEqual(["@effect/platform-node-shared"]);
 
@@ -377,8 +377,26 @@ it("separates JSON verification reports from program output", () => {
     report: { physicalCallsStarted: 5, successReplies: 5, failureReplies: 0 },
   });
 
-  expect(read("inspect", "--json").functions).toContainEqual(
-    expect.objectContaining({ name: "ReadPage", succeeded: 3 }),
+  const inspection = read("inspect", "--json");
+
+  expect(inspection.usage).toContainEqual({
+    resource: "OpenAI",
+    field: "inputTokens",
+    records: 2,
+    measured: 2,
+    total: 2,
+  });
+
+  expect(inspection.usage).toContainEqual({
+    resource: "OpenAI",
+    field: "cacheReadTokens",
+    records: 2,
+    measured: 2,
+    total: 0,
+  });
+
+  expect(inspection.functions).toContainEqual(
+    expect.objectContaining({ name: "ReadPage", succeeded: 3, attempts: 3, retries: 0 }),
   );
 
   const args = ["lookup", "--name", "Solar Turbines"];
