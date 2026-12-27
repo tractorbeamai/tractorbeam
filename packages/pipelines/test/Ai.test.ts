@@ -262,7 +262,7 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
 );
 
 it.effect.prop(
-  "a changed prompt reuses a stored answer only with an explicit input key",
+  "a changed prompt invalidates stored answers for default, whole-input and field keys",
   {
     trace: Arbitrary.schema(Traces.schema),
     question: Arbitrary.schema(Schema.String),
@@ -325,7 +325,7 @@ it.effect.prop(
       const restored = yield* run(question);
       expect(prompts).toHaveLength(3);
       const changed = yield* run(`${question}!`);
-      expect(prompts).toHaveLength(4);
+      expect(prompts).toHaveLength(6);
 
       const quote = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
       const left = yield* quote(reverse ? trace.id : trace.details.text);
@@ -341,8 +341,9 @@ it.effect.prop(
       expect(restored).toEqual(initial);
 
       expect(changed).toEqual({
-        ...initial,
         ByPrompt: Prompt.make(`ByPrompt ${left}:${right} ${question}!`),
+        ByInput: Prompt.make(`ByInput ${left}:${right} ${question}!`),
+        ById: Prompt.make(`ById ${left}:${right} ${question}!`),
       });
     }).pipe(Effect.provide(Sql)),
   // Each case opens the engine three times and checks every kind of key.

@@ -511,6 +511,55 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  examples/modal-worker:
+    dependencies:
+      '@alchemy.run/cloudflare':
+        specifier: 2.0.0-beta.88
+        version: 2.0.0-beta.88(@cloudflare/workers-types@5.20261217.1)(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(@types/node@26.6.12)(alchemy@2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.2)(typescript@7.0.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+      '@alchemy.run/modal':
+        specifier: 2.0.0-beta.88
+        version: 2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(alchemy@2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.2)
+      '@effect/ai-openai-compat':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.2)
+      '@effect/platform-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.2)(redis@6.4.0)
+      '@effect/sql-sqlite-do':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.2)
+      '@tractorbeam/pipelines':
+        specifier: workspace:*
+        version: link:../../packages/pipelines
+      alchemy:
+        specifier: 2.0.0-beta.88
+        version: 2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
+      effect:
+        specifier: 4.2.2
+        version: 4.2.2
+    devDependencies:
+      '@alchemy.run/test':
+        specifier: 2.0.0-beta.88
+        version: 2.0.0-beta.88(@effect/vitest@4.2.1(effect@4.2.2)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))))(alchemy@2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.2)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1)))
+      '@cloudflare/workers-types':
+        specifier: 5.20261217.1
+        version: 5.20261217.1
+      '@effect/vitest':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.2)(vitest@5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1)))
+      '@tractorbeam/typescript-config':
+        specifier: 0.8.0
+        version: 0.8.0
+      '@types/node':
+        specifier: 26.6.12
+        version: 26.6.12
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@26.6.12)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))
+
   examples/predictions:
     dependencies:
       '@effect/ai-openai':
@@ -812,6 +861,13 @@ packages:
   '@alchemy.run/github@2.0.0-beta.88':
     resolution: {integrity: sha512-jhxITTqMH0nFgR2Gbs1NUWtS7/L1hHDzT3BwPZApTwgVwzrWCaJewZ4J/pwsQQjKJJy/6m21Uec8kzmPe36r7g==}
     peerDependencies:
+      alchemy: 2.0.0-beta.88
+      effect: ~4.2.0
+
+  '@alchemy.run/modal@2.0.0-beta.88':
+    resolution: {integrity: sha512-Yk2gENpl33g+Aew3x7oci6MOJCsZAT4lmvczJemhPCPl3BtuEAFPozkKIyUJNaTQtsgdd3o4HIGchM01epGu9g==}
+    peerDependencies:
+      '@effect/platform-node': ~4.2.0
       alchemy: 2.0.0-beta.88
       effect: ~4.2.0
 
@@ -1225,10 +1281,20 @@ packages:
     peerDependencies:
       effect: ~4.1.7
 
+  '@distilled.cloud/modal@1.0.0-rc.23':
+    resolution: {integrity: sha512-bQgO680PSjs/iWtxNgGPjBbLQn96nKu+FcpAxbGiL0IN7e01NKLhUe4rLZZdQWnNTXu5DXY0IFmKX0gIECn3Ag==}
+    peerDependencies:
+      effect: ~4.1.7
+
   '@distilled.cloud/s3@1.0.0-rc.23':
     resolution: {integrity: sha512-CKyBlzzVj2PIwbHDUwNpFQdBwizlqiQQNZ6zoqGBMtfoZV73JHRkPUpB8Oyyh5aAVr7Nfm9iYnUHSET0GxGq5w==}
     peerDependencies:
       effect: ~4.1.7
+
+  '@effect/ai-openai-compat@4.2.1':
+    resolution: {integrity: sha512-wcLlc+Z2eiZBJ+JlaihPgSnv0orTCNf//hzNaXjwyHG0S5gUuS3UHerXXxfVGomRQf1EHPTMZPMcuMc9ocpxKw==}
+    peerDependencies:
+      effect: ^4.2.1
 
   '@effect/ai-openai@4.2.1':
     resolution: {integrity: sha512-+BIQrddpazg6lvS96MJ8jVYq832vHi3hVriRQQmXyi2IHFkkVQBl7aHe7avYFOke06YNDqglqCa9JvIDnBUnVA==}
@@ -4495,6 +4561,18 @@ snapshots:
       effect: 4.2.2
       libsodium-wrappers: 0.8.4
 
+  '@alchemy.run/modal@2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(alchemy@2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.2)':
+    dependencies:
+      '@alchemy.run/docker': 2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(alchemy@2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3))(effect@4.2.2)
+      '@distilled.cloud/core': 1.0.0-rc.23(effect@4.2.2)
+      '@distilled.cloud/modal': 1.0.0-rc.23(effect@4.2.2)
+      '@effect/platform-node': 4.2.1(effect@4.2.2)(redis@6.4.0)
+      alchemy: 2.0.0-beta.88(@effect/platform-bun@4.2.2(effect@4.2.2))(@effect/platform-node@4.2.1(effect@4.2.2)(redis@6.4.0))(effect@4.2.2)(vite@8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)(yaml@2.9.1))(ws@8.23.3)
+      effect: 4.2.2
+      rolldown: 1.2.16
+    transitivePeerDependencies:
+      - '@effect/platform-bun'
+
   '@alchemy.run/node-utils@2.0.0-beta.88(effect@4.2.2)':
     dependencies:
       chokidar: 5.0.0
@@ -4877,10 +4955,19 @@ snapshots:
       '@distilled.cloud/core': 1.0.0-rc.23(effect@4.2.2)
       effect: 4.2.2
 
+  '@distilled.cloud/modal@1.0.0-rc.23(effect@4.2.2)':
+    dependencies:
+      '@distilled.cloud/core': 1.0.0-rc.23(effect@4.2.2)
+      effect: 4.2.2
+
   '@distilled.cloud/s3@1.0.0-rc.23(effect@4.2.2)':
     dependencies:
       '@distilled.cloud/aws4signer': 1.0.0-rc.23(effect@4.2.2)
       '@distilled.cloud/core': 1.0.0-rc.23(effect@4.2.2)
+      effect: 4.2.2
+
+  '@effect/ai-openai-compat@4.2.1(effect@4.2.2)':
+    dependencies:
       effect: 4.2.2
 
   '@effect/ai-openai@4.2.1(effect@4.2.2)':

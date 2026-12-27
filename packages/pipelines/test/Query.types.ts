@@ -197,11 +197,11 @@ Query.from(Investigations.logicalCalls);
 const physicalCalls = Query.from(AnalyzeTrace.physicalCalls);
 
 physicalCalls
-  .unnest((e) => ({ item: e.calls }))
+  .unnest((e) => ({ member: e.attempts }))
   .select((e) => ({
     physicalCallId: e.physicalCallId,
-    logicalCallId: e.item.logicalCallId,
-    attempt: e.item.attempt,
+    logicalCallId: e.member.logicalCallId,
+    attempt: e.member.attempt,
   })).schema satisfies Schema.Schema<{
   physicalCallId: string;
   logicalCallId: string;
@@ -209,8 +209,8 @@ physicalCalls
 }>;
 
 Query.from(Investigations.physicalCalls)
-  .unnest((e) => ({ item: e.calls }))
-  .select((e) => ({ physicalCallId: e.physicalCallId, logicalCallId: e.item.logicalCallId }));
+  .unnest((e) => ({ member: e.attempts }))
+  .select((e) => ({ physicalCallId: e.physicalCallId, logicalCallId: e.member.logicalCallId }));
 
 Query.from(AnalyzeTrace.dependencies).select((d) => ({
   parent: d.parentLogicalCallId,

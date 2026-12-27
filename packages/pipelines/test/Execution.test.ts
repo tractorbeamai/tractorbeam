@@ -1,18 +1,15 @@
 import { expect, it } from "@effect/vitest";
 import * as Fn from "@tractorbeam/pipelines/Fn";
 import * as Effect from "effect/Effect";
-import * as Match from "effect/Match";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Database, Transaction } from "../src/internal/database/database.ts";
-import * as PhysicalCall from "../src/internal/execution/attempt.ts";
-import * as LogicalCall from "../src/internal/execution/call.ts";
-import { Suspended } from "../src/internal/execution/replay.ts";
-import * as Work from "../src/internal/execution/work.ts";
+import * as PhysicalCall from "../src/internal/execution/physicalCall.ts";
+import { from } from "../src/internal/query/query.ts";
 import * as Pipeline from "../src/internal/registration/pipeline.ts";
 import * as PipelinePlan from "../src/internal/registration/plan.ts";
-import { Storage } from "./sqlite.ts";
+import { relations } from "../src/internal/storage/history.ts";
+import { Storage } from "../src/internal/storage/storage.ts";
+import { Storage as Live } from "./sqlite.ts";
 
 const Job = Fn.make("Job", {
   input: Schema.Int,
@@ -32,111 +29,84 @@ it.effect("the database allows only the attempt number that a call would start w
     });
 
     const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
-    const work = Work.make(plan, 0);
-    const { calls, physicalCalls, decisions, dependencies, logicalCalls } = plan;
+    const { listRows, openAssignments, openPipeline, transaction } = yield* Storage;
+    yield* openAssignments(new Map());
+    const history = yield* openPipeline(pipeline.name, plan.tables);
 
-    const statuses: readonly LogicalCall.LogicalCall["status"][] = [
-      { _tag: "Queued" },
-      { _tag: "Retrying", error: "no" },
-      { _tag: "Suspended" },
-      { _tag: "Running" },
-      { _tag: "Stopped", reason: "no" },
-      { _tag: "Indeterminate" },
-      { _tag: "Failed", error: "no" },
-      { _tag: "Succeeded", value: 1 },
-    ];
+    // How each attempt ends, and the status that gives its logical call.
+    const cases = [
+      { status: { _tag: "Queued" } },
+      { ended: { status: "Failed", result: "no", retryAt: 0 }, status: { _tag: "Retrying" } },
+      { ended: { status: "Suspended" }, status: { _tag: "Suspended" } },
+      { ended: undefined, status: { _tag: "Running" } },
+      { ended: { status: "Indeterminate" }, status: { _tag: "Stopped", reason: "no" } },
+      { ended: { status: "Indeterminate" }, status: { _tag: "Indeterminate" } },
+      { ended: { status: "Failed", result: "no" }, status: { _tag: "Failed", error: "no" } },
+      { ended: { status: "Succeeded", result: 1 }, status: { _tag: "Succeeded", value: 1 } },
+    ] as const;
 
-    const stored = statuses.map((_, n) => ({
-      functionId: Job.id,
-      logicalCallId: uuid(n),
-      input: n,
-      memoKey: uuid(n),
-      since: undefined,
-      trace: undefined,
-      readyAt: 0,
-      sequence: n,
-    }));
+    const ids = cases.map((_, n) => uuid(n));
 
-    const db = yield* Database;
-
-    for (const table of plan.tables) {
-      yield* db.defineTable(table);
-    }
-
-    yield* db.defineView(logicalCalls.source);
-
-    for (const view of work.definitions) {
-      yield* db.defineView(view);
-    }
-
-    yield* db.transaction(
+    yield* transaction(
       Effect.gen(function* () {
-        const tx = yield* Transaction;
+        yield* history.setFunctions([{ id: Job.id, outbox: false }]);
 
-        for (const [n, call] of stored.entries()) {
-          const { logicalCallId, readyAt } = call;
-          const status = statuses[n]!;
-          yield* tx.put(calls, call);
+        for (const [n, { status, ...started }] of cases.entries()) {
+          const logicalCallId = uuid(n);
+          const physicalCallId = uuid(100 + n);
 
-          if (status._tag !== "Queued") {
-            const running = PhysicalCall.running(Job.id, uuid(200 + n), 0, [
-              { logicalCallId, input: n, attempt: 1, readyAt, trace: undefined },
-            ]);
+          yield* history.createLogicalCalls(
+            [{ logicalCallId, functionId: Job.id, memoKey: uuid(n), input: n }],
+            undefined,
+            0,
+            undefined,
+          );
 
-            const reply = Match.value(status).pipe(
-              Match.tag("Succeeded", () => Result.succeed(1)),
-              Match.tag("Suspended", () =>
-                Suspended.make({ calls: [{ functionId: Job.id, input: 0 }] }),
-              ),
-              Match.orElse(() => Result.fail("no")),
+          if ("ended" in started) {
+            yield* history.createPhysicalCall(
+              PhysicalCall.running(Job.id, physicalCallId, 0, [
+                { logicalCallId, input: n, attempt: 1, readyAt: 0, trace: undefined },
+              ]),
             );
 
-            yield* tx.put(
-              physicalCalls,
-              status._tag === "Running"
-                ? running
-                : PhysicalCall.finish(
-                    running,
-                    PhysicalCall.Outcome.Replied({ replies: [reply] }),
-                    0,
-                  ),
-            );
+            if (started.ended) {
+              yield* history.updatePhysicalCall(physicalCallId, 0, [started.ended]);
+            }
           }
 
-          if (["Retrying", "Stopped", "Indeterminate", "Failed"].includes(status._tag)) {
-            yield* tx.put(decisions, { logicalCallId, attempt: 1, readyAt, status });
+          if (status._tag === "Stopped") {
+            yield* history.setStopReason([logicalCallId], status.reason);
           }
+        }
 
-          // An answered request lets a suspended call resume.
-          yield* tx.put(dependencies, {
-            parentLogicalCallId: call.logicalCallId,
-            sequence: 0,
-            physicalCallId: uuid(100 + n),
-            childLogicalCallId: uuid(statuses.length - 1),
-            request: { functionId: Job.id, input: 0 },
-          });
+        // An answered request lets a suspended logical call resume.
+        for (const n of cases.keys()) {
+          yield* history.createRequests(uuid(n), uuid(100 + n), [
+            { memoKey: uuid(cases.length - 1), input: 0 },
+          ]);
         }
       }),
     );
 
-    const derived = yield* db.rows(logicalCalls.source, "sequence");
-    expect(derived.map(({ status }) => status)).toEqual(statuses);
+    const { logicalCalls } = relations(pipeline.name);
+    const derived = yield* listRows(from(logicalCalls).select((row) => row));
 
-    const awaited = stored.map(({ logicalCallId }) => logicalCallId);
+    expect(derived.map(({ logicalCallId, status }) => [logicalCallId, status])).toEqual(
+      ids.map((id, n) => [id, cases[n]!.status]),
+    );
 
-    const expected = [[], [uuid(0), uuid(2)], [uuid(1)], []];
-    const queue = yield* db.rows(Work.queue([work], awaited, 0));
+    const ready = yield* history.listReadyAttempts([], 0);
 
-    expect(queue.map(({ logicalCallId, attempt }) => [logicalCallId, attempt]).sort()).toEqual([
+    expect(ready.map(({ logicalCallId, attempt }) => [logicalCallId, attempt])).toEqual([
       [uuid(0), 1],
       [uuid(1), 2],
       [uuid(2), 1],
     ]);
 
-    for (const [attempt, ids] of expected.entries()) {
-      const attempts = stored.map((call) => ({ ...call, attempt }));
-      const rows = yield* db.rows(Work.still(work, awaited, attempts));
-      expect(rows.map(({ id }) => id).toSorted()).toEqual(ids);
-    }
-  }).pipe(Effect.provide(Storage)),
+    // Nothing uses the queued logical call, so it can only start while a query waits for it.
+    const idle = yield* history.listIdleLogicalCalls([]);
+    const needed = yield* history.listReadyAttempts(idle, 0);
+    expect(idle).toEqual([uuid(0)]);
+    expect(needed.map(({ logicalCallId }) => logicalCallId)).toEqual([uuid(1), uuid(2)]);
+  }).pipe(Effect.provide(Live)),
 );

@@ -113,7 +113,7 @@ it.effect(
       const history = yield* LocalPipelineEngine.inspect(library);
 
       expect(history.functions).toMatchObject([
-        { calls: 0, physicalCalls: 0, attempts: 0, retries: 0 },
+        { logicalCalls: 0, physicalCalls: 0, attempts: 0, retries: 0 },
       ]);
 
       expect(calls).toEqual([]);
@@ -134,7 +134,7 @@ it.effect(
       const stored = yield* LocalPipelineEngine.inspect(library);
 
       expect(stored.functions).toMatchObject([
-        { calls: 1, physicalCalls: 1, attempts: 1, retries: 0 },
+        { logicalCalls: 1, physicalCalls: 1, attempts: 1, retries: 0 },
       ]);
 
       expect(stored.usage).toEqual([

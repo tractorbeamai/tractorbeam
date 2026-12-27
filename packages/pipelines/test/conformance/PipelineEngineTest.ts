@@ -437,12 +437,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const attempts = yield* service.evaluate(
         Query.from(score.physicalCalls)
-          .unnest((p) => ({ call: p.calls }))
+          .unnest((p) => ({ member: p.attempts }))
           .select((p) => ({
             physicalCallId: p.physicalCallId,
-            logicalCallId: p.call.logicalCallId,
-            attempt: p.call.attempt,
-            result: p.call.result,
+            logicalCallId: p.member.logicalCallId,
+            attempt: p.member.attempt,
+            result: p.member.result,
           })),
       );
 
@@ -450,7 +450,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
 
       expectRows(
-        physical.map((p) => p.calls.map((c) => inputs.get(c.logicalCallId)).sort()),
+        physical.map((p) => p.attempts.map((c) => inputs.get(c.logicalCallId)).sort()),
         batches.map((batch) => batch.toSorted()),
       );
 
@@ -480,7 +480,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       expect(profile).toEqual([
         {
-          calls: 3,
+          logicalCalls: 3,
           succeeded: 2,
           failed: 1,
           other: 0,
@@ -1137,10 +1137,19 @@ export function suite<E>(name: string, engine: Engine<E>) {
       expect(sizes).toEqual([{ size: 5 }]);
       expect(doubles).toEqual([{ double: 10 }]);
       expect(runs).toBe(1);
-      const attempts = yield* service.evaluate(Fn.attempts(double));
-      expect(attempts).toMatchObject([{ attempt: 1, physicalCalls: 2 }]);
+
+      const attempts = yield* service.evaluate(
+        Query.from(double.physicalCalls)
+          .unnest((call) => ({ member: call.attempts }))
+          .select(({ member }) => ({ attempt: member.attempt })),
+      );
+
+      expect(attempts).toEqual([{ attempt: 1 }, { attempt: 1 }]);
       const profile = yield* service.evaluate(Fn.profile(double));
-      expect(profile).toMatchObject([{ calls: 1, attempts: 1, retries: 0 }]);
+
+      expect(profile).toMatchObject([
+        { logicalCalls: 1, attempts: 1, retries: 0, physicalCalls: 2 },
+      ]);
     }).pipe(Effect.provide(pipeline.layer.pipe(Layer.provide(engine(Worker.from(pipeline))))));
   });
 
@@ -1234,7 +1243,11 @@ export function suite<E>(name: string, engine: Engine<E>) {
   );
 
   it.effect(`${name}: pipelines share a resource budget but isolate keyed rows and answers`, () => {
-    const account = Resource.make("ModelAccount");
+    const account = Resource.make("ModelAccount", {
+      request: Schema.Struct({ document: Schema.String }),
+      usage: Schema.Struct({ pages: Schema.Int }),
+    });
+
     const other = Resource.make("OtherAccount");
 
     const options = {
@@ -1243,7 +1256,12 @@ export function suite<E>(name: string, engine: Engine<E>) {
       run: () => Clock.currentTimeMillis,
     };
 
-    const classify = Fn.make("Classify", { ...options, resources: [account] });
+    const classify = Fn.make("Classify", {
+      ...options,
+      resources: (document) => [account.request({ document })],
+      run: () => Effect.andThen(account.recordUsage({ pages: 3 }), Clock.currentTimeMillis),
+    });
+
     const embed = Fn.make("Embed", { ...options, resources: [other] });
     const members = { inboxes: [Requests], functions: [classify, embed], outboxes: [] };
     const East = Pipeline.make("East", members);
@@ -1288,6 +1306,22 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const reused = yield* east.evaluate(query);
       expect(second).toEqual([{ at: start + 1000 }]);
       expect(reused).toEqual(first);
+
+      const history = Query.from(account.physicalCalls).select((call) => call);
+      const eastCalls = yield* east.evaluate(history);
+      const westCalls = yield* west.evaluate(history);
+
+      expect(eastCalls).toMatchObject([
+        {
+          functionId: "Classify",
+          status: { _tag: "Completed" },
+          attempts: [{ attempt: 1, request: { document: a.id } }],
+          usage: [{ pages: 3 }],
+        },
+      ]);
+
+      expect(westCalls).toHaveLength(1);
+      expect(westCalls[0]!.physicalCallId).not.toEqual(eastCalls[0]!.physicalCallId);
     }).pipe(Effect.provide(Live));
   });
 

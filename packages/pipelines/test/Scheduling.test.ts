@@ -56,11 +56,13 @@ it.effect("at the eligibility deadline, earlier preferences dominate and FIFO br
           Resource.policy(({ clock }) =>
             Query.from(clock).select(({ now }) => ({ readyAt: Query.greatest(now, 713) })),
           ),
-          Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ request }) => ({ score: request.priority })),
+          Resource.policy(({ batch, queued }) =>
+            Query.from(queued)
+              .whereExists(batch, (q, b) => Query.lte(q.request.priority, b.request.priority))
+              .aggregate(() => ({ score: Query.count() })),
           ),
-          Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ request }) => ({ score: request.affinity })),
+          Resource.policy(({ batch }) =>
+            Query.from(batch).select(({ request }) => ({ score: request.affinity })),
           ),
         ),
       ),

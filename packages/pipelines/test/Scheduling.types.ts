@@ -6,8 +6,8 @@ import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 
 import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
-import type { Database } from "../src/internal/database/database.ts";
 import { layerAssignments } from "../src/internal/local/engine.ts";
+import type { Storage } from "../src/internal/storage/storage.ts";
 import { Handlers } from "../src/internal/worker/worker.ts";
 import { Inference } from "./scheduling.ts";
 
@@ -49,6 +49,22 @@ gpu.layer(limits);
 Inference.layer(Resource.fairShare((d) => d.organizationId));
 
 Inference.layer(
+  Resource.policy((sources) => {
+    true satisfies Types.Equals<
+      keyof typeof sources,
+      "batch" | "queued" | "running" | "physicalCalls" | "clock"
+    >;
+
+    true satisfies Types.Equals<
+      keyof typeof sources.running.schema.fields,
+      "physicalCallId" | "startedAt" | "attempts"
+    >;
+
+    return Query.from(sources.running).select((call) => ({ score: call.startedAt }));
+  }),
+);
+
+Inference.layer(
   // @ts-expect-error A score must be numeric.
   Resource.policy(({ clock }) => Query.from(clock).select((t) => ({ score: Query.gt(t.now, 0) }))),
 );
@@ -72,7 +88,7 @@ const Queue = layerAssignments(worker);
 
 true satisfies Types.Equals<
   Layer.Services<typeof Queue>,
-  Database | "Resource/Inference" | "Resource/GPU"
+  Storage | "Resource/Inference" | "Resource/GPU"
 >;
 
 true satisfies Types.Equals<Layer.Services<(typeof worker)[typeof Handlers]>, Model>;

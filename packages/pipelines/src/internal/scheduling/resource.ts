@@ -5,7 +5,13 @@ import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
 import { EngineError, named } from "../engine.ts";
-import { Execution, type Measurement, physicalCallId } from "../execution/attempt.ts";
+import {
+  Execution,
+  type Measurement,
+  logicalCallId,
+  physicalCallId,
+  Stored,
+} from "../execution/physicalCall.ts";
 import {
   calledFunctions,
   column,
@@ -41,11 +47,10 @@ export type Demand = {
   readonly plans: readonly Query<Fields>[];
 };
 
-// What a policy reads besides the charges on record and the calls that hold a slot.
+// What a policy reads besides the charges on record and the physical calls that hold a slot.
 export type Observation = {
-  // Demands, one for each logical input.
-  readonly pending: readonly unknown[];
-  readonly candidate: readonly unknown[];
+  readonly queued: readonly unknown[];
+  readonly batch: readonly unknown[];
   readonly now: number;
 };
 
@@ -67,6 +72,27 @@ export const UsageObservers = Context.Reference<readonly ((entry: Usage) => void
   { defaultValue: () => [] },
 );
 
+export function resourcePhysicalCalls<R extends Schema.Top, U extends Schema.Top>(
+  name: string,
+  request: R,
+  amount: U,
+) {
+  return {
+    kind: "table" as const,
+    id: `@tractorbeam/pipelines/Resource/${name}/physicalCalls`,
+    schema: Schema.Struct({
+      physicalCallId,
+      functionId: Schema.String,
+      startedAt: Schema.DateTimeUtc,
+      status: Stored.fields.status,
+      attempts: Schema.NonEmptyArray(
+        Schema.Struct({ logicalCallId, attempt: Schema.Int, request }),
+      ),
+      usage: Schema.Array(amount),
+    }),
+  };
+}
+
 export function usageTable<S extends Schema.Top>(name: string, amount: S) {
   return {
     kind: "table" as const,
@@ -87,8 +113,10 @@ export type Requirement<
   I,
   Id = string,
   Amount extends Schema.Struct<Fields> = Schema.Struct<Fields>,
+  Request extends Schema.Struct<Fields> = Schema.Struct<Fields>,
 > = {
   readonly name: string;
+  readonly physicalCalls: ReturnType<typeof resourcePhysicalCalls<Request, Amount>>;
   readonly usage: ReturnType<typeof usageTable<Amount>>;
   readonly usageSchema: Amount | undefined;
   recordUsage(amount: Amount["Type"]): Effect.Effect<void, never, Execution>;
@@ -196,6 +224,7 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
     options?.usage ?? (schema as unknown as Schema.Struct<C>);
 
   const usage = usageTable(name, amountSchema);
+  const physicalCalls = resourcePhysicalCalls(name, schema, amountSchema);
   const validate = Schema.decodeUnknownEffect(Schema.toType(amountSchema));
 
   const recordUsage = Effect.fnUntraced(function* (amount: typeof amountSchema.Type) {
@@ -209,7 +238,7 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
 
   function requirement<I>(
     fields: Readonly<Record<string, Node>>,
-  ): Requirement<I, Id, typeof amountSchema> {
+  ): Requirement<I, Id, typeof amountSchema, typeof schema> {
     const columns = Rec.map(fields, compile);
 
     const project = (input: unknown) =>
@@ -225,6 +254,7 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
       name,
       recordUsage,
       usageSchema: options?.usage,
+      physicalCalls,
       usage,
       project,
       key,

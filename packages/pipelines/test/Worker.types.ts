@@ -51,8 +51,10 @@ Effect.gen(function* () {
 
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
 
-  const replies = "replies" in output ? output.replies : output;
-  replies satisfies readonly Result.Result<readonly number[], never>[];
+  if (!("defect" in output)) {
+    const replies = "replies" in output ? output.replies : output;
+    replies satisfies readonly Result.Result<readonly number[], never>[];
+  }
 
   // @ts-expect-error A batch of one cannot replay a suspended handler.
   client.EmbedTrace({ ...attempt, inputs: ["text"], results: [] });

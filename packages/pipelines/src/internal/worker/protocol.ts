@@ -13,7 +13,13 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 
-import { executionFields, type Measurement, ParentSpan } from "../execution/attempt.ts";
+import { EngineError } from "../engine.ts";
+import {
+  executionFields,
+  type Measurement,
+  Outcome,
+  ParentSpan,
+} from "../execution/physicalCall.ts";
 import type { Results, Suspended } from "../execution/replay.ts";
 
 // The engine chose an invalid batch, or the handler broke the one-output-per-input rule.
@@ -24,10 +30,16 @@ export class Rejected extends Schema.TaggedError<Rejected>(
 type Replies<O, E> = readonly (Result.Result<O, E> | typeof Suspended.Type)[];
 type Response<O, E> =
   | Replies<O, E>
-  | { readonly replies: Replies<O, E>; readonly usage: readonly Measurement[] };
+  | { readonly replies: Replies<O, E>; readonly usage: readonly Measurement[] }
+  | { readonly defect: true; readonly usage: readonly Measurement[] };
 
 export const unpack = <O, E>(response: Response<O, E>) =>
-  "replies" in response ? response : { replies: response };
+  "defect" in response
+    ? Outcome.Rejected({
+        error: EngineError.make({ cause: "Handler defect" }),
+        usage: response.usage,
+      })
+    : Outcome.Replied("replies" in response ? response : { replies: response });
 
 // One RPC represents one physical call. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
@@ -53,7 +65,11 @@ export type PhysicalRpc<
 >;
 
 export function response<S extends Schema.Top>(replies: S, measurement: Schema.Codec<Measurement>) {
-  return Schema.Union([replies, Schema.Struct({ replies, usage: Schema.Array(measurement) })]);
+  return Schema.Union([
+    replies,
+    Schema.Struct({ replies, usage: Schema.Array(measurement) }),
+    Schema.Struct({ defect: Schema.Literal(true), usage: Schema.NonEmptyArray(measurement) }),
+  ]);
 }
 
 export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
@@ -121,14 +137,31 @@ export const Control = RpcGroup.make(
 
 export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
 
+export const decodeCompletion = Effect.fnUntraced(function* (rpc: Procedure, exit: Schema.Json) {
+  const reply = yield* Schema.decodeEffect(exitCodec(rpc))(exit).pipe(
+    Effect.mapError((cause) => InvalidCompletion.make({ cause })),
+  );
+
+  if (Exit.isSuccess(reply)) {
+    return unpack(reply.value);
+  }
+
+  if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
+    return yield* InvalidCompletion.make();
+  }
+
+  return Outcome.Rejected({ error: EngineError.make({ cause: Cause.squash(reply.cause) }) });
+});
+
 // The peer may have handled the request: the connection or body was lost, or a
-// gateway answered for it. Any other status or malformed RPC data is an error.
+// gateway answered for it. Cloudflare uses 520 to 524 when it can't reach a server
+// or gets no reply. Any other status or malformed RPC data is an error.
 export const lostReply = ({ reason }: RpcClientError.RpcClientError) =>
   Predicate.isTagged(reason, "HttpError") &&
   (reason.kind === "TransportError" ||
     reason.kind === "DecodeError" ||
     (reason.cause instanceof HttpClientError.StatusCodeError &&
-      [502, 503, 504].includes(reason.cause.response.status)));
+      [502, 503, 504, 520, 521, 522, 523, 524].includes(reason.cause.response.status)));
 
 type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof Control>, RpcClientError.RpcClientError>;
 
@@ -187,10 +220,10 @@ export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false 
 
   // Only report a procedure reply. Effect.exit would also capture transport
   // errors, local interruption and defects that may contain sensitive details.
-  const call = invoke(tag, input);
+  const reply = invoke(tag, input);
 
   const exit = yield* (
-    parent ? Effect.withParentSpan(call, Tracer.externalSpan(parent)) : call
+    parent ? Effect.withParentSpan(reply, Tracer.externalSpan(parent)) : reply
   ).pipe(
     Effect.map(Exit.succeed),
     Effect.catchTag("Rejected", (rejection) => rejection.pipe(Exit.fail, Effect.succeed)),

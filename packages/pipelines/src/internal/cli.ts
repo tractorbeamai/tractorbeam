@@ -267,7 +267,7 @@ const cli = Effect.gen(function* () {
     }),
   ).pipe(
     Command.withDescription(
-      "Inspect stored outcomes, attempts and retries without starting workers",
+      "Inspect recorded logical and physical calls and resource usage without starting workers",
     ),
     Command.withGlobalFlags([Json]),
   );

@@ -12,9 +12,78 @@ import {
 } from "@tractorbeam/pipelines";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { Sql } from "./sqlite.ts";
+
+it.effect("a resource groups requests and observations independently across functions", () => {
+  const ocr = Resource.make("OCR", { request: Schema.Struct({ pages: Schema.Int }) });
+  const docs = Inbox.make("Docs", { initial: [{ pages: 7 }, { pages: 3 }] });
+
+  const read = Fn.make("Read", {
+    input: docs.schema,
+    output: Schema.Int,
+    resources: [ocr],
+    batch: { maxSize: 2, maxWait: 0 },
+    run: Effect.fnUntraced(function* (batch) {
+      yield* ocr.recordUsage({ pages: 6 });
+      yield* ocr.recordUsage({ pages: 2 });
+      return batch.map((doc) => Result.succeed(doc.pages));
+    }),
+  });
+
+  const cover = Fn.make("Cover", {
+    input: Schema.Int,
+    output: Schema.Int,
+    resources: () => [ocr.request({ pages: 1 })],
+    run: (n) => Effect.succeed(n),
+  });
+
+  const pipeline = Pipeline.make("Books", { inboxes: [docs], functions: [read, cover] });
+
+  return Effect.gen(function* () {
+    const service = yield* pipeline;
+    yield* service.evaluate(Query.from(docs).select((doc) => ({ pages: read.call(doc) })));
+    yield* service.evaluate(Query.from(docs).select((doc) => ({ page: cover.call(doc.pages) })));
+    const calls = yield* service.evaluate(Query.from(ocr.physicalCalls).select((p) => p));
+    expect(calls).toHaveLength(3);
+    const batch = calls.find((p) => p.functionId === "Read")!;
+
+    expect(batch).toMatchObject({
+      status: { _tag: "Completed" },
+      attempts: [
+        { attempt: 1, request: { pages: 7 } },
+        { attempt: 1, request: { pages: 3 } },
+      ],
+      usage: [{ pages: 6 }, { pages: 2 }],
+    });
+
+    for (const p of calls.filter((p) => p.functionId === "Cover")) {
+      expect(p).toMatchObject({ attempts: [{ request: { pages: 1 } }], usage: [] });
+    }
+
+    const totals = yield* service.evaluate(
+      Query.from(ocr.physicalCalls)
+        .unnest((p) => ({ member: p.attempts }))
+        .aggregate((p) => ({ pages: Query.sum(p.member.request.pages) })),
+    );
+
+    expect(totals).toEqual([{ pages: 12 }]);
+    const usage = yield* service.evaluate(Query.from(ocr.usage).select((u) => u));
+
+    expect(usage.toSorted((a, b) => a.sequence - b.sequence)).toEqual(
+      batch.usage.map((amount, sequence) => ({
+        physicalCallId: batch.physicalCallId,
+        functionId: "Read",
+        sequence,
+        amount,
+      })),
+    );
+  }).pipe(
+    Effect.provide(LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide([Sql, ocr.layer()]))),
+  );
+});
 
 it.effect("queries each resource report once across retries and reopening", () =>
   Effect.gen(function* () {
@@ -53,10 +122,22 @@ it.effect("queries each resource report once across retries and reopening", () =
       yield* service.evaluate(Query.from(documents).select((d) => ({ text: extract.call(d) })));
       const pages = yield* service.evaluate(Query.from(ocr.usage).select((c) => c.amount));
       expect(pages).toEqual([{ pages: 3 }]);
+      const history = yield* service.evaluate(Query.from(model.physicalCalls).select((p) => p));
+
+      expect(
+        history.toSorted((a, b) => a.attempts[0].attempt - b.attempts[0].attempt),
+      ).toMatchObject([
+        { attempts: [{ attempt: 1, request: { estimate: 20 } }], usage: [{ tokens: 9 }] },
+        {
+          attempts: [{ attempt: 2, request: { estimate: 20 } }],
+          usage: [{ tokens: 7 }, { tokens: 7 }],
+        },
+      ]);
+
       return yield* service.evaluate(
         Query.from(model.usage)
           .join(extract.physicalCalls, (c, p) => Query.eq(c.physicalCallId, p.physicalCallId))
-          .unnest(({ right }) => ({ member: right.calls }))
+          .unnest(({ right }) => ({ member: right.attempts }))
           .groupBy(({ member }) => ({ attempt: member.attempt }))
           .aggregate(({ left }) => ({
             tokens: Query.sum(left.amount.tokens),
@@ -123,6 +204,23 @@ it.effect("inspection finds stored usage without the worker implementation", () 
         ),
       ),
     );
+
+    const replacement = Resource.make("NewMeter");
+    const next = Worker.make(read.toLayer({ resources: [replacement], run: Effect.succeed }));
+
+    const previous = yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      return yield* service.evaluate(Query.from(meter.physicalCalls).select((row) => row));
+    }).pipe(
+      Effect.provide(
+        pipeline.layer.pipe(
+          Layer.provide(LocalPipelineEngine.layerSql(next)),
+          Layer.provide(replacement.layer()),
+        ),
+      ),
+    );
+
+    expect(previous).toMatchObject([{ functionId: "Read", usage: [{ pages: 4, cents: null }] }]);
 
     const inspection = yield* LocalPipelineEngine.inspect(pipeline);
 

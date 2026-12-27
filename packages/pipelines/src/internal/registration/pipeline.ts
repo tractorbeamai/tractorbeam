@@ -17,7 +17,7 @@ import {
   type ReadError,
   type EngineError,
 } from "../engine.ts";
-import type * as PhysicalCall from "../execution/attempt.ts";
+import type * as PhysicalCall from "../execution/physicalCall.ts";
 import * as Fn from "../fn.ts";
 import type * as Outbox from "../outbox.ts";
 import type { Change, Fields, Query } from "../query/query.ts";
@@ -151,7 +151,7 @@ type Replies = {
   readonly membersWithoutReply: number;
 };
 
-type Call = {
+type PhysicalCallEvent = {
   readonly pipeline: string;
   readonly functionId: string;
   readonly physicalCallId: string;
@@ -162,8 +162,8 @@ type Call = {
 
 /** A committed physical transition. Reply counts describe worker replies, not final logical results. */
 export type Event = Data.TaggedEnum<{
-  PhysicalCallStarted: Call;
-  PhysicalCallFinished: Call & Replies;
+  PhysicalCallStarted: PhysicalCallEvent;
+  PhysicalCallFinished: PhysicalCallEvent & Replies;
 }>;
 const Event = Data.taggedEnum<Event>();
 
@@ -253,32 +253,32 @@ export const withReport = <A, E, R>(
 export function emit(
   observers: readonly Observer[],
   pipeline: string,
-  { functionId, physicalCallId, calls }: PhysicalCall.Running,
+  { functionId, physicalCallId, attempts }: PhysicalCall.Running,
   outcome?: PhysicalCall.Outcome,
 ) {
   if (!observers.length) {
     return Effect.void;
   }
 
-  const call = {
+  const physicalCall = {
     pipeline,
     functionId,
     physicalCallId,
-    batchSize: calls.length,
-    retryMembers: calls.filter(({ attempt }) => attempt > 1).length,
+    batchSize: attempts.length,
+    retryMembers: attempts.filter(({ attempt }) => attempt > 1).length,
   };
 
   const replies = Predicate.isTagged(outcome, "Replied") ? outcome.replies : [];
 
   const event: Event = outcome
     ? Event.PhysicalCallFinished({
-        ...call,
+        ...physicalCall,
         successReplies: replies.filter((r) => Result.isResult(r) && Result.isSuccess(r)).length,
         failureReplies: replies.filter((r) => Result.isResult(r) && Result.isFailure(r)).length,
         suspendedReplies: replies.filter((r) => !Result.isResult(r)).length,
-        membersWithoutReply: calls.length - replies.length,
+        membersWithoutReply: attempts.length - replies.length,
       })
-    : Event.PhysicalCallStarted(call);
+    : Event.PhysicalCallStarted(physicalCall);
 
   return Effect.forEach(
     observers,

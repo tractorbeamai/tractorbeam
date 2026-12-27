@@ -10,8 +10,8 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database } from "../src/internal/database/database.ts";
 import { layerAssignments, Unschedulable } from "../src/internal/local/engine.ts";
+import { Storage as Stored } from "../src/internal/storage/storage.ts";
 import { Client } from "../src/internal/worker/outbound.ts";
 import {
   Control,
@@ -79,8 +79,8 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       const attempts = yield* service.evaluate(
         Query.from(parent.physicalCalls)
-          .unnest((p) => ({ call: p.calls }))
-          .select((p) => ({ attempt: p.call.attempt })),
+          .unnest((p) => ({ member: p.attempts }))
+          .select((p) => ({ attempt: p.member.attempt })),
       );
 
       expect(rows).toEqual([{ id: 5 }]);
@@ -105,7 +105,7 @@ it.effect("a singleton batch rejects suspension without losing the assignment", 
     const { token } = yield* client.Acquire();
 
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.definition[RpcId]))(
-      Exit.succeed([{ _tag: "Suspended", calls: [{ functionId: "Child", input: "one" }] }]),
+      Exit.succeed([{ _tag: "Suspended", requests: [{ functionId: "Child", input: "one" }] }]),
     );
 
     const error = yield* Effect.flip(client.Complete({ token, exit }));
@@ -285,8 +285,8 @@ it.effect("one decoded estimate can supply two request fields", () =>
     const queue = yield* Assignments.makeQueue(Worker.make(fn)).pipe(
       Effect.provide(
         quota.layer(
-          Resource.policy(({ candidate }) =>
-            Query.from(candidate).select(({ request }) => ({
+          Resource.policy(({ batch }) =>
+            Query.from(batch).select(({ request }) => ({
               fits: Query.or(Query.lt(request.tokens, 7), Query.lt(request.bytes, 14)),
             })),
           ),
@@ -370,8 +370,8 @@ it.effect(
           Layer.merge(
             Inference.layer(Resource.maxConcurrency(1)),
             pool.layer(
-              Resource.policy(({ candidate }) =>
-                Query.from(candidate).select(({ request }) => ({
+              Resource.policy(({ batch }) =>
+                Query.from(batch).select(({ request }) => ({
                   eligible: Query.lt(request.tokens, 5),
                   score: request.tokens,
                 })),
@@ -424,12 +424,12 @@ function pauseFirstDecision() {
   let first = true;
 
   const Paused = Layer.effect(
-    Database,
-    Effect.map(Database, (db) =>
-      Database.of({
-        ...db,
-        rows: (view, ...order) =>
-          db.rows(view, ...order).pipe(
+    Stored,
+    Effect.map(Stored, (stored) =>
+      Stored.of({
+        ...stored,
+        listRows: (view) =>
+          stored.listRows(view).pipe(
             Effect.tap(() => {
               if (first && "id" in view && view.id === "policy") {
                 first = false;
@@ -487,9 +487,9 @@ it.effect("a window closing during selection lets the next eligible batch run", 
     const queue = yield* Assignments.makeQueue(worker, storage).pipe(
       Effect.provide(
         Inference.layer(
-          Resource.policy(({ candidate, clock }) =>
+          Resource.policy(({ batch, clock }) =>
             Query.from(clock)
-              .crossJoin(candidate)
+              .crossJoin(batch)
               .select(({ left, right }) => ({
                 eligible: Query.or(Query.eq(right.request.tokens, 2), Query.lt(left.now, 50)),
               })),
@@ -607,6 +607,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     const inputs = [
       { organizationId: "a", documentId: "locked", prefix: "warm" },
       { organizationId: "a", documentId: "other", prefix: "warm" },
+      { organizationId: "a", documentId: "extra", prefix: "warm" },
       { organizationId: "b", documentId: "locked", prefix: "warm" },
       { organizationId: "b", documentId: "cold", prefix: "cold" },
       { organizationId: "b", documentId: "hot", prefix: "warm" },
@@ -616,7 +617,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     const first = yield* engine.Acquire();
     expect(first.payload).toMatchObject({ inputs: [inputs[0]] });
     const second = yield* engine.Acquire();
-    expect(second.payload).toMatchObject({ inputs: [inputs[4]] });
+    expect(second.payload).toMatchObject({ inputs: [inputs[5]] });
     const third = yield* engine.Acquire();
     expect(third.payload).toMatchObject({ inputs: [inputs[1]] });
 
@@ -625,7 +626,8 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     );
 
     yield* engine.Complete({ token: first.token, exit });
+    // No time elapsed. B still gets the next turn ahead of A's earlier queued input.
     const fourth = yield* engine.Acquire();
-    expect(fourth.payload).toMatchObject({ inputs: [inputs[2]] });
+    expect(fourth.payload).toMatchObject({ inputs: [inputs[3]] });
   }),
 );

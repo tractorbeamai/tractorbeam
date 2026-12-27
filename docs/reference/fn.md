@@ -62,9 +62,11 @@ Suppose three traces contain the same message. You want to keep all three trace 
 
 Within a pipeline, the function ID and **memo key** identify that logical call across queries, views, outboxes and parent functions. Different functions never share results. Choose what goes into the key:
 
-- Omit `key` to include the full input. For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer), the prompt template also matters.
-- `key: "input"` uses the full input even if you change the prompt.
-- `key: ["model", "text"]` uses just those fields, ignoring the prompt and other fields such as `requestId`. `key: []` gives every input the same key.
+- Omit `key` or set `key: "input"` to include the full input.
+- `key: ["model", "text"]` selects those fields and ignores others such as `requestId`.
+- `key: []` selects no input fields. Use it only when every input is interchangeable.
+
+For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer), the prompt template is always part of the memo key, regardless of which input fields you select.
 
 The engine can run the handler with any input that has the key. If you leave out `requestId`, for example, the answer must be correct regardless of which request the engine picks.
 
@@ -130,13 +132,13 @@ Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
 The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
 
-Handler defects and protocol errors leave the affected calls `Stopped` until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
+Handler defects and protocol errors leave the affected logical calls `Stopped` until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
 
-An answer can also make a view or outbox query fail, for example when the query multiplies a score past the largest number it can represent. The engine reports an `EngineError` and stops the calls that returned the answer. Other calls and pipelines keep running. Handle the value in the query with [`caseWhen`](query.md#scalar-operators) or a filter before reopening the pipeline.
+An answer can also make a view or outbox query fail, for example when the query multiplies a score past the largest number it can represent. The engine reports an `EngineError` and stops the logical calls that returned the answer. Other logical calls and pipelines keep running. Handle the value in the query with [`caseWhen`](query.md#scalar-operators) or a filter before reopening the pipeline.
 
 ## When to declare a function deterministic
 
-Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing, retries or which calls the engine records.
+Set `deterministic: true` only if repeating the work is safe and every input sharing a key gives the same success or typed failure. Decoding immutable bytes qualifies. Sending email and always returning `true` does not. Leave it unset for model calls and observations of current data. The flag doesn't change sharing, retries or which logical calls the engine records.
 
 ## Batch calls
 
@@ -152,8 +154,8 @@ export const EmbedBatch = Embed.toLayer({
 A batch handler receives a nonempty readonly array and must return one `Result` per input in order.
 
 - `maxSize` is an upper bound, not a target. Use a positive safe integer.
-- `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input. Calls from different inserts can share a batch if they're ready at the same time.
-- `batch.key` lists top-level input fields that must match for calls to travel together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
+- `maxWait` is required, but the engine doesn't wait for a batch to fill. Your handler must be able to process a single input. Logical calls from different inserts can share a batch if they're ready at the same time.
+- `batch.key` lists top-level input fields that must match for logical calls to travel together. For example, texts might need the same model but still need different vectors. This key doesn't affect memoization.
 
 Batch handlers can serve as children but cannot request children. Each answer must depend only on its own input: retries can regroup failed items. A declared failure of the outer Effect fails every item. Invalid batches and wrong result counts reject the RPC rather than produce typed failures.
 
@@ -167,18 +169,18 @@ export const failed = Query.from(Classify.logicalCalls)
   .select((c) => ({ message: c.input, error: c.status.error }));
 ```
 
-You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. To see which calls ran together and what happened to each one, read `physicalCalls`.
+You can query history without running the function again. Start with `logicalCalls` to check whether an answer exists. To see which logical calls ran together and what happened to each one, read `physicalCalls`.
 
 | Relation | Columns and meaning |
 | --- | --- |
 | `F.logicalCalls` | `logicalCallId`, representative `input`, `memoKey` and `status`. One row per memo key. |
-| `F.physicalCalls` | `physicalCallId`, `calls`, `status` (`running`, `completed`, `indeterminate`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. |
+| `F.physicalCalls` | `physicalCallId`, `attempts`, `status` (`Running`, `Completed` or `Indeterminate` in `status._tag`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. |
 | `F.dependencies` | `parentLogicalCallId`, parent `physicalCallId`, `childLogicalCallId` and child `functionId` for requests recorded on suspension. Different requested inputs can share a child ID. |
 
 The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
 
-- `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished. A call can stay `Queued` because the rows that needed it are gone. It runs if a row needs it again.
-- `Stopped` means the engine can't run the call and won't try again until you [reopen the pipeline](engines.md#storage-and-recovery). `status.reason` says why, for example because the handler threw.
+- `Queued`, `Running`, `Suspended` and `Retrying` mean work is unfinished. A logical call can stay `Queued` because the rows that needed it are gone. It runs if a row needs it again.
+- `Stopped` means the engine can't run the logical call and won't try again until you [reopen the pipeline](engines.md#storage-and-recovery). `status.reason` says why, for example because the handler threw.
 - `Succeeded` carries the function's output in `status.value`, even when that value is `null`.
 - `Failed` carries the declared failure in `status.error`. A failure that the engine will retry appears in `physicalCalls`, not as a final failure here.
 - `Indeterminate` means the engine has no answer and won't try again. There's no typed error to inspect.
@@ -190,41 +192,46 @@ If three messages travel in one batch and one needs a retry, the worker receives
 ```ts
 const retried = Query.from(Fn.profile(Classify))
   .where((p) => Query.gt(p.retries, 0))
-  .select((p) => ({ calls: p.calls, attempts: p.attempts, retries: p.retries }));
+  .select((p) => ({ logicalCalls: p.logicalCalls, attempts: p.attempts, retries: p.retries }));
 ```
 
-The profile returns one row, with zeros before the first call. `calls` counts logical calls, including those still waiting for a first attempt. `succeeded` and `failed` count final outcomes. `other` counts every remaining status, including `Indeterminate`. `physicalCalls` counts batches, including those still running. `attempts` counts distinct pairs of logical call ID and attempt number. `retries` counts the pairs with an attempt number above one.
+The profile returns one row, with zeros before the first logical call. `logicalCalls` includes work still waiting for a first attempt. `succeeded` and `failed` count final outcomes. `other` counts every remaining status, including `Indeterminate`. `physicalCalls` counts batches, including those still running. `attempts` counts distinct pairs of logical call ID and attempt number. `retries` counts the pairs with an attempt number above one.
 
-To find the messages that needed another try, join `Fn.attempts(Classify)` to the inputs:
+To find the messages that needed another try, expand the batches and keep each retry once before looking up its input:
 
 ```ts
-const retries = Query.from(Fn.attempts(Classify))
-  .where((a) => Query.gt(a.attempt, 1))
+const retriedAttempts = Query.from(Classify.physicalCalls)
+  .unnest((p) => ({ member: p.attempts }))
+  .where((p) => Query.gt(p.member.attempt, 1))
+  .select((p) => ({ logicalCallId: p.member.logicalCallId, attempt: p.member.attempt }))
+  .distinct();
+
+const retries = Query.from(retriedAttempts)
   .join(Classify.logicalCalls, (a, c) => eq(a.logicalCallId, c.logicalCallId))
   .select(({ left, right }) => ({ message: right.input, attempt: left.attempt }));
 ```
 
-Each attempt row also counts the `physicalCalls` that included that attempt. A parent can resume after a child answers, so one attempt can span several physical calls. Several attempts can also share a batch. Summing this column across rows would count that batch more than once.
+The `distinct()` matters when a parent resumes after a child answers. One attempt can span several physical calls, all with the same logical call ID and attempt number.
 
 ### See what happened to each input
 
-Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `calls`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.
+Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `attempts`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.
 
 Use `unnest` to get one row for each logical call in each physical call:
 
 ```ts
 const history = Query.from(Classify.physicalCalls)
-  .unnest((p) => ({ call: p.calls }))
+  .unnest((p) => ({ member: p.attempts }))
   .select((p) => ({
     physicalCallId: p.physicalCallId,
-    logicalCallId: p.call.logicalCallId,
-    attempt: p.call.attempt,
-    result: p.call.result,
+    logicalCallId: p.member.logicalCallId,
+    attempt: p.member.attempt,
+    result: p.member.result,
   }));
 ```
 
 The `attempt` number starts at 1 for each logical call. A retry advances it. When a function waits for a child and [replays](../functions.md#replay-and-retry), the physical call ID changes but the attempt number stays the same. Count distinct `(logicalCallId, attempt)` pairs to see how many tries counted toward the retry budget.
 
-Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the worker will retry the failure. A running, suspended or unanswered call has `None`. Use `logicalCallId` to look up the input and final outcome in `logicalCalls`.
+Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the worker will retry the failure. A running, suspended or unanswered attempt has `None`. Use `logicalCallId` to look up the input and final outcome in `logicalCalls`.
 
 Inside `run`, `yield* Execution` from `@tractorbeam/pipelines` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.

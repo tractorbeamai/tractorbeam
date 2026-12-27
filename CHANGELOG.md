@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.1.0-beta.3
+
+### 🚨 Breaking changes
+
+- **pipelines**:
+  - **storage**:
+    - Start with a fresh SQLite file. Files from earlier versions no longer open, and calls recorded in them run again · by **Wade Fletcher** in [#23](https://github.com/tractorbeamai/tractorbeam/pull/23) ([f24e75c](https://github.com/tractorbeamai/tractorbeam/commit/f24e75c35f2c5f839d26258922832c74d766884a))
+  - **query**:
+    - Replace `semiJoin` with `whereExists` and `antiJoin` with `whereNotExists` · by **Wade Fletcher** in [#23](https://github.com/tractorbeamai/tractorbeam/pull/23) ([f24e75c](https://github.com/tractorbeamai/tractorbeam/commit/f24e75c35f2c5f839d26258922832c74d766884a))
+    - Replace `latestBy(key, order)` with `distinctOn(key, (r) => [desc(...)])`, which keeps the first row in the order you give · by **Wade Fletcher** in [#23](https://github.com/tractorbeamai/tractorbeam/pull/23) ([f24e75c](https://github.com/tractorbeamai/tractorbeam/commit/f24e75c35f2c5f839d26258922832c74d766884a))
+    - Replace `extend` with a `select` that spreads the row, then read it with `Query.from` · by **Wade Fletcher** in [#23](https://github.com/tractorbeamai/tractorbeam/pull/23) ([f24e75c](https://github.com/tractorbeamai/tractorbeam/commit/f24e75c35f2c5f839d26258922832c74d766884a))
+    - Replace `when(test, a).otherwise(b)` with `caseWhen(test, a).else(b)` · by **Wade Fletcher** in [#23](https://github.com/tractorbeamai/tractorbeam/pull/23) ([f24e75c](https://github.com/tractorbeamai/tractorbeam/commit/f24e75c35f2c5f839d26258922832c74d766884a))
+  - **views**:
+    - Read rows straight from `snapshot(view)`, which no longer returns `{ rows, cursor }` · by **Wade Fletcher** in [#27](https://github.com/tractorbeamai/tractorbeam/pull/27) ([b473d87](https://github.com/tractorbeamai/tractorbeam/commit/b473d87ae9976d0bced23a734c1f652387eea1e7))
+    - Call `subscribe(view)` without a cursor. It sends every current row first and can't resume. `InvalidCursor`, `Snapshot` and `Frame` are gone · by **Wade Fletcher** in [#27](https://github.com/tractorbeamai/tractorbeam/pull/27) ([b473d87](https://github.com/tractorbeamai/tractorbeam/commit/b473d87ae9976d0bced23a734c1f652387eea1e7))
+    - Expect a row from a global aggregate before the first insert, such as a count of 0 · by **Wade Fletcher** in [#27](https://github.com/tractorbeamai/tractorbeam/pull/27) ([b473d87](https://github.com/tractorbeamai/tractorbeam/commit/b473d87ae9976d0bced23a734c1f652387eea1e7))
+  - **inbox**:
+    - Expect an insert to return before a call that a later insert requested first, if an installed query fails over the earlier inputs alone · by **Wade Fletcher** in [#27](https://github.com/tractorbeamai/tractorbeam/pull/27) ([b473d87](https://github.com/tractorbeamai/tractorbeam/commit/b473d87ae9976d0bced23a734c1f652387eea1e7))
+
+### 🚀 Features
+
+- **pipelines**:
+  - **query**: Test a value against a list with `inArray` · by **Wade Fletcher** in [#23](https://github.com/tractorbeamai/tractorbeam/pull/23) ([f24e75c](https://github.com/tractorbeamai/tractorbeam/commit/f24e75c35f2c5f839d26258922832c74d766884a))
+
+### 🐞 Bug fixes
+
+- **pipelines**:
+  - retry temporary gateway errors from HTTP workers · by **Wade Fletcher** in [#26](https://github.com/tractorbeamai/tractorbeam/pull/26) ([ca14345](https://github.com/tractorbeamai/tractorbeam/commit/ca143457cbd1d81f768f34e65fd77b80d4d73973))
+  - Retry Cloudflare gateway errors, such as 524, from HTTP workers · by **Wade Fletcher** in [#33](https://github.com/tractorbeamai/tractorbeam/pull/33) ([27a2465](https://github.com/tractorbeamai/tractorbeam/commit/27a2465af710149897a5a63cdf4c2cbc5204237c))
+
+### ⚡ Performance
+
+- **pipelines**:
+  - **storage**:
+    - Run about half as much generated SQL text for the same queries · by **Wade Fletcher** in [#29](https://github.com/tractorbeamai/tractorbeam/pull/29) ([5d267e2](https://github.com/tractorbeamai/tractorbeam/commit/5d267e2b29a2943bf1e097ec7730e3bbce7c6c5f))
+    - Run inserts about a quarter to a third faster by rereading and copying fewer rows · by **Wade Fletcher** in [#30](https://github.com/tractorbeamai/tractorbeam/pull/30) ([0b5be0c](https://github.com/tractorbeamai/tractorbeam/commit/0b5be0c62f648545eb41cfd0b140e7111845e7e7))
+
+[View changes on GitHub](https://github.com/tractorbeamai/tractorbeam/compare/v0.1.0-beta.2...v0.1.0-beta.3)
+
 ## 0.1.0-beta.2
 
 ### 🚀 Features

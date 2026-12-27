@@ -1,14 +1,11 @@
-import type * as Arr from "effect/Array";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import { preview } from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
 import { summarize } from "../fn.ts";
 import {
   count,
-  eq,
   type Expression,
   type Fields,
   from,
@@ -18,59 +15,53 @@ import {
 } from "../query/query.ts";
 import * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
-import { type Requirement, usageTable } from "../scheduling/resource.ts";
+import type { Requirement } from "../scheduling/resource.ts";
+import { preview } from "../storage/storage.ts";
 import * as Worker from "../worker/worker.ts";
 
 type Definition = { readonly id: string } & Required<Pipeline.Members>;
 
-type Preview = Effect.Success<ReturnType<typeof preview>>;
-type Calls = PipelinePlan.History["logicalCalls"];
+type Preview = Effect.Success<typeof preview>;
+type LogicalCalls = PipelinePlan.History["logicalCalls"];
 
-// How much of what these uses need is on record, and the calls still to create.
+// How much of what these uses need is on record, and the inputs without a logical call.
 const progress = Effect.fnUntraced(function* (
-  db: Preview,
-  uses: Arr.NonEmptyReadonlyArray<PipelinePlan.Uses>,
-  calls: Calls,
+  storage: Preview,
+  uses: readonly PipelinePlan.Uses[],
+  logicalCalls: LogicalCalls,
 ) {
-  const schema = uses[0].view.query.schema as Schema.Struct<{
-    key: typeof Schema.String;
-    input: Schema.Schema<unknown>;
-  }>;
+  // Different inputs can share a key. Execution creates their logical call from the first one listed.
+  const demanded = new Map<string, { readonly input: unknown }>();
 
-  // Different inputs can share a key. Execution creates their call from the first one listed.
-  const demanded = { id: "uses", schema, first: uses.map(({ view }) => view) };
+  for (const { view } of uses) {
+    for (const { key, input } of yield* storage.listRows(view)) {
+      if (!demanded.has(key)) {
+        demanded.set(key, { input });
+      }
+    }
+  }
 
-  const recorded = view(
-    "recorded",
-    from(calls)
-      .whereExists(demanded, (call, use) => eq(call.memoKey, use.key))
-      .groupBy(({ status }) => ({ status: status._tag }))
-      .aggregate(() => ({ calls: count() })),
-  );
-
-  const missing = view(
-    "missing",
-    from(demanded)
-      .whereNotExists(calls, (use, call) => eq(use.key, call.memoKey))
-      .select(({ input }) => ({ input })),
+  const recorded = yield* storage.listRows(
+    from(logicalCalls).select(({ memoKey, status }) => ({ key: memoKey, status: status._tag })),
   );
 
   const counts = { answered: 0, unsuccessful: 0, pending: 0 };
 
-  for (const { status, calls } of yield* db.rows(recorded)) {
+  for (const { key, status } of recorded) {
+    if (!demanded.delete(key)) {
+      continue;
+    }
+
     if (status === "Succeeded") {
-      counts.answered += calls;
+      counts.answered += 1;
     } else if (status === "Failed" || status === "Indeterminate") {
-      counts.unsuccessful += calls;
+      counts.unsuccessful += 1;
     } else {
-      counts.pending += calls;
+      counts.pending += 1;
     }
   }
 
-  return {
-    counts,
-    missing: yield* db.rows(missing),
-  };
+  return { counts, missing: [...demanded.values()] };
 });
 
 const Amount = Schema.Struct({ field: Schema.String, value: Schema.Finite });
@@ -78,7 +69,7 @@ const Amount = Schema.Struct({ field: Schema.String, value: Schema.Finite });
 // The total of the numbers that these inputs request in each field. A field can hold other
 // values too, so each value decides whether it counts, whatever the field's schema says.
 const estimate = Effect.fnUntraced(function* (
-  db: Preview,
+  storage: Preview,
   resource: Requirement<never>,
   missing: readonly { readonly input: unknown }[],
 ) {
@@ -103,12 +94,12 @@ const estimate = Effect.fnUntraced(function* (
       .aggregate(({ value }) => ({ total: sum(value) })),
   );
 
-  const found = yield* db.rows(totals);
+  const found = yield* storage.listRows(totals);
   // Every group holds a number, so no total is null.
   return Object.fromEntries(found.map(({ field, total }) => [field, total!]));
 });
 
-/** Distinct keys visible using only recorded answers. Later calls may depend on missing answers. */
+/** Distinct keys visible using only recorded answers. Later inputs may depend on missing answers. */
 export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   pipeline: Definition & Worker.Implemented,
   query?: Query<Fields>,
@@ -116,41 +107,47 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
   const sql = yield* SqlClient.SqlClient;
   const logical = Pipeline.plan(pipeline.id, pipeline);
   const requirements = Worker.from(pipeline)[Worker.Resources];
-  const planned = yield* Effect.fromResult(PipelinePlan.make(logical, requirements));
-  const { order, histories, tables } = planned;
-
-  if (query) {
-    const reason = PipelinePlan.invalid(planned, query);
-
-    if (reason !== undefined) {
-      return yield* EngineError.make({ cause: reason });
-    }
-  }
-
-  const targets = query ? planned.current(query) : order;
-
-  const demanded = Map.groupBy(
-    targets.flatMap(({ levels }) => levels.flat()),
-    ({ functionId }) => functionId,
-  );
-
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const db = yield* preview(tables);
+        const storage = yield* preview;
+        const planned = yield* PipelinePlan.withHistory(storage, logical, requirements);
+        const { order, histories } = planned;
+
+        if (query) {
+          const reason = PipelinePlan.invalid(planned, query);
+
+          if (reason !== undefined) {
+            return yield* EngineError.make({ cause: reason });
+          }
+        }
+
+        const targets = query ? planned.current(query) : order;
+
+        const demanded = Map.groupBy(
+          targets.flatMap(({ levels }) => levels.flat()),
+          ({ functionId }) => functionId,
+        );
+
+        const { recorded } = yield* storage.openPipeline(
+          pipeline.id,
+          planned.tables,
+          planned.resourceHistory,
+        );
+
         const work = [];
         const resources = [];
         const changes = [];
 
         for (const name of histories.keys()) {
-          if (!db.tables.has(planned.calls.id) && (!query || demanded.has(name))) {
-            changes.push({ kind: "New call history", name });
+          if (!recorded && (!query || demanded.has(name))) {
+            changes.push({ kind: "New logical call history", name });
           }
         }
 
-        for (const [name, [first, ...rest]] of demanded) {
+        for (const [name, uses] of demanded) {
           const { logicalCalls } = histories.get(name)!;
-          const { counts, missing } = yield* progress(db, [first!, ...rest], logicalCalls);
+          const { counts, missing } = yield* progress(storage, uses, logicalCalls);
           work.push({ name, ...counts, required: missing.length });
 
           if (!missing.length) {
@@ -162,7 +159,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
               name: resource.name,
               functionId: name,
               inputs: missing.length,
-              request: yield* estimate(db, resource, missing),
+              request: yield* estimate(storage, resource, missing),
             });
           }
         }
@@ -173,7 +170,7 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
     .pipe(Effect.provideService(SqlClient.BeginTransaction, "BEGIN"), EngineError.refail);
 });
 
-/** Inspect stored outcomes without activating workers or recovering interrupted calls. */
+/** Inspect stored outcomes without activating workers or recovering interrupted physical calls. */
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
 
@@ -190,36 +187,22 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
-        const catalog = PipelinePlan.usageCatalog(pipeline.id);
-        const stored = yield* preview([catalog]);
+        const storage = yield* preview;
 
-        for (const row of yield* stored.rows(from(catalog).select((row) => row))) {
-          if (!resources.has(row.functionId)) {
-            resources.set(
-              row.functionId,
-              row.resources.map(({ name, fields }) => {
-                const amount = Schema.Struct(
-                  Object.fromEntries(fields.map((field) => [field, Schema.NullOr(Schema.Finite)])),
-                );
-
-                return { name, usage: usageTable(name, amount) };
-              }),
-            );
-          }
-        }
-
-        const { histories, tables, usage } = yield* Effect.fromResult(
-          PipelinePlan.make(Pipeline.plan(pipeline.id, pipeline), resources),
+        const planned = yield* PipelinePlan.withHistory(
+          storage,
+          Pipeline.plan(pipeline.id, pipeline),
+          resources,
         );
 
-        const db = yield* preview(tables);
+        yield* storage.openPipeline(pipeline.id, planned.tables, planned.resourceHistory);
         const functions = [];
 
-        for (const [name, { logicalCalls, physicalCalls }] of histories) {
-          const [profile] = yield* db.rows(
+        for (const [name, { logicalCalls, physicalCalls }] of planned.histories) {
+          const [profile] = yield* storage.listRows(
             summarize(
               from(logicalCalls).select(({ status }) => ({ tag: status._tag })),
-              physicalCalls,
+              from(physicalCalls).select(({ attempts }) => ({ attempts })),
             ),
           );
 
@@ -228,9 +211,9 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
 
         const totals = [];
 
-        for (const [resource, rows] of usage) {
-          for (const field of PipelinePlan.numericFields(rows.schema.fields.amount)) {
-            const [result] = yield* db.rows(
+        for (const [resource, { observations: rows, fields }] of planned.resourceHistory) {
+          for (const field of fields) {
+            const [result] = yield* storage.listRows(
               from(rows).aggregate(({ amount }) => {
                 const value = amount[field] as Expression<number | null, string>;
                 return { records: count(), measured: count(value), total: sum(value) };

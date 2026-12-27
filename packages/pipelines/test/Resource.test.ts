@@ -97,7 +97,7 @@ for (const limit of [1, 2]) {
           Query.from(render.physicalCalls).select((row) => ({ status: row.status })),
         );
 
-        expect(calls).toEqual(Array(limit).fill({ status: "running" }));
+        expect(calls).toEqual(Array(limit).fill({ status: { _tag: "Running" } }));
         yield* Deferred.succeed(release, undefined);
         yield* done;
         const snapshot = yield* service.snapshot(results);
@@ -123,7 +123,7 @@ for (const [problem, policy, output] of [
   ["invalid worker reply", Resource.maxConcurrency(1), 1.5],
   [
     "empty decision",
-    Resource.policy(({ active }) => Query.from(active).select((a) => ({ score: a.grant }))),
+    Resource.policy(({ running }) => Query.from(running).select((a) => ({ score: a.startedAt }))),
     1,
   ],
 ] as const) {

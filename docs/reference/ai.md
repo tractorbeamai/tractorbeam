@@ -43,19 +43,11 @@ Before you run a prompt over your data, check what each substitution sends to th
 
 ## Choose when a prompt edit needs a fresh answer
 
-If you clarify the detector's instructions, should it review all the old sessions again? By default, the next query that needs those answers asks again. If you want to keep earlier answers, choose an explicit key from the start.
+If you clarify the detector's instructions, the next query that needs those answers asks again. The prompt's literal text and the input paths you insert always participate in the **memo key**, even with `key: "input"` or `key: []`.
 
-Within a function, calls with the same **memo key** share the running call or its stored outcome. By default, both the whole input and the prompt template must match. Changing the instruction or the fields you insert asks a new question. Changing an input field that the prompt omits also requests a new answer.
+`key` selects which input values must also match to share a running call or a stored outcome. Suppose the input contains `id` and `details`, but the prompt only uses `details`. With the default key or `key: "input"`, a different `id` requests a new answer. With `key: ["details"]`, two sessions with identical details can share the answer to the same prompt.
 
-An explicit `key` leaves the template out. For example, suppose a function takes `id` and `details` and you reopen the same pipeline with a changed instruction:
-
-| `key`     | What must match          | Same input, edited prompt       |
-| --------- | ------------------------ | ------------------------------- |
-| Omitted   | Whole input and template | Ask again                       |
-| `"input"` | Whole input              | Reuse the stored outcome        |
-| `["id"]`  | Only the top-level `id`  | Reuse even if `details` changed |
-
-Use a field list only if those fields identify interchangeable inputs. `key: []` shares one outcome across all inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, include the model version in the input and in any explicit field list.
+Use a field list only if those fields identify interchangeable inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, include the model version in the input and in any explicit field list.
 
 ## Inspect a failed answer
 
@@ -79,7 +71,8 @@ const Summarize = Ai.generateObject("Summarize", {
   prompt: (text) => Ai.prompt`Summarize this page: ${text}`,
 });
 
-const tokens = Query.from(OpenAI.usage)
+const tokens = Query.from(OpenAI.physicalCalls)
+  .unnest((c) => ({ amount: c.usage }))
   .groupBy((c) => ({ functionId: c.functionId }))
   .aggregate((c) => ({
     input: Query.sum(c.amount.inputTokens),
@@ -103,9 +96,9 @@ const Label = Ai.generateObject("Label", {
 });
 ```
 
-Provide both layers and [set limits](engines.md#share-a-quota-across-functions) on them. For a token bucket, use `tokens: (request) => request.estimatedInputTokens`. The provider's counts go to `Account.usage` and leave the original estimate unchanged.
+Provide both layers and [set limits](engines.md#share-a-quota-across-functions) on them. For a token bucket, use `tokens: (request) => request.estimatedInputTokens`. In `Account.physicalCalls`, each attempt's `request.estimatedInputTokens` keeps the estimate. The `usage` array holds provider measurements for the call. [Aggregate the arrays separately](engines.md#compare-requests-with-usage) to avoid counting a batch total once per input.
 
-`Ai.Usage` records `model`, `inputTokens` and `outputTokens` when available. `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `textTokens` and `reasoningTokens` break down those totals. Don't add the breakdowns to the totals. Missing fields are `null`. If the provider reports no counts, the call adds no row. A malformed answer can still contribute tokens before a retry succeeds. Reusing an answer adds none.
+`Ai.Usage` records `model`, `inputTokens` and `outputTokens` when available. `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `textTokens` and `reasoningTokens` break down those totals. Don't add the breakdowns to the totals. Missing fields are `null`. If the provider reports no counts, the physical call still appears with `usage: []`. Neither means zero tokens. A malformed answer can still contribute tokens before a retry succeeds. Reusing an answer adds none.
 
 ## Embed text for search
 

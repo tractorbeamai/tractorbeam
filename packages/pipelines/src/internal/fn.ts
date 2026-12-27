@@ -6,14 +6,14 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { type Retry, validateRetry } from "./execution/logicalCall.ts";
 import {
   Execution,
   logicalCallId,
   type Measurement,
   physicalCallId,
   physicalCalls,
-} from "./execution/attempt.ts";
-import { type Retry, validateRetry } from "./execution/call.ts";
+} from "./execution/physicalCall.ts";
 import {
   type Evaluation,
   invoke,
@@ -97,7 +97,7 @@ export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema
   error?: E;
   [Operation]?: { readonly name: string; readonly config?: Schema.JsonObject };
   // Equal keys within this function must designate interchangeable inputs.
-  // Explicit keys omit static configuration. An empty projection gives one key for all rows.
+  // A projection selects input fields only. The operation and its configuration always count.
   key?: "input" | Key<NoInfer<I["Type"]>>;
 };
 
@@ -152,25 +152,15 @@ function historyTables<
 }
 
 type Batches<O extends Schema.Top, E extends Schema.Top> = Query<
-  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "calls">
+  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "attempts">
 >;
 
 // A parent can resume in another physical call without spending another attempt.
 function byAttempt<O extends Schema.Top, E extends Schema.Top>(batches: Batches<O, E>) {
   return from(batches)
-    .unnest((batch) => ({ member: batch.calls }))
+    .unnest((batch) => ({ member: batch.attempts }))
     .groupBy(({ member }) => ({ logicalCallId: member.logicalCallId, attempt: member.attempt }))
     .aggregate(() => ({ physicalCalls: count() }));
-}
-
-/** One row per logical call and attempt number, including attempts still in progress. */
-export function attempts<
-  N extends string,
-  I extends Schema.Top,
-  O extends Schema.Top,
-  E extends Schema.Top,
->(fn: Fn<N, I, O, E>) {
-  return byAttempt(from(fn.physicalCalls).select(({ calls }) => ({ calls })));
 }
 
 /** One row of cumulative execution counts. */
@@ -182,7 +172,7 @@ export function profile<
 >(fn: Fn<N, I, O, E>) {
   return summarize(
     from(fn.logicalCalls).select(({ status }) => ({ tag: status._tag })),
-    from(fn.physicalCalls).select(({ calls }) => ({ calls })),
+    from(fn.physicalCalls).select(({ attempts }) => ({ attempts })),
   );
 }
 
@@ -191,7 +181,7 @@ export function summarize<O extends Schema.Top, E extends Schema.Top>(
   batches: Batches<O, E>,
 ) {
   const logical = from(outcomes).aggregate(({ tag }) => ({
-    calls: count(),
+    logicalCalls: count(),
     succeeded: count(caseWhen(eq(tag, "Succeeded"), 1).else(null)),
     failed: count(caseWhen(eq(tag, "Failed"), 1).else(null)),
   }));
@@ -207,10 +197,10 @@ export function summarize<O extends Schema.Top, E extends Schema.Top>(
     .crossJoin(starts)
     .crossJoin(totals)
     .select(({ left, right }) => ({
-      calls: left.left.calls,
+      logicalCalls: left.left.logicalCalls,
       succeeded: left.left.succeeded,
       failed: left.left.failed,
-      other: sub(sub(left.left.calls, left.left.succeeded), left.left.failed),
+      other: sub(sub(left.left.logicalCalls, left.left.succeeded), left.left.failed),
       physicalCalls: left.right.physicalCalls,
       attempts: right.attempts,
       retries: right.retries,
@@ -253,11 +243,10 @@ export interface Logical extends Contract {
 export function keyParts(fn: Logical): KeyParts {
   const operation = fn[Operation];
 
-  if (fn.key === undefined && operation) {
-    return { prefix: [fn.id, operation.name, operation.config ?? null] };
-  }
-
-  return { prefix: [fn.id], ...(Array.isArray(fn.key) && { fields: fn.key }) };
+  return {
+    prefix: operation ? [fn.id, operation.name, operation.config ?? null] : [fn.id],
+    ...(Array.isArray(fn.key) && { fields: fn.key }),
+  };
 }
 
 export interface Fn<
@@ -482,6 +471,10 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
           },
         ]),
         Effect.map((replies) => (usage.length ? { replies, usage } : replies)),
+        // A worker can report incurred costs without exposing a private diagnostic.
+        Effect.catchDefect((defect) =>
+          usage.length ? Effect.succeed({ defect: true as const, usage }) : Effect.die(defect),
+        ),
       );
     });
   }

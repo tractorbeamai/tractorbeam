@@ -1,7 +1,7 @@
 import { expressions, windowParts, type Node, type Plan, type Step } from "../query/query.ts";
 
-// One row per use of a function: the call's memo key and its input. A finite
-// query settles every call at one level before it reads the uses at the next,
+// One row per use of a function: its logical call's memo key and its input. A finite
+// query settles every logical call at one level before it reads the uses at the next,
 // so it never sees a partial aggregate, join or window.
 type Demand = {
   readonly functionId: string;
@@ -44,8 +44,8 @@ function guards({ op, args }: Extract<Node, { op: string }>, index: number): rea
 const conjuncts = (node: Node): readonly Node[] =>
   "op" in node && node.op === "and" ? node.args.flatMap(conjuncts) : [node];
 
-// Derives which calls a query needs as ordinary queries. Each reads only the
-// answers recorded so far, so a call appears once the calls before it have answers.
+// Derives which logical calls a query needs as ordinary queries. Each reads only the
+// answers recorded so far, so a logical call appears once those before it have answers.
 export function demand({ from, steps, select }: Plan, first = 0): readonly Demand[] {
   const found: Demand[] = [];
 
@@ -100,8 +100,8 @@ export function demand({ from, steps, select }: Plan, first = 0): readonly Deman
     return level;
   }
 
-  // The level after every call found so far.
-  const next = () => found.reduce((level, call) => Math.max(level, call.level + 1), first);
+  // The level after every use found so far.
+  const next = () => found.reduce((level, use) => Math.max(level, use.level + 1), first);
 
   for (const [index, step] of [...steps, { select }].entries()) {
     let before = steps.slice(0, index);

@@ -115,12 +115,12 @@ To see individual attempts, including failures before a success, query `Metrics.
 
 ```ts
 const attempts = Query.from(Metrics.physicalCalls)
-  .unnest((p) => ({ call: p.calls }))
+  .unnest((p) => ({ member: p.attempts }))
   .select((p) => ({
-    deliveryId: p.call.logicalCallId,
+    deliveryId: p.member.logicalCallId,
     physicalCallId: p.physicalCallId,
-    attempt: p.call.attempt,
-    result: p.call.result,
+    attempt: p.member.attempt,
+    result: p.member.result,
   }));
 ```
 

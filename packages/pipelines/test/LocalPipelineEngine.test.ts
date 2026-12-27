@@ -26,8 +26,8 @@ const a = { id: "a", text: "hello" };
 const b = { id: "b", text: "hello" };
 
 it.effect("inbox positions never overwrite user columns", () => {
-  const rows = [{ tb_since: 97, tb__index: 52 }] as const;
-  const events = Inbox.make("Events", { initial: rows });
+  const rows = [{ tb_since: 97, tb__index: 52, tb___key: "mine" }] as const;
+  const events = Inbox.make("Events", { initial: rows, key: (row) => row.tb___key });
   const pipeline = Pipeline.make("Positions", { inboxes: [events] });
 
   return Effect.gen(function* () {

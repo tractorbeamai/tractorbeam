@@ -5,49 +5,60 @@ import * as Equal from "effect/Equal";
 import * as Order from "effect/Order";
 import * as Schema from "effect/Schema";
 
-import type { Database } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
-import type * as PhysicalCall from "../execution/attempt.ts";
+import type * as PhysicalCall from "../execution/physicalCall.ts";
 import { Requirements } from "../fn.ts";
-import type { Assignments, Charge, Holders, Ledger } from "../local/assignments.ts";
-import { eq, type Fields, from, type Query, type Source, view } from "../query/query.ts";
+import {
+  arrayAgg,
+  eq,
+  expression,
+  type Fields,
+  from,
+  operand,
+  type Query,
+  type Source,
+  view,
+} from "../query/query.ts";
 import { project } from "../query/value.ts";
+import type { Charge, Charges } from "../storage/assignments.ts";
+import type { Storage } from "../storage/storage.ts";
+import type { StorageError } from "../storage/transaction.ts";
 import type { Procedure } from "../worker/protocol.ts";
 import * as Resource from "./resource.ts";
 
-export type Item = Demand & { rpc: Procedure; call: PhysicalCall.Attempt };
+export type Item = Demand & { rpc: Procedure; attempt: PhysicalCall.Attempt };
 type Batch = Arr.NonEmptyReadonlyArray<Item>;
 
 const compareScores = Order.Array(Order.Number);
 
-// Pack adjacent calls only. The queue is finite, so flush a partial batch immediately.
+// Pack adjacent attempts only. The queue is finite, so flush a partial batch immediately.
 function batchAt(pending: readonly Item[], index: number) {
   const first = pending[index]!;
-  const calls: [Item, ...Item[]] = [first];
+  const selected: [Item, ...Item[]] = [first];
   const { batch } = Context.get(first.rpc.annotations, Requirements);
 
   if (!batch) {
-    return calls;
+    return selected;
   }
 
-  const key = batch.key && project(first.call.input, batch.key);
+  const key = batch.key && project(first.attempt.input, batch.key);
 
-  while (calls.length < batch.maxSize) {
-    const next = pending[index + calls.length];
+  while (selected.length < batch.maxSize) {
+    const next = pending[index + selected.length];
 
     if (
       !next ||
       first.pipeline !== next.pipeline ||
       first.rpc !== next.rpc ||
-      (batch.key && !Equal.equals(key, project(next.call.input, batch.key)))
+      (batch.key && !Equal.equals(key, project(next.attempt.input, batch.key)))
     ) {
       break;
     }
 
-    calls.push(next);
+    selected.push(next);
   }
 
-  return calls;
+  return selected;
 }
 
 export const fifo = Effect.fnUntraced(function* (
@@ -58,12 +69,12 @@ export const fifo = Effect.fnUntraced(function* (
   let high: readonly number[] | undefined;
 
   for (let i = 0; i < pending.length;) {
-    const calls = batchAt(pending, i);
-    let evaluation = yield* weigh(calls);
+    const selected = batchAt(pending, i);
+    let evaluation = yield* weigh(selected);
 
-    while (evaluation.status === "impossible" && calls.length > 1) {
-      calls.length = Math.floor(calls.length / 2);
-      evaluation = yield* weigh(calls);
+    while (evaluation.status === "impossible" && selected.length > 1) {
+      selected.length = Math.floor(selected.length / 2);
+      evaluation = yield* weigh(selected);
     }
 
     if (
@@ -71,10 +82,10 @@ export const fifo = Effect.fnUntraced(function* (
       (!high || compareScores(evaluation.scores ?? [], high) > 0)
     ) {
       high = evaluation.scores ?? [];
-      best = calls;
+      best = selected;
     }
 
-    i += calls.length;
+    i += selected.length;
   }
 
   return best;
@@ -90,43 +101,54 @@ type Budget = {
   key: string;
 };
 
-// One policy's decision about a candidate, over the charges recorded so far.
-// `active` names the physical calls that hold a slot.
+// One policy's decision about a batch, over the charges recorded so far.
 const decide = Effect.fnUntraced(function* (
-  db: Database["Service"],
-  charges: Ledger,
+  { listRows }: Pick<Storage["Service"], "listRows">,
+  charges: Charges,
   tables: Budget["tables"],
   policy: Query<Fields>,
-  { active, pending, candidate, now }: Resource.Observation & { readonly active: Holders },
+  { holders, queued, batch, now }: Resource.Observation & { readonly holders: readonly string[] },
 ) {
-  // The charge ledger stores requests under the original column name, `demand`.
-  const Input = Schema.Struct({ request: charges.schema.fields.demand });
+  const Input = Schema.Struct({ request: charges.schema.fields.request });
   const Clock = Schema.Struct({ now: Schema.Finite });
+  const Id = Schema.Struct({ id: Schema.String });
 
-  const admitted = from(charges).select(({ grant, at, demand }) => ({
-    grant,
-    at,
-    request: demand,
+  const orderedCalls = from(charges)
+    .groupBy(({ grant, physicalCallId, startedAt }) => ({ grant, physicalCallId, startedAt }))
+    .aggregate(({ request }) => ({
+      attempts: arrayAgg(
+        expression(Input, { op: "object", keys: ["request"], args: [operand(request)] }),
+      ),
+    }));
+
+  const physicalCalls = from(orderedCalls).select(({ physicalCallId, startedAt, attempts }) => ({
+    physicalCallId,
+    startedAt,
+    attempts,
   }));
 
-  const held = from(charges)
-    .whereExists(active, (charge, holder) => eq(charge.physicalCallId, holder.id))
-    .select(({ grant, at, demand }) => ({ grant, at, request: demand }));
+  const running = from(physicalCalls)
+    .whereExists(
+      { id: "holders", schema: Id, values: holders.map((id) => ({ id })) },
+      (call, holder) => eq(call.physicalCallId, holder.id),
+    )
+    .select((call) => call);
 
-  const inputs = (demands: readonly unknown[]) => ({
+  const inputs = (requests: readonly unknown[]) => ({
     schema: Input,
-    values: demands.map((request) => ({ request })),
+    values: requests.map((request) => ({ request })),
   });
 
   const sources = new Map<string, Source>([
-    [tables.admitted.id, admitted],
-    [tables.active.id, view("active", held)],
-    [tables.pending.id, inputs(pending)],
-    [tables.candidate.id, inputs(candidate)],
+    [tables.orderedCalls.id, orderedCalls],
+    [tables.physicalCalls.id, physicalCalls],
+    [tables.running.id, view("running", running)],
+    [tables.queued.id, inputs(queued)],
+    [tables.batch.id, inputs(batch)],
     [tables.clock.id, { schema: Clock, values: [{ now }] }],
   ]);
 
-  const rows = yield* db.rows(view("policy", policy, { sources }));
+  const rows = yield* listRows(view("policy", policy, { sources }));
 
   return yield* Effect.try({
     try: () => Resource.decision(rows),
@@ -135,11 +157,11 @@ const decide = Effect.fnUntraced(function* (
 }, EngineError.refail);
 
 export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
-  db: Database["Service"],
-  { ledgers }: Assignments,
+  storage: Pick<Storage["Service"], "listRows">,
+  charges: ReadonlyMap<string, Charges>,
   resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
   // The physical calls that hold a slot now.
-  active: () => Holders,
+  listHolders: Effect.Effect<readonly string[], StorageError>,
 ) {
   const requirements = new Map<
     string,
@@ -186,7 +208,7 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
     items: Arr.NonEmptyReadonlyArray<Demand>,
     physicalCallId: string,
     grant: number,
-    at: number,
+    startedAt: number,
   ) => {
     const { pipeline, demands } = items[0];
 
@@ -196,10 +218,10 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
         items.map(({ demands }, member) => ({
           grant,
           member,
-          at,
+          startedAt,
           pipeline,
           physicalCallId,
-          demand: demands.get(budget)!.row,
+          request: demands.get(budget)!.row,
         })),
       ]),
     );
@@ -213,27 +235,28 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
     now: number,
   ) {
     const decisions: Resource.Decision[] = [];
+    const holders = items[0].demands.size ? yield* listHolders : [];
 
     for (const [budget, { plans }] of items[0].demands) {
       const observation = {
-        active: active(),
+        holders,
         now,
-        candidate: items.map(({ demands }) => demands.get(budget)!.row),
-        pending: pending.flatMap(({ demands }) => {
+        batch: items.map(({ demands }) => demands.get(budget)!.row),
+        queued: pending.flatMap(({ demands }) => {
           const demand = demands.get(budget);
           return demand ? [demand.row] : [];
         }),
       };
 
       for (const plan of plans) {
-        const charges = ledgers.get(budget.key)!;
-        const decision = yield* decide(db, charges, budget.tables, plan, observation);
+        const spent = charges.get(budget.key)!;
+        const decision = yield* decide(storage, spent, budget.tables, plan, observation);
         decisions.push(decision);
       }
     }
 
     return Resource.combine(decisions, now);
-  });
+  }, EngineError.refail);
 
   return { prepare, charge, weigh };
 });
