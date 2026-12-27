@@ -10,7 +10,7 @@ import {
   type Plan,
   type Step,
 } from "../query/query.ts";
-import { parse, stringify } from "../query/value.ts";
+import { parse, sortKeys, stringify } from "../query/value.ts";
 
 export type Kind = "number" | "string" | "boolean" | "json";
 export type Columns = ReadonlyMap<string, Kind>;
@@ -163,7 +163,7 @@ function concat(parts: readonly string[]): string {
 }
 
 function objectOf(fields: Fields, nullable = false) {
-  const sorted = [...fields].sort(([a], [b]) => (a < b ? -1 : 1));
+  const sorted = Object.entries(sortKeys(fields));
   const first = sorted[0]?.[1];
 
   if (!first) {
