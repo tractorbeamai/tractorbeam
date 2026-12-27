@@ -27,6 +27,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -35,9 +36,8 @@ import * as Statement from "effect/sql/Statement";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database, table, Transaction } from "../src/internal/database/database.ts";
-import * as SqlDatabase from "../src/internal/database/sqlite/database.ts";
-import { Sql } from "./sqlite.ts";
+import * as Storage from "../src/internal/storage/storage.ts";
+import { Sql, table } from "./sqlite.ts";
 
 const Protocol = WorkerHttp.layerProtocol({ url: "https://worker.example/rpc" }).pipe(
   Layer.provide(FetchHttpClient.layer),
@@ -477,7 +477,7 @@ for (const transport of ["local", "HTTP"]) {
           const history = yield* service.evaluate(physical);
 
           expect(history).toMatchObject([
-            { physicalCallId: first.physicalCallId, status: "indeterminate" },
+            { physicalCallId: first.physicalCallId, status: { _tag: "Indeterminate" } },
           ]);
 
           expect(executions).toHaveLength(2);
@@ -673,8 +673,8 @@ for (const [transport, interrupted] of [
             expect(
               physicalCalls.find((p) => p.physicalCallId === edge.physicalCallId),
             ).toMatchObject({
-              status: "completed",
-              calls: [{ logicalCallId: id, attempt: 1 }],
+              status: { _tag: "Completed" },
+              attempts: [{ logicalCallId: id, attempt: 1 }],
             });
           }
         }).pipe(Effect.provide(Engine));
@@ -1011,8 +1011,8 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       const calls = yield* service.evaluate(Query.from(sink.physicalCalls).select((r) => r));
       const snapshot = yield* service.snapshot(unknown);
       expect(writes).toBe(1);
-      expect(calls).toMatchObject([{ status: "indeterminate" }]);
-      const id = calls[0]!.calls[0].logicalCallId;
+      expect(calls).toMatchObject([{ status: { _tag: "Indeterminate" } }]);
+      const id = calls[0]!.attempts[0].logicalCallId;
       expect(snapshot).toEqual([{ id }]);
     }).pipe(Effect.provide(Engine));
   }).pipe(Effect.provide(Sql));
@@ -1134,9 +1134,9 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
         const attempt = { logicalCallId: ids[i], attempt: i === 1 ? 2 : 1 };
         expect(execution.attempts).toMatchObject([attempt]);
         const call = calls.find((c) => c.physicalCallId === execution.physicalCallId)!;
-        expect(call).toMatchObject({ status: "completed", calls: [attempt] });
+        expect(call).toMatchObject({ status: { _tag: "Completed" }, attempts: [attempt] });
 
-        expect(call.calls[0].result).toEqual(
+        expect(call.attempts[0].result).toEqual(
           Option.some(i === 0 ? Result.fail("lost acknowledgement") : Result.succeed(undefined)),
         );
       }
@@ -1150,8 +1150,7 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
 it.effect(
   "storage reports a commit whose reply was lost and refuses writes when it can't tell",
   () => {
-    const rows = table("jobs", Requests.schema, { key: (row) => row.id });
-    const put = (row: typeof a) => Effect.flatMap(Transaction, (tx) => tx.put(rows, row));
+    const rows = table("jobs", Requests.schema);
     const all = Query.from(rows).select((row) => row);
     let fault: "none" | "lost reply" | "disconnect" = "none";
     let offline = false;
@@ -1187,21 +1186,22 @@ it.effect(
     ).pipe(Layer.provide(Sql));
 
     return Effect.gen(function* () {
-      const db = yield* Database;
-      yield* db.defineTable(rows);
+      const { defineTable, listRows, createRows, transaction } = yield* Storage.Storage;
+      const add = (row: typeof a) => transaction(createRows(rows, [row]));
+      yield* defineTable(rows);
       fault = "lost reply";
-      yield* db.transaction(put(a));
-      const landed = yield* db.rows(all);
+      yield* add(a);
+      const landed = yield* listRows(all);
       expect(landed).toEqual([a]);
 
       fault = "disconnect";
-      yield* Effect.flip(db.transaction(put(b)));
+      yield* Effect.flip(add(b));
       fault = "none";
       offline = false;
-      yield* Effect.flip(db.transaction(put({ ...a, text: "changed" })));
-      const kept = yield* db.rows(all);
+      yield* Effect.flip(add({ ...a, id: "c" }));
+      const kept = yield* listRows(all);
       expect(new Set(kept)).toEqual(new Set([a, b]));
-    }).pipe(Effect.provide(SqlDatabase.layer.pipe(Layer.provide(Flaky))));
+    }).pipe(Effect.provide(Storage.layer.pipe(Layer.provide(Flaky))));
   },
 );
 
@@ -1430,6 +1430,20 @@ it.effect(
         }),
       );
 
+      // One statement looks up the answers of every function that a row can call.
+      const Chosen = View.make("Chosen", {
+        query: Query.from(Numbers).select(({ n }) =>
+          Rec.fromEntries(
+            scales
+              .slice(0, 9)
+              .map((scale, index) => [
+                scale.id,
+                Query.caseWhen(eq(n, index), scale.call(n)).else(0),
+              ]),
+          ),
+        ),
+      });
+
       const outboxes = views.map((view) =>
         Outbox.make(`${view.id}Outbox`, {
           query: Query.from(view).select((row) => row),
@@ -1441,7 +1455,7 @@ it.effect(
         Pipeline.make(name, {
           inboxes: [Numbers],
           functions: [Increment, ...scales],
-          views,
+          views: [...views, Chosen],
           outboxes,
         });
 
@@ -1462,6 +1476,9 @@ it.effect(
             const row = { n: 1, scaled: 2 };
             expect(rows).toEqual(index === 1 ? [row, row] : []);
           }
+
+          const [chosen] = yield* pipeline.snapshot(Chosen);
+          expect(chosen).toMatchObject({ Scale0: 0, Scale1: 2, Scale8: 0 });
         }
       }).pipe(
         Effect.provide(

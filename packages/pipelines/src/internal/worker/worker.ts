@@ -4,7 +4,7 @@ import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as Scope from "effect/Scope";
 
-import type { Execution } from "../execution/attempt.ts";
+import type { Execution } from "../execution/physicalCall.ts";
 import type { Requirement } from "../scheduling/resource.ts";
 import type { Procedure, Rejected } from "./protocol.ts";
 

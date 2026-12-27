@@ -4,8 +4,8 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { Execution, Outcome, physicalCalls } from "./execution/attempt.ts";
-import { type Calls, type Retry, validateRetry } from "./execution/call.ts";
+import { type LogicalCalls, type Retry, validateRetry } from "./execution/logicalCall.ts";
+import { Execution, Outcome, physicalCalls } from "./execution/physicalCall.ts";
 import {
   Change,
   type Expression,
@@ -186,10 +186,14 @@ export const Input = (query: Query<Fields>) =>
     changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
   });
 
+/** The rows of an outbox's query as its deliveries record them. */
+export const encodeRows = ({ schema }: Query<Fields>, rows: readonly unknown[]) =>
+  Schema.encodeUnknownEffect(schema.pipe(Schema.toType, Schema.toCodecJson, Schema.Array))(rows);
+
 // The changes for rows that gained or lost this many copies.
 export function changes(
   { schema }: Query<Fields>,
-  rows: readonly { readonly row: unknown; readonly copies: number | null }[],
+  rows: readonly { readonly row: unknown; readonly copies: number }[],
 ) {
   const decode = schema.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeUnknownOption);
 
@@ -198,8 +202,8 @@ export function changes(
     const found = decode(row, { onExcessProperty: "error" });
 
     return Option.toArray(found).flatMap((row) =>
-      Array.from({ length: Math.abs(copies!) }, () => ({
-        _tag: copies! < 0 ? ("Remove" as const) : ("Insert" as const),
+      Array.from({ length: Math.abs(copies) }, () => ({
+        _tag: copies < 0 ? ("Remove" as const) : ("Insert" as const),
         row,
       })),
     );
@@ -207,7 +211,7 @@ export function changes(
 }
 
 // Stored deliveries as queries see them.
-export const visible = (deliveries: Calls) =>
+export const visible = (deliveries: LogicalCalls) =>
   from(deliveries).select(({ logicalCallId, input, attempt, status }) => ({
     deliveryId: logicalCallId,
     changes: (input as unknown as Record<"changes", Expression<unknown, "subquery">>).changes,

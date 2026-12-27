@@ -107,7 +107,7 @@ it.effect(
       const changed = yield* LocalPipelineEngine.plan(edited);
       expect(changed.resources).toMatchObject([{ inputs: 2, demand: { tokens: 21 } }]);
       const history = yield* LocalPipelineEngine.inspect(library);
-      expect(history.functions).toMatchObject([{ calls: 0 }]);
+      expect(history.functions).toMatchObject([{ logicalCalls: 0 }]);
       expect(calls).toEqual([]);
       yield* sql`PRAGMA query_only = OFF`;
 

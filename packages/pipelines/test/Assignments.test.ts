@@ -10,8 +10,8 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { Database } from "../src/internal/database/database.ts";
 import { layerAssignments, Unschedulable } from "../src/internal/local/engine.ts";
+import { Storage as Stored } from "../src/internal/storage/storage.ts";
 import { Client } from "../src/internal/worker/outbound.ts";
 import {
   Control,
@@ -79,8 +79,8 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       const attempts = yield* service.evaluate(
         Query.from(parent.physicalCalls)
-          .unnest((p) => ({ call: p.calls }))
-          .select((p) => ({ attempt: p.call.attempt })),
+          .unnest((p) => ({ member: p.attempts }))
+          .select((p) => ({ attempt: p.member.attempt })),
       );
 
       expect(rows).toEqual([{ id: 5 }]);
@@ -105,7 +105,7 @@ it.effect("a singleton batch rejects suspension without losing the assignment", 
     const { token } = yield* client.Acquire();
 
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.definition[RpcId]))(
-      Exit.succeed([{ _tag: "Suspended", calls: [{ functionId: "Child", input: "one" }] }]),
+      Exit.succeed([{ _tag: "Suspended", requests: [{ functionId: "Child", input: "one" }] }]),
     );
 
     const error = yield* Effect.flip(client.Complete({ token, exit }));
@@ -422,12 +422,12 @@ function pauseFirstDecision() {
   let first = true;
 
   const Paused = Layer.effect(
-    Database,
-    Effect.map(Database, (db) =>
-      Database.of({
-        ...db,
-        rows: (view, ...order) =>
-          db.rows(view, ...order).pipe(
+    Stored,
+    Effect.map(Stored, (stored) =>
+      Stored.of({
+        ...stored,
+        listRows: (view) =>
+          stored.listRows(view).pipe(
             Effect.tap(() => {
               if (first && "id" in view && view.id === "policy") {
                 first = false;

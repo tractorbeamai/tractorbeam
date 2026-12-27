@@ -440,7 +440,7 @@ export function suite<E, SE>(
 
             check(
               "answer",
-              label === undefined || status === "completed",
+              label === undefined || status._tag === "Completed",
               () => `${label} finished, but its physical call is ${status}`,
             );
           }
@@ -489,11 +489,11 @@ export function suite<E, SE>(
           ] as const) {
             const attempts = yield* service.evaluate(
               Query.from(fn.physicalCalls)
-                .unnest((p) => ({ call: p.calls }))
+                .unnest((p) => ({ member: p.attempts }))
                 .select((p) => ({
-                  id: p.call.logicalCallId,
-                  attempt: p.call.attempt,
-                  result: p.call.result,
+                  id: p.member.logicalCallId,
+                  attempt: p.member.attempt,
+                  result: p.member.result,
                 })),
             );
 

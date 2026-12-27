@@ -9,8 +9,9 @@ import * as Predicate from "effect/Predicate";
 import * as Rec from "effect/Record";
 import * as Schema from "effect/Schema";
 
-import { Database, table, Transaction } from "../src/internal/database/database.ts";
-// fallow-ignore-next-line boundary-violation -- Compare the compiler's SQL directly with the reference evaluator.
+import { Plan, view } from "../src/internal/query/query.ts";
+import { encode, parse, stringify } from "../src/internal/query/value.ts";
+import { Build, policyTables, tokenBucket } from "../src/internal/scheduling/policy.ts";
 import {
   cells,
   compile,
@@ -20,13 +21,11 @@ import {
   render,
   type Columns,
   type Kind,
-} from "../src/internal/database/sqlite/query.ts";
-import { Plan, view } from "../src/internal/query/query.ts";
-import { encode, parse, stringify } from "../src/internal/query/value.ts";
-import { Build, policyTables, tokenBucket } from "../src/internal/scheduling/policy.ts";
+} from "../src/internal/storage/query.ts";
+import { Storage as Stored } from "../src/internal/storage/storage.ts";
 import { evaluate, pending, unavailable } from "./evaluate.ts";
 import { generate, partial, partialAnswers, tables } from "./generatedPlans.ts";
-import { Storage } from "./sqlite.ts";
+import { Storage, table } from "./sqlite.ts";
 
 it.prop(
   "SQL gives a plan the rows the evaluator gives, while some calls wait",
@@ -136,8 +135,8 @@ const vectors = Schema.Struct({
   v: Schema.Array(Schema.Literals([0, 1, -2.5, 1e200])).check(Schema.isMaxLength(2)),
 });
 
-const items = table("items", Row, { key: (row) => String(row.id) });
-const points = table("points", vectors, { key: (row) => String(row.id) });
+const items = table("items", Row);
+const points = table("points", vectors);
 const q = () => Query.from(items);
 
 function runInObject(
@@ -452,33 +451,28 @@ describe("the database and the evaluator give the same rows, or fail for the sam
           found.map((row) => encode(rounded(row as object))).toSorted();
 
         return Effect.gen(function* () {
-          const db = yield* Database;
-          yield* db.defineTable(items);
-          yield* db.defineTable(points);
+          const { createRows, defineTable, listRows, transaction } = yield* Stored;
+          yield* defineTable(items);
+          yield* defineTable(points);
 
           // The evaluator reads the rows as the database returns them.
-          const sources = yield* db.transaction(
-            Effect.gen(function* () {
-              const tx = yield* Transaction;
-
-              const stored = yield* Effect.forEach(
-                rows,
-                (row, id) => tx.put(items, { ...row, id }),
-                { concurrency: 1 },
-              );
-
-              const placed = yield* Effect.forEach(
-                vectors,
-                (row, id) => tx.put(points, { ...row, id }),
-                { concurrency: 1 },
-              );
-
-              return new Map<string, readonly unknown[]>([
-                ["items", stored],
-                ["points", placed],
-              ]);
-            }),
+          yield* transaction(
+            Effect.andThen(
+              createRows(
+                items,
+                rows.map((row, id) => ({ ...row, id })),
+              ),
+              createRows(
+                points,
+                vectors.map((row, id) => ({ ...row, id })),
+              ),
+            ),
           );
+
+          const sources = new Map<string, readonly unknown[]>([
+            ["items", yield* listRows(Query.from(items).select((r) => r))],
+            ["points", yield* listRows(Query.from(points).select((r) => r))],
+          ]);
 
           const reason = (cause: unknown) => (Predicate.isError(cause) ? cause.message : "unknown");
 
@@ -487,7 +481,7 @@ describe("the database and the evaluator give the same rows, or fail for the sam
             catch: reason,
           }).pipe(Effect.catch(Effect.succeed));
 
-          const actual = yield* db.rows(target).pipe(
+          const actual = yield* listRows(target).pipe(
             Effect.map(sorted),
             Effect.catchTag("ViewError", ({ cause }) => Effect.succeed(reason(cause))),
           );

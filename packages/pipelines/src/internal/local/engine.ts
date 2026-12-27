@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Order from "effect/Order";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -20,17 +21,16 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { Database } from "../database/database.ts";
-import * as SqlDatabase from "../database/sqlite/database.ts";
 import { EngineError } from "../engine.ts";
 import * as PipelineEngine from "../engine.ts";
-import * as PhysicalCall from "../execution/attempt.ts";
-import * as Work from "../execution/work.ts";
+import * as PhysicalCall from "../execution/physicalCall.ts";
 import { Requirements } from "../fn.ts";
 import type { Fields, Query } from "../query/query.ts";
 import { Observers } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
 import { resourceBudgets, fifo, type Item } from "../scheduling/scheduler.ts";
+import type { Lease } from "../storage/assignments.ts";
+import * as Storage from "../storage/storage.ts";
 import {
   type PhysicalRpc,
   Rejected,
@@ -49,15 +49,15 @@ export class Unschedulable extends Schema.TaggedError<Unschedulable>(
   "@tractorbeam/pipelines/internal/assignments/Unschedulable",
 )("Unschedulable", { tag: Schema.String, logicalCallId: PhysicalCall.logicalCallId }) {}
 
-const DatabaseLayer = SqlDatabase.layer.pipe(
-  Layer.catchTag("DatabaseError", (cause) =>
-    Layer.effectContext<Database, EngineError, never>(EngineError.make({ cause })),
+const StorageLayer = Storage.layer.pipe(
+  Layer.catchTag("StorageError", (cause) =>
+    Layer.effectContext<Storage.Storage, EngineError, never>(EngineError.make({ cause })),
   ),
 );
 
-export const layerSql = withDatabase(DatabaseLayer);
+export const layerSql = withStorage(StorageLayer);
 
-function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
+function withStorage<E, R>(storage: Layer.Layer<Storage.Storage, E, R>) {
   function local<P extends Worker.Implemented, Id, Err, Services>(
     pipeline: P & {
       layer: Layer.Layer<Id, EngineError, PipelineEngine.PipelineEngine>;
@@ -82,7 +82,7 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
 
     const client = protocol
       ? RpcClient.make(rpcs, { flatten: true })
-      : // A defect in one handler must not end the other calls this client is running.
+      : // A defect in one handler must not end the other physical calls this client is running.
         RpcTest.makeClient(rpcs, { flatten: true, disableFatalDefects: true });
 
     const Engine = Layer.effect(
@@ -99,7 +99,7 @@ function withDatabase<E, R>(database: Layer.Layer<Database, E, R>) {
 
         return engine;
       }),
-    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(database)]));
+    ).pipe(Layer.provide([protocol ?? worker[Worker.Handlers], Layer.fresh(storage)]));
 
     return Worker.Rpcs in source ? Engine : source.layer.pipe(Layer.provide(Engine));
   }
@@ -148,7 +148,7 @@ export function run<P extends Worker.Implemented, Id, StorageError, ProvidersErr
   program: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E | EngineError | SqlError.SqlError | StorageError | ProvidersError> {
   // Only the engine sees `storage`, so a function can use a SqlClient of its own.
-  const engine = withDatabase(DatabaseLayer.pipe(Layer.provide(options.storage)))(pipeline);
+  const engine = withStorage(StorageLayer.pipe(Layer.provide(options.storage)))(pipeline);
   const Live = Layer.provideMerge(engine, options.providers);
 
   // TypeScript can't subtract generic services. The options above require each one.
@@ -184,19 +184,24 @@ export const layerAssignments = <S extends Worker.Source<Procedure>>(source: S) 
     Layer.unwrap,
   );
 
+const longestReady = Order.mapInput(
+  Order.Number,
+  ({ row }: { readonly row: { readonly readyAt: number } }) => row.readyAt,
+);
+
 type Registered = Effect.Success<ReturnType<typeof LocalPipeline.make>>;
 
-function payload(physicalCallId: string, calls: Arr.NonEmptyReadonlyArray<PhysicalCall.Attempt>) {
-  const results = calls.find((call) => call.results !== undefined)?.results;
+function payload(physicalCallId: string, batch: Arr.NonEmptyReadonlyArray<PhysicalCall.Attempt>) {
+  const results = batch.find(({ results }) => results !== undefined)?.results;
 
-  if (results && calls.length !== 1) {
+  if (results && batch.length !== 1) {
     return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
   }
 
   return Effect.succeed({
     physicalCallId,
-    attempts: Arr.map(calls, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
-    inputs: Arr.map(calls, ({ input }) => input),
+    attempts: Arr.map(batch, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
+    inputs: Arr.map(batch, ({ input }) => input),
     ...(results && { results }),
   });
 }
@@ -207,7 +212,7 @@ function failure(cause: Cause.Cause<EngineError>) {
   return Schema.is(EngineError)(error) ? error : EngineError.make({ cause: error });
 }
 
-// Both direct placements invoke an already authorized call. RpcTest skips wire codecs.
+// Both direct placements invoke an already authorized physical call. RpcTest skips wire codecs.
 function makeInvoker<R extends Rpc.Any>(
   typed: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
 ) {
@@ -219,7 +224,7 @@ function makeInvoker<R extends Rpc.Any>(
   return Effect.fnUntraced(function* (rpc: PhysicalRpc, input: Rpc.Payload<PhysicalRpc>) {
     const { timeout } = Context.get(rpc.annotations, Requirements);
 
-    const call = client(rpc._tag, input).pipe(
+    const reply = client(rpc._tag, input).pipe(
       Effect.flatMap(Schema.decodeEffect(rpc.successSchema)),
       Effect.filterOrFail(
         (replies) => replies.length === input.inputs.length,
@@ -233,8 +238,8 @@ function makeInvoker<R extends Rpc.Any>(
 
     const fiber = yield* Effect.forkChild(
       timeout === undefined
-        ? call
-        : call.pipe(Effect.timeoutOrElse({ duration: timeout, orElse: () => Effect.undefined })),
+        ? reply
+        : reply.pipe(Effect.timeoutOrElse({ duration: timeout, orElse: () => Effect.undefined })),
     );
 
     const exit = yield* Fiber.await(fiber);
@@ -255,7 +260,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const worker = Worker.from(source);
   const group = worker[Worker.Rpcs];
 
-  const db = yield* Database;
+  const storage = yield* Storage.Storage;
   const observers = yield* Observers;
 
   const assignments = yield* Assignments.make(
@@ -265,14 +270,6 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const scope = yield* Effect.scope;
   const pipelines = new Map<string, Registered>();
 
-  // The work of each pipeline that can have any.
-  const works = () =>
-    [...pipelines.values()].flatMap(({ plan, work }) =>
-      plan.functions.length || plan.outboxes.length ? [work] : [],
-    );
-
-  const awaited = () => [...pipelines.values()].flatMap((pipeline) => [...pipeline.awaited()]);
-
   const lookup = (tag: string): Effect.Effect<Procedure> => {
     const rpc = group.requests.get(tag);
     return rpc
@@ -281,11 +278,22 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   };
 
   const budgets = yield* resourceBudgets(
-    db,
-    assignments,
+    storage,
+    assignments.charges,
     worker[Worker.Resources],
-    // A grant holds capacity while its call runs.
-    () => Assignments.holders(pipelines),
+    // A grant holds capacity while its physical call runs. So does any lease whose pipeline hasn't
+    // registered.
+    Effect.gen(function* () {
+      const unopened = yield* assignments.listUnopenedLeases([...pipelines.keys()]);
+
+      const running = yield* Effect.forEach(
+        pipelines.values(),
+        (pipeline) => pipeline.listRunningPhysicalCalls,
+        { concurrency: 1 },
+      );
+
+      return [...unopened, ...running.flat()].map(({ physicalCallId }) => physicalCallId);
+    }),
   );
 
   let { nextGrant } = assignments;
@@ -304,37 +312,30 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   const latest = SubscriptionRef.get(revision);
   const wake = LocalPipeline.notify(revision);
 
-  // Every attempt that can start now, longest ready first, and the calls whose demand
+  // Every attempt that can start now, longest ready first, and those whose demand
   // can't be read.
   const queue = Effect.fnUntraced(function* (now: number) {
     const items: Item[] = [];
     const refused = new Map<Omit<Item, "demands">, EngineError>();
-    const active = works();
 
-    if (!active.length) {
-      return { items, refused };
-    }
-
-    // Calls that became ready together start in the order their pipeline created
-    // them, grouped by function so that they can share a batch.
-    const rows = yield* db.rows(
-      Work.queue(active, awaited(), now),
-      "readyAt",
-      "place",
-      "first",
-      "sequence",
+    const waiting = yield* Effect.forEach(
+      pipelines,
+      ([name, pipeline]) =>
+        Effect.map(pipeline.listReady(now), (rows) => rows.map((row) => ({ name, pipeline, row }))),
+      { concurrency: 1 },
     );
 
-    for (const row of rows) {
-      const { pipeline, functionId } = row;
-      const rpc = yield* lookup(functionId);
-      const call = yield* pipelines.get(pipeline)!.attempt(row);
-      const demands = yield* Effect.result(budgets.prepare(functionId, call.input));
+    // Attempts that became ready together start in the order their pipeline created them,
+    // grouped by function so that they can share a batch. The sort keeps that order.
+    for (const { name, pipeline, row } of Arr.sort(waiting.flat(), longestReady)) {
+      const rpc = yield* lookup(row.functionId);
+      const attempt = yield* pipeline.attempt(row);
+      const demands = yield* Effect.result(budgets.prepare(row.functionId, attempt.input));
 
       if (Result.isFailure(demands)) {
-        refused.set({ pipeline, rpc, call }, EngineError.make({ cause: demands.failure }));
+        refused.set({ pipeline: name, rpc, attempt }, EngineError.make({ cause: demands.failure }));
       } else {
-        items.push({ pipeline, rpc, call, demands: demands.success });
+        items.push({ pipeline: name, rpc, attempt, demands: demands.success });
       }
     }
 
@@ -342,24 +343,27 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   const nextDue = Effect.fnUntraced(function* (now: number) {
-    const active = works();
-    const [next] = active.length ? yield* db.rows(Work.next(active, now)) : [];
-    return next?.at ?? Infinity;
+    const times = yield* Effect.forEach(
+      pipelines.values(),
+      (pipeline) => pipeline.getNextDueTime(now),
+      { concurrency: 1 },
+    );
+
+    return Math.min(...times.map((at) => at ?? Infinity));
   });
 
   // Whether these members of one batch can all still start.
   const waits = (batch: readonly Omit<Item, "demands">[]) =>
-    pipelines.get(batch[0]!.pipeline)!.canStart(batch.map(({ call }) => call));
+    pipelines.get(batch[0]!.pipeline)!.canStart(batch.map(({ attempt }) => attempt));
 
-  // Records calls that can't start as `Stopped`.
+  // Records logical calls that can't start as `Stopped`.
   const halt = Effect.fnUntraced(function* (
     batch: readonly Omit<Item, "demands">[],
     error: EngineError,
   ) {
     if (yield* waits(batch)) {
-      const ids = batch.map(({ call }) => call.logicalCallId);
-      const { pipeline, rpc } = batch[0]!;
-      yield* pipelines.get(pipeline)!.stop(rpc._tag, ids, error);
+      const ids = batch.map(({ attempt }) => attempt.logicalCallId);
+      yield* pipelines.get(batch[0]!.pipeline)!.stop(ids, error);
     }
   });
 
@@ -373,7 +377,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
   });
 
   const settleLeased = Effect.fnUntraced(function* (
-    lease: Assignments.Lease,
+    lease: Lease,
     outcome: PhysicalCall.Outcome,
     at: number,
     exit?: Schema.Json,
@@ -383,7 +387,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
     if (!pipeline || !physicalCall) {
       if (exit !== undefined) {
-        return yield* Effect.die("Missing running call for a live report");
+        return yield* Effect.die("Missing running physical call for a live report");
       }
 
       yield* assignments.release(lease);
@@ -426,11 +430,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       item: Item,
       request: Effect.Success<ReturnType<typeof payload>>,
     ) => Effect.Effect<
-      (
-        running: PhysicalCall.Running,
-        grant: number,
-        at: number,
-      ) => { lease?: Assignments.Lease; value: A },
+      (running: PhysicalCall.Running, grant: number, at: number) => { lease?: Lease; value: A },
       Schema.SchemaError
     >,
   ) {
@@ -449,8 +449,8 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         if (evaluation.status === "waiting") {
           deadline = Math.min(deadline, evaluation.recheckAt ?? Infinity);
         } else if (evaluation.status === "impossible" && batch.length === 1) {
-          const [{ rpc, call }] = batch;
-          const { logicalCallId } = call;
+          const [{ rpc, attempt }] = batch;
+          const { logicalCallId } = attempt;
           const cause = Unschedulable.make({ tag: rpc._tag, logicalCallId });
           refused.set(batch[0], EngineError.make({ cause }));
         }
@@ -458,14 +458,18 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
         return evaluation;
       });
 
-      const batch = refused.size ? undefined : yield* fifo(items, (calls) => weigh(calls, now));
+      const batch = refused.size
+        ? undefined
+        : yield* fifo(items, (selected) => weigh(selected, now));
 
       if (batch && !refused.size) {
-        const calls = Arr.map(batch, ({ call }) => call);
+        const attempts = Arr.map(batch, ({ attempt }) => attempt);
         const physicalCallId = SecureRandom.uuidV4Unsafe();
 
         const encoded = yield* Effect.result(
-          Effect.flatMap(payload(physicalCallId, calls), (request) => prepare(batch[0], request)),
+          Effect.flatMap(payload(physicalCallId, attempts), (request) =>
+            prepare(batch[0], request),
+          ),
         );
 
         const granted = yield* exclusive(
@@ -473,7 +477,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
             const at = yield* Clock.currentTimeMillis;
 
             // Something changed since the queue was read. It may have spent what
-            // this batch needs, or started or dropped one of its calls.
+            // this batch needs, or started or dropped one of its attempts.
             if (seen !== (yield* latest) && (batch[0].demands.size > 0 || !(yield* waits(batch)))) {
               return;
             }
@@ -492,7 +496,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
 
             const grant = nextGrant++;
             const { pipeline, rpc } = batch[0];
-            const running = PhysicalCall.running(rpc._tag, physicalCallId, at, calls);
+            const running = PhysicalCall.running(rpc._tag, physicalCallId, at, attempts);
             const { lease, value } = encoded.success(running, grant, at);
             const charges = budgets.charge(batch, physicalCallId, grant, at);
 
@@ -539,7 +543,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       Effect.orDie,
     );
 
-  const acquireLease = acquire(({ rpc, pipeline, call }, request) =>
+  const acquireLease = acquire(({ rpc, pipeline, attempt }, request) =>
     Effect.map(
       Schema.encodeEffect(Schema.toCodecJson(rpc.payloadSchema))(request),
       (payload) =>
@@ -561,7 +565,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
               renewAfterMs: Assignments.renewAfterMs,
               tag: rpc._tag,
               payload,
-              ...(call.trace && { parent: call.trace }),
+              ...(attempt.trace && { parent: attempt.trace }),
             },
           };
         },
@@ -606,7 +610,7 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
           if (reply.cause.reasons.length !== 1 || !Cause.isFailReason(reply.cause.reasons[0]!)) {
             return yield* InvalidCompletion.make();
           }
-        } else if (reply.value.length !== physicalCall.calls.length) {
+        } else if (reply.value.length !== physicalCall.attempts.length) {
           return yield* InvalidCompletion.make();
         }
 
@@ -681,14 +685,13 @@ const make = Effect.fnUntraced(function* <S extends Worker.Source<Procedure>>(so
       }
 
       const registered = yield* LocalPipeline.make(pipeline, {
-        db,
+        storage,
         assignments,
         observers,
         scope,
         exclusive,
         wake,
         stopped: Deferred.await(stopped),
-        place: pipelines.size,
         retry: (id) => Context.get(procedures.get(id)!.annotations, Requirements).retry,
       });
 

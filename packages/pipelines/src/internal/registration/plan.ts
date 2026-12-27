@@ -4,10 +4,9 @@ import * as Rec from "effect/Record";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { type Reads, table } from "../database/database.ts";
 import { EngineError } from "../engine.ts";
-import * as PhysicalCall from "../execution/attempt.ts";
-import * as LogicalCall from "../execution/call.ts";
+import * as LogicalCall from "../execution/logicalCall.ts";
+import * as PhysicalCall from "../execution/physicalCall.ts";
 import * as Fn from "../fn.ts";
 import * as Outbox from "../outbox.ts";
 import {
@@ -16,7 +15,6 @@ import {
   type Expression,
   expression,
   from,
-  inArray,
   inputs,
   lte,
   Plan,
@@ -27,29 +25,18 @@ import {
   type View,
   view,
 } from "../query/query.ts";
-import { encode } from "../query/value.ts";
+import { relations, type Use } from "../storage/history.ts";
+import type { Storage } from "../storage/storage.ts";
 import { demand } from "./demand.ts";
 import type * as Pipeline from "./pipeline.ts";
-
-const Receipt = Schema.Struct({
-  inbox: Schema.String,
-  key: Schema.String,
-  id: Schema.String,
-  since: Schema.Int,
-});
-
-export type Receipt = typeof Receipt.Type;
-
-// One use of a function by a query. Equal calls have equal keys.
-export type Use = { readonly functionId: string; readonly key: string; readonly input: unknown };
 
 // A row for each use of one function by a query, as far as recorded answers show.
 export type Uses = {
   readonly functionId: string;
-  readonly view: View<Omit<Use, "functionId">>;
+  readonly view: View<Use>;
 };
 
-// A query with the calls it makes. A finite query settles each level before the next.
+// A query with the logical calls it makes. A finite query settles each level before the next.
 type Calling = {
   readonly view: View<unknown>;
   readonly levels: readonly (readonly Uses[])[];
@@ -79,31 +66,40 @@ function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][numbe
   const names = new Set(Object.keys(fields).map((key) => key.toLowerCase()));
   let prefix = "tb_";
 
-  while (names.has(`${prefix}since`) || names.has(`${prefix}index`)) {
+  while (["since", "index", "key"].some((name) => names.has(prefix + name))) {
     prefix += "_";
   }
 
   const position = `${prefix}since`;
   const offset = `${prefix}index`;
+  const inputKey = `${prefix}key`;
 
   const row = Schema.Struct({
     ...Rec.map(fields, Schema.toType),
     [position]: Schema.Int,
     [offset]: Schema.Int,
+    // Null for an inbox without keys.
+    [inputKey]: Schema.NullOr(Schema.String),
   });
 
-  const events = table(name("inbox", id), row, {
-    key: (value) => encode([value[position], value[offset]]),
-  });
+  const events = {
+    kind: "table" as const,
+    id: name("inbox", id),
+    schema: row,
+    key: [position, offset],
+    unique: inputKey,
+  };
 
   const event = Rec.map(fields, (field, key) => expression(field, { path: [key] }));
 
   return {
     table: events,
-    row: (since: number, index: number, value: unknown) => ({
+    keys: { id: events.id, key: inputKey, position },
+    row: (since: number, index: number, key: string | undefined, value: unknown) => ({
       ...(value as object),
       [position]: since,
       [offset]: index,
+      [inputKey]: key ?? null,
     }),
     all: from(events).select(() => event),
     // The rows that the inserts through a position added.
@@ -130,99 +126,40 @@ type Procedure = {
   status: Schema.Top;
 };
 
-function execution(name: (kind: string) => string) {
-  // Memo keys include the function ID. Deliveries use their UUID instead.
-  const calls = table(name("logicalCalls"), LogicalCall.Request(Schema.Json), {
-    key: (call) => call.memoKey,
-  });
-
-  const physicalCalls = table(name("physicalCalls"), PhysicalCall.Stored, {
-    key: (call) => call.physicalCallId,
-  });
-
-  const dependencies = table(name("dependencies"), LogicalCall.Dependency, {
-    key: ({ parentLogicalCallId, sequence }) => encode([parentLogicalCallId, sequence]),
-  });
-
-  const decisions = table(name("decisions"), LogicalCall.Decision(LogicalCall.Status), {
-    key: (decision) => decision.logicalCallId,
-  });
-
-  const tables = { calls, physicalCalls, dependencies, decisions };
-
-  return {
-    ...tables,
-    tables: Object.values(tables),
-    logicalCalls: {
-      kind: "view" as const,
-      id: "logicalCalls",
-      schema: LogicalCall.Stored,
-      source: LogicalCall.derive({ calls, physicalCalls, decisions }),
-    },
-  };
+// JSON for values that stay in the SDK, as storage and queries see them.
+function jsonOf<A>(schema: Schema.Schema<A>) {
+  const codec = schema.pipe(Schema.toType, Schema.toCodecJson);
+  return { encode: Schema.encodeUnknownEffect(codec), decode: Schema.decodeUnknownEffect(codec) };
 }
 
 // Only a single procedure's rows can use its codecs. Writes know the procedure;
-// queries restrict the shared tables to it before decoding any results.
+// queries restrict the shared relations to it before decoding any results.
 function history(
-  tables: ReturnType<typeof execution>,
+  { logicalCalls, physicalCalls, answers }: ReturnType<typeof relations>,
   outbox: boolean,
   { id, input, output, error, status }: Procedure,
 ) {
-  const request = { ...tables.calls, schema: LogicalCall.Request(input) };
-  const decision = { ...tables.decisions, schema: LogicalCall.Decision(status) };
-  const logical = { ...tables.logicalCalls, schema: LogicalCall.LogicalCall(input, status) };
-
-  const physical = {
-    ...tables.physicalCalls,
-    schema: PhysicalCall.PhysicalCall({ output, error }),
-  };
-
-  const logicalCalls = from(logical)
-    .where((call) => eq(call.functionId, id))
-    .select((call) => call);
-
-  const physicalCalls = from(physical)
-    .where((call) => eq(call.functionId, id))
-    .select((call) => call);
-
-  const decodeInput = input.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeUnknownEffect);
-
-  const decodeResult = Schema.decodeUnknownEffect(
-    Schema.Option(
-      Schema.Result(
-        output.pipe(Schema.toType, Schema.toCodecJson),
-        error.pipe(Schema.toType, Schema.toCodecJson),
-      ),
-    ),
-  );
+  const logical = { ...logicalCalls, schema: LogicalCall.LogicalCall(input, status) };
+  const physical = { ...physicalCalls, schema: PhysicalCall.PhysicalCall({ output, error }) };
 
   return {
     id,
     outbox,
-    request,
-    decision,
-    physical,
-    logicalCalls,
-    physicalCalls,
-    decodeInput,
-    decodeResult,
-  };
-}
-
-// Where a query finds the recorded outcomes of a function's calls.
-function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
-  const recorded = from(logicalCalls)
-    .where((call) => eq(call.status._tag, "Succeeded"))
-    .select((call) => ({ key: call.memoKey, value: call.status.value }));
-
-  return {
-    key: Fn.keyParts(fn),
-    // Every function's success has a value.
-    recorded: recorded as Lookup["recorded"],
-    settled: from(logicalCalls)
-      .where(({ status }) => inArray(status._tag, ["Succeeded", "Failed", "Indeterminate"]))
-      .select((call) => ({ key: call.memoKey })),
+    logicalCalls: from(logical)
+      .where(({ functionId }) => eq(functionId, id))
+      .select((row) => row),
+    physicalCalls: from(physical)
+      .where(({ functionId }) => eq(functionId, id))
+      .select((row) => row),
+    answers: from({
+      ...answers,
+      schema: Schema.Struct({ ...answers.schema.fields, value: Schema.toType(output) }),
+    })
+      .where((answer) => eq(answer.functionId, id))
+      .select(({ key, succeeded, value }) => ({ key, succeeded, value })),
+    input: jsonOf(input),
+    output: jsonOf(output),
+    error: jsonOf(error),
   };
 }
 
@@ -230,26 +167,14 @@ function answers(fn: Fn.Logical, { logicalCalls }: History): Lookup {
 export function make(pipeline: Pipeline.LogicalPlan) {
   const name: Name = (kind, ...id) => [pipeline.name, kind, ...id].map(escape).join("/");
 
-  const system = (kind: string) => `tb_${kind}/${escape(pipeline.name)}`;
-
-  const clock = table(
-    system("clock"),
-    Schema.Struct({ position: Schema.Int, nextSequence: Schema.Int }),
-    { key: () => "" },
-  );
-
-  const receipts = table(system("receipts"), Receipt, {
-    key: ({ inbox, key }) => encode([inbox, key]),
-  });
-
   const inboxes = new Map(pipeline.inboxes.map((item) => [item.id, inbox(name, item)]));
   const functions = new Map(pipeline.functions.map((fn) => [fn.id, fn]));
-  const tables = execution(system);
+  const stored = relations(pipeline.name);
 
   const histories = new Map(
     [
       ...pipeline.functions.map(({ id, input, output, error }) =>
-        history(tables, false, {
+        history(stored, false, {
           id,
           input: Schema.toType(input),
           output,
@@ -258,7 +183,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
         }),
       ),
       ...pipeline.outboxes.map(({ id, query }) =>
-        history(tables, true, {
+        history(stored, true, {
           id,
           input: Outbox.Input(query),
           output: Schema.Void,
@@ -277,7 +202,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
     historyReads.set(
       fn.dependencies.id,
-      LogicalCall.visibleDependencies(tables.dependencies, logicalCalls),
+      LogicalCall.visibleDependencies(stored.requests, logicalCalls, stored.logicalCalls),
     );
 
     historyReads.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));
@@ -296,7 +221,10 @@ export function make(pipeline: Pipeline.LogicalPlan) {
   }
 
   const lookups = new Map(
-    pipeline.functions.map((fn) => [fn.id, answers(fn, histories.get(fn.id)!)]),
+    pipeline.functions.map((fn): [string, Lookup] => [
+      fn.id,
+      { key: Fn.keyParts(fn), answers: histories.get(fn.id)!.answers },
+    ]),
   );
 
   const calling = (
@@ -384,15 +312,15 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     const sources = inputsThrough(position);
 
     // Earlier steps can create history. Freeze it only when its first reader runs,
-    // and keep that copy if the reader has to wait for a call.
+    // and keep that copy if the reader has to wait for an answer.
     const step = (id: string, reader: Query<Fields>) => {
       const reads = [...inputs(reader)].filter((name) => historyReads.has(name));
 
-      const pin = Effect.fnUntraced(function* (db: Reads) {
+      const pin = Effect.fnUntraced(function* ({ listRows }: Pick<Storage["Service"], "listRows">) {
         for (const name of reads) {
           if (!sources.has(name)) {
             const stored = historyReads.get(name)!;
-            const values = yield* db.rows(stored);
+            const values = yield* listRows(stored);
             sources.set(name, { schema: Schema.toType(stored.schema), values });
           }
         }
@@ -411,15 +339,15 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     return { result: result.view, steps: [...steps, result] };
   };
 
-  // The key under which a query looks up a call with this input. The database
+  // The key under which a query looks up a logical call with this input. The database
   // computes it, so that it always agrees with the keys in `Uses`.
   const memoKey = (functionId: string, input: unknown): View<{ readonly key: string }> => {
     const { input: schema } = functions.get(functionId)!;
-    const argument = { memoKey: functionId, argument: { path: ["call", "input"] } };
+    const argument = { memoKey: functionId, argument: { path: ["use", "input"] } };
 
     const source = {
-      schema: Schema.Struct({ call: Schema.Struct({ input: Schema.toType(schema) }) }),
-      values: [{ call: { input } }],
+      schema: Schema.Struct({ use: Schema.Struct({ input: Schema.toType(schema) }) }),
+      values: [{ use: { input } }],
     };
 
     return view(
@@ -434,10 +362,6 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
   return Result.map(order, (order) => ({
     id: pipeline.name,
-    name,
-    clock,
-    receipts,
-    ...tables,
     inboxes,
     functions,
     histories,
@@ -449,12 +373,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
     finite,
     current,
     memoKey,
-    tables: [
-      clock,
-      receipts,
-      ...Array.from(inboxes.values(), ({ table }) => table),
-      ...tables.tables,
-    ],
+    tables: Array.from(inboxes.values(), ({ table }) => table),
   }));
 }
 

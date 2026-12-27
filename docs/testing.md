@@ -96,8 +96,8 @@ it.effect("two traces share one classification even after a duplicate insert", (
 
     const attempts = yield* analytics.evaluate(
       Query.from(Classify.physicalCalls)
-        .unnest((p) => ({ call: p.calls }))
-        .select((p) => ({ attempt: p.call.attempt })),
+        .unnest((p) => ({ member: p.attempts }))
+        .select((p) => ({ attempt: p.member.attempt })),
     );
     expect(attempts).toEqual([{ attempt: 1 }]);
   }).pipe(Effect.provide(Live)),

@@ -97,7 +97,7 @@ for (const limit of [1, 2]) {
           Query.from(render.physicalCalls).select((row) => ({ status: row.status })),
         );
 
-        expect(calls).toEqual(Array(limit).fill({ status: "running" }));
+        expect(calls).toEqual(Array(limit).fill({ status: { _tag: "Running" } }));
         yield* Deferred.succeed(release, undefined);
         yield* done;
         const snapshot = yield* service.snapshot(results);

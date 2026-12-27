@@ -6,8 +6,8 @@ import * as Schema from "effect/Schema";
 import type * as Types from "effect/Types";
 
 import { EmbedTrace } from "../../../examples/analytics/src/Analytics.ts";
-import type { Database } from "../src/internal/database/database.ts";
 import { layerAssignments } from "../src/internal/local/engine.ts";
+import type { Storage } from "../src/internal/storage/storage.ts";
 import { Handlers } from "../src/internal/worker/worker.ts";
 import { Inference } from "./scheduling.ts";
 
@@ -66,7 +66,7 @@ const Queue = layerAssignments(worker);
 
 true satisfies Types.Equals<
   Layer.Services<typeof Queue>,
-  Database | "Resource/Inference" | "Resource/GPU"
+  Storage | "Resource/Inference" | "Resource/GPU"
 >;
 
 true satisfies Types.Equals<Layer.Services<(typeof worker)[typeof Handlers]>, Model>;

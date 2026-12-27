@@ -9,8 +9,8 @@ import {
   type Node,
   type Plan,
   type Step,
-} from "../../query/query.ts";
-import { encode, parse, stringify } from "../../query/value.ts";
+} from "../query/query.ts";
+import { parse, stringify } from "../query/value.ts";
 
 export type Kind = "number" | "string" | "boolean" | "json";
 export type Columns = ReadonlyMap<string, Kind>;
@@ -28,9 +28,6 @@ export type Statement = {
 };
 
 export const noSteps: Steps = new Map();
-
-export const stepsOf = (statements: readonly Statement[]): Steps =>
-  new Map(statements.flatMap(({ steps }) => [...steps]));
 
 export const render = ({ sql, steps }: Pick<Statement, "sql" | "steps">) =>
   steps.size
@@ -75,7 +72,7 @@ export function listOf(sql: string, columns: Columns): Statement {
 }
 
 /** The same rows as a table, which SQLite can index to look one up. */
-export function stored(statement: Statement): Statement {
+function stored(statement: Statement): Statement {
   const { sql, columns, steps } = statement;
   const step = steps.get(sql);
 
@@ -90,9 +87,6 @@ export function stored(statement: Statement): Statement {
 
 // The step whose rows this query only copies.
 const copied = (sql: string) => /^SELECT \* FROM (_tb_[0-9a-z]+)$/.exec(sql)?.[1];
-
-/** A query as something to select from. */
-export const subquery = (sql: string) => copied(sql) ?? `(${sql})`;
 
 type Names = {
   readonly source: (name: string) => Statement;
@@ -227,7 +221,7 @@ function arithmetic(op: "add" | "sub" | "mul" | "div", a: string, b: string) {
   return `(${real ? a : `CAST(${a} AS REAL)`} ${symbol} ${b})`;
 }
 
-// Only a call can withhold a value. Blobs are disjoint from every column encoding,
+// Only a function call can withhold a value. Blobs are disjoint from every column encoding,
 // including SQL NULL (a successful null). Neither marker escapes the current step.
 const pending = "x'00'";
 const ended = "x'01'";
@@ -548,8 +542,8 @@ const selectAll = (source: string) =>
 export type Compiled = Statement & {
   /** What to select from instead, if the query only picks some of its columns. */
   readonly origin: string | undefined;
-  /** The query with each row as a JSON array of these columns, in order of others. */
-  readonly rows: (columns: Columns, order: readonly string[]) => string;
+  /** The query with each row as a JSON array of these columns. */
+  readonly rows: (columns: Columns) => string;
 };
 
 export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
@@ -572,7 +566,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     add(selectAll(include(names.answers(functionId, includeFailures))));
 
   // Name repeated operands once. A lifted computation must retain the guard of
-  // its branch, including when an earlier argument is still waiting for a call.
+  // its branch, including when an earlier argument is still waiting for an answer.
   function expr(root: Node, path: Scope, windows: ReadonlyMap<Node, Value>): Value {
     const bindings: string[] = [];
     let from = "";
@@ -591,7 +585,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     }
 
     function logical(args: readonly Node[], identity: number, guard?: string): Value {
-      // Plain comparisons have no calls or arithmetic to guard. SQLite can
+      // Plain comparisons have no function calls or arithmetic to guard. SQLite can
       // evaluate these directly, including the engine's status filters.
       if (args.every(simplePredicate)) {
         const terms = args.map((arg) => plain(read(arg)));
@@ -1135,7 +1129,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     }
   }
 
-  // Nested paths and call results have a JSON representation until the output
+  // Nested paths and answers have a JSON representation until the output
   // schema tells us which SQLite scalar to expose to the next view.
   function finish(): Compiled {
     for (const [name, kind] of output ?? []) {
@@ -1154,10 +1148,9 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
       columns: columnsOf(fields),
       steps,
       origin: picks ? source : undefined,
-      rows: (columns, order) => {
+      rows: (columns) => {
         const values = Array.from(columns.keys(), (name) => cell(fields.get(name)!));
-        const by = order.map((name) => fields.get(name)!.sql).join(", ");
-        return `SELECT CAST(json_array(${values.join(", ")}) AS BLOB) AS row FROM ${from}${where}${by && ` ORDER BY ${by}`}`;
+        return `SELECT CAST(json_array(${values.join(", ")}) AS BLOB) AS row FROM ${from}${where}`;
       },
     };
   }
@@ -1167,49 +1160,10 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
 
 /** A compiled query as something to select from, which can have more columns. */
 export const nested = ({ origin, sql, columns, steps }: Compiled): Statement => ({
-  sql: origin ?? subquery(sql),
+  sql: origin ?? copied(sql) ?? `(${sql})`,
   columns,
   steps,
   partial: origin !== undefined,
-});
-
-// workerd allows five terms in one compound SELECT, but any number of nested ones.
-function unionAll(parts: readonly string[]): string {
-  if (parts.length <= 5) {
-    return parts.join(" UNION ALL ");
-  }
-
-  const size = Math.ceil(parts.length / 5);
-
-  return unionAll(
-    Array.from(
-      { length: Math.ceil(parts.length / size) },
-      (_, i) => `SELECT * FROM (${unionAll(parts.slice(i * size, (i + 1) * size))})`,
-    ),
-  );
-}
-
-// Every row of each source, with its columns stored the way `columns` says.
-export const union = (sources: readonly Statement[], columns: Columns): Statement => ({
-  columns,
-  steps: stepsOf(sources),
-  sql: unionAll(
-    sources.map((source) => {
-      if (!source.partial && encode([...source.columns]) === encode([...columns])) {
-        // A compound can't be a member, since workerd limits the terms of one.
-        return source.sql.includes("UNION ALL")
-          ? `SELECT * FROM ${source.sql}`
-          : selectAll(source.sql);
-      }
-
-      const fields = Array.from(columns, ([name, kind]): [string, Value] => {
-        const v = { sql: `u.${quoted(name)}`, kind: source.columns.get(name)! };
-        return [name, v.kind === kind ? v : { sql: kind === "json" ? json(v) : plain(v), kind }];
-      });
-
-      return `SELECT ${projection(new Map(fields))} FROM ${source.sql} AS u`;
-    }),
-  ),
 });
 
 const harmless = new Set([

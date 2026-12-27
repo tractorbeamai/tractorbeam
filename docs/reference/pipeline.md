@@ -86,7 +86,7 @@ const program = Effect.gen(function* () {
 | `Failures.insert(rows)` | Returns `void` after processing through the batch, including downstream calls. Its deliveries are in the outbox, but the destination may not have them yet. | Returns a `Pipeline.Evaluation` after the engine commits the input. `yield* evaluation` waits for processing and returns `void`. |
 | `totals` (a query) | Returns the result rows. | Starts the query and returns a `Pipeline.Evaluation`. `yield* evaluation` returns the rows. |
 
-Only insert evaluations expose `evaluation.id`. It identifies the commit you're waiting for. The [inbox key](inbox.md#identify-a-record) determines whether a row is new.
+Only insert evaluations expose `evaluation.id`, such as `Failures/4`. It names the inbox and the position of the insert you're waiting for, so it's unique only within one pipeline's database. An empty insert has no position of its own and uses the last one. The [inbox key](inbox.md#identify-a-record) determines whether a row is new.
 
 An evaluation is an Effect that waits for work you've already started. Within the engine's scope, you can `yield*` the same evaluation as many times as you need. For example, if more failures arrive while you're reading a report, yielding the evaluation again gives you the same report. To include the new failures, run `yield* analytics.evaluate(totals)` again.
 
