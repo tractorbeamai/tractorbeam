@@ -176,6 +176,37 @@ export function properties<E, R, SE>(
     }).pipe(Effect.provide(engine(pipeline)), durable);
   });
 
+  it.effect(`${name}: a query and a parent share an answer when keys look like numbers`, () => {
+    const Row = Schema.Struct({ "10": Schema.Int, "2": Schema.Int, a: Schema.Int });
+    const rows = Inbox.make("Rows", { schema: Row });
+    let runs = 0;
+
+    const total = Fn.make("Total", {
+      input: Row,
+      output: Schema.Int,
+      run: (row) => Effect.sync(() => (runs++, row["10"] + row["2"] + row.a)),
+    });
+
+    const parent = Fn.make("Parent", { input: Row, output: Schema.Int, run: (row) => total(row) });
+
+    const pipeline = Pipeline.make("NumberKeys", {
+      inboxes: [rows],
+      functions: [total, parent],
+      outboxes: [],
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(rows.insert([{ "10": 1, "2": 2, a: 3 }]));
+      const fromQuery = Query.from(rows).select((r) => ({ out: total.call(r) }));
+      const fromParent = Query.from(rows).select((r) => ({ out: parent.call(r) }));
+      const first = yield* service.evaluate(fromQuery);
+      const second = yield* service.evaluate(fromParent);
+      expect([first, second]).toEqual([[{ out: 6 }], [{ out: 6 }]]);
+      expect(runs).toBe(1);
+    }).pipe(Effect.provide(engine(pipeline)), durable);
+  });
+
   it.effect(`${name}: an outbox that uses up its attempts stops without blocking another`, () =>
     Effect.gen(function* () {
       const source = Inbox.make("Jobs", { schema: Schema.Struct({ id: Schema.Int }) });
