@@ -23,7 +23,7 @@ type NewLogicalCall = {
   readonly input: Schema.Json;
 };
 
-type NewRequest = { readonly memoKey: string; readonly request: LogicalCall.Dependency["request"] };
+type NewRequest = { readonly memoKey: string; readonly input: Schema.Json };
 
 /** How one attempt of a physical call ended, with its answer or declared failure. */
 export type Ended = LogicalCall.Settled & { readonly result?: Schema.Json };
@@ -212,7 +212,8 @@ export const make = Effect.fnUntraced(function* (
     `ON ${q("attempts")} (logicalCallId) WHERE status = 'Succeeded'`,
   );
 
-  // What suspended logical calls asked for, in order.
+  // The children that suspended logical calls asked for, in order. Different inputs can share
+  // a child, so each row keeps its own.
   yield* define(
     "TABLE",
     names.requests,
@@ -221,7 +222,7 @@ export const make = Effect.fnUntraced(function* (
   parentLogicalCallId TEXT NOT NULL,
   physicalCallId      TEXT NOT NULL,
   childLogicalCallId  TEXT NOT NULL,
-  request             TEXT NOT NULL
+  input               TEXT NOT NULL
 )`,
   );
 
@@ -452,8 +453,8 @@ FROM ${q("logicalCallStatus")} AS s`,
       yield* write(
         sql`
           INSERT INTO ${requests}
-            (parentLogicalCallId, physicalCallId, childLogicalCallId, request)
-          SELECT ${parentLogicalCallId}, ${physicalCallId}, l.logicalCallId, r.value -> 'request'
+            (parentLogicalCallId, physicalCallId, childLogicalCallId, input)
+          SELECT ${parentLogicalCallId}, ${physicalCallId}, l.logicalCallId, r.value -> 'input'
           FROM json_each(${rows}) AS r
           CROSS JOIN ${logicalCalls} AS l ON l.memoKey = r.value ->> 'memoKey'
           ORDER BY r.key`,
@@ -614,19 +615,25 @@ FROM ${q("logicalCallStatus")} AS s`,
 
     /** What a resumed logical call's requests returned, once for each distinct request. */
     listRequestResults: Effect.fnUntraced(function* (parent: string) {
-      const found = yield* sql<{ request: string; status: string; result: string | null }>`
-        SELECT r.request, s.status, s.result, min(r.sequence) AS sequence
+      const found = yield* sql<{
+        functionId: string;
+        input: string;
+        status: string;
+        result: string | null;
+      }>`
+        SELECT s.functionId, r.input, s.status, s.result, min(r.sequence) AS sequence
         FROM ${requests} AS r
         JOIN ${logicalCallStatus} AS s ON s.logicalCallId = r.childLogicalCallId
         WHERE r.parentLogicalCallId = ${parent} AND s.status IN ('Succeeded', 'Failed')
-        GROUP BY r.request, s.status, s.result
+        GROUP BY s.functionId, r.input, s.status, s.result
         ORDER BY sequence`;
 
-      return found.map(({ request, status, result }): RequestResult => {
+      return found.map(({ functionId, input, status, result }): RequestResult => {
         const value = result === null ? null : (parse(result) as Schema.Json);
 
         return {
-          ...(parse(request) as LogicalCall.Dependency["request"]),
+          functionId,
+          input: parse(input) as Schema.Json,
           result: status === "Succeeded" ? Result.succeed(value) : Result.fail(value),
         };
       });

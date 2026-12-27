@@ -202,7 +202,7 @@ export function make(pipeline: Pipeline.LogicalPlan) {
 
     historyReads.set(
       fn.dependencies.id,
-      LogicalCall.visibleDependencies(stored.requests, logicalCalls),
+      LogicalCall.visibleDependencies(stored.requests, logicalCalls, stored.logicalCalls),
     );
 
     historyReads.set(fn.physicalCalls.id, PhysicalCall.visible(physicalCalls));

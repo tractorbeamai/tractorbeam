@@ -14,7 +14,7 @@ import * as WorkflowEngine from "effect/workflow/WorkflowEngine";
 import { EngineError } from "../engine.ts";
 import type * as Fn from "../fn.ts";
 
-export const Request = Schema.Struct({ functionId: Schema.String, input: Schema.Json });
+const Request = Schema.Struct({ functionId: Schema.String, input: Schema.Json });
 export const Results = Schema.Array(
   Schema.Struct({
     ...Request.fields,

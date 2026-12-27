@@ -4,7 +4,6 @@ import * as Schema from "effect/Schema";
 
 import { eq, from, type Query } from "../query/query.ts";
 import { logicalCallId, physicalCallId, type Reply } from "./physicalCall.ts";
-import { Request } from "./replay.ts";
 
 // TODO: Explore serializing Effect Schedule for durable retries. Keep policies data-only for now.
 export type Retry = {
@@ -66,7 +65,7 @@ export const Dependency = Schema.Struct({
   parentLogicalCallId: logicalCallId,
   physicalCallId,
   childLogicalCallId: logicalCallId,
-  request: Request,
+  input: Schema.Json,
 });
 export type Dependency = typeof Dependency.Type;
 
@@ -110,6 +109,7 @@ export const again = (
   attempt < retry.maxAttempts ? { status, retryAt: at + delay(retry, attempt) } : { status };
 
 export type LogicalCalls = Query<Omit<ReturnType<typeof LogicalCall>["fields"], "functionId">>;
+type LogicalCallTable = { kind: "table"; id: string; schema: typeof Stored };
 type DependencyTable = { kind: "table"; id: string; schema: typeof Dependency };
 
 // Stored rows as queries see them.
@@ -121,12 +121,17 @@ export const visible = (stored: LogicalCalls) =>
     status,
   }));
 
-export const visibleDependencies = (edges: DependencyTable, parents: LogicalCalls) =>
+export const visibleDependencies = (
+  edges: DependencyTable,
+  parents: LogicalCalls,
+  children: LogicalCallTable,
+) =>
   from(edges)
     .whereExists(parents, (edge, parent) => eq(edge.parentLogicalCallId, parent.logicalCallId))
-    .select((edge) => ({
+    .join(children, (edge, child) => eq(edge.childLogicalCallId, child.logicalCallId))
+    .select(({ left: edge, right: child }) => ({
       parentLogicalCallId: edge.parentLogicalCallId,
       physicalCallId: edge.physicalCallId,
       childLogicalCallId: edge.childLogicalCallId,
-      functionId: edge.request.functionId,
+      functionId: child.functionId,
     }));

@@ -27,6 +27,7 @@ import {
 import type { Engine } from "./properties.ts";
 import { apply, encode, multiset } from "./rows.ts";
 
+const numbers = Inbox.make("Numbers", { initial: [{ n: 1 }] });
 const flags = Arbitrary.array(Arbitrary.schema(Schema.Boolean), { maxLength: 12 });
 
 /**
@@ -126,20 +127,52 @@ export function properties<E, R, SE>(
     const typed = Fn.make("Typed", { ...fields, run: Effect.succeed });
     const pong = Fn.make("Pong", { ...fields, run: (n): ReturnType<typeof typed> => ping(n) });
     const ping = Fn.make("Ping", { ...fields, run: (n): ReturnType<typeof typed> => pong(n) });
-    const source = Inbox.make("Numbers", { schema: Schema.Struct({ n: Schema.Int }) });
 
     const pipeline = Pipeline.make("Cycle", {
-      inboxes: [source],
+      inboxes: [numbers],
       functions: [ping, pong],
       outboxes: [],
     });
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      yield* service.evaluate(source.insert([{ n: 1 }]));
-      const query = Query.from(source).select((r) => ({ out: ping.call(r.n) }));
+      const query = Query.from(numbers).select((r) => ({ out: ping.call(r.n) }));
       const failure = yield* Effect.flip(service.evaluate(query));
       expect(String(failure.cause)).toContain("Cyclic logical call to Pong");
+    }).pipe(Effect.provide(engine(pipeline)), durable);
+  });
+
+  it.effect(`${name}: a parent gets an answer from each function it gives the same input`, () => {
+    const fields = { input: Schema.Int, output: Schema.Int };
+    const first = Fn.make("First", { ...fields, run: Effect.succeed });
+    const second = Fn.make("Second", { ...fields, run: Effect.succeed });
+
+    const both = Fn.make("Both", {
+      input: Schema.Int,
+      output: Schema.Array(Schema.Int),
+      run: (n) => Fn.all([first(n), second(n)]),
+    });
+
+    const pipeline = Pipeline.make("SameInput", {
+      inboxes: [numbers],
+      functions: [both, first, second],
+      outboxes: [],
+    });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      const query = Query.from(numbers).select((r) => ({ out: both.call(r.n) }));
+      const rows = yield* service.evaluate(query);
+      expect(rows).toEqual([{ out: [1, 1] }]);
+
+      const children = yield* service.evaluate(
+        // The parent can resume after one answer and ask for the other again.
+        Query.from(both.dependencies)
+          .select((r) => ({ functionId: r.functionId }))
+          .distinct(),
+      );
+
+      expect(children.map(({ functionId }) => functionId).sort()).toEqual(["First", "Second"]);
     }).pipe(Effect.provide(engine(pipeline)), durable);
   });
 

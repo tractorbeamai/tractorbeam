@@ -82,7 +82,7 @@ it.effect("the database allows only the attempt number that a call would start w
         // An answered request lets a suspended logical call resume.
         for (const n of cases.keys()) {
           yield* history.createRequests(uuid(n), uuid(100 + n), [
-            { memoKey: uuid(cases.length - 1), request: { functionId: Job.id, input: 0 } },
+            { memoKey: uuid(cases.length - 1), input: 0 },
           ]);
         }
       }),

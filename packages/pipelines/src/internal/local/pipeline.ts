@@ -246,7 +246,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     yield* history.createRequests(
       logicalCallId,
       physicalCallId,
-      reply.requests.map((request, index) => ({ memoKey: children[index]!.key, request })),
+      reply.requests.map(({ input }, index) => ({ memoKey: children[index]!.key, input })),
     );
 
     if (yield* history.checkCycle(logicalCallId)) {
