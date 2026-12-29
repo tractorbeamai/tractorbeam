@@ -29,16 +29,18 @@ export const Usage = Schema.Struct({
 });
 
 type RecordUsage = (usage: typeof Usage.Type) => Effect.Effect<void, never, Execution>;
-type Options<I, Id extends string> = Fn.ExecutionOptions & Resources<I, Id>;
+type Options<I, Id extends string> = Fn.ExecutionOptions &
+  Resources<I, Id> &
+  Pick<Fn.Options<Schema.Top, Schema.Top, Schema.Top>, "retry" | "version">;
 
 function recorder(resources: readonly Requirement<never>[]): RecordUsage | undefined {
-  const tracked = resources.filter((r) => r.usageSchema === Usage);
+  const tracked = resources.filter(({ resource }) => resource.usageSchema === Usage);
 
   if (tracked.length > 1) {
     throw new TypeError("Only one resource can declare usage: Ai.Usage per AI function");
   }
 
-  return tracked[0]?.recordUsage;
+  return tracked[0]?.resource.recordUsage;
 }
 
 type Parts = readonly (Response.PartEncoded | Response.Part<{}>)[];

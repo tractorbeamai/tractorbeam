@@ -59,5 +59,6 @@ export const lookup = Query.makeParametric({ name: Schema.String }, ({ name }) =
 export const Library = Pipeline.make("Library", {
   inboxes: [Pages],
   functions: [ReadPage, Extract],
+  resources: [OpenAI],
   views: [Catalog],
 });

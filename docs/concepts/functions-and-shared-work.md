@@ -22,7 +22,7 @@ Imagine two documents arrive while the translator is still working on a paragrap
 
 If someone deletes both documents, the translated paragraphs disappear from the current result. A translation that hasn't started yet won't run, so you don't pay for an answer nobody needs. One that's already running will finish. The pipeline still has a record of the call. A third document that arrives next week can reuse the translation as long as you keep [that pipeline's history](../reference/engines.md#storage-and-recovery).
 
-That also applies to a recorded failure. Repeating the query doesn't give a failed call another attempt. Set the [retry policy](../reference/fn.md#implementation-options) according to how the service fails.
+That also applies to a recorded failure. Repeating the query doesn't give a failed call another attempt. Set the [retry policy](../reference/fn.md#declaration-options) according to how the service fails.
 
 ## Sharing and batching solve different problems
 

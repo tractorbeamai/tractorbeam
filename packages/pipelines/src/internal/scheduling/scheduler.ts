@@ -20,18 +20,19 @@ import {
   view,
 } from "../query/query.ts";
 import { project } from "../query/value.ts";
-import type { Charge, Charges } from "../storage/assignments.ts";
+import { type Charge, type Charges, physicalCallTable } from "../storage/assignments.ts";
 import type { Storage } from "../storage/storage.ts";
-import type { StorageError } from "../storage/transaction.ts";
-import type { Procedure } from "../worker/protocol.ts";
+import type { AnyRpc } from "../worker/protocol.ts";
+import * as Worker from "../worker/worker.ts";
+import type { Rows } from "./policy.ts";
 import * as Resource from "./resource.ts";
 
-export type Item = Demand & { rpc: Procedure; attempt: PhysicalCall.Attempt };
+export type Item = Demand & { rpc: AnyRpc; attempt: PhysicalCall.Attempt };
 type Batch = Arr.NonEmptyReadonlyArray<Item>;
 
 const compareScores = Order.Array(Order.Number);
 
-// Pack adjacent attempts only. The queue is finite, so flush a partial batch immediately.
+// Pack adjacent inputs only. The queue is finite, so flush a partial batch immediately.
 function batchAt(pending: readonly Item[], index: number) {
   const first = pending[index]!;
   const selected: [Item, ...Item[]] = [first];
@@ -93,139 +94,132 @@ export const fifo = Effect.fnUntraced(function* (
 
 export type Demand = {
   pipeline: string;
-  demands: ReadonlyMap<Budget, Resource.Demand>;
-};
-
-type Budget = {
-  tables: Resource.Requirement<never>["tables"];
-  key: string;
+  demands: ReadonlyMap<Resource.Declared, Resource.Demand>;
 };
 
 // One policy's decision about a batch, over the charges recorded so far.
 const decide = Effect.fnUntraced(function* (
   { listRows }: Pick<Storage["Service"], "listRows">,
   charges: Charges,
-  tables: Budget["tables"],
+  tables: Resource.Declared["tables"],
   policy: Query<Fields>,
-  { holders, queued, batch, now }: Resource.Observation & { readonly holders: readonly string[] },
+  { queued, batch, now }: Resource.Observation,
 ) {
   const Input = Schema.Struct({ request: charges.schema.fields.request });
   const Clock = Schema.Struct({ now: Schema.Finite });
-  const Id = Schema.Struct({ id: Schema.String });
 
-  const orderedCalls = from(charges)
-    .groupBy(({ grant, physicalCallId, startedAt }) => ({ grant, physicalCallId, startedAt }))
-    .aggregate(({ request }) => ({
-      attempts: arrayAgg(
-        expression(Input, { op: "object", keys: ["request"], args: [operand(request)] }),
-      ),
-    }));
+  const { sequence, physicalCallId, startedAt } = physicalCallTable.schema.fields;
 
-  const physicalCalls = from(orderedCalls).select(({ physicalCallId, startedAt, attempts }) => ({
-    physicalCallId,
-    startedAt,
-    attempts,
-  }));
+  const started = (
+    calls: Query<{
+      sequence: typeof sequence;
+      physicalCallId: typeof physicalCallId;
+      startedAt: typeof startedAt;
+    }>,
+  ) =>
+    from(charges)
+      .join(calls, (charge, call) => eq(charge.physicalCallId, call.physicalCallId))
+      .groupBy(({ right: call }) => ({
+        sequence: call.sequence,
+        physicalCallId: call.physicalCallId,
+        startedAt: call.startedAt,
+      }))
+      .aggregate(({ left: { request } }) => ({
+        members: arrayAgg(
+          expression(Input, { op: "object", keys: ["request"], args: [operand(request)] }),
+        ),
+      }));
 
-  const running = from(physicalCalls)
-    .whereExists(
-      { id: "holders", schema: Id, values: holders.map((id) => ({ id })) },
-      (call, holder) => eq(call.physicalCallId, holder.id),
-    )
-    .select((call) => call);
+  const physicalCalls = started(
+    from(physicalCallTable).select((call) => ({
+      sequence: call.sequence,
+      physicalCallId: call.physicalCallId,
+      startedAt: call.startedAt,
+    })),
+  );
+
+  const running = started(
+    from(physicalCallTable)
+      .where((call) => eq(call.status, "Running"))
+      .select((call) => ({
+        sequence: call.sequence,
+        physicalCallId: call.physicalCallId,
+        startedAt: call.startedAt,
+      })),
+  );
 
   const inputs = (requests: readonly unknown[]) => ({
     schema: Input,
     values: requests.map((request) => ({ request })),
   });
 
-  const sources = new Map<string, Source>([
-    [tables.orderedCalls.id, orderedCalls],
-    [tables.physicalCalls.id, physicalCalls],
-    [tables.running.id, view("running", running)],
-    [tables.queued.id, inputs(queued)],
-    [tables.batch.id, inputs(batch)],
-    [tables.clock.id, { schema: Clock, values: [{ now }] }],
-  ]);
+  const observed: Rows = {
+    physicalCalls,
+    running,
+    queued: inputs(queued),
+    batch: inputs(batch),
+    clock: { schema: Clock, values: [{ now }] },
+  };
+
+  const sources = new Map<string, Source>(
+    Object.entries(observed).map(([name, rows]) => [tables[name as keyof Rows].id, rows]),
+  );
 
   const rows = yield* listRows(view("policy", policy, { sources }));
 
   return yield* Effect.try({
     try: () => Resource.decision(rows),
-    catch: (cause) => EngineError.make({ cause }),
+    catch: (cause) => EngineError.invalid(cause),
   });
 }, EngineError.refail);
 
 export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
   storage: Pick<Storage["Service"], "listRows">,
   charges: ReadonlyMap<string, Charges>,
-  resources: ReadonlyMap<string, readonly Resource.Requirement<never, Id>[]>,
-  // The physical calls that hold a slot now.
-  listHolders: Effect.Effect<readonly string[], StorageError>,
+  bindings: ReadonlyMap<string, Worker.Binding<unknown, Id>>,
 ) {
-  const requirements = new Map<
-    string,
-    Map<Budget, Effect.Success<Resource.Requirement<never>["prepare"]>>
-  >();
+  type Check = Effect.Success<Resource.Requirement<never>["prepare"]>;
+  const requirements = new Map<string, Map<Resource.Declared, Check>>();
 
-  const budgets = new Map<string, Budget>();
+  for (const [tag, { [Worker.Resources]: declarations }] of bindings) {
+    const checks = new Map<Resource.Declared, Check>();
 
-  for (const [tag, declarations] of resources) {
-    const checks = new Map<Budget, Effect.Success<Resource.Requirement<never>["prepare"]>>();
-
-    for (const { key, tables, prepare } of declarations) {
+    for (const { resource, prepare } of declarations) {
       const check = yield* prepare;
-      let budget = budgets.get(key);
 
-      if (!budget) {
-        budget = { tables, key };
-        budgets.set(key, budget);
+      if (checks.has(resource)) {
+        return yield* Effect.die(`Duplicate resource requirement: ${resource.key}`);
       }
 
-      if (checks.has(budget)) {
-        return yield* Effect.die(`Duplicate resource requirement: ${key}`);
-      }
-
-      checks.set(budget, check);
+      checks.set(resource, check);
     }
 
     requirements.set(tag, checks);
   }
 
   const prepare = Effect.fnUntraced(function* (tag: string, input: unknown) {
-    const demands = new Map<Budget, Resource.Demand>();
+    const demands = new Map<Resource.Declared, Resource.Demand>();
 
-    for (const [budget, prepare] of requirements.get(tag)!) {
+    for (const [resource, prepare] of requirements.get(tag)!) {
       const demand = yield* prepare(input);
-      demands.set(budget, demand);
+      demands.set(resource, demand);
     }
 
     return demands;
   });
 
   // What starting these inputs costs, by resource.
-  const charge = (
-    items: Arr.NonEmptyReadonlyArray<Demand>,
-    physicalCallId: string,
-    grant: number,
-    startedAt: number,
-  ) => {
-    const { pipeline, demands } = items[0];
-
-    return new Map(
-      Array.from(demands.keys(), (budget): [string, readonly Charge[]] => [
-        budget.key,
+  const charge = (items: Arr.NonEmptyReadonlyArray<Demand>, physicalCallId: string) =>
+    new Map(
+      Array.from(items[0].demands.keys(), (resource): [string, readonly Charge[]] => [
+        resource.key,
         items.map(({ demands }, member) => ({
-          grant,
-          member,
-          startedAt,
-          pipeline,
           physicalCallId,
-          request: demands.get(budget)!.row,
+          member,
+          request: demands.get(resource)!.row,
         })),
       ]),
     );
-  };
 
   // Weighs batches against the charges recorded so far. A selection that outlives a
   // change to them is discarded, so every decision that counts sees one revision.
@@ -235,22 +229,20 @@ export const resourceBudgets = Effect.fnUntraced(function* <Id extends string>(
     now: number,
   ) {
     const decisions: Resource.Decision[] = [];
-    const holders = items[0].demands.size ? yield* listHolders : [];
 
-    for (const [budget, { plans }] of items[0].demands) {
+    for (const [resource, { plans }] of items[0].demands) {
       const observation = {
-        holders,
         now,
-        batch: items.map(({ demands }) => demands.get(budget)!.row),
+        batch: items.map(({ demands }) => demands.get(resource)!.row),
         queued: pending.flatMap(({ demands }) => {
-          const demand = demands.get(budget);
+          const demand = demands.get(resource);
           return demand ? [demand.row] : [];
         }),
       };
 
       for (const plan of plans) {
-        const spent = charges.get(budget.key)!;
-        const decision = yield* decide(storage, spent, budget.tables, plan, observation);
+        const spent = charges.get(resource.key)!;
+        const decision = yield* decide(storage, spent, resource.tables, plan, observation);
         decisions.push(decision);
       }
     }

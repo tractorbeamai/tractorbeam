@@ -6,7 +6,7 @@ import * as Equal from "effect/Equal";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { type Retry, validateRetry } from "./execution/logicalCall.ts";
+import { Logical, type Procedure, type Retry, validateRetry } from "./execution/logicalCall.ts";
 import {
   Execution,
   logicalCallId,
@@ -35,12 +35,7 @@ import {
   type Query,
 } from "./query/query.ts";
 import { project } from "./query/value.ts";
-import {
-  resolveResources,
-  UsageObservers,
-  type Resources,
-  type Requirement,
-} from "./scheduling/resource.ts";
+import { resolveResources, type Resources, type Requirement } from "./scheduling/resource.ts";
 import { batchRpc, type PhysicalRpc, Rejected, response } from "./worker/protocol.ts";
 import * as Worker from "./worker/worker.ts";
 
@@ -50,9 +45,8 @@ type Key<I> = [I] extends [object] ? readonly Extract<keyof I, string>[] : never
 
 export const Requirements = Context.Reference<
   ExecutionOptions & {
-    readonly retry: Retry;
     readonly deterministic: boolean;
-    readonly resources?: readonly Pick<Requirement<never>, "key" | "fields">[];
+    readonly resources?: readonly (Pick<Requirement<never>, "fields"> & { readonly key: string })[];
     readonly batch?:
       | {
           readonly maxSize: number;
@@ -62,21 +56,24 @@ export const Requirements = Context.Reference<
       | undefined;
   }
 >("@tractorbeam/pipelines/Fn/Requirements", {
-  defaultValue: () => ({ deterministic: false, retry: defaultRetry }),
+  defaultValue: () => ({ deterministic: false }),
 });
-
-const defaultRetry = { maxAttempts: 1 };
 
 export type ExecutionOptions = {
   /** Set only when rerunning is safe and every input sharing a key gives the same value or typed failure. Defaults to false. */
   readonly deterministic?: boolean;
   readonly timeout?: Duration.Input;
-  readonly retry?: Retry;
 };
+
+/** Required by a handler that calls a function. Hosting that function beside it provides it. */
+type CallId<N extends string> = `Fn/${N}`;
 
 type Run<I, O, E, R> = (input: I) => Effect.Effect<O, E, R>;
 type Single<I, O, E, R, Id extends string = string> = ExecutionOptions &
-  Resources<I, Id> & { readonly batch?: never; readonly run: Run<I, O, E, R> };
+  Resources<I, Id> & {
+    readonly batch?: never;
+    readonly run: Run<I, O, E, R>;
+  };
 type Batched<I, O, E, R, Id extends string = string> = ExecutionOptions &
   Resources<I, Id> & {
     readonly batch: {
@@ -95,15 +92,20 @@ export type Options<I extends Schema.Top, O extends Schema.Top, E extends Schema
   input: I;
   output: O;
   error?: E;
+  /** How often the engine may try a logical call. Defaults to one attempt. */
+  retry?: Retry;
+  /** Change it to ask every question again, such as after switching to another model. */
+  version?: string | number;
   [Operation]?: { readonly name: string; readonly config?: Schema.JsonObject };
   // Equal keys within this function must designate interchangeable inputs.
-  // A projection selects input fields only. The operation and its configuration always count.
+  // A projection selects input fields only. The version, operation and its configuration
+  // always count.
   key?: "input" | Key<NoInfer<I["Type"]>>;
 };
 
 const MemoKey = Schema.String.pipe(Schema.brand("MemoKey"));
 
-export function status<O extends Schema.Top, E extends Schema.Top>(output: O, error: E) {
+function status<O extends Schema.Top, E extends Schema.Top>(output: O, error: E) {
   return Schema.TaggedUnion({
     Queued: {},
     Running: {},
@@ -152,13 +154,13 @@ function historyTables<
 }
 
 type Batches<O extends Schema.Top, E extends Schema.Top> = Query<
-  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "attempts">
+  Pick<ReturnType<typeof physicalCalls<string, O, E>>["schema"]["fields"], "members">
 >;
 
 // A parent can resume in another physical call without spending another attempt.
 function byAttempt<O extends Schema.Top, E extends Schema.Top>(batches: Batches<O, E>) {
   return from(batches)
-    .unnest((batch) => ({ member: batch.attempts }))
+    .unnest((batch) => ({ member: batch.members }))
     .groupBy(({ member }) => ({ logicalCallId: member.logicalCallId, attempt: member.attempt }))
     .aggregate(() => ({ physicalCalls: count() }));
 }
@@ -172,7 +174,7 @@ export function profile<
 >(fn: Fn<N, I, O, E>) {
   return summarize(
     from(fn.logicalCalls).select(({ status }) => ({ tag: status._tag })),
-    from(fn.physicalCalls).select(({ attempts }) => ({ attempts })),
+    from(fn.physicalCalls).select(({ members }) => ({ members })),
   );
 }
 
@@ -207,13 +209,17 @@ export function summarize<O extends Schema.Top, E extends Schema.Top>(
     }));
 }
 
-function single<N extends string, I extends Schema.Top, O, E>(
+function replayRpc<N extends string, I extends Schema.Top, O, E>(
   name: N,
   fn: { input: I; output: Schema.Schema<O>; error: Schema.Schema<E> },
   measurement: Schema.Codec<Measurement> = Schema.Never,
 ) {
   const rpc = batchRpc(name, fn);
-  const replies = Schema.Array(Schema.Union([rpc.successSchema.members[0].value, Suspended]));
+
+  const replies = Schema.Array(
+    Schema.Union([rpc.successSchema.members[0].fields.replies.value, Suspended]),
+  );
+
   return rpc
     .setPayload({ ...rpc.payloadSchema.fields, results: Schema.optional(Results) })
     .setSuccess(response(replies, measurement));
@@ -230,21 +236,21 @@ interface Contract<
   readonly output: O;
   readonly error: E;
   readonly [Operation]: Options<I, O, E>[typeof Operation];
+  readonly version: string | number | undefined;
   readonly key: "input" | readonly string[] | undefined;
 }
 
-export const Logical = Symbol.for("@tractorbeam/pipelines/Fn/Logical");
-export interface Logical extends Contract {
+export interface Logical extends Contract, Procedure {
   readonly logicalCalls: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
   readonly dependencies: { id: string; schema: Schema.Top };
 }
 
 export function keyParts(fn: Logical): KeyParts {
-  const operation = fn[Operation];
+  const { name = null, config = null } = fn[Operation] ?? {};
 
   return {
-    prefix: operation ? [fn.id, operation.name, operation.config ?? null] : [fn.id],
+    prefix: [fn.id, fn.version ?? null, name, config],
     ...(Array.isArray(fn.key) && { fields: fn.key }),
   };
 }
@@ -257,9 +263,9 @@ export interface Fn<
 >
   extends Contract<N, I, O, E>, ReturnType<typeof historyTables<N, I, O, E>> {
   /** Calling a child can replay the enclosing handler. Keep direct I/O in leaf functions. */
-  (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation>;
+  (input: I["Type"]): Effect.Effect<O["Type"], E["Type"], Evaluation | CallId<N>>;
   readonly [Logical]: Logical;
-  readonly [Worker.RpcId]: ReturnType<typeof single<N, I, O["Type"], E["Type"]>>;
+  readonly [Worker.RpcId]: ReturnType<typeof replayRpc<N, I, O["Type"], E["Type"]>>;
   readonly toLayer: ToLayer<N, I, O, E>;
   readonly key: "input" | Key<I["Type"]> | undefined;
   readonly memoKey: <R extends string>(
@@ -275,15 +281,18 @@ export type Implementation<
   E extends Schema.Top,
   R,
   Id extends string = string,
-  Batch extends boolean = boolean,
+  Replays extends boolean = boolean,
 > = Worker.HandlerLayer<
   Fn<N, I, O, E>,
-  Batch extends true
-    ? ReturnType<typeof batchRpc<N, I, O["Type"], E["Type"]>>
-    : Fn<N, I, O, E>[typeof Worker.RpcId],
+  Replays extends true
+    ? Fn<N, I, O, E>[typeof Worker.RpcId]
+    : ReturnType<typeof batchRpc<N, I, O["Type"], E["Type"]>>,
   R,
   Id
 >;
+
+// The SDK supplies the replay itself. Calls to other functions stay in the requirements.
+type Provided<R> = Exclude<R, Evaluation>;
 
 interface ToLayer<
   N extends string,
@@ -293,17 +302,17 @@ interface ToLayer<
 > {
   <R>(
     implementation: Run<I["Type"], O["Type"], E["Type"], R>,
-  ): Implementation<N, I, O, E, Exclude<R, Evaluation>, never, false>;
+  ): Implementation<N, I, O, E, Provided<R>, never, true>;
   <R, Id extends string = never>(
     implementation: Batched<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, R, NoInfer<Id>, true>;
+  ): Implementation<N, I, O, E, R, NoInfer<Id>, false>;
   <R, Id extends string = never>(
     implementation: Single<I["Type"], O["Type"], E["Type"], R, Id>,
-  ): Implementation<N, I, O, E, Exclude<R, Evaluation>, NoInfer<Id>, false>;
+  ): Implementation<N, I, O, E, Provided<R>, NoInfer<Id>, true>;
   <R>(implementation: Handler<I["Type"], O["Type"], E["Type"], R>): Implementation<N, I, O, E, R>;
 }
 
-export type Any = Worker.Member<Logical & { readonly [Logical]: Logical }>;
+export type Any = Worker.Member<{ readonly [Logical]: Logical }>;
 
 const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
   handler: Handler<I, O, E, R>,
@@ -323,8 +332,8 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
     !Number.isSafeInteger(limit) ||
     inputs.length < 1 ||
     inputs.length > limit ||
-    execution.attempts.length !== inputs.length ||
-    new Set(execution.attempts.map(({ logicalCallId }) => logicalCallId)).size !== inputs.length
+    execution.members.length !== inputs.length ||
+    new Set(execution.members.map(({ logicalCallId }) => logicalCallId)).size !== inputs.length
   ) {
     return yield* Rejected.make({ reason: "InvalidBatch" });
   }
@@ -341,12 +350,16 @@ const executeBatch = Effect.fnUntraced(function* <I, O, E, R>(
 
   // The engine chooses the batch. A worker must never split, reorder or
   // wait for additional inputs.
-  const run: Effect.Effect<readonly (Result.Result<O, E> | typeof Suspended.Type)[], E, R> =
-    handler.batch
-      ? handler.run(inputs)
-      : Effect.map(evaluate(handler.run(inputs[0]), execution.physicalCallId, results), (value) => [
-          value,
-        ]);
+  let run: Effect.Effect<readonly (Result.Result<O, E> | typeof Suspended.Type)[], E, R>;
+
+  if (handler.batch) {
+    run = handler.run(inputs);
+  } else {
+    run = Effect.map(
+      evaluate(handler.run(inputs[0]), execution.physicalCallId, results),
+      (reply) => [reply],
+    );
+  }
 
   const outcome = yield* run.pipe(Effect.provideService(Execution, execution), Effect.result);
 
@@ -366,7 +379,8 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
   options: Options<S, O, Schema.Schema<E>>,
 ): Fn<N, S, O, Schema.Schema<E>> {
   type I = S["Type"];
-  const { input, output, key, error = Schema.Never } = options;
+  const { input, output, key, version, retry = { maxAttempts: 1 }, error = Schema.Never } = options;
+  validateRetry(name, retry);
 
   const call = <R extends string>(arg: Expression<I, R>) =>
     expression<O, R>(output, {
@@ -374,19 +388,28 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
       argument: arg[ExpressionTypeId].node,
     });
 
-  const logical = {
+  const contract = {
     id: name,
     input,
     output,
     error,
     [Operation]: options[Operation],
+    version,
     ...historyTables(name, input, output, error),
     key,
   };
 
+  const logical: Logical = {
+    ...contract,
+    kind: "Function",
+    input: Schema.toType(input),
+    status: status(Schema.toType(output), Schema.toType(error)),
+    retry,
+  };
+
   const definition: Fn<N, S, O, Schema.Schema<E>> = Object.assign(
-    invoke<I, O["Type"], E>(name, input, output, error),
-    logical,
+    invoke<I, O["Type"], E, CallId<N>>(name, input, output, error),
+    contract,
     {
       [Logical]: logical,
       memoKey: <R extends string>(arg: Expression<I, R>) =>
@@ -395,22 +418,22 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
           argument: arg[ExpressionTypeId].node,
         }),
       call,
-      [Worker.RpcId]: single(name, logical),
+      [Worker.RpcId]: replayRpc(name, contract),
       toLayer,
     },
   );
 
   function toLayer<R>(
     implementation: Run<I, O["Type"], E, R>,
-  ): Implementation<N, S, O, Schema.Schema<E>, Exclude<R, Evaluation>, never, false>;
-  function toLayer<R, Id extends string>(
-    implementation: Single<I, O["Type"], E, R, Id>,
-  ): Implementation<N, S, O, Schema.Schema<E>, Exclude<R, Evaluation>, Id, false>;
+  ): Implementation<N, S, O, Schema.Schema<E>, Provided<R>, never, true>;
   function toLayer<R, Id extends string>(
     implementation: Batched<I, O["Type"], E, R, Id>,
-  ): Implementation<N, S, O, Schema.Schema<E>, R, Id, true>;
+  ): Implementation<N, S, O, Schema.Schema<E>, R, Id, false>;
   function toLayer<R, Id extends string>(
-    implementation: Single<I, O["Type"], E, R, Id> | Batched<I, O["Type"], E, R, Id>,
+    implementation: Single<I, O["Type"], E, R, Id>,
+  ): Implementation<N, S, O, Schema.Schema<E>, Provided<R>, Id, true>;
+  function toLayer<R, Id extends string>(
+    implementation: Handler<I, O["Type"], E, R>,
   ): Implementation<N, S, O, Schema.Schema<E>, R, Id>;
 
   function toLayer<R>(implementation: Run<I, O["Type"], E, R> | Handler<I, O["Type"], E, R>) {
@@ -420,63 +443,34 @@ function declare<N extends string, S extends Schema.Top, O extends Schema.Top, E
     // scoped acquisition and idle teardown. Separate warm-worker placement from local reuse.
     // Inline definitions also contain schemas and run. Only physical options
     // travel with the procedure so planning never constructs a customer layer.
-    const { deterministic = false, batch, timeout, retry } = handler;
+    const { deterministic = false, batch, timeout } = handler;
     const resources = resolveResources(input, handler.resources);
-
-    if (retry) {
-      validateRetry(name, retry);
-    }
 
     const measurement = Schema.toType(
       Schema.Union(
-        resources.map(({ name, usage }) =>
+        resources.map(({ resource }) =>
           Schema.Struct({
-            resource: Schema.Literal(name),
-            amount: usage.schema.fields.amount,
+            resource: Schema.Literal(resource.name),
+            amount: resource.usage.schema.fields.amount,
           }),
         ),
       ),
     );
 
     const rpc: PhysicalRpc<N, S, O["Type"], E> = (
-      batch ? batchRpc(name, logical, measurement) : single(name, logical, measurement)
+      batch ? batchRpc(name, contract, measurement) : replayRpc(name, contract, measurement)
     ).annotate(Requirements, {
       deterministic,
       batch,
       ...(resources.length > 0 && {
-        resources: resources.map(({ key, fields }) => ({ key, fields })),
+        resources: resources.map(({ resource, fields }) => ({ key: resource.key, fields })),
       }),
       ...(timeout !== undefined && { timeout }),
-      retry: retry ?? defaultRetry,
     });
 
-    return Worker.handlerLayer(definition, rpc, resources, ({ reportUsage, ...assignment }) => {
-      const execute = Effect.scoped(executeBatch(handler, assignment));
-
-      if (!reportUsage || !resources.length) {
-        return execute;
-      }
-
-      const usage: Measurement[] = [];
-      return execute.pipe(
-        Effect.updateService(UsageObservers, (listeners) => [
-          (entry) => {
-            if (resources.some((r) => r.name === entry.resource)) {
-              usage.push({ resource: entry.resource, amount: entry.amount });
-            } else {
-              for (const observe of listeners) {
-                observe(entry);
-              }
-            }
-          },
-        ]),
-        Effect.map((replies) => (usage.length ? { replies, usage } : replies)),
-        // A worker can report incurred costs without exposing a private diagnostic.
-        Effect.catchDefect((defect) =>
-          usage.length ? Effect.succeed({ defect: true as const, usage }) : Effect.die(defect),
-        ),
-      );
-    });
+    return Worker.handlerLayer(definition, rpc, { replays: !batch, resources }, (assignment) =>
+      executeBatch(handler, assignment),
+    );
   }
 
   return definition;
@@ -492,7 +486,7 @@ export function make<
 >(
   name: N,
   options: Options<I, O, E> & Batched<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
-): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R, Id, true> };
+): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, R, Id, false> };
 export function make<
   N extends string,
   I extends Schema.Top,
@@ -503,9 +497,7 @@ export function make<
 >(
   name: N,
   options: Options<I, O, E> & Single<I["Type"], O["Type"], NoInfer<E["Type"]>, R, Id>,
-): Fn<N, I, O, E> & {
-  readonly Live: Implementation<N, I, O, E, Exclude<R, Evaluation>, Id, false>;
-};
+): Fn<N, I, O, E> & { readonly Live: Implementation<N, I, O, E, Provided<R>, Id, true> };
 export function make<
   N extends string,
   I extends Schema.Top,

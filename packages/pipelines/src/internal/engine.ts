@@ -1,5 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Inspectable from "effect/Inspectable";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -7,14 +9,69 @@ import type { Any as Inbox, Insert } from "../Inbox.ts";
 import { Change, type Fields, type Query } from "./query/query.ts";
 import type * as Pipeline from "./registration/pipeline.ts";
 
+/** The engine can't accept a declaration, row or query, or can't compute what follows from it. */
+class Invalid extends Schema.TaggedError<Invalid>("@tractorbeam/pipelines/PipelineEngine/Invalid")(
+  "Invalid",
+  { cause: Schema.Defect() },
+) {}
+
+/** Waiting needs a logical call that won't run again until the pipeline is reopened. */
+export class Stopped extends Schema.TaggedError<Stopped>(
+  "@tractorbeam/pipelines/PipelineEngine/Stopped",
+)("Stopped", {
+  functionId: Schema.String,
+  logicalCallId: Schema.String,
+  // The same text as the logical call's `status.reason`.
+  reason: Schema.String,
+}) {
+  override get message() {
+    return `${this.functionId} stopped: ${this.reason}`;
+  }
+}
+
+/** Storage failed, or the engine ended. */
+class Unavailable extends Schema.TaggedError<Unavailable>(
+  "@tractorbeam/pipelines/PipelineEngine/Unavailable",
+)("Unavailable", { cause: Schema.Defect() }) {}
+
 export class EngineError extends Schema.TaggedError<EngineError>(
   "@tractorbeam/pipelines/PipelineEngine/EngineError",
-)("EngineError", { cause: Schema.Defect() }) {
-  // Wraps every other failure, so a nested EngineError is never wrapped twice.
+)("EngineError", { reason: Schema.Union([Invalid, Stopped, Unavailable]) }) {
+  static invalid(this: void, cause: unknown) {
+    return EngineError.make({ reason: Invalid.make({ cause }) });
+  }
+
+  static unavailable(this: void, cause: unknown) {
+    return EngineError.make({ reason: Unavailable.make({ cause }) });
+  }
+
+  // Never wraps an EngineError in another.
+  static from(this: void, error: unknown): EngineError {
+    if (Schema.is(EngineError)(error)) {
+      return error;
+    }
+
+    if (Predicate.isTagged(error, "StorageError")) {
+      return EngineError.unavailable(error);
+    }
+
+    // The caller knows which view it read, so keep only what went wrong.
+    const view = Predicate.isTagged(error, "ViewError") && Predicate.hasProperty(error, "cause");
+    return EngineError.invalid(view ? error.cause : error);
+  }
+
   static refail<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, EngineError, R> {
-    return Effect.mapError(effect, (cause) =>
-      Schema.is(EngineError)(cause) ? cause : EngineError.make({ cause }),
-    );
+    return Effect.mapError(effect, EngineError.from);
+  }
+
+  override get cause(): unknown {
+    return Predicate.isTagged(this.reason, "Stopped") ? this.reason : this.reason.cause;
+  }
+
+  override get message(): string {
+    return Predicate.isTagged(this.reason, "Stopped")
+      ? this.reason.message
+      : `${this.reason._tag}: ${Inspectable.toStringUnknown(this.reason.cause, 0)}`;
   }
 }
 
@@ -65,7 +122,7 @@ const send = Effect.fnUntraced(function* (
 
         return initial ? { value, key: `initial:${index}` } : { value };
       }),
-    catch: (cause) => EngineError.make({ cause }),
+    catch: (cause) => EngineError.invalid(cause),
   });
 
   return yield* impl.send(inbox.id, inputs);
@@ -79,7 +136,7 @@ function makeEvaluate(impl: Pipeline.Encoded, inboxes: readonly Inbox[]) {
       const inbox = inboxes.find(({ id }) => id === statement.inbox);
       return inbox
         ? send(impl, inbox, statement.rows)
-        : Effect.fail(EngineError.make({ cause: `Unknown inbox: ${statement.inbox}` }));
+        : Effect.fail(EngineError.invalid(`Unknown inbox: ${statement.inbox}`));
     }
 
     const decode = statement.schema.pipe(Schema.toType, Schema.Array, Schema.decodeUnknownEffect);

@@ -86,7 +86,12 @@ it.effect("usage recording respects the embedding model's request isolation", ()
     const account = Resource.make("Account", { usage: Ai.Usage });
     const embed = Ai.embed("Embed", { resources: [account] });
     const texts = Inbox.make("Texts", { initial: [{ text: "good" }, { text: "bad" }] });
-    const search = Pipeline.make("Search", { inboxes: [texts], functions: [embed] });
+
+    const search = Pipeline.make("Search", {
+      inboxes: [texts],
+      functions: [embed],
+      resources: [account],
+    });
 
     const model = yield* EmbeddingModel.make({
       batchKey: () => Symbol(),
@@ -125,7 +130,13 @@ it.effect("records a provider batch once, even when several rows reuse its vecto
   Effect.gen(function* () {
     const account = Resource.make("Account", { usage: Ai.Usage });
     const embed = Ai.embed("Embed", { resources: [account], batch: { maxSize: 8, maxWait: 0 } });
-    const search = Pipeline.make("Search", { inboxes: [Traces], functions: [embed] });
+
+    const search = Pipeline.make("Search", {
+      inboxes: [Traces],
+      functions: [embed],
+      resources: [account],
+    });
+
     const sizes: number[] = [];
 
     const model = yield* EmbeddingModel.make({
@@ -190,7 +201,12 @@ it.effect("reports invalid answers and retries only to the bound resource", () =
       prompt: (d) => Ai.prompt`${d.text}`,
     });
 
-    const pipeline = Pipeline.make("Review", { inboxes: [docs], functions: [detect] });
+    const pipeline = Pipeline.make("Review", {
+      inboxes: [docs],
+      functions: [detect],
+      resources: [account, other],
+    });
+
     let calls = 0;
     let spans = 0;
 

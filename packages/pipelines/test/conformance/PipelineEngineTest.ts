@@ -254,7 +254,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
           const at = yield* Clock.currentTimeMillis;
           seen.push({ text, at, execution });
 
-          if (text === "blocked" || (text === "slow" && execution.attempts[0].attempt < 4)) {
+          if (text === "blocked" || (text === "slow" && execution.members[0].attempt < 4)) {
             return yield* Effect.fail("busy" as const);
           }
 
@@ -289,13 +289,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const rows = yield* Fiber.join(reading);
       expectRows(rows, [{ size: 5 }, { size: 4 }]);
       const slow = seen.filter((s) => s.text === "slow");
-      expect(slow.map((s) => s.execution.attempts[0].attempt)).toEqual([1, 2, 3, 4]);
+      expect(slow.map((s) => s.execution.members[0].attempt)).toEqual([1, 2, 3, 4]);
 
       for (const [i, delay] of [10, 25, 25].entries()) {
         expect(slow[i + 1]!.at - slow[i]!.at).toBeGreaterThanOrEqual(delay);
       }
 
-      expect(new Set(slow.map((s) => s.execution.attempts[0].logicalCallId)).size).toBe(1);
+      expect(new Set(slow.map((s) => s.execution.members[0].logicalCallId)).size).toBe(1);
       expect(new Set(slow.map((s) => s.execution.physicalCallId)).size).toBe(4);
       // The typed failure is a durable outcome, so a later read reuses it.
       yield* service.evaluate(query);
@@ -318,8 +318,8 @@ export function suite<E>(name: string, engine: Engine<E>) {
         run: () =>
           Effect.gen(function* () {
             const execution = yield* SDK.Execution;
-            attempts.push(execution.attempts[0].attempt);
-            yield* Queue.offer(started, execution.attempts[0].attempt);
+            attempts.push(execution.members[0].attempt);
+            yield* Queue.offer(started, execution.members[0].attempt);
             return attempts.length > 2 ? 42 : yield* Effect.never;
           }),
       });
@@ -367,10 +367,10 @@ export function suite<E>(name: string, engine: Engine<E>) {
       retry: { maxAttempts: 2 },
       batch: { maxSize: 3, maxWait: 0 },
       run: (inputs) =>
-        Effect.map(SDK.Execution, ({ attempts }) => {
+        Effect.map(SDK.Execution, ({ members }) => {
           batches.push([...inputs]);
           return inputs.map((text, i) =>
-            text === "bad" || (text === "slow" && attempts[i]!.attempt === 1)
+            text === "bad" || (text === "slow" && members[i]!.attempt === 1)
               ? Result.fail({ invalid: text })
               : Result.succeed(text.length),
           );
@@ -437,7 +437,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const attempts = yield* service.evaluate(
         Query.from(score.physicalCalls)
-          .unnest((p) => ({ member: p.attempts }))
+          .unnest((p) => ({ member: p.members }))
           .select((p) => ({
             physicalCallId: p.physicalCallId,
             logicalCallId: p.member.logicalCallId,
@@ -450,7 +450,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
       const inputs = new Map(logical.map((c) => [c.logicalCallId, c.input]));
 
       expectRows(
-        physical.map((p) => p.attempts.map((c) => inputs.get(c.logicalCallId)).sort()),
+        physical.map((p) => p.members.map((c) => inputs.get(c.logicalCallId)).sort()),
         batches.map((batch) => batch.toSorted()),
       );
 
@@ -959,14 +959,62 @@ export function suite<E>(name: string, engine: Engine<E>) {
     });
   });
 
-  it.effect(`${name}: registration dies on missing workers even for unreferenced functions`, () => {
-    const Unused = Fn.make("Unused", { input: Schema.String, output: Schema.String });
-    const pipeline = Pipeline.make("Namespace", { inboxes: [], functions: [Unused], outboxes: [] });
+  it.effect(`${name}: registration dies when a pipeline and its worker disagree`, () => {
+    const text = { input: Schema.String, output: Schema.String };
+    const Child = Fn.make("Child", { ...text, run: Effect.succeed });
+    const Namesake = Fn.make("Child", { ...text, run: Effect.succeed });
+    const Meter = Resource.make("Meter");
+    const Metered = Fn.make("Metered", { ...text, resources: [Meter], run: Effect.succeed });
+
+    const register = <const Functions extends readonly Fn.Any[]>(
+      functions: Functions,
+      worker: Parameters<typeof engine<never, never, "Resource/Meter">>[0],
+      resources: readonly (typeof Meter)[] = [],
+    ) =>
+      Pipeline.make("Namespace", { functions, resources }).layer.pipe(
+        Layer.provide(engine(worker)),
+        Layer.provide(Meter.layer()),
+        Layer.build,
+        Effect.scoped,
+        Effect.exit,
+      );
 
     return Effect.gen(function* () {
-      const exit = yield* pipeline.layer.pipe(Layer.build, Effect.exit);
-      expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
-    }).pipe(Effect.provide(engine(Worker.make())));
+      const whole = Worker.make(Child, Metered);
+      const complete = yield* register([Child, Metered], whole, [Meter]);
+      expect(Exit.isSuccess(complete)).toBe(true);
+      // A worker can serve more than one pipeline.
+      const partial = yield* register([Child], whole);
+      expect(Exit.isSuccess(partial)).toBe(true);
+
+      for (const [exit, reason] of [
+        [yield* register([Child], Worker.make()), "Missing implementation"],
+        [yield* register([Child], Worker.make(Namesake)), "declare Child separately"],
+
+        [yield* register([Metered], whole), "Metered uses Meter"],
+      ] as const) {
+        expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+        expect(String(exit)).toContain(reason);
+      }
+    });
+  });
+
+  it.effect(`${name}: a parent stops when its pipeline leaves out the function it calls`, () => {
+    const text = { input: Schema.String, output: Schema.String };
+    const Child = Fn.make("Child", { ...text, run: Effect.succeed });
+    const Parent = Fn.make("Parent", { ...text, run: (value) => Child(value) });
+    const pipeline = Pipeline.make("Unlisted", { inboxes: [Requests], functions: [Parent] });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(Requests.insert([a]));
+      const query = Query.from(Requests).select((r) => ({ text: Parent.call(r.text) }));
+      const error = yield* Effect.flip(service.evaluate(query));
+      expect(String(error)).toContain("Unknown child function: Child");
+    }).pipe(
+      // The types can't compare a pipeline with a worker built separately.
+      Effect.provide(pipeline.layer.pipe(Layer.provide(engine(Worker.make(Parent, Child))))),
+    );
   });
 
   it.effect(
@@ -1140,7 +1188,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
 
       const attempts = yield* service.evaluate(
         Query.from(double.physicalCalls)
-          .unnest((call) => ({ member: call.attempts }))
+          .unnest((call) => ({ member: call.members }))
           .select(({ member }) => ({ attempt: member.attempt })),
       );
 
@@ -1263,7 +1311,13 @@ export function suite<E>(name: string, engine: Engine<E>) {
     });
 
     const embed = Fn.make("Embed", { ...options, resources: [other] });
-    const members = { inboxes: [Requests], functions: [classify, embed], outboxes: [] };
+
+    const members = {
+      inboxes: [Requests],
+      functions: [classify, embed],
+      resources: [account, other],
+    };
+
     const East = Pipeline.make("East", members);
     const West = Pipeline.make("West", members);
     const Staging = Pipeline.make("Staging", members);
@@ -1315,7 +1369,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
         {
           functionId: "Classify",
           status: { _tag: "Completed" },
-          attempts: [{ attempt: 1, request: { document: a.id } }],
+          members: [{ attempt: 1, request: { document: a.id } }],
           usage: [{ pages: 3 }],
         },
       ]);
@@ -1348,6 +1402,7 @@ export function suite<E>(name: string, engine: Engine<E>) {
     const pipeline = Pipeline.make("Skipping", {
       inboxes: [Events],
       functions: [Slow],
+      resources: [slot],
       views: [Results],
       outboxes: [],
     });

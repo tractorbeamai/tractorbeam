@@ -53,7 +53,17 @@ export const insertRight = (rows: readonly RRow[]) =>
   R.insert(rows.map((row, id) => ({ ...row, id })));
 
 // Queries call the declaration. Each run implements it with its own call log.
-export const Double = Fn.make("Double", { input: Schema.Finite, output: Schema.Finite });
+// Each crash can cost a running call or delivery one attempt, and handlers in
+// `CrashSimulation` fail at most `faults` times per input, so every call can still succeed.
+export const maxCrashes = 4;
+export const faults = 2;
+export const maxAttempts = 1 + maxCrashes + faults;
+
+export const Double = Fn.make("Double", {
+  input: Schema.Finite,
+  output: Schema.Finite,
+  retry: { maxAttempts },
+});
 
 export function doubling() {
   const calls: number[] = [];

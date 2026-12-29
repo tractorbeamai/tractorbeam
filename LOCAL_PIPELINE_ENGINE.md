@@ -22,28 +22,27 @@ Each of those operations lands as one transaction. It writes the triggering fact
 
 The engine and its SQLite storage are one unit. The engine reads and writes [a pipeline's history](packages/pipelines/src/internal/storage/history.ts) through named operations, such as `listMissingLogicalCalls`, `listReadyAttempts` and `createPhysicalCall`. Each is a short hand-written SQL statement. `listMissingLogicalCalls` is the anti-join that drives computation: it returns the uses that have no logical call yet. Only the queries that people write [compile to SQL](packages/pipelines/src/internal/storage/views.ts). The [scheduler](packages/pipelines/src/internal/scheduling/scheduler.ts) chooses a batch from the ready rows, and TypeScript [decides](packages/pipelines/src/internal/execution/logicalCall.ts) whether to retry, stop or give up.
 
-Once an operation lands, the engine wakes waiters and free slots. Each free slot asks the database again for everything that can start, so there is no separate queue to keep in step. Only the live error behind each stopped logical call stays in the process, because reopening should discard it. Stored rows have no order, so SQLite numbers logical calls and attempts as it adds them. An attempt that can retry stores the end of its delay, and reopening starts that delay again.
+Once an operation lands, the engine wakes waiters and free slots. Each free slot asks the database again for everything that can start, so there is no separate queue to keep in step. A stopped logical call stores its reason, so every wait that needs it fails with the same text, and reopening clears it. Stored rows have no order, so SQLite numbers logical calls and batch members as it adds them. A logical call that can retry stores the end of its delay, and reopening starts that delay again.
 
 Each inbox has its own table. System tables start with `tb_`. Each pipeline shares these tables across its functions and outboxes:
 
 | Table | One row for each |
 | --- | --- |
-| `tb_logicalCalls/<pipeline>` | Logical call or delivery, with its input and why the engine stopped it, if it did |
-| `tb_physicalCalls/<pipeline>` | Batch sent to a worker, with when it started and completed |
-| `tb_attempts/<pipeline>` | Member of that batch, with its status, result and time to retry |
+| `tb_logicalCalls/<pipeline>` | Logical call or delivery, with its input, its outcome or next start time, and why the engine stopped it, if it did |
+| `tb_members/<pipeline>` | Member of a batch sent to a worker, with the worker's reply to it |
 | `tb_requests/<pipeline>` | Child that a suspended logical call asked for |
 | `tb_functions/<pipeline>` | Function and outbox that the pipeline declares |
 
-Every pipeline shares `tb_leases`, `tb_reports` and a `tb_charges/<resource>` table for each resource.
+Every pipeline shares `tb_physicalCalls`, `tb_leases`, `tb_reports` and a `tb_charges/<resource>` table for each resource. `tb_physicalCalls` has one row for each batch sent to a worker, in the order the engine started them, with its pipeline, function, status, times and why it was rejected, if it was. A batch holds its resources while its status is `Running`. Leases and charges name their physical call instead of repeating it.
 
-A logical call has the status of its last attempt: `Running`, `Suspended`, `Succeeded`, `Failed` or `Indeterminate`. It is `Queued` before its first attempt, `Retrying` while the last one waits to retry and `Stopped` until the pipeline reopens if the engine can't dispatch it. The view `tb_logicalCallStatus/<pipeline>` derives this. A physical call is `Completed` once it has a completion time. Otherwise it is `Running` or `Indeterminate`, like its attempts. Only an attempt stores its status, because an attempt is what a worker reports on. It also stores its time to retry, so a new retry policy can't revive a logical call that already failed.
+A member records what the worker replied, and nothing rewrites it later. A logical call records its outcome once no attempt can follow: `Succeeded`, `Failed` or `Indeterminate`. The outcome is stored, so a new retry policy can't revive a logical call that already failed. Without an outcome, a logical call is `Queued` before its first attempt, `Running` or `Suspended` like its last one, `Retrying` after one that failed or lost its reply, and `Stopped` until the pipeline reopens if the engine can't dispatch it. The view `tb_logicalCallStatus/<pipeline>` derives this. A parent that loses a child becomes `Indeterminate`, while its last attempt still shows that it suspended.
 
 `Fn.logicalCalls` and `Fn.physicalCalls` read `tb_logicalCallHistory/<pipeline>` and `tb_physicalCallHistory/<pipeline>`, two views over the same tables. Filter any of these views by `functionId` to inspect one function or outbox.
 
 ```sql
 SELECT id, event FROM "AgentAnalytics/inbox/Deliveries";
 SELECT input, status FROM "tb_logicalCallStatus/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
-SELECT logicalCallId, attempt, status, result FROM "tb_attempts/AgentAnalytics";
+SELECT logicalCallId, attempt, status, result FROM "tb_members/AgentAnalytics";
 SELECT physicalCallId, status FROM "tb_physicalCallHistory/AgentAnalytics" WHERE functionId = 'AnalyzeTrace';
 SELECT input ->> '$.changes' FROM "tb_logicalCalls/AgentAnalytics" WHERE functionId = 'Investigations';
 SELECT name, sql FROM sqlite_master WHERE type = 'view';
@@ -57,7 +56,7 @@ A connection can fail after the database commits. [The storage](packages/pipelin
 
 An outbox stores no copy of what it delivered. The engine adds up the changes in its recorded deliveries, compares the total with the query's current rows and records the difference as the next delivery. The cost of that sum grows with the outbox's history.
 
-A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/execution/logicalCall.ts) as a function call. Only functions can suspend to request children, so only functions create requests. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The retry budget belongs to the logical call. `settle` records how each attempt ended, and `again` gives it a time to retry if the budget allows. An attempt that failed or lost its reply is final without one. Reopening the pipeline runs `again` for the attempts still waiting, under the current retry policy. Each [physical call](packages/pipelines/src/internal/execution/physicalCall.ts) records an attempt for each of its ordered inputs, with the logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate request rows link it to its child logical calls, so resolving a child never rewrites the parent's reply.
+A delivery is a logical call to its outbox, stored in the same shape and with the same [lifecycle](packages/pipelines/src/internal/execution/logicalCall.ts) as a function call. Only functions can suspend to request children, so only functions create requests. An outbox needs only its oldest unacknowledged delivery, so later ones stay queued. The retry budget belongs to the logical call. `settle` decides what follows from each reply, and `again` gives the logical call a time to retry if the budget allows. Without one, the reply decides its outcome. Reopening the pipeline runs `again` for the logical calls still waiting, under the current retry policy. Each [physical call](packages/pipelines/src/internal/execution/physicalCall.ts) records a member for each of its ordered inputs, with the logical call ID and attempt number. For a delivery, the logical call ID is the delivery ID. Once recorded, each reply is immutable. A suspension records what the worker requested. Separate request rows link it to its child logical calls, so resolving a child never rewrites the parent's reply.
 
 ### Follow one input through the interpreter
 
@@ -90,17 +89,17 @@ Pipelines registered with the same engine share its [resource limits](packages/p
 
 ### Resource identity belongs to the function requirement, policy to the deployment
 
-`Resource.make(name, { request })` declares a shared budget. `request` is a `Schema.Struct` describing one logical input's request, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or projects a request with `resources: (row) => [Inference.request({ tokens: row.estimatedTokens })]`. Planning and scheduling evaluate the same expressions on decoded inputs. A worker never acquires a resource inside `run`.
+`Resource.make(name, { request })` declares a shared budget. `request` is a `Schema.Struct` describing one logical input's request, such as `Schema.Struct({ tokens: Schema.Finite })`. Use `Resource.make(name)` for a slot-only resource. A function implementation declares `resources: [Inference]` or projects a request with `resources: (row) => [Inference.request({ tokens: row.estimatedTokens })]`. The pipeline lists the same declaration under `resources`, so its history has a place in storage whether or not a function still uses it. Planning and scheduling evaluate the same expressions on decoded inputs. A worker never acquires a resource inside `run`.
 
 Supply `resource.layer(...policies)` to the local engine and register all participating pipelines with it. The engine owns the budget; the layer supplies its policy. Functions can map different input fields to the same request schema. Setup rejects duplicate requirements on one function and a layer built from another declaration with the same name.
 
 The engine projects and validates the request of each input when a free slot looks for work, and stops a logical call whose request is invalid. It checks capacity again at admission and charges only the inputs it dispatches.
 
-For a pipeline reading `R.physicalCalls`, match the charges to that pipeline's physical calls and ordered attempts. Each start has one row with `physicalCallId`, `functionId`, `startedAt`, `status`, `attempts` and `usage`. Each attempt pairs its `logicalCallId` and `attempt` number with the original `request`. The accepted reply supplies an independent array of typed amounts. `R.usage` exposes those amounts as `{ physicalCallId, functionId, sequence, amount }`. A lost reply leaves the charges intact and the array empty, not a measurement of zero.
+For a pipeline reading `R.physicalCalls`, match the charges to that pipeline's physical calls and ordered members. Each start has one row with `physicalCallId`, `functionId`, `startedAt`, `status`, `members` and `usage`. Each member pairs its `logicalCallId` and `attempt` number with the original `request`. The accepted reply supplies an independent array of typed amounts. `R.usage` exposes those amounts as `{ physicalCallId, functionId, sequence, amount }`. A lost reply leaves the charges intact and the array empty, not a measurement of zero.
 
 ### Policies query the engine's accounting rows
 
-Each policy sees the shared budget across pipelines. `batch` and `queued` contain one `{ request }` per proposed and queued input respectively. `clock` holds one observation of `now` in milliseconds. `physicalCalls` contains one `{ physicalCallId, startedAt, attempts: [{ request }] }` per start. `running` contains just the calls that still hold a slot. Completion removes a call from `running` but preserves it in `physicalCalls`. A retry adds a new physical call.
+Each policy sees the shared budget across pipelines. `batch` and `queued` contain one `{ request }` per proposed and queued input respectively. `clock` holds one observation of `now` in milliseconds. `physicalCalls` contains one `{ sequence, physicalCallId, startedAt, members: [{ request }] }` per start. `running` contains just the calls that still hold a slot. Completion removes a call from `running` but preserves it in `physicalCalls`. A retry adds a new physical call.
 
 ```ts
 const concurrency = Resource.policy(({ running }) => {
@@ -109,13 +108,13 @@ const concurrency = Resource.policy(({ running }) => {
 });
 ```
 
-The [built-in policies](packages/pipelines/src/internal/scheduling/policy.ts) use the same query operators. A concurrency limit counts physical calls directly. A token bucket needs the sum of the requests in each call's `attempts`, even for calls that never return usage.
+The [built-in policies](packages/pipelines/src/internal/scheduling/policy.ts) use the same query operators. A concurrency limit counts physical calls directly. A token bucket needs the sum of the requests in each call's `members`, even for calls that never return usage.
 
 ### The scheduler selects one batch per free slot
 
 `Scheduler.select` receives the pending collection in queue order, an explicit `now` in milliseconds and `evaluate({ attempts })`, an Effect that combines the resource decisions for a candidate. `select` returns an Effect with one ordered, nonempty list of IDs or `undefined` to wait. IDs refer to one selection snapshot. Combine only distinct entries with equal batch keys, up to `maxSize`. The [HTTP test](packages/pipelines/test/Assignments.test.ts) exercises the same contract as an in-process slot.
 
-Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. When a free slot finds a single input above a permanent ceiling, the engine stops that logical call with `Unschedulable`, and every wait that needs it fails. The other inputs still run. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
+Evaluation spends nothing. FIFO packs adjacent compatible entries, halves oversized batches and keeps temporarily blocked batches intact. When a free slot finds a single input above a permanent ceiling, the engine stops that logical call as unschedulable, and every wait that needs it fails. The other inputs still run. Among eligible batches FIFO compares scores in declaration order, highest first, breaking ties by queue order.
 
 Only the engine can admit work. Selection and encoding can suspend, so the writer rechecks membership, attempt, replay readiness and resource constraints before committing the start. A custom selector cannot override a capacity or eligibility veto.
 
@@ -137,10 +136,10 @@ In-process and outbound workers use `RpcTest.makeClient` to connect to their han
 
 `Complete({ token, exit })` carries a JSON exit. The engine checks the lease, decodes with the original procedure's `Rpc.exitSchema`, then rechecks the lease under the writer. A malformed exit or wrong member count returns `InvalidCompletion` and leaves the lease live. A valid report commits its receipt, lease removal, outcome and derived changes together. If the acknowledgement gets lost, an identical report succeeds without another write. A conflicting or expired report returns `StaleAssignment`.
 
-A successful RPC exit carries one `Result` per input in order. A single-input function can instead report `Suspended` with its child requests. A batch handler or outbox writer cannot suspend, even with one input. A declared failure of the whole handler produces a failure for each input. A rejected batch produces a failed RPC exit. The worker never reports transport errors, local interruptions or raw defects as completions.
+A successful RPC exit carries `{ replies, usage }`, with one `Result` per input in order and the amounts that the handler recorded. A single-input function can instead report `Suspended` with its child requests. A batch handler or outbox writer cannot suspend, even with one input. A declared failure of the whole handler produces a failure for each input. A handler defect produces `{ defect: true, usage }`. The worker logs the defect and takes more work, but never sends its details, which could be private. An engine in the same process reports the defect itself. A rejected batch produces a failed RPC exit. The worker never reports transport errors or local interruptions as completions.
 
-`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and inserts with an engine error. So does a handler defect. The engine records the affected logical calls or delivery as `Stopped`, with the reason, and doesn't dispatch them again in its lifetime. Suspended parents stay `Suspended`, and waits on them fail with the child's error. The engine rejects a well-formed answer the same way when an installed query cannot be evaluated with it, such as when a calculation overflows. If storage can't record a stop, the engine itself stops and every wait fails.
+`InvalidBatch` means the worker rejected the inputs before running the handler. `WrongResultCount` means the handler returned the wrong number of outputs. Both fail waiting queries and inserts with an engine error. So does a handler defect. The engine records the physical call as `Rejected` and the affected logical calls or delivery as `Stopped`, both with the reason, and doesn't dispatch them again in its lifetime. Suspended parents stay `Suspended`, and waits on them fail with the child's error. The engine rejects a well-formed answer the same way when an installed query cannot be evaluated with it, such as when a calculation overflows. If storage can't record a stop or an in-process or direct HTTP reply, the engine itself stops and every wait fails. An outbound report that storage can't record leaves its lease live.
 
-Reopening the pipeline resumes `Stopped` and other unfinished work under the retry policy of the registered implementation. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left becomes `Failed` if its last attempt declared a failure, or `Indeterminate` if it had no reply.
+Reopening the pipeline resumes `Stopped` and other unfinished work under the retry policy of the registered declaration. A recorded start counts against each input’s retry budget even when the worker rejected the batch. Inputs with budget left wait for their retry delay. An input with no attempts left becomes `Failed` if its last attempt declared a failure, or `Indeterminate` if it had no reply.
 
 [LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) commits each physical reply independently. A rejected batch cannot discard a sibling's committed result or consume another execution attempt before restart.

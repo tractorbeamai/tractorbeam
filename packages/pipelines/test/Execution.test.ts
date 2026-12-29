@@ -26,6 +26,7 @@ it.effect("the database allows only the attempt number that a call would start w
       functions: [Job],
       views: [],
       outboxes: [],
+      resources: [],
     });
 
     const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline));
@@ -49,7 +50,7 @@ it.effect("the database allows only the attempt number that a call would start w
 
     yield* transaction(
       Effect.gen(function* () {
-        yield* history.setFunctions([{ id: Job.id, outbox: false }]);
+        yield* history.setFunctions([{ id: Job.id, kind: "Function" }]);
 
         for (const [n, { status, ...started }] of cases.entries()) {
           const logicalCallId = uuid(n);
@@ -70,7 +71,23 @@ it.effect("the database allows only the attempt number that a call would start w
             );
 
             if (started.ended) {
-              yield* history.updatePhysicalCall(physicalCallId, 0, [started.ended]);
+              const { retryAt, ...reply } = { retryAt: undefined, ...started.ended };
+
+              yield* history.updatePhysicalCall(
+                physicalCallId,
+                { status: "Completed", completedAt: 0 },
+                [reply],
+              );
+
+              if (status._tag !== "Suspended" && status._tag !== "Stopped") {
+                yield* history.settleLogicalCalls([
+                  {
+                    logicalCallId,
+                    status: reply.status,
+                    ...(retryAt !== undefined && { retryAt }),
+                  },
+                ]);
+              }
             }
           }
 

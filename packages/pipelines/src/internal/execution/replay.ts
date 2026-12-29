@@ -60,7 +60,7 @@ function evaluate<A, E, R>(
   );
 }
 
-export function invoke<I, O, E>(
+export function invoke<I, O, E, Callable>(
   functionId: string,
   input: Schema.Schema<I>,
   output: Schema.Schema<O>,
@@ -75,7 +75,7 @@ export function invoke<I, O, E>(
     ),
   );
 
-  return Effect.fnUntraced(function* (value: I) {
+  const call = Effect.fnUntraced(function* (value: I) {
     const { results, requests, instance } = yield* Evaluation;
     const request = { functionId, input: yield* encode(value).pipe(Effect.orDie) };
     const result = HashMap.get(results, request);
@@ -87,6 +87,9 @@ export function invoke<I, O, E>(
     MutableHashSet.add(requests, request);
     return yield* Workflow.suspend(instance);
   });
+
+  // Only the types carry which function a handler calls.
+  return call as (value: I) => Effect.Effect<O, E, Evaluation | Callable>;
 }
 
 // Isolate interruptions so the first missing result doesn't cancel sibling discovery.
@@ -145,7 +148,7 @@ export const requested = Effect.fnUntraced(function* (
       const fn = functions.get(functionId);
 
       if (!fn) {
-        return yield* EngineError.make({ cause: `Unknown child function: ${functionId}` });
+        return yield* EngineError.invalid(`Unknown child function: ${functionId}`);
       }
 
       const decode = fn.input.pipe(Schema.toType, Schema.toCodecJson, Schema.decodeEffect);

@@ -40,7 +40,11 @@ it.effect("a resource groups requests and observations independently across func
     run: (n) => Effect.succeed(n),
   });
 
-  const pipeline = Pipeline.make("Books", { inboxes: [docs], functions: [read, cover] });
+  const pipeline = Pipeline.make("Books", {
+    inboxes: [docs],
+    functions: [read, cover],
+    resources: [ocr],
+  });
 
   return Effect.gen(function* () {
     const service = yield* pipeline;
@@ -52,7 +56,7 @@ it.effect("a resource groups requests and observations independently across func
 
     expect(batch).toMatchObject({
       status: { _tag: "Completed" },
-      attempts: [
+      members: [
         { attempt: 1, request: { pages: 7 } },
         { attempt: 1, request: { pages: 3 } },
       ],
@@ -60,12 +64,12 @@ it.effect("a resource groups requests and observations independently across func
     });
 
     for (const p of calls.filter((p) => p.functionId === "Cover")) {
-      expect(p).toMatchObject({ attempts: [{ request: { pages: 1 } }], usage: [] });
+      expect(p).toMatchObject({ members: [{ request: { pages: 1 } }], usage: [] });
     }
 
     const totals = yield* service.evaluate(
       Query.from(ocr.physicalCalls)
-        .unnest((p) => ({ member: p.attempts }))
+        .unnest((p) => ({ member: p.members }))
         .aggregate((p) => ({ pages: Query.sum(p.member.request.pages) })),
     );
 
@@ -115,7 +119,11 @@ it.effect("queries each resource report once across retries and reopening", () =
       }),
     });
 
-    const pipeline = Pipeline.make("Extracts", { inboxes: [documents], functions: [extract] });
+    const pipeline = Pipeline.make("Extracts", {
+      inboxes: [documents],
+      functions: [extract],
+      resources: [model, ocr],
+    });
 
     const run = Effect.gen(function* () {
       const service = yield* pipeline;
@@ -124,20 +132,20 @@ it.effect("queries each resource report once across retries and reopening", () =
       expect(pages).toEqual([{ pages: 3 }]);
       const history = yield* service.evaluate(Query.from(model.physicalCalls).select((p) => p));
 
-      expect(
-        history.toSorted((a, b) => a.attempts[0].attempt - b.attempts[0].attempt),
-      ).toMatchObject([
-        { attempts: [{ attempt: 1, request: { estimate: 20 } }], usage: [{ tokens: 9 }] },
-        {
-          attempts: [{ attempt: 2, request: { estimate: 20 } }],
-          usage: [{ tokens: 7 }, { tokens: 7 }],
-        },
-      ]);
+      expect(history.toSorted((a, b) => a.members[0].attempt - b.members[0].attempt)).toMatchObject(
+        [
+          { members: [{ attempt: 1, request: { estimate: 20 } }], usage: [{ tokens: 9 }] },
+          {
+            members: [{ attempt: 2, request: { estimate: 20 } }],
+            usage: [{ tokens: 7 }, { tokens: 7 }],
+          },
+        ],
+      );
 
       return yield* service.evaluate(
         Query.from(model.usage)
           .join(extract.physicalCalls, (c, p) => Query.eq(c.physicalCallId, p.physicalCallId))
-          .unnest(({ right }) => ({ member: right.attempts }))
+          .unnest(({ right }) => ({ member: right.members }))
           .groupBy(({ member }) => ({ attempt: member.attempt }))
           .aggregate(({ left }) => ({
             tokens: Query.sum(left.amount.tokens),
@@ -191,11 +199,23 @@ it.effect("inspection finds stored usage without the worker implementation", () 
       }),
     );
 
-    const pipeline = Pipeline.make("Books/1", { inboxes: [docs], functions: [read] });
+    const replacement = Resource.make("NewMeter");
+
+    const pipeline = Pipeline.make("Books/1", {
+      inboxes: [docs],
+      functions: [read],
+      resources: [meter, replacement],
+    });
 
     yield* Effect.gen(function* () {
       const service = yield* pipeline;
       yield* service.evaluate(Query.from(docs).select((doc) => ({ pages: read.call(doc.pages) })));
+
+      const unused = yield* service.evaluate(
+        Query.from(replacement.physicalCalls).select((c) => c),
+      );
+
+      expect(unused).toEqual([]);
     }).pipe(
       Effect.provide(
         pipeline.layer.pipe(
@@ -205,7 +225,6 @@ it.effect("inspection finds stored usage without the worker implementation", () 
       ),
     );
 
-    const replacement = Resource.make("NewMeter");
     const next = Worker.make(read.toLayer({ resources: [replacement], run: Effect.succeed }));
 
     const previous = yield* Effect.gen(function* () {
@@ -355,4 +374,82 @@ it.effect("reports a shared call and its retry live but not a reused answer afte
 
     expect(events).toHaveLength(4);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("a defect keeps its reason, completion and usage after reopening", () =>
+  Effect.gen(function* () {
+    const meter = Resource.make("Meter", { usage: Schema.Struct({ pages: Schema.Int }) });
+    const other = Resource.make("Other", { usage: Schema.Struct({ pages: Schema.Int }) });
+    const docs = Inbox.make("Docs", { schema: Schema.Struct({ id: Schema.Int }) });
+
+    const read = Fn.make("Read", {
+      input: Schema.Int,
+      output: Schema.Int,
+      resources: [meter],
+      run: (id) =>
+        id === 1
+          ? Effect.andThen(meter.recordUsage({ pages: 4 }), Effect.die("torn page"))
+          : Effect.as(other.recordUsage({ pages: 1 }), id),
+    });
+
+    const reads = View.make("Reads", {
+      query: Query.from(docs).select((doc) => ({ id: read.call(doc.id) })),
+    });
+
+    const pipeline = Pipeline.make("Books", {
+      inboxes: [docs],
+      functions: [read],
+      views: [reads],
+      resources: [meter],
+    });
+
+    const Engine = LocalPipelineEngine.layerSql(pipeline).pipe(Layer.provide(meter.layer()));
+
+    const history = Effect.gen(function* () {
+      const service = yield* pipeline;
+
+      return yield* service.evaluate(
+        Query.from(read.physicalCalls)
+          .join(meter.physicalCalls, (p, m) => Query.eq(p.physicalCallId, m.physicalCallId))
+          .select(({ left, right }) => ({
+            status: left.status,
+            completedAt: left.completedAt,
+            usage: right.usage,
+          })),
+      );
+    });
+
+    const live = yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      const torn = yield* Effect.flip(service.evaluate(docs.insert([{ id: 1 }])));
+
+      expect(torn).toMatchObject({
+        reason: { _tag: "Stopped", functionId: "Read", reason: "torn page" },
+      });
+
+      yield* Effect.flip(service.evaluate(docs.insert([{ id: 2 }])));
+      return yield* history;
+    }).pipe(Effect.provide(Engine), Pipeline.withReport);
+
+    expect(live.report.usage).toMatchObject([{ resource: "Meter", amount: { pages: 4 } }]);
+
+    expect(live.value.toSorted((a, b) => b.usage.length - a.usage.length)).toMatchObject([
+      {
+        status: { _tag: "Rejected", reason: "torn page" },
+        completedAt: { _tag: "Some" },
+        usage: [{ pages: 4 }],
+      },
+      {
+        status: {
+          _tag: "Rejected",
+          reason: expect.stringContaining("Read must list Other in resources"),
+        },
+        completedAt: { _tag: "Some" },
+        usage: [],
+      },
+    ]);
+
+    const reopened = yield* history.pipe(Effect.provide(Engine));
+    expect(reopened).toEqual(live.value);
+  }).pipe(Effect.provide(Sql)),
 );

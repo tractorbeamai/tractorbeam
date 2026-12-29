@@ -26,7 +26,7 @@ return Ai.generateObject(name, {
 - `prompt` describes how to combine that data with your instructions.
 - `output` describes the answer your query can use. It must decode to an object, such as `Schema.Struct({ detected: Schema.Boolean })`.
 
-You can also set `key` and the [Fn execution options](fn.md#implementation-options) `timeout`, `retry` and `deterministic`. Leave `deterministic` unset for model calls: you might get different answers to the same question.
+You can also set `key`, `version` and `retry` as on any [Fn declaration](fn.md#declaration-options), and the [execution options](fn.md#implementation-options) `timeout` and `deterministic`. Leave `deterministic` unset for model calls: you might get different answers to the same question.
 
 Register the returned function in `Pipeline.make` under `functions`. Supply Effect's `LanguageModel.LanguageModel` service where the implementation runs. The function calls `LanguageModel.generateObject` with `name` as the object name and returns the decoded value. A query can read its fields directly, as in `Thrashing.call(t.messages).detected`.
 
@@ -47,7 +47,7 @@ If you clarify the detector's instructions, the next query that needs those answ
 
 `key` selects which input values must also match to share a running call or a stored outcome. Suppose the input contains `id` and `details`, but the prompt only uses `details`. With the default key or `key: "input"`, a different `id` requests a new answer. With `key: ["details"]`, two sessions with identical details can share the answer to the same prompt.
 
-Use a field list only if those fields identify interchangeable inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, include the model version in the input and in any explicit field list.
+Use a field list only if those fields identify interchangeable inputs. Changing the provider layer alone does not change the template. If a model change should trigger new calls, [change the function's `version`](fn.md#ask-again-with-a-new-version).
 
 ## Inspect a failed answer
 
@@ -59,7 +59,7 @@ Read `logicalCalls` for the input and final outcome. To see whether an earlier t
 
 ## Track provider tokens
 
-If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account with `usage: Ai.Usage` and include the account you use in the function's `resources`. The [document index](../../examples/context/src/Library.ts) uses this pattern:
+If two accounts use the same model, the model name alone can't tell you which account paid. Declare a resource for each account with `usage: Ai.Usage` and include the account you use in the function's `resources` and the pipeline's. The [document index](../../examples/context/src/Library.ts) uses this pattern:
 
 ```ts
 const OpenAI = Resource.make("OpenAI", { usage: Ai.Usage });
@@ -113,7 +113,7 @@ const searchable = Query.from(Failures).select((f) => ({
 }));
 ```
 
-Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets [execution options](fn.md#implementation-options) such as `timeout` and `retry`. If the model returns a typed error, the function reports `"InferenceFailed"`.
+Register `Embed` under `functions` and supply Effect's `EmbeddingModel.EmbeddingModel` service where the worker runs. The optional second argument sets `version`, `retry` and [execution options](fn.md#implementation-options) such as `timeout`. If the model returns a typed error, the function reports `"InferenceFailed"`.
 
 By default, Effect groups embedding requests according to the model's `batchKey`. Its single-text response contains a vector without token counts, so `Ai.embed` adds no usage rows in this mode.
 
@@ -121,4 +121,4 @@ To record `inputTokens` once per batch, use `Ai.embed("Embed", { resources: [Ope
 
 Run [trace mining](../trace-mining.md#embed-each-label-once) to see 14 findings share one embedding. `Ai.embed` takes only the text as input, so switching the model service leaves the function name and input unchanged. Tractorbeam can still reuse a vector from the previous model for the same text.
 
-When you switch embedding models, give the function a new name and rebuild the index so all its vectors come from the same model.
+When you switch embedding models, [change the function's `version`](fn.md#ask-again-with-a-new-version) and rebuild the index so all its vectors come from the same model.

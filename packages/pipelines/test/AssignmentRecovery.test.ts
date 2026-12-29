@@ -1,5 +1,15 @@
 import { expect, it } from "@effect/vitest";
-import { Fn, Inbox, Pipeline, Query, Resource, View, Worker } from "@tractorbeam/pipelines";
+import {
+  Fn,
+  Inbox,
+  LocalPipelineEngine,
+  Pipeline,
+  PipelineEngine,
+  Query,
+  Resource,
+  View,
+  Worker,
+} from "@tractorbeam/pipelines";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -41,13 +51,16 @@ const results = View.make("Results", {
 const pipeline = Pipeline.make("Queued", {
   inboxes: [jobs],
   functions: [echo],
+  resources: [quota],
   views: [results],
   outboxes: [],
 });
 
 const physicalCalls = Query.from(echo.physicalCalls).select((row) => row);
 const encode = Schema.encodeEffect(exitCodec(echo.Live[RpcId]));
-const reply = (value: number) => encode(Exit.succeed([Result.succeed(value)]));
+
+const reply = (value: number) =>
+  encode(Exit.succeed({ replies: [Result.succeed(value)], usage: [] }));
 
 const connect = (storage: typeof Storage.layer) =>
   Effect.gen(function* () {
@@ -75,7 +88,7 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
     const grant = yield* client.Acquire();
     yield* Fiber.interrupt(waiter);
 
-    const { physicalCallId, attempts } = yield* Schema.decodeEffect(
+    const { physicalCallId, members } = yield* Schema.decodeEffect(
       Schema.toCodecJson(echo.Live[RpcId].payloadSchema),
     )(grant.payload);
 
@@ -85,7 +98,7 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
       {
         physicalCallId,
         status: { _tag: "Running" },
-        attempts: [{ ...attempts[0], result: Option.none() }],
+        members: [{ ...members[0], result: Option.none() }],
       },
     ]);
 
@@ -99,7 +112,7 @@ it.effect("interrupting an inbox waiter leaves the worker free to renew and publ
       {
         physicalCallId,
         status: { _tag: "Completed" },
-        attempts: [{ ...attempts[0], result: Option.some(Result.succeed(7)) }],
+        members: [{ ...members[0], result: Option.some(Result.succeed(7)) }],
       },
     ]);
 
@@ -164,7 +177,7 @@ it.effect("a failed start commits neither the attempt nor the charge and sends n
     const grant = yield* client.Acquire();
     yield* client.Complete({ token: grant.token, exit: yield* reply(7) });
     const history = yield* service.evaluate(physicalCalls);
-    expect(history).toMatchObject([{ status: { _tag: "Completed" }, attempts: [{ attempt: 1 }] }]);
+    expect(history).toMatchObject([{ status: { _tag: "Completed" }, members: [{ attempt: 1 }] }]);
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
@@ -235,7 +248,7 @@ it.effect("after receipt rollback and restart only the committed reply can repla
     const after = yield* service.snapshot(results);
     expect(after).toEqual([{ id: 7 }]);
     const calls = yield* service.evaluate(physicalCalls);
-    expect(calls).toMatchObject([{ status: { _tag: "Completed" }, attempts: [{ attempt: 1 }] }]);
+    expect(calls).toMatchObject([{ status: { _tag: "Completed" }, members: [{ attempt: 1 }] }]);
 
     const committed = yield* service.evaluate(usage);
 
@@ -257,6 +270,7 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
     const other = Pipeline.make("Other", {
       inboxes: [jobs],
       functions: [echo],
+      resources: [quota],
       views: [results],
       outboxes: [],
     });
@@ -291,6 +305,49 @@ it.effect("an unopened pipeline holds its slot and can renew before registration
   }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
 
+it.effect("an expired lease frees its own slot, not those of calls the engine runs itself", () =>
+  Effect.gen(function* () {
+    yield* acquire;
+    const Block = Fn.make("Block", { input: Schema.Int, output: Schema.Int });
+    let running = 0;
+
+    const Live = Block.toLayer({
+      resources: [quota],
+      run: () =>
+        Effect.andThen(
+          Effect.sync(() => running++),
+          Effect.never,
+        ),
+    });
+
+    const blocked = Pipeline.make("Blocked", {
+      inboxes: [jobs],
+      functions: [Block],
+      resources: [quota],
+      views: [
+        View.make("Blocks", {
+          query: Query.from(jobs).select((row) => ({ id: Block.call(row.id) })),
+        }),
+      ],
+    });
+
+    const services = yield* blocked.layer.pipe(
+      Layer.provide(LocalPipelineEngine.layerSql(Worker.make(Live))),
+      Layer.build,
+      Effect.provide(quota.layer(Resource.maxConcurrency(2))),
+    );
+
+    yield* Context.get(services, blocked)
+      .evaluate(jobs.insert([{ id: 1 }, { id: 2 }, { id: 3 }]), { wait: false })
+      .pipe(Effect.asVoid);
+
+    yield* TestClock.adjust(19_999);
+    expect(running).toBe(1);
+    yield* TestClock.adjust(1);
+    expect(running).toBe(2);
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
+
 it.effect(
   "a reconnected worker can report a protocol rejection without starting another attempt",
   () =>
@@ -301,12 +358,20 @@ it.effect(
       yield* client.Complete({ token: grant.token, exit });
       yield* client.Complete({ token: grant.token, exit });
       const failure = yield* Effect.flip(service.evaluate(jobs.insert([{ id: 7 }])));
-      expect(failure).toMatchObject({ cause: { reason: "InvalidBatch" } });
+
+      expect(failure).toMatchObject({
+        reason: { _tag: "Stopped", reason: expect.stringContaining("InvalidBatch") },
+      });
+
       yield* TestClock.adjust(80_000);
       const history = yield* service.evaluate(physicalCalls);
 
       expect(history).toMatchObject([
-        { status: { _tag: "Indeterminate" }, attempts: [{ attempt: 1 }] },
+        {
+          status: { _tag: "Rejected", reason: expect.stringContaining("InvalidBatch") },
+          completedAt: Option.some(expect.anything()),
+          members: [{ attempt: 1 }],
+        },
       ]);
     }).pipe(Effect.scoped, Effect.provide(Sql)),
 );
@@ -357,7 +422,7 @@ it.effect("a report waiting for the writer loses authority at the exact lease de
     const history = yield* service.evaluate(physicalCalls);
 
     expect(history).toMatchObject([
-      { status: { _tag: "Indeterminate" }, attempts: [{ attempt: 1 }] },
+      { status: { _tag: "Indeterminate" }, members: [{ attempt: 1 }] },
     ]);
 
     const snapshot = yield* service.snapshot(results);
@@ -388,7 +453,7 @@ it.effect("a lost worker's grant expires after restart without refunding its req
     const original = yield* decode(first.payload);
     const retry = yield* decode(second.payload);
     expect(retry.physicalCallId).not.toBe(original.physicalCallId);
-    expect(retry.attempts).toEqual([{ ...original.attempts[0], attempt: 2 }]);
+    expect(retry.members).toEqual([{ ...original.members[0], attempt: 2 }]);
 
     const late = yield* Effect.flip(client.Complete({ token: first.token, exit: yield* reply(8) }));
     expect(late).toEqual(StaleAssignment.make());
@@ -451,7 +516,7 @@ it.effect("a batch leased before a redeploy keeps the children of every suspende
 
     const complete = Effect.fnUntraced(function* (token: string, replies: readonly unknown[]) {
       const exit = yield* Schema.encodeUnknownEffect(exitCodec(Parent[RpcId]))(
-        Exit.succeed(replies),
+        Exit.succeed({ replies, usage: [] }),
       );
 
       yield* client.Complete({ token, exit });
@@ -471,6 +536,85 @@ it.effect("a batch leased before a redeploy keeps the children of every suspende
     const rows = yield* service.snapshot(Totals);
 
     expect(rows).toEqual([
+      { id: 1, total: 10 },
+      { id: 2, total: 20 },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(Sql)),
+);
+
+it.effect("a parent redeployed to take batches starts over beside new inputs", () =>
+  Effect.gen(function* () {
+    const Child = Fn.make("Child", {
+      input: Schema.Int,
+      output: Schema.Int,
+      retry: { maxAttempts: 2 },
+    });
+
+    const Parent = Fn.make("Parent", { input: Schema.Int, output: Schema.Int });
+
+    const Totals = View.make("Totals", {
+      query: Query.from(jobs).select((row) => ({ id: row.id, total: Parent.call(row.id) })),
+    });
+
+    const redeployed = Pipeline.make("Redeployed", {
+      inboxes: [jobs],
+      functions: [Parent, Child],
+      views: [Totals],
+      resources: [quota],
+    });
+
+    const deploy = <E, R>(engine: Layer.Layer<PipelineEngine.PipelineEngine, E, R>) =>
+      redeployed.layer.pipe(
+        Layer.provide(engine),
+        Layer.build,
+        Effect.map(Context.get(redeployed)),
+      );
+
+    yield* Effect.gen(function* () {
+      const service = yield* deploy(
+        LocalPipelineEngine.layerSql(
+          Worker.make(
+            Parent.toLayer({ run: (id) => Child(id) }),
+            Child.toLayer(() => Effect.die("bug")),
+          ),
+        ),
+      );
+
+      yield* Effect.flip(service.evaluate(jobs.insert([{ id: 1 }])));
+    }).pipe(Effect.scoped);
+
+    const batches: (readonly number[])[] = [];
+    const answered = yield* Deferred.make<void>();
+
+    const service = yield* deploy(
+      LocalPipelineEngine.layerSql(
+        Worker.make(
+          Parent.toLayer({
+            batch: { maxSize: 2, maxWait: 0 },
+            resources: [quota],
+            run: (ids) =>
+              Effect.sync(() => {
+                batches.push(ids);
+                return ids.map((id) => Result.succeed(id * 10));
+              }),
+          }),
+          Child.toLayer({
+            resources: [quota],
+            run: (id) => Effect.as(Deferred.await(answered), id),
+          }),
+        ),
+      ),
+    ).pipe(Effect.provide(quota.layer(Resource.maxConcurrency(1))));
+
+    // The child holds the only slot, so both parents are ready when it answers.
+    const second = yield* service.evaluate(jobs.insert([{ id: 2 }]), { wait: false });
+    yield* Deferred.succeed(answered, undefined);
+    yield* second;
+    yield* service.evaluate(jobs.insert([{ id: 1 }]));
+    expect(batches.flat().toSorted()).toEqual([1, 2]);
+    const totals = yield* service.snapshot(Totals);
+
+    expect(totals).toEqual([
       { id: 1, total: 10 },
       { id: 2, total: 20 },
     ]);

@@ -70,13 +70,13 @@ const Amount = Schema.Struct({ field: Schema.String, value: Schema.Finite });
 // values too, so each value decides whether it counts, whatever the field's schema says.
 const estimate = Effect.fnUntraced(function* (
   storage: Preview,
-  resource: Requirement<never>,
+  { project }: Requirement<never>,
   missing: readonly { readonly input: unknown }[],
 ) {
   const values: (typeof Amount.Type)[] = [];
 
   for (const { input } of missing) {
-    const row = yield* resource.project(input);
+    const row = yield* project(input);
 
     for (const [field, value] of Object.entries(row as object)) {
       if (typeof value === "number") {
@@ -106,19 +106,26 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
 ) {
   const sql = yield* SqlClient.SqlClient;
   const logical = Pipeline.plan(pipeline.id, pipeline);
-  const requirements = Worker.from(pipeline)[Worker.Resources];
+  const bindings = Worker.from(pipeline)[Worker.Bindings];
+  const mismatch = PipelinePlan.mismatch(logical, bindings);
+
+  if (mismatch !== undefined) {
+    return yield* EngineError.invalid(mismatch);
+  }
+
+  const planned = yield* Effect.fromResult(PipelinePlan.make(logical, bindings));
+
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
         const storage = yield* preview;
-        const planned = yield* PipelinePlan.withHistory(storage, logical, requirements);
         const { order, histories } = planned;
 
         if (query) {
           const reason = PipelinePlan.invalid(planned, query);
 
           if (reason !== undefined) {
-            return yield* EngineError.make({ cause: reason });
+            return yield* EngineError.invalid(reason);
           }
         }
 
@@ -154,12 +161,12 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
             continue;
           }
 
-          for (const resource of requirements.get(name) ?? []) {
+          for (const requirement of bindings.get(name)![Worker.Resources]) {
             resources.push({
-              name: resource.name,
+              name: requirement.resource.name,
               functionId: name,
               inputs: missing.length,
-              request: yield* estimate(storage, resource, missing),
+              request: yield* estimate(storage, requirement, missing),
             });
           }
         }
@@ -173,28 +180,13 @@ export const plan = Effect.fn("LocalPipelineEngine.plan")(function* (
 /** Inspect stored outcomes without activating workers or recovering interrupted physical calls. */
 export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipeline: Definition) {
   const sql = yield* SqlClient.SqlClient;
-
-  const resources = new Map<string, readonly PipelinePlan.UsageSource[]>();
-
-  for (const fn of pipeline.functions) {
-    const layer = "definition" in fn ? fn : fn.Live;
-
-    if (layer) {
-      resources.set(layer.definition.id, layer[Worker.Resources]);
-    }
-  }
+  const logical = Pipeline.plan(pipeline.id, pipeline);
+  const planned = yield* Effect.fromResult(PipelinePlan.make(logical));
 
   return yield* sql
     .withTransaction(
       Effect.gen(function* () {
         const storage = yield* preview;
-
-        const planned = yield* PipelinePlan.withHistory(
-          storage,
-          Pipeline.plan(pipeline.id, pipeline),
-          resources,
-        );
-
         yield* storage.openPipeline(pipeline.id, planned.tables, planned.resourceHistory);
         const functions = [];
 
@@ -202,7 +194,7 @@ export const inspect = Effect.fn("LocalPipelineEngine.inspect")(function* (pipel
           const [profile] = yield* storage.listRows(
             summarize(
               from(logicalCalls).select(({ status }) => ({ tag: status._tag })),
-              from(physicalCalls).select(({ attempts }) => ({ attempts })),
+              from(physicalCalls).select(({ members }) => ({ members })),
             ),
           );
 

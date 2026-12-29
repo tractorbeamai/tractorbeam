@@ -83,6 +83,7 @@ for (const limit of [1, 2]) {
       const pipeline = Pipeline.make("RenderJobs", {
         inboxes: [jobs],
         functions: [render],
+        resources: [GPU],
         views: [results],
         outboxes: [],
       });
@@ -138,6 +139,7 @@ for (const [problem, policy, output] of [
     const pipeline = Pipeline.make("InvalidReply", {
       inboxes: [jobs],
       functions: [render],
+      resources: [GPU],
       outboxes: [],
     });
 

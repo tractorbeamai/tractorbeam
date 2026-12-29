@@ -23,21 +23,27 @@ const Analytics = Pipeline.make("Analytics", {
 });
 ```
 
-| Member      | Holds                                                      |
-| ----------- | ---------------------------------------------------------- |
-| `inboxes`   | Every [Inbox](inbox.md) the pipeline accepts rows into.    |
-| `functions` | Every [Fn](fn.md) a query calls, declared or implemented.  |
-| `views`     | Every [View](view.md), including views nothing else reads. |
-| `outboxes`  | Every [Outbox](outbox.md), declared or implemented.        |
+| Member | Holds |
+| --- | --- |
+| `inboxes` | Every [Inbox](inbox.md) the pipeline accepts rows into. |
+| `functions` | Every [Fn](fn.md) a query or another function calls, declared or implemented. |
+| `views` | Every [View](view.md), including views nothing else reads. |
+| `outboxes` | Every [Outbox](outbox.md), declared or implemented. |
+| `resources` | Every [Resource](engines.md#share-a-quota-across-functions) a function uses or a query reads. Keep one listed after its last function is gone if you still want to read its history. |
 
 Leave out any list that would be empty. A pipeline that only receives rows and answers queries needs just `inboxes`.
 
 List every declaration, including functions used only in one-off queries or nested calls. If the pipeline won't start, check where it failed:
 
-- **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and history tables for functions and outboxes must have unique names within the second. A duplicate in either set throws an error.
-- **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. If the worker lacks an implementation for a function or outbox, registration fails with a defect even if no query uses it yet.
+- **At declaration**, `Pipeline.make` checks two sets of names. Functions and outboxes must have unique names within the first set. Inboxes, views and history tables for functions, outboxes and resources must have unique names within the second. A duplicate in either set throws an error.
+- **At registration**, missing inputs and cyclic view or execution dependencies fail with `EngineError`. Registration also compares the pipeline with its worker, and fails with a defect if they disagree, even if no query uses the function yet. The message names the problem:
+  - The worker doesn't implement a function or outbox.
+  - The pipeline and the worker each declare a function or outbox of that name. Import one declaration in both.
+  - A function uses a resource that the pipeline doesn't list.
 
 The name identifies the pipeline's state within an engine. Two pipelines with different names never share inbox rows, record keys or outcomes. Building the layer again against the same storage reopens the pipeline with that name. If one engine provides the same declaration to several parts of your application, they share one running pipeline. Building a different declaration under a name the engine is already running fails with a defect.
+
+Leaving out a function that another function calls is a [type error](fn.md#call-children-and-use-fnall) when the pipeline includes its implementations.
 
 ## Provide an engine
 
@@ -186,7 +192,15 @@ Net changes can cancel out: a row inserted and removed between two groups does n
 
 ## Errors
 
-| Error | Raised when |
-| --- | --- |
-| `EngineError` | A row fails its inbox schema, a query reads an unknown input, a handler throws, or storage fails. `cause` holds the detail. |
-| `SchemaError` | A result does not decode with the query's schema. |
+| Error         | Raised when                                                |
+| ------------- | ---------------------------------------------------------- |
+| `EngineError` | The engine can't finish what you asked. `reason` says why. |
+| `SchemaError` | A result does not decode with the query's schema.          |
+
+Check `error.reason._tag` to decide what to do about an `EngineError`:
+
+| `reason._tag` | What happened | What to do |
+| --- | --- | --- |
+| `Invalid` | A row fails its inbox schema, a query reads an unknown input or a calculation overflows. `cause` holds the detail. | Fix the data or the query. |
+| `Stopped` | The wait needs a call the engine can't run, for example because the handler threw. `functionId`, `logicalCallId` and `reason` identify it. | Fix the function, then [reopen the pipeline](engines.md#storage-and-recovery). |
+| `Unavailable` | Storage failed or the engine ended. `cause` holds the detail. | Reopen the pipeline. Your insert may have committed, so use a [keyed inbox](inbox.md#identify-a-record) to send it again safely. |

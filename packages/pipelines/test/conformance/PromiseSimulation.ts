@@ -42,8 +42,8 @@ const promises = {
   // docs/reference/fn.md: "On the final attempt, a declared failure yields
   // `Failed`; a missing reply yields `Indeterminate`."
   outcome: "a finished call reports how its last attempt ended",
-  // docs/reference/fn.md: "Handler defects and protocol errors stop the
-  // affected calls". docs/reference/outbox.md: "Other outboxes and function
+  // docs/reference/fn.md: "A handler defect or protocol error [...] leaves the
+  // affected logical calls `Stopped`". docs/reference/outbox.md: "Other outboxes and function
   // calls can proceed independently."
   answer: "an answer that a handler returned is recorded",
   // docs/recovery.md: "Reopen the same named pipeline [...] The engine
@@ -64,17 +64,16 @@ const Docs = Inbox.make("Docs", {
 type Doc = typeof Docs.schema.Type;
 
 const failure = Schema.Literals(["unreadable", "busy"]);
-const Fetch = Fn.make("Fetch", { input: Schema.String, output: Schema.String, error: failure });
+const text = { input: Schema.String, output: Schema.String, error: failure };
 
 // One call per document, so two documents can yield the same text at
 // different times. Some documents fetch their text through a shared child.
-const Read = Fn.make("Read", {
-  input: Docs.schema,
-  output: Schema.String,
-  error: failure,
-});
+const reading = { input: Docs.schema, output: Schema.String, error: failure };
 
-const Embed = Fn.make("Embed", { input: Schema.String, output: Schema.String, error: failure });
+// Each deployment declares these again with its own retry policy. Queries find them by name.
+const Fetch = Fn.make("Fetch", text);
+const Read = Fn.make("Read", reading);
+const Embed = Fn.make("Embed", text);
 
 const Texts = View.make("Texts", {
   query: Query.from(Docs).select((d) => ({
@@ -242,54 +241,58 @@ export function suite<E, SE>(
             to: ({ deliveryId }) => work(`deliver ${deliveryId.slice(0, 4)}`, decline("refused")),
           });
 
+          const DeployedFetch = Fn.make("Fetch", { ...text, retry: options.retry });
+
+          const FetchLive = DeployedFetch.toLayer({
+            timeout: options.timeout,
+            run: (text) =>
+              work(
+                `Fetch(${text})`,
+                Effect.andThen(hang, decline("declined")).pipe(Effect.as(text)),
+              ),
+          });
+
+          const DeployedRead = Fn.make("Read", {
+            ...reading,
+            ...options,
+            run: ({ id, text }) =>
+              work(
+                `Read(${id})`,
+                Effect.andThen(hang, decline("declined")).pipe(
+                  Effect.andThen(id % 3 === 2 ? DeployedFetch(text) : Effect.succeed(text)),
+                ),
+              ),
+          });
+
+          const DeployedEmbed = Fn.make("Embed", {
+            ...text,
+            ...options,
+            batch: { maxSize: 3, maxWait: 0 },
+            run: Effect.fnUntraced(function* (texts) {
+              const replies = yield* work(
+                `Embed(${texts.join(", ")})`,
+                Effect.map(hang, () =>
+                  texts.map((text) =>
+                    chance("declined") ? Result.fail("busy" as const) : Result.succeed(`<${text}>`),
+                  ),
+                ),
+              );
+
+              const { physicalCallId } = yield* SDK.Execution;
+
+              if (chance("miscounted")) {
+                log.push("    Embed leaves out a result");
+                answered.delete(physicalCallId);
+                return replies.slice(1);
+              }
+
+              return replies;
+            }),
+          });
+
           const pipeline = Pipeline.make("Promises", {
             inboxes: [Docs],
-            functions: [
-              Fetch.toLayer({
-                ...options,
-                run: (text) =>
-                  work(
-                    `Fetch(${text})`,
-                    Effect.andThen(hang, decline("declined")).pipe(Effect.as(text)),
-                  ),
-              }),
-              Read.toLayer({
-                ...options,
-                run: ({ id, text }) =>
-                  work(
-                    `Read(${id})`,
-                    Effect.andThen(hang, decline("declined")).pipe(
-                      Effect.andThen(id % 3 === 2 ? Fetch(text) : Effect.succeed(text)),
-                    ),
-                  ),
-              }),
-              Embed.toLayer({
-                ...options,
-                batch: { maxSize: 3, maxWait: 0 },
-                run: Effect.fnUntraced(function* (texts) {
-                  const replies = yield* work(
-                    `Embed(${texts.join(", ")})`,
-                    Effect.map(hang, () =>
-                      texts.map((text) =>
-                        chance("declined")
-                          ? Result.fail("busy" as const)
-                          : Result.succeed(`<${text}>`),
-                      ),
-                    ),
-                  );
-
-                  const { physicalCallId } = yield* SDK.Execution;
-
-                  if (chance("miscounted")) {
-                    log.push("    Embed leaves out a result");
-                    answered.delete(physicalCallId);
-                    return replies.slice(1);
-                  }
-
-                  return replies;
-                }),
-              }),
-            ],
+            functions: [FetchLive, DeployedRead, DeployedEmbed],
             views: [Texts, Current],
             outboxes: [Out],
           });
@@ -489,7 +492,7 @@ export function suite<E, SE>(
           ] as const) {
             const attempts = yield* service.evaluate(
               Query.from(fn.physicalCalls)
-                .unnest((p) => ({ member: p.attempts }))
+                .unnest((p) => ({ member: p.members }))
                 .select((p) => ({
                   id: p.member.logicalCallId,
                   attempt: p.member.attempt,

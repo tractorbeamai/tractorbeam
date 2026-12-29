@@ -2,7 +2,6 @@ import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
-import * as Function from "effect/Function";
 import * as Inspectable from "effect/Inspectable";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -12,8 +11,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { EngineError } from "../engine.ts";
-import type { Retry } from "../execution/logicalCall.ts";
+import { EngineError, Stopped } from "../engine.ts";
 import * as LogicalCall from "../execution/logicalCall.ts";
 import * as PhysicalCall from "../execution/physicalCall.ts";
 import type { Suspended } from "../execution/replay.ts";
@@ -24,12 +22,11 @@ import { encode } from "../query/value.ts";
 import { emit, type Observer } from "../registration/pipeline.ts";
 import type * as Pipeline from "../registration/pipeline.ts";
 import * as PipelinePlan from "../registration/plan.ts";
-import type { UsageObservers } from "../scheduling/resource.ts";
 import type { Lease } from "../storage/assignments.ts";
 import type { LogicalCallRow, Ready, Use } from "../storage/history.ts";
 import type { Storage } from "../storage/storage.ts";
-import type { StorageError, Transaction } from "../storage/transaction.ts";
-import type { ViewError } from "../storage/views.ts";
+import type { Transaction } from "../storage/transaction.ts";
+import type { Binding } from "../worker/worker.ts";
 import type { Assignments, Grant } from "./assignments.ts";
 
 // Counts changes to some state. Read it before the state, then wait for a
@@ -49,18 +46,7 @@ export const changed = (self: Revision, seen: number) =>
 
 type FunctionUse = Use & { readonly functionId: string };
 
-type Failure = EngineError | StorageError | ViewError | Schema.SchemaError;
-
-const error = (cause: unknown) => EngineError.make({ cause });
-
-// Bad data fails with EngineError, and unavailable storage with StorageError.
-const dataErrors = Effect.mapError((e: Failure) => {
-  if (Predicate.isTagged(e, "ViewError")) {
-    return error(e.cause);
-  }
-
-  return Predicate.isTagged(e, "SchemaError") ? error(e) : e;
-});
+const invalid = EngineError.invalid;
 
 // A physical call with the reply to each of its members, in order. Any of them can ask
 // for children: a report may answer a batch leased before the function was redeployed.
@@ -73,20 +59,15 @@ type Engine = {
   storage: Storage["Service"];
   assignments: Assignments;
   observers: readonly Observer[];
-  usageObservers: typeof UsageObservers.Service;
-  resources: PipelinePlan.Resources;
+  bindings: ReadonlyMap<string, Binding>;
   scope: Scope.Scope;
   exclusive: <A, E>(work: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   wake: Effect.Effect<void>;
   stopped: Effect.Effect<never, EngineError>;
-  retry: (id: string) => Retry;
 };
 
 /** Runs one pipeline's transitions and wakes readers after each commit. */
 export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan, engine: Engine) {
-  const outboxes = new Map(pipeline.outboxes.map((outbox) => [outbox.id, outbox]));
-  const retry = (id: string) => outboxes.get(id)?.retry ?? engine.retry(id);
-
   const {
     storage,
     assignments: { reserve, close },
@@ -121,7 +102,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       }
     }).pipe(Effect.raceFirst(engine.stopped));
 
-  const plan = yield* PipelinePlan.withHistory(storage, pipeline, engine.resources);
+  const plan = yield* Effect.fromResult(PipelinePlan.make(pipeline, engine.bindings));
   const { histories, order } = plan;
 
   const history = yield* storage.openPipeline(pipeline.name, plan.tables, plan.resourceHistory);
@@ -149,28 +130,15 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const historyOf = (id: string) => histories.get(id)!;
 
-  // The live error behind each `Stopped` status. Reopening ends both.
-  const stops = new Map<string, EngineError>();
+  // Fails if these logical calls can't finish before the pipeline is reopened.
+  const checkStopped = Effect.fnUntraced(function* (ids: readonly string[]) {
+    if (ids.length && (yield* history.hasStoppedLogicalCall)) {
+      const stop = yield* history.getBlockingStoppedLogicalCall(ids);
 
-  const holding =
-    (ids: readonly string[], error: EngineError) =>
-    <A, E>(step: Effect.Effect<A, E>) =>
-      Effect.tap(step, () =>
-        Effect.sync(() => {
-          for (const id of ids) {
-            stops.set(id, error);
-          }
-        }),
-      );
-
-  // Why these logical calls can't finish before the pipeline is reopened, if they can't.
-  const stoppedBy = Effect.fnUntraced(function* (ids: readonly string[]) {
-    if (!stops.size || !ids.length) {
-      return undefined;
+      if (stop) {
+        return yield* EngineError.make({ reason: Stopped.make(stop) });
+      }
     }
-
-    const stop = yield* history.getBlockingStoppedLogicalCall(ids);
-    return stop && stops.get(stop);
   });
 
   // Creates logical calls and deliveries in one transaction, in the order it needs them.
@@ -253,7 +221,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     );
 
     if (yield* history.checkCycle(logicalCallId)) {
-      return yield* error(`Cyclic logical call to ${functionId}`);
+      return yield* invalid(`Cyclic logical call to ${functionId}`);
     }
   });
 
@@ -262,7 +230,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   const abandon = Effect.gen(function* () {
     const parents = yield* history.listAbandonedLogicalCalls;
 
-    yield* history.updateLastAttempts(
+    yield* history.settleLogicalCalls(
       parents.map(({ logicalCallId }) => ({ logicalCallId, status: "Indeterminate" })),
     );
 
@@ -348,8 +316,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     return ids;
   });
 
-  const commit = <A>(step: Effect.Effect<A, Failure, Transaction>) =>
-    storage.transaction(step).pipe(dataErrors);
+  const commit = <A, E>(step: Effect.Effect<A, E, Transaction>) =>
+    storage.transaction(step).pipe(EngineError.refail);
 
   // The logical calls without a final outcome that these uses of a finite query need, and
   // whether it created any of them.
@@ -371,46 +339,66 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     return { needs, created: missing.length > 0 };
   });
 
-  // Records how each attempt of a physical call ended, and whether any will never have a
-  // known result.
+  // Records how a physical call ended and what follows for each of its logical calls. Returns
+  // whether any of them will never have a known result.
   const end = Effect.fnUntraced(function* (
-    { functionId, physicalCallId, attempts }: PhysicalCall.Running,
+    { functionId, physicalCallId, members }: PhysicalCall.Running,
     at: number,
     outcome: PhysicalCall.Outcome,
   ) {
-    const { output, error } = historyOf(functionId);
+    const { output, error, procedure } = historyOf(functionId);
 
-    const ended = yield* Effect.forEach(
-      attempts,
-      Effect.fnUntraced(function* ({ attempt }, index) {
+    const settled = members.map(({ logicalCallId, attempt }, index) => ({
+      logicalCallId,
+      ...LogicalCall.settle(attempt, PhysicalCall.replyAt(outcome, index), procedure.retry, at),
+    }));
+
+    const replies = yield* Effect.forEach(
+      settled,
+      Effect.fnUntraced(function* ({ status }, index) {
         const reply = PhysicalCall.replyAt(outcome, index);
-        const settled = LogicalCall.settle(attempt, reply, retry(functionId), at);
 
         if (!Result.isResult(reply)) {
-          return settled;
+          return { status };
         }
 
         const result = yield* Result.isSuccess(reply)
           ? output.encode(reply.success)
           : error.encode(reply.failure);
 
-        return { ...settled, result };
+        return { status, result };
       }),
       { concurrency: 1 },
     );
 
-    const completedAt = PhysicalCall.Outcome.$is("Replied")(outcome) ? at : undefined;
-    yield* history.updatePhysicalCall(physicalCallId, completedAt, ended);
-    return ended.some(isLost);
+    const ended = PhysicalCall.Outcome.$match(outcome, {
+      Replied: () => ({ status: "Completed" as const, completedAt: at }),
+      Rejected: ({ cause }) => ({
+        status: "Rejected" as const,
+        completedAt: at,
+        reason: stopReason(cause),
+      }),
+      Unknown: () => ({ status: "Indeterminate" as const }),
+    });
+
+    yield* history.updatePhysicalCall(physicalCallId, ended, replies);
+
+    // Its logical calls stop, and reopening the pipeline settles them.
+    if (ended.status === "Rejected") {
+      return false;
+    }
+
+    yield* history.settleLogicalCalls(settled.filter(({ status }) => status !== "Suspended"));
+    return settled.some(isLost);
   });
 
   const isLost = ({ status, retryAt }: LogicalCall.Settled) =>
     status === "Indeterminate" && retryAt === undefined;
 
-  const membersOf = ({ attempts }: PhysicalCall.Running) =>
-    attempts.map(({ logicalCallId }) => logicalCallId);
+  const membersOf = ({ members }: PhysicalCall.Running) =>
+    members.map(({ logicalCallId }) => logicalCallId);
 
-  const stopReason = ({ cause }: EngineError) => Inspectable.toStringUnknown(cause, 0);
+  const stopReason = (cause: unknown) => Inspectable.toStringUnknown(cause, 0);
 
   const finish = (
     running: PhysicalCall.Running,
@@ -420,31 +408,29 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
   ) =>
     commit(
       Effect.gen(function* () {
-        const { functionId, physicalCallId } = running;
-        const { outbox } = historyOf(functionId);
-        const known = outbox ? Outbox.diagnostic(outcome) : outcome;
+        const { physicalCallId } = running;
 
         if (completion) {
           yield* close(completion.lease, completion.exit);
         }
 
         const ids = membersOf(running);
-        const lost = yield* end(running, at, known);
+        const lost = yield* end(running, at, outcome);
 
-        if ("usage" in known && known.usage) {
-          for (const [resource, entries] of Map.groupBy(known.usage, (entry) => entry.resource)) {
-            const { observations } = plan.resourceHistory.get(resource)!;
+        const usage = Map.groupBy(PhysicalCall.usageOf(outcome), ({ resource }) => resource);
 
-            yield* storage.createRows(
-              observations,
-              entries.map(({ amount }, sequence) => ({ physicalCallId, sequence, amount })),
-            );
-          }
+        for (const [resource, entries] of usage) {
+          const { observations } = plan.resourceHistory.get(resource)!;
+
+          yield* storage.createRows(
+            observations,
+            entries.map(({ amount }, sequence) => ({ physicalCallId, sequence, amount })),
+          );
         }
 
         // Its logical calls can't go on until the pipeline reopens.
-        if (PhysicalCall.Outcome.$is("Rejected")(known)) {
-          yield* history.setStopReason(ids, stopReason(known.error));
+        if (PhysicalCall.Outcome.$is("Rejected")(outcome)) {
+          yield* history.setStopReason(ids, stopReason(outcome.cause));
           return yield* advance({ logicalCalls: yield* history.listLogicalCallsById(ids) });
         }
 
@@ -453,14 +439,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
           lost,
           answered: {
             physicalCallId,
-            replyAt: (index) => PhysicalCall.replyAt(known, index),
+            replyAt: (index) => PhysicalCall.replyAt(outcome, index),
           },
         });
       }),
-    ).pipe(
-      PhysicalCall.Outcome.$is("Rejected")(outcome)
-        ? holding(membersOf(running), outcome.error)
-        : Function.identity,
     );
 
   // The attempts that can start now, in order.
@@ -484,11 +466,12 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
   const attempt = Effect.fnUntraced(function* (row: Ready) {
     const { logicalCallId, attempt, readyAt, trace } = row;
-    const { outbox, input } = historyOf(row.functionId);
+    const { input } = historyOf(row.functionId);
     const next = { logicalCallId, input: yield* input.decode(row.input), attempt, readyAt, trace };
 
-    // A queued logical call has requested nothing yet, and a delivery never can.
-    if (row.status === "Queued" || outbox) {
+    // A batch handler runs again from its inputs alone, even if one suspended before a
+    // deployment changed the function.
+    if (row.status === "Queued" || !engine.bindings.get(row.functionId)!.replays) {
       return next;
     }
 
@@ -505,7 +488,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       const idle = yield* listIdleLogicalCalls;
       const found = yield* history.listUnfinishedLogicalCallsThrough(position, idle);
 
-      if (found.length && !stops.size) {
+      if (found.length && !(yield* history.hasStoppedLogicalCall)) {
         return Option.none();
       }
 
@@ -522,12 +505,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         found.push(...shared);
       }
 
-      const failure = yield* stoppedBy(found);
-
-      if (failure) {
-        return yield* failure;
-      }
-
+      yield* checkStopped(found);
       return found.length ? Option.none() : Option.some(undefined);
     },
     EngineError.refail,
@@ -544,7 +522,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     const reason = PipelinePlan.invalid(plan, query);
 
     if (reason !== undefined) {
-      return yield* error(reason);
+      return yield* invalid(reason);
     }
 
     const position = yield* getLastPosition;
@@ -566,12 +544,7 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
 
             // A finite query can make an existing idle logical call eligible again.
             yield* created ? follow : engine.wake;
-            const failure = yield* stoppedBy(needs);
-
-            if (failure) {
-              return yield* failure;
-            }
-
+            yield* checkStopped(needs);
             return Option.none();
           }
         }
@@ -581,10 +554,8 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     }).pipe(
       // A result that doesn't fit the query's schema is the caller's mistake, which
       // evaluations report apart from an engine failure.
-      Effect.mapError((e) => {
-        const cause = Predicate.isTagged(e, "ViewError") ? e.cause : e;
-        return Schema.isSchemaError(cause) || Schema.is(EngineError)(cause) ? cause : error(cause);
-      }),
+      Effect.catchTag("ViewError", (e) => Effect.fail(Schema.isSchemaError(e.cause) ? e.cause : e)),
+      Effect.mapError((e) => (Schema.isSchemaError(e) ? e : EngineError.from(e))),
     );
 
     return yield* untilReady(step).pipe(
@@ -604,10 +575,10 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         const target = plan.inboxes.get(inbox);
 
         if (!target) {
-          return yield* error(`Unknown inbox: ${inbox}`);
+          return yield* invalid(`Unknown inbox: ${inbox}`);
         }
 
-        yield* Effect.try({ try: () => encode(rows), catch: error });
+        yield* Effect.try({ try: () => encode(rows), catch: invalid });
         const last = yield* getLastPosition;
         const position = last + 1;
 
@@ -652,17 +623,13 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         yield* advance({ position: since });
         return { since, created: true };
       }),
-    ).pipe(EngineError.refail);
+    );
 
   const recover = commit(
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
 
-      yield* history.setFunctions(
-        Array.from(histories.values(), ({ id, outbox }) => ({ id, outbox })),
-      );
-
-      yield* plan.registerResources;
+      yield* history.setFunctions(Array.from(histories.values(), ({ procedure }) => procedure));
 
       const recoverable = yield* history.listRecoverableLogicalCalls;
       const interrupted = yield* history.listInterruptedPhysicalCalls;
@@ -673,13 +640,14 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
       // Applies the current retry policy, which can differ from the one before.
       for (const { functionId, logicalCallId, attempt, attemptStatus } of recoverable) {
         if (attemptStatus === "Failed" || attemptStatus === "Indeterminate") {
-          const next = LogicalCall.again(attempt, attemptStatus, retry(functionId), now);
+          const { retry } = historyOf(functionId).procedure;
+          const next = LogicalCall.again(attempt, attemptStatus, retry, now);
           ended.push({ ...next, logicalCallId });
           lost ||= isLost(next);
         }
       }
 
-      yield* history.updateLastAttempts(ended);
+      yield* history.settleLogicalCalls(ended);
       yield* history.deleteStopReasons;
 
       for (const running of interrupted) {
@@ -700,7 +668,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         discard: true,
       }),
     ),
-    EngineError.refail,
   );
 
   const find = (physicalCallId: string) =>
@@ -714,57 +681,44 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
         const ids = membersOf(physicalCall);
         yield* advance({ logicalCalls: yield* history.listLogicalCallsById(ids) });
       }),
-    ).pipe(Effect.andThen(report(physicalCall)), Effect.andThen(follow), EngineError.refail);
+    ).pipe(Effect.andThen(report(physicalCall)), Effect.andThen(follow));
 
-  const stop = (ids: readonly string[], error: EngineError) =>
+  const stop = (ids: readonly string[], cause: unknown) =>
     commit(
       Effect.gen(function* () {
-        yield* history.setStopReason(ids, stopReason(error));
+        yield* history.setStopReason(ids, stopReason(cause));
         yield* advance({ logicalCalls: yield* history.listLogicalCallsById(ids) });
       }),
-    ).pipe(holding(ids, error), Effect.andThen(follow), EngineError.refail);
+    ).pipe(Effect.andThen(follow));
 
   const settle = (...[running, outcome, at, completion]: Parameters<typeof finish>) =>
     finish(running, outcome, at, completion).pipe(
       Effect.as(outcome),
-      Effect.catchTag("EngineError", (error) =>
+      Effect.catchReason("EngineError", "Invalid", ({ cause }) =>
         Effect.gen(function* () {
-          const rejected = PhysicalCall.Outcome.Rejected({
-            error,
-            ...("usage" in outcome && outcome.usage && { usage: outcome.usage }),
-          });
+          const usage = PhysicalCall.usageOf(outcome);
+          const rejected = PhysicalCall.Outcome.Rejected({ cause, usage });
 
           yield* finish(running, rejected, at, completion);
           return rejected;
         }),
       ),
-      Effect.flatMap((committed) => {
-        if ("usage" in committed) {
-          for (const entry of committed.usage ?? []) {
-            for (const observe of engine.usageObservers) {
-              observe({ ...entry, physicalCallId: running.physicalCallId });
-            }
-          }
-        }
-
-        return report(running, committed);
-      }),
+      Effect.flatMap((committed) => report(running, committed)),
       Effect.andThen(follow),
-      EngineError.refail,
     );
 
   const snapshot = (id: string) => {
     const installed = plan.views.get(id);
     return installed
       ? storage.listRows(installed.view).pipe(EngineError.refail)
-      : Effect.fail(error(`Unknown view: ${id}`));
+      : Effect.fail(invalid(`Unknown view: ${id}`));
   };
 
   const subscribe = (id: string) => {
     const installed = plan.views.get(id);
     return installed
-      ? storage.watchRows(installed.view).pipe(Stream.mapError(error))
-      : Stream.fail(error(`Unknown view: ${id}`));
+      ? storage.watchRows(installed.view).pipe(Stream.mapError(EngineError.from))
+      : Stream.fail(invalid(`Unknown view: ${id}`));
   };
 
   yield* recover;
@@ -792,7 +746,6 @@ export const make = Effect.fnUntraced(function* (pipeline: Pipeline.LogicalPlan,
     plan: pipeline,
     listReady,
     getNextDueTime,
-    listRunningPhysicalCalls: history.listRunningPhysicalCalls,
     canStart,
     attempt,
     find,

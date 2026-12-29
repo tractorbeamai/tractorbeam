@@ -67,7 +67,7 @@ export const run = Effect.gen(function* () {
 
   const attempts = yield* pipeline.evaluate(
     Query.from(AnalyzeTrace.physicalCalls)
-      .unnest((p) => ({ member: p.attempts }))
+      .unnest((p) => ({ member: p.members }))
       .select((p) => ({ attempt: p.member.attempt })),
   );
 

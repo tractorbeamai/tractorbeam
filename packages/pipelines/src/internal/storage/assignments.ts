@@ -5,7 +5,6 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import { physicalCallId } from "../execution/physicalCall.ts";
 import { from } from "../query/query.ts";
 import { parse, stringify } from "../query/value.ts";
-import { quoted } from "./query.ts";
 import { type Define, StorageError, write } from "./transaction.ts";
 import type { Views } from "./views.ts";
 
@@ -14,33 +13,42 @@ export type Lease = {
   readonly token: string;
   readonly pipeline: string;
   readonly physicalCallId: string;
-  readonly grant: number;
   readonly expires: number;
   /** The physical call's deadline, if its function has a timeout. */
   readonly limit: number | null;
 };
 
-export const chargeTable = (resource: string) => `tb_charges/${resource}`;
-
-const charges = (resource: string, request: Schema.Schema<unknown>) => ({
+/** Every physical call, in the order that the engine admitted them. */
+export const physicalCallTable = {
   kind: "table" as const,
-  id: chargeTable(resource),
+  id: "tb_physicalCalls",
   schema: Schema.Struct({
-    grant: Schema.Int,
+    sequence: Schema.Int,
+    physicalCallId,
+    pipeline: Schema.String,
+    functionId: Schema.String,
+    startedAt: Schema.Finite,
+    status: Schema.Literals(["Running", "Completed", "Rejected", "Indeterminate"]),
+  }),
+};
+
+/** What each member of a physical call asked of one resource. */
+export const charges = (resource: string, request: Schema.Schema<unknown>) => ({
+  kind: "table" as const,
+  id: `tb_charges/${resource}`,
+  schema: Schema.Struct({
+    physicalCallId,
     // The input's position in its batch.
     member: Schema.Int,
-    pipeline: Schema.String,
-    physicalCallId,
-    startedAt: Schema.Finite,
     request,
   }),
-  key: ["grant", "member"],
+  key: ["physicalCallId", "member"],
 });
 
 export type Charges = ReturnType<typeof charges>;
 export type Charge = Charges["schema"]["Type"];
 
-/** The leases, reports and charges that every pipeline of an engine shares. */
+/** The physical calls, leases, reports and charges that every pipeline of an engine shares. */
 export const make = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   define: Define,
@@ -48,14 +56,42 @@ export const make = Effect.fnUntraced(function* (
   // What a logical call can be charged for each resource.
   demands: ReadonlyMap<string, Schema.Schema<unknown>>,
 ) {
+  // A physical call holds its resources while it's `Running`.
+  const defined = yield* define(
+    "TABLE",
+    physicalCallTable.id,
+    `(
+  sequence       INTEGER PRIMARY KEY,
+  physicalCallId TEXT NOT NULL UNIQUE,
+  pipeline       TEXT NOT NULL,
+  functionId     TEXT NOT NULL,
+  startedAt      REAL NOT NULL,
+  status         TEXT NOT NULL,
+  reason         TEXT,
+  completedAt    REAL
+)`,
+  );
+
+  yield* define(
+    "INDEX",
+    "tb_physicalCallsByFunction",
+    `ON ${physicalCallTable.id} (pipeline, functionId)`,
+  );
+
+  yield* define(
+    "INDEX",
+    "tb_runningPhysicalCalls",
+    `ON ${physicalCallTable.id} (physicalCallId) WHERE status = 'Running'`,
+  );
+
+  views.defineRelation(physicalCallTable.id, physicalCallTable.schema, defined);
+
   yield* define(
     "TABLE",
     "tb_leases",
     `(
   token          TEXT PRIMARY KEY,
-  pipeline       TEXT NOT NULL,
-  physicalCallId TEXT NOT NULL,
-  "grant"        INTEGER NOT NULL,
+  physicalCallId TEXT NOT NULL UNIQUE,
   expires        REAL NOT NULL,
   "limit"        REAL
 )`,
@@ -91,15 +127,19 @@ export const make = Effect.fnUntraced(function* (
 
     /** A worker's right to report. */
     getLease: Effect.fnUntraced(function* (token: string) {
-      const [found] = yield* sql<Lease>`SELECT * FROM tb_leases WHERE token = ${token}`;
+      const [found] = yield* sql<Lease>`
+        SELECT l.*, p.pipeline FROM tb_leases AS l
+        JOIN tb_physicalCalls AS p ON p.physicalCallId = l.physicalCallId
+        WHERE l.token = ${token}`;
+
       return found;
     }, StorageError.refail),
 
     /** Gives a worker that right. */
-    createLease: ({ token, pipeline, physicalCallId, grant, expires, limit }: Lease) =>
+    createLease: ({ token, physicalCallId, expires, limit }: Omit<Lease, "pipeline">) =>
       write(sql`
-        INSERT INTO tb_leases (token, pipeline, physicalCallId, "grant", expires, "limit")
-        VALUES (${token}, ${pipeline}, ${physicalCallId}, ${grant}, ${expires}, ${limit})`),
+        INSERT INTO tb_leases (token, physicalCallId, expires, "limit")
+        VALUES (${token}, ${physicalCallId}, ${expires}, ${limit})`),
 
     /** Renews it. */
     updateLeaseExpiry: (token: string, expires: number) =>
@@ -110,7 +150,12 @@ export const make = Effect.fnUntraced(function* (
 
     /** The leases that ended by now. */
     listExpiredLeases: (now: number) =>
-      StorageError.refail(sql<Lease>`SELECT * FROM tb_leases WHERE expires <= ${now}`),
+      StorageError.refail(
+        sql<Lease>`
+          SELECT l.*, p.pipeline FROM tb_leases AS l
+          JOIN tb_physicalCalls AS p ON p.physicalCallId = l.physicalCallId
+          WHERE l.expires <= ${now}`,
+      ),
 
     /** When the next lease ends. */
     getNextLeaseExpiry: Effect.map(
@@ -118,13 +163,25 @@ export const make = Effect.fnUntraced(function* (
       ([found]) => found!.at ?? undefined,
     ),
 
-    /** The physical calls that a worker may still report for pipelines not open yet. */
-    listUnopenedLeases: (opened: readonly string[]) =>
-      StorageError.refail(
-        sql<Pick<Lease, "physicalCallId">>`
-          SELECT physicalCallId FROM tb_leases
-          WHERE pipeline NOT IN (SELECT value FROM json_each(${stringify(opened)}))`,
+    /** Gives up on a physical call. Its pipeline settles its members when it opens. */
+    abandonPhysicalCall: (physicalCallId: string) =>
+      write(
+        sql`
+          UPDATE tb_physicalCalls SET status = 'Indeterminate'
+          WHERE physicalCallId = ${physicalCallId}`,
+        physicalCallTable.id,
       ),
+
+    /**
+     * Gives up on every running physical call without a lease. Only the engine that started
+     * one can report it, so call this before starting any.
+     */
+    abandonPhysicalCalls: write(
+      sql`
+        UPDATE tb_physicalCalls SET status = 'Indeterminate'
+        WHERE status = 'Running' AND physicalCallId NOT IN (SELECT physicalCallId FROM tb_leases)`,
+      physicalCallTable.id,
+    ),
 
     /** What a worker already reported, to recognize a repeat. */
     getReport: Effect.fnUntraced(function* (token: string) {
@@ -141,19 +198,5 @@ export const make = Effect.fnUntraced(function* (
     /** Records what a start spends on one resource. */
     createCharges: (resource: string, rows: readonly Charge[]) =>
       views.createRows(tables.get(resource)!, rows),
-
-    /** The highest grant number on record. */
-    getLastGrant: Effect.gen(function* () {
-      let last = -1;
-
-      for (const table of ["tb_leases", ...Array.from(tables.values(), ({ id }) => id)]) {
-        const [found] = yield* sql<{ grant: number | null }>`
-          SELECT max("grant") AS "grant" FROM ${sql.literal(quoted(table))}`;
-
-        last = Math.max(last, found!.grant ?? -1);
-      }
-
-      return last;
-    }).pipe(StorageError.refail),
   };
 });

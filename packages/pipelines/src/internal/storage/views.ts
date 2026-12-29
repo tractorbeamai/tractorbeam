@@ -46,6 +46,7 @@ import { type Define, StorageError, Transaction, write } from "./transaction.ts"
 
 // A query can't be computed from the stored rows, such as after an overflow. The storage
 // itself still works.
+// fallow-ignore-next-line unused-export -- The published declarations of other modules name it.
 export class ViewError extends Schema.TaggedError<ViewError>(
   "@tractorbeam/pipelines/internal/storage/ViewError",
 )("ViewError", { view: Schema.String, cause: Schema.Defect() }) {}
@@ -59,7 +60,7 @@ export type Table<A> = {
   readonly unique?: string;
 };
 
-const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
+export const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
 
 function kindOf(ast: SchemaAST.AST): Kind {
   if (SchemaAST.isOptional(ast)) {

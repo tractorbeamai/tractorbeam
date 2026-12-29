@@ -30,11 +30,11 @@ import {
 import { Client } from "../src/internal/worker/outbound.ts";
 import { Rejected } from "../src/internal/worker/protocol.ts";
 import * as WorkerProtocol from "../src/internal/worker/protocol.ts";
-import { RpcId, Rpcs } from "../src/internal/worker/worker.ts";
+import { remoteHandlers, RpcId, Rpcs } from "../src/internal/worker/worker.ts";
 
 const assignmentIds = (size = 1) => ({
   physicalCallId: SecureRandom.uuidV4Unsafe(),
-  attempts: Arr.makeBy(size, () => ({ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 })),
+  members: Arr.makeBy(size, () => ({ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 })),
 });
 
 it("workers reject duplicate procedure names", () => {
@@ -151,13 +151,14 @@ it.effect(
       expect(reports).toEqual([
         {
           token: "t0",
-          exit: Exit.succeed([
-            Result.succeed({ id: "a", status: "failed", durationMs: 5, messages: "x" }),
-          ]),
+          exit: Exit.succeed({
+            replies: [Result.succeed({ id: "a", status: "failed", durationMs: 5, messages: "x" })],
+            usage: [],
+          }),
         },
         {
           token: "t1",
-          exit: Exit.succeed([Result.fail({ _tag: "RateLimited" })]),
+          exit: Exit.succeed({ replies: [Result.fail({ _tag: "RateLimited" })], usage: [] }),
         },
         {
           token: "t2",
@@ -326,7 +327,6 @@ it.effect("worker replies retain recorded usage on failure, suspension and defec
     const run = Effect.fnUntraced(function* (input: string) {
       const reply = yield* client.Measured({
         ...assignmentIds(),
-        reportUsage: true,
         inputs: [input],
       });
 
@@ -354,30 +354,36 @@ it.effect("worker replies retain recorded usage on failure, suspension and defec
     });
 
     expect(defect).toMatchObject({ _tag: "Rejected", usage });
-  }).pipe(Effect.provide(measured.Live));
+  }).pipe(Effect.provide(remoteHandlers(Worker.make(measured))));
 });
 
-it.effect("a handler defect stays out of the completion RPC", () => {
+it.effect("a worker reports a handler defect without its details and takes more work", () => {
   const worker = Worker.make(EmbedTrace.toLayer(() => Effect.die("private diagnostic")));
   return Effect.gen(function* () {
     const reports: unknown[] = [];
+    const idle = yield* Deferred.make<void>();
 
     const serve = yield* engineHttp(
       WorkerProtocol.Control.toLayer({
-        Acquire: claim,
+        Acquire: () =>
+          reports.length === 2
+            ? Deferred.succeed(idle, undefined).pipe(Effect.andThen(Effect.never))
+            : claim(),
         Renew: () => Effect.die("unexpected renewal"),
-        Complete: (report) => Effect.sync(() => void reports.push(report)),
+        Complete: ({ exit }) => Effect.sync(() => void reports.push(exit)),
       }),
     );
 
-    const exit = yield* Worker.run(worker).pipe(
+    const slot = yield* Worker.run(worker).pipe(
       Effect.provide(Outbound),
       Effect.provideService(FetchHttpClient.Fetch, serve),
-      Effect.exit,
+      Effect.forkChild,
     );
 
-    expect(Exit.findDefect(exit)).toEqual(Result.succeed("private diagnostic"));
-    expect(reports).toEqual([]);
+    yield* Deferred.await(idle);
+    yield* Fiber.interrupt(slot);
+    const report = { _tag: "Success", value: { defect: true, usage: [] } };
+    expect(reports).toEqual([report, report]);
   });
 });
 
@@ -470,18 +476,18 @@ it.effect("a defective HTTP handler leaves an unrelated request in flight", () =
 
     const pending = yield* Effect.forkChild(client.Healthy({ ...assignmentIds(), inputs: ["ok"] }));
     yield* Deferred.await(started);
-    const failure = yield* Effect.exit(client.Broken({ ...assignmentIds(), inputs: ["bad"] }));
+    const failure = yield* client.Broken({ ...assignmentIds(), inputs: ["bad"] });
     yield* Deferred.succeed(release, undefined);
     const result = yield* Fiber.join(pending);
-    expect(Exit.isFailure(failure)).toBe(true);
-    expect(result).toEqual([Result.succeed("ok")]);
+    expect(failure).toEqual({ defect: "Handler defect", usage: [] });
+    expect(result).toEqual({ replies: [Result.succeed("ok")], usage: [] });
   }),
 );
 
-it.effect("HTTP preserves ordered attempts and reports item and batch failures per input", () =>
+it.effect("HTTP preserves ordered members and reports item and batch failures per input", () =>
   Effect.gen(function* () {
     const batch = assignmentIds(2);
-    batch.attempts[0].attempt = 3;
+    batch.members[0].attempt = 3;
     const executions: Execution["Service"][] = [];
     const released: string[] = [];
 
@@ -526,11 +532,14 @@ it.effect("HTTP preserves ordered attempts and reports item and batch failures p
     );
 
     const mixed = yield* client.Lookup({ ...batch, inputs: ["", "abc"] });
-    expect(mixed).toEqual([Result.fail("missing"), Result.succeed(3)]);
+    expect(mixed).toMatchObject({ replies: [Result.fail("missing"), Result.succeed(3)] });
     expect(executions).toEqual([batch]);
     expect(released).toEqual([batch.physicalCallId]);
     const offline = yield* client.Lookup({ ...assignmentIds(2), inputs: ["offline", "abc"] });
-    expect(offline).toEqual([Result.fail("unavailable"), Result.fail("unavailable")]);
+
+    expect(offline).toMatchObject({
+      replies: [Result.fail("unavailable"), Result.fail("unavailable")],
+    });
 
     const partial = yield* Effect.flip(
       client.Lookup({ ...assignmentIds(2), inputs: ["partial", "abc"] }),
@@ -592,7 +601,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
 
     const batch = assignmentIds(2);
     const pushed = yield* client.EmbedTrace({ ...batch, inputs: ["one", "longer"] });
-    expect(pushed).toEqual([Result.succeed([3]), Result.succeed([6])]);
+    expect(pushed).toMatchObject({ replies: [Result.succeed([3]), Result.succeed([6])] });
 
     const protocol = WorkerProtocol.Control;
 
@@ -621,7 +630,9 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
                 report.exit,
               ).pipe(Effect.orDie);
 
-              expect(exit).toEqual(Exit.succeed([Result.succeed([5]), Result.succeed([1])]));
+              expect(exit).toEqual(
+                Exit.succeed({ replies: [Result.succeed([5]), Result.succeed([1])], usage: [] }),
+              );
             }),
         }),
       ),
@@ -639,11 +650,11 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
 
     expect(rejected).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
 
-    const attempt = assignmentIds().attempts[0];
+    const attempt = assignmentIds().members[0];
 
-    for (const attempts of [[attempt], [attempt, { ...attempt, attempt: 2 }]] as const) {
+    for (const members of [[attempt], [attempt, { ...attempt, attempt: 2 }]] as const) {
       const invalid = yield* Effect.flip(
-        client.EmbedTrace({ ...assignmentIds(), attempts, inputs: ["a", "b"] }),
+        client.EmbedTrace({ ...assignmentIds(), members, inputs: ["a", "b"] }),
       );
 
       expect(invalid).toMatchObject({ _tag: "Rejected", reason: "InvalidBatch" });
@@ -655,7 +666,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
     ]);
 
     const failed = yield* client.AnalyzeTrace({ ...assignmentIds(), inputs: ["trace"] });
-    expect(failed).toEqual([Result.fail({ _tag: "RateLimited" })]);
+    expect(failed).toMatchObject({ replies: [Result.fail({ _tag: "RateLimited" })] });
     const trace = { id: "t1", status: "failed", durationMs: 42, messages: "hi" };
 
     const decoded = yield* client.DecodeTrace({
@@ -673,7 +684,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       ],
     });
 
-    expect(decoded).toEqual([Result.succeed(trace)]);
+    expect(decoded).toMatchObject({ replies: [Result.succeed(trace)] });
 
     const sent = yield* client.Investigations({
       ...assignmentIds(),
@@ -685,7 +696,7 @@ it.effect("HTTP push and a forwarding slot invoke the same physical batch", () =
       ],
     });
 
-    expect(sent).toEqual([Result.succeed(undefined)]);
+    expect(sent).toMatchObject({ replies: [Result.succeed(undefined)] });
   }).pipe(
     Effect.provideService(Model, {
       classify: () => Effect.fail({ _tag: "RateLimited" as const }),

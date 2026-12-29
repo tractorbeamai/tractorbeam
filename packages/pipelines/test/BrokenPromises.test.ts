@@ -236,8 +236,8 @@ describe("broken promises", () => {
     }),
   );
 
-  // docs/reference/fn.md: "Handler defects and protocol errors stop the
-  // affected calls". docs/reference/outbox.md, `Succeeded`: "Tractorbeam
+  // docs/reference/fn.md: "A handler defect or protocol error [...] leaves the
+  // affected logical calls `Stopped`". docs/reference/outbox.md, `Succeeded`: "Tractorbeam
   // recorded the acknowledgement."
   it.live(
     "a handler defect fails the insert with EngineError but preserves an independent write",
@@ -327,21 +327,18 @@ describe("broken promises", () => {
   // `Failed`; a missing reply yields `Indeterminate`."
   it.live("a declared failure stays a failure when a deploy lowers maxAttempts", () =>
     Effect.gen(function* () {
-      const Parse = Fn.make("Parse", {
-        input: Schema.String,
-        output: Schema.String,
-        error: Schema.String,
-      });
-
       const open = (maxAttempts: number) => {
+        const Parse = Fn.make("Parse", {
+          input: Schema.String,
+          output: Schema.String,
+          error: Schema.String,
+          retry: { maxAttempts, initialDelay: "1 hour" },
+          run: () => Effect.fail("invalid document"),
+        });
+
         const pipeline = Pipeline.make("Deploys", {
           inboxes: [Jobs],
-          functions: [
-            Parse.toLayer({
-              retry: { maxAttempts, initialDelay: "1 hour" },
-              run: () => Effect.fail("invalid document"),
-            }),
-          ],
+          functions: [Parse],
           views: [
             View.make("Parsed", {
               query: Query.from(Jobs).select((job) => ({ value: Parse.call(job.id) })),

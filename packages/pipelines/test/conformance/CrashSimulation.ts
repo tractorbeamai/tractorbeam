@@ -23,9 +23,12 @@ import {
   Choices,
   choices,
   Double,
+  faults,
   generate,
   insertRight,
   L,
+  maxAttempts,
+  maxCrashes,
   normalize,
   R,
   rows,
@@ -35,12 +38,6 @@ import {
 import type { Engine } from "./properties.ts";
 import { apply, encode, multiset } from "./rows.ts";
 import { simulate } from "./simulate.ts";
-
-// Each crash can cost a running call or delivery one attempt, and handlers
-// fail at most `faults` times per input, so every call can still succeed.
-const maxCrashes = 4;
-const faults = 2;
-const maxAttempts = 1 + maxCrashes + faults;
 
 // A fault fires at about one opportunity in `n`, and never at 0. Swarm testing
 // draws a separate rate for each fault per run, so one run crashes at nearly
@@ -56,6 +53,7 @@ const Score = Fn.make("Score", {
   input: Schema.Int,
   output: Schema.Int,
   error: Schema.Literal("busy"),
+  retry: { maxAttempts, initialDelay: "1 second" },
 });
 
 // One process: its storage connection and the workers inside it.
@@ -189,7 +187,6 @@ export function suite<E, SE>(
         const succeeded = (label: string) => successes.set(label, (successes.get(label) ?? 0) + 1);
 
         const DoubleLive = Double.toLayer({
-          retry: { maxAttempts },
           run: (x) =>
             invoke(
               `Double(${x})`,
@@ -201,7 +198,6 @@ export function suite<E, SE>(
         });
 
         const ScoreLive = Score.toLayer({
-          retry: { maxAttempts, initialDelay: "1 second" },
           batch: { maxSize: 3, maxWait: "1 second" },
           run: (inputs) =>
             invoke(

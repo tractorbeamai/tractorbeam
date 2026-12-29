@@ -38,7 +38,7 @@ Try returning `Promise.reject(new Error("offline"))` for `Permission denied`. Th
 
 Look for `input: 'Permission denied'`. Its `status._tag` is `Failed`, and `status.error` tells you why. The dashboard counts only successful classifications, so its totals now cover two of the three traces. You can inspect the missing classification this way without calling the provider.
 
-The demo makes one attempt. If your client can fail temporarily, [set a retry policy](reference/fn.md#implementation-options) before sending data. Running the query again can reuse the recorded failure.
+The demo makes one attempt. If your client can fail temporarily, [set a retry policy](reference/fn.md#declaration-options) before sending data. Running the query again can reuse the recorded failure.
 
 ## Decide when to ask again
 
@@ -48,7 +48,7 @@ You might want to continue using the existing classifications and apply the new 
 
 Those choices can have very different costs.
 
-Tractorbeam identifies a call by its function and key. Changing the TypeScript implementation of a function doesn't automatically invalidate its previous answers. If you want a new version of your classifier to produce fresh answers, include the version in the function's input and key.
+Tractorbeam identifies a call by its function, version and key. Changing the TypeScript implementation of a function doesn't automatically invalidate its previous answers. If you want a new version of your classifier to produce fresh answers, [change the function's `version`](reference/fn.md#ask-again-with-a-new-version).
 
 The example starts with empty memory on every run. With [persistent storage](reference/engines.md#choose-local-storage), recorded answers survive a restart. Here's how to predict which edits will cause more work:
 
@@ -56,9 +56,10 @@ The example starts with empty memory on every run. With [persistent storage](ref
 | --- | --- |
 | Add another dashboard using the same function and input | It can reuse the answer. |
 | Replace a provider or edit a `Fn` handler without changing its input or key | It can still reuse the old answer. |
+| Change a function's `version` | The next query needs a fresh answer for every input. |
 | Edit an `Ai.generateObject` prompt | The next query needs a fresh answer, even with `key: "input"` or an explicit field list. |
 
-For a versioned classifier, pass `{ message, version }` to the function and use both fields in its key. Make the handler use the requested version. Keep `traceId` outside the input if it doesn't affect the answer. Start with fresh storage when changing the input schema. Tractorbeam doesn't migrate stored declarations.
+A new `version` replaces the old answers everywhere the function is used. To compare two models side by side instead, pass `{ message, model }` to the function and make the handler use the requested model. Keep `traceId` outside the input if it doesn't affect the answer. Start with fresh storage when changing the input schema. Tractorbeam doesn't migrate stored declarations.
 
 ## Estimate a backfill before you run it
 

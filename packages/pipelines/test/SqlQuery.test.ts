@@ -249,11 +249,17 @@ it("computes the token bucket refill under Durable Object SQL limits", () => {
       [sources.batch.id]: [{ request: { tokens: 2 } }],
       [sources.physicalCalls.id]: [
         {
+          sequence: 1,
           physicalCallId: "a",
           startedAt: 1000,
-          attempts: [{ request: { tokens: 1 } }, { request: { tokens: 1 } }],
+          members: [{ request: { tokens: 1 } }, { request: { tokens: 1 } }],
         },
-        { physicalCallId: "b", startedAt: 1000, attempts: [{ request: { tokens: 1 } }] },
+        {
+          sequence: 2,
+          physicalCallId: "b",
+          startedAt: 1000,
+          members: [{ request: { tokens: 1 } }],
+        },
       ],
     }),
   ).toEqual([{ fits: true, readyAt: 1250 }]);

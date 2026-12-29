@@ -123,14 +123,12 @@ export function properties<E, R, SE>(
 
   it.effect(`${name}: functions that request each other fail instead of waiting forever`, () => {
     const fields = { input: Schema.Int, output: Schema.Int };
-    // TypeScript can't infer the type of functions that refer to each other.
-    const typed = Fn.make("Typed", { ...fields, run: Effect.succeed });
-    const pong = Fn.make("Pong", { ...fields, run: (n): ReturnType<typeof typed> => ping(n) });
-    const ping = Fn.make("Ping", { ...fields, run: (n): ReturnType<typeof typed> => pong(n) });
+    const ping = Fn.make("Ping", fields);
+    const pong = Fn.make("Pong", fields);
 
     const pipeline = Pipeline.make("Cycle", {
       inboxes: [numbers],
-      functions: [ping, pong],
+      functions: [ping.toLayer({ run: (n) => pong(n) }), pong.toLayer({ run: (n) => ping(n) })],
       outboxes: [],
     });
 
@@ -141,6 +139,41 @@ export function properties<E, R, SE>(
       expect(String(failure.cause)).toContain("Cyclic logical call to Pong");
     }).pipe(Effect.provide(engine(pipeline)), durable);
   });
+
+  it.effect(
+    `${name}: changing a function's version asks again and keeps the earlier answers`,
+    () => {
+      const runs = Effect.fnUntraced(function* (version: string | number | undefined) {
+        let count = 0;
+
+        const echo = Fn.make("Echo", {
+          input: Schema.Int,
+          output: Schema.Int,
+          ...(version !== undefined && { version }),
+          run: (n) => Effect.sync(() => (count++, n)),
+        });
+
+        const pipeline = Pipeline.make("Versions", { inboxes: [numbers], functions: [echo] });
+
+        yield* Effect.gen(function* () {
+          const service = yield* pipeline;
+          const query = Query.from(numbers).select((r) => ({ out: echo.call(r.n) }));
+          const rows = yield* service.evaluate(query);
+          expect(rows).toEqual([{ out: 1 }]);
+        }).pipe(Effect.provide(engine(pipeline)));
+
+        return count;
+      });
+
+      return Effect.gen(function* () {
+        const counts = yield* Effect.forEach([undefined, 1, "1", 1, undefined, 2], runs, {
+          concurrency: 1,
+        });
+
+        expect(counts).toEqual([1, 1, 1, 0, 0, 1]);
+      }).pipe(durable);
+    },
+  );
 
   it.effect(`${name}: a parent gets an answer from each function it gives the same input`, () => {
     const fields = { input: Schema.Int, output: Schema.Int };
@@ -187,7 +220,11 @@ export function properties<E, R, SE>(
       run: (row) => Effect.sync(() => (runs++, row["10"] + row["2"] + row.a)),
     });
 
-    const parent = Fn.make("Parent", { input: Row, output: Schema.Int, run: (row) => total(row) });
+    const parent = Fn.make("Parent", {
+      input: Row,
+      output: Schema.Int,
+      run: (row) => total(row),
+    });
 
     const pipeline = Pipeline.make("NumberKeys", {
       inboxes: [rows],

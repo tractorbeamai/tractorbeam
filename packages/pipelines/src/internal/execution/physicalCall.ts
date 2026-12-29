@@ -5,7 +5,6 @@ import * as DateTime from "effect/DateTime";
 import type * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import type { EngineError } from "../engine.ts";
 import { from, type Query } from "../query/query.ts";
 import type { Results, Suspended } from "./replay.ts";
 
@@ -13,7 +12,7 @@ export const logicalCallId = Schema.String.check(Schema.isUUID(4));
 export const physicalCallId = Schema.String.check(Schema.isUUID(4));
 export const executionFields = {
   physicalCallId,
-  attempts: Schema.NonEmptyArray(
+  members: Schema.NonEmptyArray(
     Schema.Struct({
       logicalCallId,
       attempt: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -48,10 +47,16 @@ export function physicalCalls<const Id extends string, O extends Schema.Top, E e
     id,
     schema: Schema.Struct({
       physicalCallId,
-      status: Schema.TaggedUnion({ Running: {}, Completed: {}, Indeterminate: {} }),
-      authorizedAt: Schema.DateTimeUtc,
+      status: Schema.TaggedUnion({
+        Running: {},
+        Completed: {},
+        // The worker or the engine refused the batch or its reply.
+        Rejected: { reason: Schema.String },
+        Indeterminate: {},
+      }),
+      startedAt: Schema.DateTimeUtc,
       completedAt: Schema.Option(Schema.DateTimeUtc),
-      attempts: Schema.NonEmptyArray(
+      members: Schema.NonEmptyArray(
         Schema.Struct({
           logicalCallId,
           attempt: Schema.Int,
@@ -76,14 +81,17 @@ export type Measurement = { readonly resource: string; readonly amount: unknown 
 export type Outcome = Data.TaggedEnum<{
   Replied: {
     readonly replies: readonly (Result.Result<unknown, unknown> | typeof Suspended.Type)[];
-    readonly usage?: readonly Measurement[];
+    readonly usage: readonly Measurement[];
   };
   Unknown: {};
-  Rejected: { readonly error: EngineError; readonly usage?: readonly Measurement[] };
+  Rejected: { readonly cause: unknown; readonly usage: readonly Measurement[] };
 }>;
 export const Outcome = Data.taggedEnum<Outcome>();
 
 export type Reply = Extract<Outcome, { _tag: "Replied" }>["replies"][number];
+
+/** What the worker recorded, which a lost reply never says. */
+export const usageOf = (outcome: Outcome) => ("usage" in outcome ? outcome.usage : []);
 
 // The reply to the attempt at this position in its batch, if the worker sent one.
 export const replyAt = (outcome: Outcome, index: number): Reply | undefined =>
@@ -101,30 +109,30 @@ export const Stored = PhysicalCall({ output: Schema.Json, error: Schema.Json });
 export type Running = {
   readonly functionId: string;
   readonly physicalCallId: string;
-  readonly authorizedAt: DateTime.Utc;
-  readonly attempts: Execution["Service"]["attempts"];
+  readonly startedAt: DateTime.Utc;
+  readonly members: Execution["Service"]["members"];
 };
 
 export const running = (
   functionId: string,
   physicalCallId: string,
-  authorizedAt: number,
-  attempts: Arr.NonEmptyReadonlyArray<Attempt>,
+  startedAt: number,
+  batch: Arr.NonEmptyReadonlyArray<Attempt>,
 ): Running => ({
   functionId,
   physicalCallId,
-  authorizedAt: DateTime.makeUnsafe(authorizedAt),
-  attempts: Arr.map(attempts, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
+  startedAt: DateTime.makeUnsafe(startedAt),
+  members: Arr.map(batch, ({ logicalCallId, attempt }) => ({ logicalCallId, attempt })),
 });
 
 // Stored physical calls as queries see them.
 export const visible = (
   stored: Query<Omit<ReturnType<typeof PhysicalCall>["fields"], "functionId">>,
 ) =>
-  from(stored).select(({ physicalCallId, status, authorizedAt, completedAt, attempts }) => ({
+  from(stored).select(({ physicalCallId, status, startedAt, completedAt, members }) => ({
     physicalCallId,
     status,
-    authorizedAt,
+    startedAt,
     completedAt,
-    attempts,
+    members,
   }));
