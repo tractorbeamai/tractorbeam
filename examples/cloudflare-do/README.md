@@ -64,7 +64,7 @@ curl "$URL/causes"
 
 On an empty database, the classifier makes two model calls if both succeed on the first attempt. The two timeouts in trace `a` share a classification but count as separate failures. The inbox keeps the first failure for each `(traceId, callIndex)` pair. Resend any subset and the counts stay the same. Send another timeout with `traceId: "a"` and `callIndex: 3` and the timeout count rises to three without another model call. If the model finishes but the object loses the reply, a retry can incur another charge.
 
-`GET /unclassified` lists messages whose classification failed after three attempts. They're missing from `/causes`, so check this list before trusting the totals.
+`GET /unclassified` lists messages that ran out of attempts. `Failed` means the last model call reported an error. `Indeterminate` means the last attempt ended without a reply, so the outcome is unknown. Both are missing from `/causes`, so check this list before trusting the totals.
 
 ## What survives a restart
 
