@@ -61,4 +61,4 @@ On an empty database, the classifier makes two model calls if both succeed on th
 
 The object stores failures, recorded answers and unfinished work in SQLite. If Cloudflare evicts the object, the next request reopens the pipeline and resumes unfinished calls with attempts left. If the API response never reaches you, resend the failures with their original trace IDs and call indices.
 
-The pipeline allows three attempts per message. If the classifier finishes but the object loses the reply, the next attempt may incur another model charge. `GET /unclassified` lists reported classification failures. If the last attempt ends without a reply, the outcome is unknown and the message appears in neither list.
+The pipeline allows three attempts per message. If the classifier finishes but the object loses the reply, the next attempt may incur another model charge. `GET /unclassified` lists messages that ran out of attempts, which `/causes` leaves out. `Failed` means the last model call reported an error. `Indeterminate` means the last attempt ended without a reply, so the outcome is unknown.

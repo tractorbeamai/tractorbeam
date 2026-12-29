@@ -157,8 +157,8 @@ export const ExtractionCoverage = Query.from(Candidates)
   .aggregate(() => ({ traces: count() }));
 
 export const FailedExtractions = Query.from(ExtractFailures.logicalCalls)
-  .where((c) => eq(c.status._tag, "Failed"))
-  .select((c) => ({ input: c.input, error: c.status.error }));
+  .where((c) => or(eq(c.status._tag, "Failed"), eq(c.status._tag, "Indeterminate")))
+  .select((c) => ({ input: c.input, status: c.status }));
 
 const diagnosed = Query.from(Suspicious)
   .unnest((t) => ({ failure: t.findings.failures }))

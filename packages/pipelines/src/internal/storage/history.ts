@@ -9,10 +9,10 @@ import * as LogicalCall from "../execution/logicalCall.ts";
 import * as PhysicalCall from "../execution/physicalCall.ts";
 import type { View } from "../query/query.ts";
 import { parse, stringify } from "../query/value.ts";
-import { chargeTable } from "./assignments.ts";
-import { quoted } from "./query.ts";
+import { physicalCallTable } from "./assignments.ts";
+import { identifier, quoted } from "./query.ts";
 import { type Define, StorageError, write } from "./transaction.ts";
-import type { Views } from "./views.ts";
+import { literal, type Views } from "./views.ts";
 
 /** One use of a function by a query. Equal keys share a logical call. */
 export type Use = { readonly key: string; readonly input: unknown };
@@ -26,13 +26,25 @@ type NewLogicalCall = {
 
 type NewRequest = { readonly memoKey: string; readonly input: Schema.Json };
 
-/** How one attempt of a physical call ended, with its answer or declared failure. */
-export type Ended = LogicalCall.Settled & { readonly result?: Schema.Json };
+/** What a worker said about one member, with its answer or declared failure. */
+export type Reply = {
+  readonly status: LogicalCall.Settled["status"];
+  readonly result?: Schema.Json;
+};
+
+/** How a physical call ended. */
+export type Ended =
+  | { readonly status: "Completed"; readonly completedAt: number }
+  | { readonly status: "Rejected"; readonly completedAt: number; readonly reason: string }
+  | { readonly status: "Indeterminate" };
 
 type RequestResult = NonNullable<PhysicalCall.Attempt["results"]>[number];
 
 /** The columns of an inbox's table that hold each row's key and insert position. */
 export type InputKeys = { readonly id: string; readonly key: string; readonly position: string };
+
+// Stored milliseconds as the canonical JSON of a UTC time.
+const utc = (at: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', ${at} / 1000.0, 'unixepoch')`;
 
 const system = (kind: string, pipeline: string) =>
   `tb_${kind}/${pipeline.replaceAll("%", "%25").replaceAll("/", "%2F")}`;
@@ -85,11 +97,11 @@ export type Ready = Omit<LogicalCallRow, "since"> & {
 type RunningRow = {
   readonly physicalCallId: string;
   readonly functionId: string;
-  readonly authorizedAt: string;
-  readonly attempts: string;
+  readonly startedAt: number;
+  readonly members: string;
 };
 
-const decodeAttempts = PhysicalCall.executionFields.attempts.pipe(
+const decodeMembers = PhysicalCall.executionFields.members.pipe(
   Schema.fromJsonString,
   Schema.decodeEffect,
 );
@@ -98,8 +110,8 @@ const running = Effect.fnUntraced(function* (row: RunningRow) {
   const physicalCall: PhysicalCall.Running = {
     functionId: row.functionId,
     physicalCallId: row.physicalCallId,
-    authorizedAt: DateTime.makeUnsafe(row.authorizedAt),
-    attempts: yield* decodeAttempts(row.attempts),
+    startedAt: DateTime.makeUnsafe(row.startedAt),
+    members: yield* decodeMembers(row.members),
   };
 
   return physicalCall;
@@ -109,6 +121,7 @@ export type ResourceHistory = ReadonlyMap<
   string,
   {
     physicalCalls: { id: string; schema: Schema.Schema<unknown> };
+    charges: { id: string };
     observations: { id: string };
   }
 >;
@@ -125,19 +138,18 @@ export const make = Effect.fnUntraced(function* (
     functions: system("functions", pipeline),
     logicalCalls: system("logicalCalls", pipeline),
     logicalCallsByFunction: system("logicalCallsByFunction", pipeline),
-    physicalCalls: system("physicalCalls", pipeline),
-    attempts: system("attempts", pipeline),
-    attemptsByLogicalCall: system("attemptsByLogicalCall", pipeline),
-    runningAttempts: system("runningAttempts", pipeline),
-    successes: system("successes", pipeline),
+    logicalCallsWithoutOutcome: system("logicalCallsWithoutOutcome", pipeline),
+    stoppedLogicalCalls: system("stoppedLogicalCalls", pipeline),
+    members: system("members", pipeline),
+    membersByLogicalCall: system("membersByLogicalCall", pipeline),
+    runningMembers: system("runningMembers", pipeline),
     requests: system("requests", pipeline),
     requestsByParent: system("requestsByParent", pipeline),
     requestsByChild: system("requestsByChild", pipeline),
     logicalCallStatus: system("logicalCallStatus", pipeline),
-    unansweredLogicalCalls: system("unansweredLogicalCalls", pipeline),
     unfinishedLogicalCalls: system("unfinishedLogicalCalls", pipeline),
     logicalCallWaits: system("logicalCallWaits", pipeline),
-    runningPhysicalCalls: system("runningPhysicalCalls", pipeline),
+    unsettledPhysicalCalls: system("unsettledPhysicalCalls", pipeline),
   };
 
   const history = relations(pipeline);
@@ -148,12 +160,13 @@ export const make = Effect.fnUntraced(function* (
     names.functions,
     `(
   functionId TEXT PRIMARY KEY,
-  outbox     INTEGER NOT NULL
+  kind       TEXT NOT NULL
 )`,
   );
 
-  // Every logical call to a function and every delivery to an outbox. The engine stops one
-  // that it can't dispatch until the pipeline reopens.
+  // Every logical call to a function and every delivery to an outbox. Its outcome is written
+  // once, when no attempt can follow. The engine stops one that it can't dispatch until the
+  // pipeline reopens.
   yield* define(
     "TABLE",
     names.logicalCalls,
@@ -165,6 +178,7 @@ export const make = Effect.fnUntraced(function* (
   input         TEXT NOT NULL,
   since         INTEGER,
   readyAt       REAL NOT NULL,
+  outcome       TEXT,
   stopReason    TEXT,
   trace         TEXT
 )`,
@@ -177,20 +191,22 @@ export const make = Effect.fnUntraced(function* (
   );
 
   yield* define(
-    "TABLE",
-    names.physicalCalls,
-    `(
-  physicalCallId TEXT PRIMARY KEY,
-  authorizedAt   TEXT NOT NULL,
-  completedAt    TEXT
-)`,
+    "INDEX",
+    names.logicalCallsWithoutOutcome,
+    `ON ${q("logicalCalls")} (outcome) WHERE outcome IS NULL`,
   );
 
-  // One row for each member of a physical call. An attempt that failed or lost its reply is
-  // final unless it has a time to retry. A resumed attempt keeps its number.
+  yield* define(
+    "INDEX",
+    names.stoppedLogicalCalls,
+    `ON ${q("logicalCalls")} (logicalCallId) WHERE stopReason IS NOT NULL`,
+  );
+
+  // One row for each member of a physical call, with the worker's reply to it. A resumed
+  // attempt keeps its number.
   yield* define(
     "TABLE",
-    names.attempts,
+    names.members,
     `(
   sequence       INTEGER PRIMARY KEY,
   physicalCallId TEXT NOT NULL,
@@ -199,27 +215,20 @@ export const make = Effect.fnUntraced(function* (
   attempt        INTEGER NOT NULL,
   status         TEXT NOT NULL,
   result         TEXT,
-  retryAt        REAL,
   UNIQUE (physicalCallId, member)
 )`,
   );
 
   yield* define(
     "INDEX",
-    names.attemptsByLogicalCall,
-    `ON ${q("attempts")} (logicalCallId, sequence)`,
+    names.membersByLogicalCall,
+    `ON ${q("members")} (logicalCallId, sequence)`,
   );
 
   yield* define(
     "INDEX",
-    names.runningAttempts,
-    `ON ${q("attempts")} (physicalCallId) WHERE status = 'Running'`,
-  );
-
-  yield* define(
-    "INDEX",
-    names.successes,
-    `ON ${q("attempts")} (logicalCallId) WHERE status = 'Succeeded'`,
+    names.runningMembers,
+    `ON ${q("members")} (physicalCallId) WHERE status = 'Running'`,
   );
 
   // The children that suspended logical calls asked for, in order. Different inputs can share
@@ -244,35 +253,27 @@ export const make = Effect.fnUntraced(function* (
 
   yield* define("INDEX", names.requestsByChild, `ON ${q("requests")} (childLogicalCallId)`);
 
-  // A logical call has the status of its last attempt, unless it has none, waits to retry
-  // or can't be dispatched.
+  // A logical call without an outcome has the status of its last attempt, unless it has none,
+  // waits to retry or can't be dispatched.
   yield* define(
     "VIEW",
     names.logicalCallStatus,
     `AS
 SELECT
   l.sequence, l.logicalCallId, l.memoKey, l.functionId, l.input, l.since, l.trace, l.stopReason,
-  coalesce(a.retryAt, l.readyAt) AS readyAt,
+  l.outcome, l.readyAt,
   coalesce(a.attempt, 0) AS attempt,
   a.physicalCallId, a.status AS attemptStatus, a.result,
   CASE
     WHEN l.stopReason IS NOT NULL THEN 'Stopped'
-    WHEN a.retryAt IS NOT NULL THEN 'Retrying'
+    WHEN l.outcome IS NOT NULL THEN l.outcome
+    WHEN a.status IN ('Failed', 'Indeterminate') THEN 'Retrying'
     ELSE coalesce(a.status, 'Queued')
   END AS status
 FROM ${q("logicalCalls")} AS l
-LEFT JOIN ${q("attempts")} AS a ON a.sequence = (
-  SELECT max(sequence) FROM ${q("attempts")} WHERE logicalCallId = l.logicalCallId
+LEFT JOIN ${q("members")} AS a ON a.sequence = (
+  SELECT max(sequence) FROM ${q("members")} WHERE logicalCallId = l.logicalCallId
 )`,
-  );
-
-  yield* define(
-    "VIEW",
-    names.unansweredLogicalCalls,
-    `AS
-SELECT logicalCallId FROM ${q("logicalCalls")}
-EXCEPT
-SELECT logicalCallId FROM ${q("attempts")} WHERE status = 'Succeeded'`,
   );
 
   // The logical calls without an outcome. The unary plus keeps SQLite from reading every
@@ -283,8 +284,7 @@ SELECT logicalCallId FROM ${q("attempts")} WHERE status = 'Succeeded'`,
     `AS
 SELECT *
 FROM ${q("logicalCallStatus")}
-WHERE logicalCallId IN (SELECT logicalCallId FROM ${q("unansweredLogicalCalls")})
-  AND status NOT IN ('Succeeded', 'Failed', 'Indeterminate')
+WHERE outcome IS NULL
   AND +functionId IN (SELECT functionId FROM ${q("functions")})`,
   );
 
@@ -301,18 +301,18 @@ JOIN ${q("requests")} AS r
 WHERE u.status = 'Suspended'`,
   );
 
-  // Every member of a physical call is an attempt at a logical call to the same function.
+  // The physical calls whose members have no reply or outcome yet. One that isn't `Running` lost
+  // its worker while the pipeline was closed.
   yield* define(
     "VIEW",
-    names.runningPhysicalCalls,
+    names.unsettledPhysicalCalls,
     `AS
-SELECT p.physicalCallId, l.functionId, p.authorizedAt, json_group_array(
+SELECT p.physicalCallId, p.functionId, p.startedAt, p.status, json_group_array(
   json_object('logicalCallId', a.logicalCallId, 'attempt', a.attempt) ORDER BY a.member
-) AS attempts
-FROM ${q("attempts")} AS a
-JOIN ${q("physicalCalls")} AS p ON p.physicalCallId = a.physicalCallId
-JOIN ${q("logicalCalls")} AS l ON l.logicalCallId = a.logicalCallId
-WHERE a.status = 'Running' AND l.functionId IN (SELECT functionId FROM ${q("functions")})
+) AS members
+FROM ${q("members")} AS a
+JOIN ${physicalCallTable.id} AS p ON p.physicalCallId = a.physicalCallId
+WHERE a.status = 'Running' AND p.functionId IN (SELECT functionId FROM ${q("functions")})
 GROUP BY a.physicalCallId`,
   );
 
@@ -321,14 +321,10 @@ GROUP BY a.physicalCallId`,
     "VIEW",
     history.physicalCalls.id,
     `AS
-SELECT l.functionId, p.physicalCallId, p.authorizedAt,
-  '{"_tag":"' || CASE
-    WHEN p.completedAt IS NOT NULL THEN 'Completed'
-    WHEN first.status = 'Running' THEN 'Running'
-    ELSE 'Indeterminate'
-  END || '"}' AS status,
+SELECT p.functionId, p.physicalCallId, ${utc("p.startedAt")} AS startedAt,
+  '{"_tag":"' || p.status || '"' || coalesce(',"reason":' || p.reason, '') || '}' AS status,
   CASE WHEN p.completedAt IS NULL THEN '{"_tag":"None"}'
-    ELSE '{"_tag":"Some","value":"' || p.completedAt || '"}' END AS completedAt,
+    ELSE '{"_tag":"Some","value":"' || ${utc("p.completedAt")} || '"}' END AS completedAt,
   (
     SELECT '[' || group_concat(
       '{"attempt":' || a.attempt || ',"logicalCallId":"' || a.logicalCallId || '","result":'
@@ -337,23 +333,20 @@ SELECT l.functionId, p.physicalCallId, p.authorizedAt,
         WHEN 'Failed' THEN '{"_tag":"Some","value":{"_tag":"Failure","failure":' || a.result || '}}'
         ELSE '{"_tag":"None"}'
       END || '}', ',' ORDER BY a.member) || ']'
-    FROM ${q("attempts")} AS a WHERE a.physicalCallId = p.physicalCallId
-  ) AS attempts
-FROM ${q("physicalCalls")} AS p
-JOIN ${q("attempts")} AS first ON first.physicalCallId = p.physicalCallId AND first.member = 0
-JOIN ${q("logicalCalls")} AS l ON l.logicalCallId = first.logicalCallId`,
+    FROM ${q("members")} AS a WHERE a.physicalCallId = p.physicalCallId
+  ) AS members
+FROM ${physicalCallTable.id} AS p
+WHERE p.pipeline = ${literal(pipeline)}`,
   );
 
   yield* define(
     "VIEW",
     history.answers.id,
     `AS
-SELECT l.functionId, l.memoKey AS key, a.status = 'Succeeded' AS succeeded,
-  coalesce(a.result, 'null') AS value
-FROM ${q("logicalCalls")} AS l
-JOIN ${q("attempts")} AS a ON a.logicalCallId = l.logicalCallId
-WHERE a.status IN ('Succeeded', 'Failed', 'Indeterminate') AND a.retryAt IS NULL
-  AND l.stopReason IS NULL`,
+SELECT functionId, memoKey AS key, outcome = 'Succeeded' AS succeeded,
+  coalesce(result, 'null') AS value
+FROM ${q("logicalCallStatus")}
+WHERE outcome IS NOT NULL`,
   );
 
   // Only a delivery shows why it is retrying. Created last, so a file that has it has
@@ -369,7 +362,7 @@ SELECT s.functionId, s.logicalCallId, s.memoKey, s.input, s.attempt,
     WHEN 'Stopped' THEN ',"reason":' || s.stopReason
     WHEN 'Retrying' THEN (
       SELECT ',"error":' || coalesce(s.result, '"No acknowledgement"')
-      FROM ${q("functions")} WHERE functionId = s.functionId AND outbox
+      FROM ${q("functions")} WHERE functionId = s.functionId AND kind = 'Outbox'
     )
   END, '') || '}' AS status
 FROM ${q("logicalCallStatus")} AS s`,
@@ -383,23 +376,21 @@ FROM ${q("logicalCallStatus")} AS s`,
   // the two independently, including starts for which no worker ever replied.
   const resourceCalls: string[] = [];
 
-  for (const [name, { physicalCalls, observations }] of resources) {
-    const charges = quoted(chargeTable(`@tractorbeam/pipelines/Resource/${name}`));
-
+  for (const { charges, physicalCalls, observations } of resources.values()) {
     const exists = yield* define(
       "VIEW",
       physicalCalls.id,
       `AS
-SELECT p.physicalCallId, p.functionId, p.authorizedAt AS startedAt, p.status,
+SELECT p.physicalCallId, p.functionId, p.startedAt, p.status,
   '[' || group_concat(
     '{"attempt":' || a.attempt || ',"logicalCallId":"' || a.logicalCallId || '","request":' || c.request || '}',
-    ',' ORDER BY c.member) || ']' AS attempts,
+    ',' ORDER BY c.member) || ']' AS members,
   (SELECT '[' || coalesce(group_concat(u.amount, ',' ORDER BY u.sequence), '') || ']'
-   FROM ${quoted(observations.id)} AS u WHERE u.physicalCallId = p.physicalCallId) AS usage
-FROM ${charges} AS c
-JOIN ${q("attempts")} AS a ON a.physicalCallId = c.physicalCallId AND a.member = c.member
-JOIN ${quoted(history.physicalCalls.id)} AS p ON p.physicalCallId = c.physicalCallId
-WHERE c.pipeline = '${pipeline.replaceAll("'", "''")}'
+   FROM ${quoted(observations.id)} AS u
+   WHERE u.${identifier("physicalCallId")} = p.physicalCallId) AS usage
+FROM ${quoted(history.physicalCalls.id)} AS p
+JOIN ${quoted(charges.id)} AS c ON c.${identifier("physicalCallId")} = p.physicalCallId
+JOIN ${q("members")} AS a ON a.physicalCallId = p.physicalCallId AND a.member = c.member
 GROUP BY p.physicalCallId`,
     );
 
@@ -411,14 +402,12 @@ GROUP BY p.physicalCallId`,
   const {
     functions,
     logicalCalls,
-    physicalCalls,
-    attempts,
+    members,
     requests,
     logicalCallStatus,
-    unansweredLogicalCalls,
     unfinishedLogicalCalls,
     logicalCallWaits,
-    runningPhysicalCalls,
+    unsettledPhysicalCalls,
   } = Rec.map(names, (name) => sql.literal(quoted(name)));
 
   const ids = (rows: readonly { readonly logicalCallId: string }[]) =>
@@ -590,10 +579,9 @@ GROUP BY p.physicalCallId`,
           )
           AND (u.functionId, u.sequence) NOT IN (
             SELECT l.functionId, min(l.sequence)
-            FROM ${unansweredLogicalCalls} AS n
-            JOIN ${logicalCalls} AS l ON l.logicalCallId = n.logicalCallId
+            FROM ${logicalCalls} AS l
             JOIN ${functions} AS f ON f.functionId = l.functionId
-            WHERE f.outbox
+            WHERE f.kind = 'Outbox' AND l.outcome IS NOT 'Succeeded'
             GROUP BY l.functionId
           )
           AND u.memoKey NOT IN (
@@ -685,16 +673,21 @@ GROUP BY p.physicalCallId`,
     /** Records a start, with an attempt for each logical call in the batch. */
     createPhysicalCall: Effect.fnUntraced(function* ({
       physicalCallId,
-      authorizedAt,
-      attempts: started,
+      functionId,
+      startedAt,
+      members: started,
     }: PhysicalCall.Running) {
-      yield* write(sql`
-        INSERT INTO ${physicalCalls} (physicalCallId, authorizedAt)
-        VALUES (${physicalCallId}, ${DateTime.formatIso(authorizedAt)})`);
+      yield* write(
+        sql`
+          INSERT INTO tb_physicalCalls (physicalCallId, pipeline, functionId, startedAt, status)
+          VALUES (${physicalCallId}, ${pipeline}, ${functionId},
+            ${DateTime.toEpochMillis(startedAt)}, 'Running')`,
+        physicalCallTable.id,
+      );
 
       yield* write(
         sql`
-          INSERT INTO ${attempts} (physicalCallId, member, logicalCallId, attempt, status)
+          INSERT INTO ${members} (physicalCallId, member, logicalCallId, attempt, status)
           SELECT ${physicalCallId}, key, value ->> 'logicalCallId', value ->> 'attempt', 'Running'
           FROM json_each(${stringify(started)})
           ORDER BY key`,
@@ -707,56 +700,50 @@ GROUP BY p.physicalCallId`,
     /** The physical call that a worker is reporting on, if it's still running. */
     getRunningPhysicalCall: Effect.fnUntraced(function* (physicalCallId: string) {
       const [found] = yield* sql<RunningRow>`
-        SELECT * FROM ${runningPhysicalCalls} WHERE physicalCallId = ${physicalCallId}`;
+        SELECT * FROM ${unsettledPhysicalCalls}
+        WHERE physicalCallId = ${physicalCallId} AND status = 'Running'`;
 
       return found && (yield* running(found));
     }, StorageError.refail),
 
-    /** The physical calls that hold a slot. */
-    listRunningPhysicalCalls: StorageError.refail(
-      sql<Pick<RunningRow, "physicalCallId">>`SELECT physicalCallId FROM ${runningPhysicalCalls}`,
-    ),
-
-    /**
-     * Records how a physical call's attempts ended, in order. One that lost its reply has
-     * no completion time.
-     */
+    /** Records how a physical call ended, and the reply to each of its members, in order. */
     updatePhysicalCall: Effect.fnUntraced(function* (
       physicalCallId: string,
-      completedAt: number | undefined,
-      ended: readonly Ended[],
+      ended: Ended,
+      replies: readonly Reply[],
     ) {
-      const at =
-        completedAt === undefined ? null : DateTime.formatIso(DateTime.makeUnsafe(completedAt));
-
-      const outcomes = yield* views.toJson(ended);
-
-      yield* write(sql`
-        UPDATE ${physicalCalls} SET completedAt = ${at} WHERE physicalCallId = ${physicalCallId}`);
+      const rows = yield* views.toJson(replies);
 
       yield* write(
         sql`
-          UPDATE ${attempts} SET
-            status = e.value ->> 'status', result = e.value -> 'result',
-            retryAt = e.value ->> 'retryAt'
-          FROM json_each(${outcomes}) AS e
+          UPDATE tb_physicalCalls SET
+            status = ${ended.status},
+            reason = ${"reason" in ended ? stringify(ended.reason) : null},
+            completedAt = ${"completedAt" in ended ? ended.completedAt : null}
+          WHERE physicalCallId = ${physicalCallId}`,
+        physicalCallTable.id,
+      );
+
+      yield* write(
+        sql`
+          UPDATE ${members} SET status = e.value ->> 'status', result = e.value -> 'result'
+          FROM json_each(${rows}) AS e
           WHERE physicalCallId = ${physicalCallId} AND member = e.key`,
         ...outcome,
       );
     }),
 
-    /** Changes how these logical calls' last attempts ended, and when they can retry, if they can. */
-    updateLastAttempts: Effect.fnUntraced(function* (
-      ended: readonly (LogicalCall.Settled & { readonly logicalCallId: string })[],
+    /** Gives each of these logical calls its outcome, or the time of its next attempt. */
+    settleLogicalCalls: Effect.fnUntraced(function* (
+      settled: readonly (LogicalCall.Settled & { readonly logicalCallId: string })[],
     ) {
       yield* write(
         sql`
-          UPDATE ${attempts} SET status = e.value ->> 'status', retryAt = e.value ->> 'retryAt'
-          FROM json_each(${stringify(ended)}) AS e
-          WHERE sequence = (
-            SELECT max(a.sequence) FROM ${attempts} AS a
-            WHERE a.logicalCallId = e.value ->> 'logicalCallId'
-          )`,
+          UPDATE ${logicalCalls} SET
+            outcome = iif(e.value ->> 'retryAt' IS NULL, e.value ->> 'status', NULL),
+            readyAt = coalesce(e.value ->> 'retryAt', readyAt)
+          FROM json_each(${stringify(settled)}) AS e
+          WHERE logicalCallId = e.value ->> 'logicalCallId'`,
         ...outcome,
       );
     }),
@@ -777,7 +764,7 @@ GROUP BY p.physicalCallId`,
       let last = 0;
 
       for (const { id, position } of inboxes) {
-        const [inbox, since] = [id, position].map((name) => sql.literal(quoted(name)));
+        const [inbox, since] = [quoted(id), identifier(position)].map(sql.literal);
 
         const [found] = yield* sql<{ position: number | null }>`
           SELECT max(${since!}) AS position FROM ${inbox!}`;
@@ -793,7 +780,9 @@ GROUP BY p.physicalCallId`,
       { id, key, position }: InputKeys,
       keys: readonly (string | null)[],
     ) {
-      const [inbox, inputKey, since] = [id, key, position].map((name) => sql.literal(quoted(name)));
+      const [inbox, inputKey, since] = [quoted(id), identifier(key), identifier(position)].map(
+        sql.literal,
+      );
 
       return yield* sql<{ place: number; since: number }>`
         SELECT k.key AS place, r.${since!} AS since
@@ -853,9 +842,17 @@ GROUP BY p.physicalCallId`,
       };
     }),
 
+    /** Whether any logical call is stopped. */
+    hasStoppedLogicalCall: Effect.map(
+      StorageError.refail(sql`SELECT 1 FROM ${logicalCalls} WHERE stopReason IS NOT NULL LIMIT 1`),
+      (found) => found.length > 0,
+    ),
+
     /** The stopped logical call that keeps these from finishing, if any. */
     getBlockingStoppedLogicalCall: Effect.fnUntraced(function* (waiting: readonly string[]) {
-      const [found] = yield* sql<Pick<LogicalCallRow, "logicalCallId">>`
+      const [found] = yield* sql<
+        Pick<LogicalCallRow, "logicalCallId" | "functionId"> & { stopReason: string }
+      >`
         WITH RECURSIVE reached (id) AS (
           SELECT value FROM json_each(${stringify(waiting)})
           UNION
@@ -863,27 +860,35 @@ GROUP BY p.physicalCallId`,
           FROM reached
           CROSS JOIN ${logicalCallWaits} AS w ON w.parentLogicalCallId = reached.id
         )
-        SELECT logicalCallId
+        SELECT logicalCallId, functionId, stopReason
         FROM ${unfinishedLogicalCalls}
         WHERE status = 'Stopped' AND logicalCallId IN (SELECT id FROM reached)
         ORDER BY sequence
         LIMIT 1`;
 
-      return found?.logicalCallId;
+      return (
+        found && {
+          logicalCallId: found.logicalCallId,
+          functionId: found.functionId,
+          reason: parse(found.stopReason) as string,
+        }
+      );
     }, StorageError.refail),
 
     // ---- Opening a pipeline ----
 
     /** Records which functions and outboxes the pipeline declares. */
     setFunctions: Effect.fnUntraced(function* (
-      declared: readonly { readonly id: string; readonly outbox: boolean }[],
+      declared: readonly Pick<LogicalCall.Procedure, "id" | "kind">[],
     ) {
       yield* write(sql`DELETE FROM ${functions}`);
 
       yield* write(
         sql`
-        INSERT INTO ${functions} (functionId, outbox)
-        SELECT value ->> 'id', value ->> 'outbox' FROM json_each(${stringify(declared)})`,
+        INSERT INTO ${functions} (functionId, kind)
+        SELECT value ->> 'id', value ->> 'kind' FROM json_each(${stringify(
+          declared.map(({ id, kind }) => ({ id, kind })),
+        )})`,
         history.logicalCalls.id,
       );
     }),
@@ -909,8 +914,7 @@ GROUP BY p.physicalCallId`,
 
     /** The physical calls that lost their worker. */
     listInterruptedPhysicalCalls: sql<RunningRow>`
-      SELECT * FROM ${runningPhysicalCalls} AS p
-      WHERE NOT EXISTS (SELECT 1 FROM tb_leases WHERE physicalCallId = p.physicalCallId)`.pipe(
+      SELECT * FROM ${unsettledPhysicalCalls} WHERE status <> 'Running'`.pipe(
       Effect.flatMap(Effect.forEach(running, { concurrency: 1 })),
       StorageError.refail,
     ),

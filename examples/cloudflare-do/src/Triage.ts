@@ -1,4 +1,4 @@
-import { Ai, count, eq, Inbox, Pipeline, Query, View } from "@tractorbeam/pipelines";
+import { Ai, count, eq, Inbox, or, Pipeline, Query, View } from "@tractorbeam/pipelines";
 import * as Schema from "effect/Schema";
 
 // An agent harness reports each tool call that failed.
@@ -35,10 +35,10 @@ export const Causes = View.make("Causes", {
     .aggregate(() => ({ failures: count() })),
 });
 
-// Messages missing from Causes because their classification failed.
+// Messages missing from Causes because their classification failed or never replied.
 export const Unclassified = Query.from(Classify.logicalCalls)
-  .where((c) => eq(c.status._tag, "Failed"))
-  .select((c) => ({ message: c.input, error: c.status.error }));
+  .where((c) => or(eq(c.status._tag, "Failed"), eq(c.status._tag, "Indeterminate")))
+  .select((c) => ({ message: c.input, status: c.status }));
 
 export const Triage = Pipeline.make("Triage", {
   inboxes: [Failures],

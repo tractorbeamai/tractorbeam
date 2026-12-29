@@ -4,7 +4,7 @@ import * as Layer from "effect/Layer";
 import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcTest from "effect/rpc/RpcTest";
 
-import type { Procedure } from "./protocol.ts";
+import type { AnyRpc } from "./protocol.ts";
 import * as WorkerProtocol from "./protocol.ts";
 import * as Worker from "./worker.ts";
 
@@ -18,11 +18,11 @@ export class Client extends Context.Service<Client>()(
 }
 
 // One outbound slot. Keep both clients and the handler layer alive across takes.
-const runWorker = Effect.fnUntraced(function* <R extends Procedure, E, Services>(
+const runWorker = Effect.fnUntraced(function* <R extends AnyRpc, E, Services>(
   worker: Worker.Worker<R, E, Services>,
 ) {
   const engine = yield* Client;
-  const handlers = yield* Layer.build(worker[Worker.Handlers]);
+  const handlers = yield* Layer.build(Worker.remoteHandlers(worker));
   const group = worker[Worker.Rpcs];
 
   const invoke = yield* RpcTest.makeClient(group, { flatten: true }).pipe(
@@ -35,6 +35,6 @@ const runWorker = Effect.fnUntraced(function* <R extends Procedure, E, Services>
   );
 }, Effect.scoped);
 
-export function run<S extends Worker.Source<Procedure>>(source: S) {
+export function run<S extends Worker.Source<AnyRpc>>(source: S) {
   return runWorker(Worker.from(source));
 }

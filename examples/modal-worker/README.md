@@ -73,7 +73,7 @@ The function stops its container after two idle minutes, so you stop paying for 
 
 Cloudflare ends the object's request to Modal if no response arrives within 125 seconds. Each attempt therefore gives up after two minutes, and the pipeline tries again while the container keeps loading. Six attempts allow about 12 minutes, longer than the 10 minutes a container has to start. If your model needs more, raise `startupTimeout` in [Classifier.ts](src/Classifier.ts), the number of health checks in [ClassifierServer.ts](src/ClassifierServer.ts) and `maxAttempts` in [Triage.ts](src/Triage.ts). Leave the two-minute `timeout` alone.
 
-If vLLM exits while it's starting, the server stops its container, Modal starts another and the pipeline keeps trying. A model that can never start, such as one too large for the GPU, uses up the attempts. Check the function's logs in Modal if messages appear in neither list.
+If vLLM exits while it's starting, the server stops its container, Modal starts another and the pipeline keeps trying. A model that can never start, such as one too large for the GPU, uses up the attempts. Check the function's logs in Modal if `/unclassified` lists messages as `Indeterminate`.
 
 This example uses a Modal Function because a Modal Server answers `503` until a container is ready, which would use up the attempts in seconds.
 
@@ -81,7 +81,7 @@ This example uses a Modal Function because a Modal Server answers `503` until a 
 
 The object stores failures, recorded answers and unfinished work in SQLite. It tries again when a model call fails, the connection to the function drops or Modal returns `502`, `503` or `504`. Modal may still run a request that the pipeline gave up on, so one message can use the GPU more than once.
 
-`GET /unclassified` lists messages whose classification failed. If the last attempt ends without a reply, the outcome is unknown and the message appears in neither list.
+`GET /unclassified` lists messages that ran out of attempts, which `/causes` leaves out. `Failed` means the last model call reported an error. `Indeterminate` means the last attempt ended without a reply, so the outcome is unknown.
 
 If Modal answers with any other HTTP error, such as `401` or `500`, the classification stops and the API returns an error. Later sends of that message fail too until the object restarts. Fix the cause, then redeploy. The next request resumes any classification with attempts left.
 

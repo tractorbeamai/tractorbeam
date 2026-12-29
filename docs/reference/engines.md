@@ -110,11 +110,11 @@ const Model = Resource.make("Model", {
 });
 ```
 
-Declare `resources: (row) => [Model.request({ tokens: row.estimatedTokens })]` on the function and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.recordUsage({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `usage` schema, `recordUsage` accepts the same fields as `request`. The [AI helpers](ai.md#track-provider-tokens) can record counts automatically.
+Declare `resources: (row) => [Model.request({ tokens: row.estimatedTokens })]` on the function, list `resources: [Model]` on the pipeline and provide `Model.layer()` to the engine. Inside the handler, call `yield* Model.recordUsage({ inputTokens: 750, outputTokens: 80 })` with the provider's counts. If you omit the `usage` schema, `recordUsage` accepts the same fields as `request`. The [AI helpers](ai.md#track-provider-tokens) can record counts automatically.
 
 ```ts
 const requested = Query.from(Model.physicalCalls)
-  .unnest((c) => ({ member: c.attempts }))
+  .unnest((c) => ({ member: c.members }))
   .groupBy((c) => ({ physicalCallId: c.physicalCallId }))
   .aggregate((c) => ({ estimated: Query.sum(c.member.request.tokens) }));
 
@@ -137,18 +137,18 @@ const comparison = Query.from(requested)
   }));
 ```
 
-Start with `Model.physicalCalls` to see every batch that used this resource in this pipeline, even if other pipelines share the budget. Each row has `physicalCallId`, `functionId`, `startedAt`, `status` (`Running`, `Completed` or `Indeterminate` in `status._tag`) and two arrays:
+Start with `Model.physicalCalls` to see every batch that used this resource in this pipeline, even if other pipelines share the budget. Each row has `physicalCallId`, `functionId`, `startedAt`, `status` (`Running`, `Completed`, `Rejected` or `Indeterminate` in `status._tag`) and two arrays:
 
-- `attempts` has one `{ logicalCallId, attempt, request }` per input. The request holds the estimate charged when the batch started.
+- `members` has one `{ logicalCallId, attempt, request }` per input. The request holds the estimate charged when the batch started.
 - `usage` contains the amounts passed to `recordUsage`, such as `[{ inputTokens: 750, outputTokens: 80 }]`. A measurement can cover the entire batch.
 
 Aggregate the arrays separately before joining on `physicalCallId`. Expanding three inputs and two observations together produces six rows and triples the measured total. The left join also keeps starts with no measurements. If you only need observations, `Model.usage` gives you one `{ physicalCallId, functionId, sequence, amount }` per measurement. `sequence` distinguishes repeated measurements in one call.
 
-Each call to `recordUsage` on a declared resource adds one row when the engine accepts the worker's reply, even if the function returned a typed failure. A retry can add more rows. Reusing an answer or redelivering the same completion adds none. A lost reply can leave no usage record.
+Each call to `recordUsage` on a declared resource adds one row when the engine accepts the worker's reply, even if the function returned a typed failure or died. A retry can add more rows. Reusing an answer or redelivering the same completion adds none. A lost reply can leave no usage record.
 
 Use `null` for an unknown count and zero only for a reported zero. For each numeric field, `inspect --json` shows how many usage rows exist (`records`), how many contain a value (`measured`) and the sum of known values (`total`).
 
-If a local handler records usage for an undeclared resource, only the current run's `Pipeline.withReport` includes it.
+A function can record usage only for the resources it declares. Recording it for another one is a defect, because history would have nowhere to keep the amount.
 
 ## Choose local storage
 
@@ -175,7 +175,7 @@ If you assemble a [worker](worker.md) separately, pass it instead of `Analytics`
 
 ## Share a quota across functions
 
-If two functions use the same model account, giving each one the account's full quota can double your request rate. Declare one resource and include `resources: [Inference]` beside `run` in both implementations. Supply the limits when you build the engine so you can use different quotas in development and production.
+If two functions use the same model account, giving each one the account's full quota can double your request rate. Declare one resource and include `resources: [Inference]` beside `run` in both implementations. List it under `resources` in the [pipeline](pipeline.md#declare-a-pipeline) too. Supply the limits when you build the engine so you can use different quotas in development and production.
 
 ```ts
 import { Resource } from "@tractorbeam/pipelines";
@@ -230,11 +230,11 @@ For a custom rule, `Resource.policy` builds a query over the resource across **a
 | --- | --- | --- |
 | `batch` | Each proposed input | `{ request }` |
 | `queued` | Each queued input | `{ request }` |
-| `running` | Each physical call holding a slot | `{ physicalCallId, startedAt, attempts: [{ request }] }` |
-| `physicalCalls` | Each physical call that started, including running calls | `{ physicalCallId, startedAt, attempts: [{ request }] }` |
+| `running` | Each physical call holding a slot | `{ sequence, physicalCallId, startedAt, members: [{ request }] }` |
+| `physicalCalls` | Each physical call that started, including running calls | `{ sequence, physicalCallId, startedAt, members: [{ request }] }` |
 | `clock` | The current time in milliseconds | `{ now }` |
 
-Count rows in `running` to measure occupied slots. To measure tokens reserved by those calls, expand `attempts` and sum `request.tokens`. Return exactly one row with one or more of these columns:
+`sequence` numbers physical calls in the order the engine started them, across pipelines. Count rows in `running` to measure occupied slots. To measure tokens reserved by those calls, expand `members` and sum `request.tokens`. Return exactly one row with one or more of these columns:
 
 | Column | Effect |
 | --- | --- |
@@ -261,7 +261,7 @@ The name in `Resource.make("Inference", ...)` identifies the resource within the
 
 ## Function attempts
 
-The [function's timeout and retry policy](fn.md#implementation-options) applies wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one physical call. It doesn't set a deadline for the entire evaluation.
+A function's [timeout](fn.md#implementation-options) and [retry policy](fn.md#declaration-options) apply wherever you run it. The defaults are one attempt and no timeout. A timeout limits how long the engine waits for one physical call. It doesn't set a deadline for the entire evaluation.
 
 | Deployment | What to allow for |
 | --- | --- |

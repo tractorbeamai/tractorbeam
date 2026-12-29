@@ -17,7 +17,7 @@ To decide what to do next, you need to know how far each operation got. The engi
 
 If you might lose the reply, [key the inbox](../reference/inbox.md#identify-a-record) by document ID and revision. You can resend a page of documents, even if the page now includes new edits. The engine accepts each revision once. Without a key it appends every occurrence.
 
-If the extractor stops halfway through a document, the engine may have no answer to reuse. The function's [retry policy](../reference/fn.md#implementation-options) determines whether it can try again. The provider may already have done the work, so a second attempt can cost money even if you only see one answer.
+If the extractor stops halfway through a document, the engine may have no answer to reuse. The function's [retry policy](../reference/fn.md#declaration-options) determines whether it can try again. The provider may already have done the work, so a second attempt can cost money even if you only see one answer.
 
 If the engine recorded the title but the search index didn't acknowledge the write, the outbox can deliver the changes again without rerunning extraction. The index might already have applied them. That's why the outbox sends the same delivery ID on every attempt.
 

@@ -7,11 +7,11 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 
 import { layerAssignments } from "../src/internal/local/engine.ts";
-import { Control, type Procedure } from "../src/internal/worker/protocol.ts";
-import type { Worker } from "../src/internal/worker/worker.ts";
+import { Control, type AnyRpc } from "../src/internal/worker/protocol.ts";
+import { Bindings, Resources, type Worker } from "../src/internal/worker/worker.ts";
 import { Storage } from "./sqlite.ts";
 
-export const makeQueue = Effect.fnUntraced(function* <R extends Procedure, Id extends string>(
+export const makeQueue = Effect.fnUntraced(function* <R extends AnyRpc, Id extends string>(
   source: Worker<R, never, never, Id>,
   storage = Storage,
 ) {
@@ -42,6 +42,7 @@ export const makeQueue = Effect.fnUntraced(function* <R extends Procedure, Id ex
         functions: [fn],
         views: [results],
         outboxes: [],
+        resources: source[Bindings].get(fn.id)![Resources],
       });
 
       const context = yield* Layer.build(pipeline.layer).pipe(Effect.provideContext(host));

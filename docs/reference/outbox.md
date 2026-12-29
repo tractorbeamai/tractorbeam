@@ -28,7 +28,7 @@ Here `to` logs each batch so you can see what your destination would receive:
 
 For example, when the timeout count rises from one to two, the destination receives `Remove` for `{ reason: "timeout", failures: 1 }` and `Insert` for `{ reason: "timeout", failures: 2 }`. Read `change._tag` for the operation and `change.row` for the value. Apply the whole batch atomically.
 
-When you replace the log with a write, return an Effect from `to`. Supply the services it needs, such as a database client, to `Metrics.Live` as you would for a [Fn](fn.md). A typed failure becomes an `Outbox.OutboxError` with `outbox`, `deliveryId` and `cause`.
+When you replace the log with a write, return an Effect from `to`. Supply the services it needs, such as a database client, to `Metrics.Live` as you would for a [Fn](fn.md). The engine records a typed failure as a string in the delivery's [`status.error`](#inspect-deliveries).
 
 You can declare a wider `schema` with the same columns as the query, as for a [view](view.md#declare-the-published-schema). The handler still receives the query's row type.
 
@@ -80,7 +80,7 @@ const Audit = Outbox.make("Audit", {
 });
 ```
 
-A custom policy replaces the default. It takes the same options as [function retries](fn.md#implementation-options), with a separate budget for each delivery:
+A custom policy replaces the default. It takes the same options as [function retries](fn.md#declaration-options), with a separate budget for each delivery:
 
 | Option | Meaning when you supply `retry` |
 | --- | --- |
@@ -115,7 +115,7 @@ To see individual attempts, including failures before a success, query `Metrics.
 
 ```ts
 const attempts = Query.from(Metrics.physicalCalls)
-  .unnest((p) => ({ member: p.attempts }))
+  .unnest((p) => ({ member: p.members }))
   .select((p) => ({
     deliveryId: p.member.logicalCallId,
     physicalCallId: p.physicalCallId,

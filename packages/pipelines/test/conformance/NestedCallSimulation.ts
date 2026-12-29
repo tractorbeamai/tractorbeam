@@ -82,12 +82,16 @@ export function suite<E>(name: string, engine: Engine<never, E>, strategy: Sched
             }),
         });
 
-        const Parent = Fn.make("Parent", { input: Schema.Int, output: Schema.String });
+        const Parent = Fn.make("Parent", {
+          input: Schema.Int,
+          output: Schema.String,
+          retry: { maxAttempts },
+        });
+
         const work = Effect.suspend(() => Effect.sleep([0, 500, 3000, 9000][c.pick(4)]!));
         const passes = new Map<number, number>();
 
         const ParentLive = Parent.toLayer({
-          retry: { maxAttempts },
           run: Effect.fn("Parent")(function* (parent: number) {
             log.push(`  parent ${parent}`);
             passes.set(parent, (passes.get(parent) ?? 0) + 1);

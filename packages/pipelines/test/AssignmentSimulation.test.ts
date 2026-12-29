@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
 import type { ReadError } from "../src/internal/engine.ts";
-import { Unschedulable } from "../src/internal/local/engine.ts";
+import { unschedulable } from "../src/internal/local/engine.ts";
 import { Rejected, exitCodec } from "../src/internal/worker/protocol.ts";
 import { RpcId } from "../src/internal/worker/worker.ts";
 import * as Assignments from "./assignments.ts";
@@ -116,7 +116,7 @@ it.effect.prop(
       const grants: Grant[] = [];
       const slots: Slot[] = Array.from({ length: workers }, () => ({ state: "idle" }));
       const settled = new Set<string>();
-      const latest = new Map<number, Payload["attempts"][number]>();
+      const latest = new Map<number, Payload["members"][number]>();
       let nextId = 0;
 
       // States the invariants are about. Each must occur in some run.
@@ -136,9 +136,9 @@ it.effect.prop(
       });
 
       const reply = (values: readonly number[]) =>
-        Schema.encodeEffect(exitCodec(Job[RpcId]))(Exit.succeed(values.map(Result.succeed))).pipe(
-          Effect.orDie,
-        );
+        Schema.encodeEffect(exitCodec(Job[RpcId]))(
+          Exit.succeed({ replies: values.map(Result.succeed), usage: [] }),
+        ).pipe(Effect.orDie);
 
       const correct = (grant: Grant) => reply(grant.payload.inputs.map((input) => input.id * 10));
 
@@ -150,8 +150,8 @@ it.effect.prop(
       // Check every new grant against capacity, batching and identity rules.
       const admit = (grant: Grant) => {
         const { payload, at } = grant;
-        const { inputs, attempts } = payload;
-        const logicalCallIds = attempts.map((item) => item.logicalCallId);
+        const { inputs, members } = payload;
+        const logicalCallIds = members.map((item) => item.logicalCallId);
         const holders = live(at);
 
         if (holders.length >= limit) {
@@ -169,9 +169,7 @@ it.effect.prop(
           fail(`Grant ${grant.token} is not one compatible batch from one wave`);
         }
 
-        const busy = new Set(
-          holders.flatMap((g) => g.payload.attempts.map((a) => a.logicalCallId)),
-        );
+        const busy = new Set(holders.flatMap((g) => g.payload.members.map((a) => a.logicalCallId)));
 
         if (logicalCallIds.some((id) => busy.has(id) || settled.has(id))) {
           fail(`Grant ${grant.token} reassigns a logical call that is live or settled`);
@@ -183,7 +181,7 @@ it.effect.prop(
 
         for (const [i, input] of inputs.entries()) {
           const previous = latest.get(input.id);
-          const current = attempts[i]!;
+          const current = members[i]!;
 
           if (
             current.attempt !== (previous?.attempt ?? 0) + 1 ||
@@ -200,7 +198,7 @@ it.effect.prop(
 
         grants.push(grant);
         reached.batched ||= inputs.length > 1;
-        reached.retried ||= attempts.some((item) => item.attempt > 1);
+        reached.retried ||= members.some((item) => item.attempt > 1);
 
         if (balance(at) < -1e-9) {
           fail(`Grant ${grant.token} overdraws the token bucket to ${balance(at)}`);
@@ -325,7 +323,7 @@ it.effect.prop(
           if (tag === "ok" && grant.settled === undefined) {
             grant.settled = exit;
 
-            for (const item of grant.payload.attempts) {
+            for (const item of grant.payload.members) {
               settled.add(item.logicalCallId);
             }
           }
@@ -465,15 +463,15 @@ it.effect.prop(
         } else {
           const error = exit.cause.pipe(Cause.findError, Result.getOrThrow);
 
-          if (error._tag !== "EngineError") {
+          if (error._tag !== "EngineError" || error.reason._tag !== "Stopped") {
             fail(String(error));
           } else if (
-            Schema.is(Unschedulable)(error.cause) &&
+            error.reason.reason === unschedulable &&
             wave.inputs.some((input) => input.tokens > capacity)
           ) {
             reached.unschedulable = true;
           } else {
-            expect(error.cause, log.join("\n")).toBeInstanceOf(Rejected);
+            expect(error.reason.reason, log.join("\n")).toContain("Rejected");
           }
         }
       }

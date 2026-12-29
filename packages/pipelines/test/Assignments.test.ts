@@ -10,7 +10,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
-import { layerAssignments, Unschedulable } from "../src/internal/local/engine.ts";
+import { layerAssignments, unschedulable } from "../src/internal/local/engine.ts";
 import { Storage as Stored } from "../src/internal/storage/storage.ts";
 import { Client } from "../src/internal/worker/outbound.ts";
 import {
@@ -79,7 +79,7 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
       const attempts = yield* service.evaluate(
         Query.from(parent.physicalCalls)
-          .unnest((p) => ({ member: p.attempts }))
+          .unnest((p) => ({ member: p.members }))
           .select((p) => ({ attempt: p.member.attempt })),
       );
 
@@ -91,7 +91,11 @@ it.effect("one outbound slot releases a suspended parent and runs its child", ()
 
 const report = (token: string, sizes: number[]) =>
   Effect.gen(function* () {
-    const reply = Exit.succeed(sizes.map((n) => Result.succeed([n])));
+    const reply = Exit.succeed({
+      replies: sizes.map((n) => Result.succeed([n])),
+      usage: [],
+    });
+
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive[RpcId]))(reply);
 
     return { token, exit };
@@ -105,7 +109,10 @@ it.effect("a singleton batch rejects suspension without losing the assignment", 
     const { token } = yield* client.Acquire();
 
     const exit = yield* Schema.encodeEffect(exitCodec(EmbeddingsLive.definition[RpcId]))(
-      Exit.succeed([{ _tag: "Suspended", requests: [{ functionId: "Child", input: "one" }] }]),
+      Exit.succeed({
+        replies: [{ _tag: "Suspended", requests: [{ functionId: "Child", input: "one" }] }],
+        usage: [],
+      }),
     );
 
     const error = yield* Effect.flip(client.Complete({ token, exit }));
@@ -121,7 +128,9 @@ it.effect(
   "renewal extends authority and expiry retries only the logical call with fresh authority",
   () =>
     Effect.gen(function* () {
-      const retrying = EmbeddingsLive.definition.toLayer({
+      const retrying = Fn.make("EmbedTrace", {
+        input: embed.input,
+        output: embed.output,
         retry: { maxAttempts: 2 },
         resources: (row) => [Inference.request({ tokens: row.estimatedTokens })],
         run: ({ text }) => Effect.succeed([text.length]),
@@ -137,7 +146,7 @@ it.effect(
 
       const engine = queue.client;
 
-      const wave = yield* queue.submit(embed, [row("one")]);
+      const wave = yield* queue.submit(retrying, [row("one")]);
       const first = yield* engine.Acquire();
       yield* TestClock.adjust(10_000);
       yield* engine.Renew(first);
@@ -171,12 +180,12 @@ it.effect(
       const decode = Schema.decodeUnknownEffect(retrying[RpcId].payloadSchema);
       const original = yield* decode(first.payload);
       const replacement = yield* decode(second.payload);
-      expect(original.attempts[0].attempt).toBe(1);
+      expect(original.members[0].attempt).toBe(1);
       expect(replacement.physicalCallId).not.toBe(original.physicalCallId);
 
       expect(second.payload).toMatchObject({
         inputs: original.inputs,
-        attempts: [{ logicalCallId: original.attempts[0].logicalCallId, attempt: 2 }],
+        members: [{ logicalCallId: original.members[0].logicalCallId, attempt: 2 }],
       });
 
       const shifted = yield* report(second.token, [3, 4]).pipe(
@@ -298,7 +307,7 @@ it.effect("one decoded estimate can supply two request fields", () =>
     const wave = yield* queue.submit(fn, [{ estimate: 7 }]);
     yield* engine.Acquire().pipe(Effect.forkChild);
     const failure = yield* Effect.flip(wave.done);
-    expect(failure).toMatchObject({ _tag: "EngineError", cause: { _tag: "Unschedulable" } });
+    expect(failure).toMatchObject({ reason: { _tag: "Stopped", reason: unschedulable } });
   }),
 );
 
@@ -330,8 +339,7 @@ it.effect(
       const fits = yield* engine.Acquire();
       expect(fits.payload).toMatchObject({ inputs: [row("a")] });
       const impossible = yield* Effect.flip(oversized.done);
-      expect(impossible).toMatchObject({ _tag: "EngineError" });
-      expect(impossible.cause).toBeInstanceOf(Unschedulable);
+      expect(impossible).toMatchObject({ reason: { _tag: "Stopped", reason: unschedulable } });
       yield* report(fits.token, [1]).pipe(Effect.flatMap(engine.Complete));
       yield* TestClock.adjust(500);
 
@@ -398,7 +406,7 @@ it.effect(
       yield* TestClock.adjust(100);
       expect(waiting.pollUnsafe()).toBeUndefined();
       yield* engine.Renew(first);
-      const reply = Exit.succeed([Result.succeed(3)]);
+      const reply = Exit.succeed({ replies: [Result.succeed(3)], usage: [] });
       const exit = yield* Schema.encodeEffect(exitCodec(single[RpcId]))(reply);
       yield* engine.Complete({ token: first.token, exit });
       const renewal = yield* Effect.result(engine.Renew(first));
@@ -407,7 +415,7 @@ it.effect(
       expect(next.payload).toMatchObject({ inputs: [{ tokens: 2 }] });
 
       const second = yield* Schema.encodeEffect(exitCodec(single[RpcId]))(
-        Exit.succeed([Result.succeed(2)]),
+        Exit.succeed({ replies: [Result.succeed(2)], usage: [] }),
       );
 
       yield* engine.Complete({ token: next.token, exit: second });
@@ -574,7 +582,7 @@ it.effect("a batch consumes one slot and charges every token against the shared 
     yield* report(first.token, [5, 1]).pipe(Effect.flatMap(engine.Complete));
 
     const exit = yield* Schema.encodeEffect(exitCodec(other[RpcId]))(
-      Exit.succeed([Result.succeed("x")]),
+      Exit.succeed({ replies: [Result.succeed("x")], usage: [] }),
     );
 
     yield* engine.Complete({ token: last.token, exit });
@@ -621,7 +629,7 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     const third = yield* engine.Acquire();
     expect(third.payload).toMatchObject({ inputs: [inputs[1]] });
 
-    const exit = yield* Exit.succeed([Result.succeed("locked")]).pipe(
+    const exit = yield* Exit.succeed({ replies: [Result.succeed("locked")], usage: [] }).pipe(
       Schema.encodeEffect(exitCodec(task[RpcId])),
     );
 

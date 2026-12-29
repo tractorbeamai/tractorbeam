@@ -34,8 +34,8 @@ const ReadPage = Fn.make("ReadPage", {
   retry: { maxAttempts: 2 },
   run: ({ page }) =>
     Effect.gen(function* () {
-      const { attempts } = yield* Execution;
-      if (attempts[0].attempt === 1) return yield* Effect.fail("busy");
+      const { members } = yield* Execution;
+      if (members[0].attempt === 1) return yield* Effect.fail("busy");
       return page.toUpperCase();
     }),
 });
@@ -65,6 +65,7 @@ In our example, `Extract` is the parent function and `ReadPage` is its child. We
 const Extract = Fn.make("Extract", {
   input: Schema.Array(Schema.String),
   output: Schema.String,
+
   run: Effect.fn("Extract")(function* (pages: readonly string[]) {
     const lines = yield* Fn.all(
       pages.map((page, index) =>
@@ -100,7 +101,7 @@ const Library = Pipeline.make("Library", {
 });
 ```
 
-Here `Extract.call(d.pages)` describes the answer the query needs. Register both functions because the worker also needs to run `ReadPage`, even though the query names only `Extract`. Only successful `Extract` calls contribute rows to `Texts`.
+Here `Extract.call(d.pages)` describes the answer the query needs. Register both functions because the worker also needs to run `ReadPage`, even though the query names only `Extract`. If you leave out `ReadPage`, your program won't type-check. Only successful `Extract` calls contribute rows to `Texts`.
 
 If people open only a small fraction of the documents, you might prefer a one-off query that filters by document ID before calling `Extract`. That way you only pay to read the documents people ask for.
 
@@ -143,7 +144,7 @@ How many times did the reader actually try to recognize the page? Start with doc
 
 Start with `Extract.dependencies`. P1 requested the page at two different indexes. Both rows point to the same child logical ID because the page key is the same.
 
-Now look inside each physical call's `attempts` array. Neither function batches inputs, so each array has one entry. Compare the `attempt` numbers for the same `logicalCallId`.
+Now look inside each physical call's `members` array. Neither function batches inputs, so each array has one entry. Compare the `attempt` numbers for the same `logicalCallId`.
 
 For `ReadPage`, you'll see **1** and **2** because the reader failed and tried again. For `Extract`, P1 and P2 both say **1**. P1 stopped without a result while it waited for the page. P2 finished that same attempt. That's why `Extract` can finish without a retry policy. See [Replay and retry](concepts/replay-and-retry.md) for how to tell the two apart in your own functions.
 

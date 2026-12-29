@@ -53,7 +53,7 @@ const b = { id: "b", text: "hello" };
 
 it.effect("a lost HTTP reply spends one attempt and the remote answer survives reopening", () =>
   Effect.gen(function* () {
-    const attempts: Execution["Service"][] = [];
+    const executions: Execution["Service"][] = [];
 
     const size = Fn.make("Size", {
       input: Schema.String,
@@ -62,7 +62,7 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
       run: (text) =>
         Effect.gen(function* () {
           const execution = yield* Execution;
-          attempts.push(execution);
+          executions.push(execution);
           return text.length;
         }),
     });
@@ -107,9 +107,9 @@ it.effect("a lost HTTP reply spends one attempt and the remote answer survives r
     expect(first).toEqual([{ size: 5 }]);
     expect(reopened).toEqual([{ size: 5 }, { size: 5 }]);
     expect(sent).toBe(2);
-    expect(attempts.map((execution) => execution.attempts[0].attempt)).toEqual([1, 2]);
-    expect(attempts[0]!.attempts[0].logicalCallId).toBe(attempts[1]!.attempts[0].logicalCallId);
-    expect(attempts[0]!.physicalCallId).not.toBe(attempts[1]!.physicalCallId);
+    expect(executions.map((execution) => execution.members[0].attempt)).toEqual([1, 2]);
+    expect(executions[0]!.members[0].logicalCallId).toBe(executions[1]!.members[0].logicalCallId);
+    expect(executions[0]!.physicalCallId).not.toBe(executions[1]!.physicalCallId);
   }).pipe(Effect.provide(Sql)),
 );
 
@@ -208,7 +208,7 @@ it.effect("HTTP timeouts exhaust the attempt budget and leave the outcome indete
       run: () =>
         Effect.gen(function* () {
           const execution = yield* Execution;
-          attempts.push(execution.attempts[0].attempt);
+          attempts.push(execution.members[0].attempt);
           yield* Deferred.succeed(attempts.length === 1 ? first : second, undefined);
           return yield* Effect.never;
         }),
@@ -429,6 +429,7 @@ for (const transport of ["local", "HTTP"]) {
           Pipeline.make(name, {
             inboxes: [Requests],
             functions: [analyze],
+            resources: [quota],
             views: [results],
             outboxes: [],
           });
@@ -487,8 +488,8 @@ for (const transport of ["local", "HTTP"]) {
           expect(executions).toHaveLength(3);
           const retry = executions[2]!;
 
-          expect(retry.attempts[0]).toMatchObject({
-            logicalCallId: first.attempts[0].logicalCallId,
+          expect(retry.members[0]).toMatchObject({
+            logicalCallId: first.members[0].logicalCallId,
             attempt: 2,
           });
 
@@ -535,7 +536,7 @@ for (const [transport, interrupted] of [
 
         const pause = Effect.fn("Pause")(function* (text: string) {
           const execution = yield* Execution;
-          attempts.push(execution.attempts[0].attempt);
+          attempts.push(execution.members[0].attempt);
 
           if (attempts.length === 1) {
             yield* Deferred.succeed(started, undefined);
@@ -553,7 +554,7 @@ for (const [transport, interrupted] of [
           run: Effect.fn("Last")(function* ([text]) {
             if (interrupted === "rejected child" && !attempts.length) {
               const execution = yield* Execution;
-              attempts.push(execution.attempts[0].attempt);
+              attempts.push(execution.members[0].attempt);
               return [Result.succeed(text), Result.succeed(text)];
             }
 
@@ -624,7 +625,10 @@ for (const [transport, interrupted] of [
               service.evaluate(Query.from(results).select((r) => r)),
             );
 
-            expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
+            expect(failure).toMatchObject({
+              reason: { _tag: "Stopped", reason: expect.stringContaining("WrongResultCount") },
+            });
+
             expect(queryFailure).toEqual(failure);
           } else {
             yield* Deferred.await(started);
@@ -674,7 +678,7 @@ for (const [transport, interrupted] of [
               physicalCalls.find((p) => p.physicalCallId === edge.physicalCallId),
             ).toMatchObject({
               status: { _tag: "Completed" },
-              attempts: [{ logicalCallId: id, attempt: 1 }],
+              members: [{ logicalCallId: id, attempt: 1 }],
             });
           }
         }).pipe(Effect.provide(Engine));
@@ -727,7 +731,10 @@ for (const maxAttempts of [1, 2]) {
         });
 
         const failure = yield* Effect.flip(evaluation);
-        expect(failure).toMatchObject({ cause: { reason: "WrongResultCount" } });
+
+        expect(failure).toMatchObject({
+          reason: { _tag: "Stopped", reason: expect.stringContaining("WrongResultCount") },
+        });
 
         const history = yield* service.evaluate(
           Query.from(score.logicalCalls).select((c) => ({ status: c.status._tag })),
@@ -751,8 +758,8 @@ for (const maxAttempts of [1, 2]) {
         expect(executions).toHaveLength(maxAttempts);
 
         if (maxAttempts === 2) {
-          expect(executions[1]!.attempts).toEqual(
-            executions[0]!.attempts.map((c) => ({ ...c, attempt: 2 })),
+          expect(executions[1]!.members).toEqual(
+            executions[0]!.members.map((c) => ({ ...c, attempt: 2 })),
           );
         }
       }).pipe(Effect.provide(Engine));
@@ -767,10 +774,27 @@ for (const maxAttempts of [1, 2]) {
         const resumed = yield* Deferred.make<void>();
         const executions: Execution["Service"][] = [];
 
-        const analyze = Fn.make("Analyze", {
-          input: Schema.String,
-          output: Schema.String,
-        });
+        const analyzeWith = (budget: number) =>
+          Fn.make("Analyze", {
+            input: Schema.String,
+            output: Schema.String,
+            retry: { maxAttempts: budget },
+            run: (text) =>
+              Effect.gen(function* () {
+                const execution = yield* Execution;
+                executions.push(execution);
+
+                if (executions.length === 1) {
+                  yield* Deferred.succeed(started, undefined);
+                  return yield* Effect.never;
+                }
+
+                yield* Deferred.succeed(resumed, undefined);
+                return text;
+              }),
+          });
+
+        const analyze = analyzeWith(maxAttempts);
 
         const results = View.make("Results", {
           query: Query.from(Requests).select((r) => ({ text: analyze.call(r.text) })),
@@ -781,24 +805,7 @@ for (const maxAttempts of [1, 2]) {
             inboxes: [Requests],
             views: [results],
             outboxes: [],
-            functions: [
-              analyze.toLayer({
-                retry: { maxAttempts: budget },
-                run: (text) =>
-                  Effect.gen(function* () {
-                    const execution = yield* Execution;
-                    executions.push(execution);
-
-                    if (executions.length === 1) {
-                      yield* Deferred.succeed(started, undefined);
-                      return yield* Effect.never;
-                    }
-
-                    yield* Deferred.succeed(resumed, undefined);
-                    return text;
-                  }),
-              }),
-            ],
+            functions: [budget === maxAttempts ? analyze : analyzeWith(budget)],
           });
 
         const initial = deploy(maxAttempts === 1 ? 2 : 1);
@@ -830,11 +837,9 @@ for (const maxAttempts of [1, 2]) {
             expect(rows).toEqual([{ text: a.text }]);
           }
 
-          expect(executions.map((e) => e.attempts[0].attempt)).toEqual(
-            [1, 2].slice(0, maxAttempts),
-          );
+          expect(executions.map((e) => e.members[0].attempt)).toEqual([1, 2].slice(0, maxAttempts));
 
-          expect(new Set(executions.map((e) => e.attempts[0].logicalCallId)).size).toBe(1);
+          expect(new Set(executions.map((e) => e.members[0].logicalCallId)).size).toBe(1);
         }).pipe(Effect.provide(Engine));
       }).pipe(Effect.provide(Sql)),
   );
@@ -1012,7 +1017,7 @@ it.effect("an interrupted final write is indeterminate and cannot spend another 
       const snapshot = yield* service.snapshot(unknown);
       expect(writes).toBe(1);
       expect(calls).toMatchObject([{ status: { _tag: "Indeterminate" } }]);
-      const id = calls[0]!.attempts[0].logicalCallId;
+      const id = calls[0]!.members[0].logicalCallId;
       expect(snapshot).toEqual([{ id }]);
     }).pipe(Effect.provide(Engine));
   }).pipe(Effect.provide(Sql));
@@ -1132,11 +1137,11 @@ it.effect("a retry survives restart ahead of later deliveries and retains its hi
 
       for (const [i, execution] of executions.entries()) {
         const attempt = { logicalCallId: ids[i], attempt: i === 1 ? 2 : 1 };
-        expect(execution.attempts).toMatchObject([attempt]);
+        expect(execution.members).toMatchObject([attempt]);
         const call = calls.find((c) => c.physicalCallId === execution.physicalCallId)!;
-        expect(call).toMatchObject({ status: { _tag: "Completed" }, attempts: [attempt] });
+        expect(call).toMatchObject({ status: { _tag: "Completed" }, members: [attempt] });
 
-        expect(call.attempts[0].result).toEqual(
+        expect(call.members[0].result).toEqual(
           Option.some(i === 0 ? Result.fail("lost acknowledgement") : Result.succeed(undefined)),
         );
       }

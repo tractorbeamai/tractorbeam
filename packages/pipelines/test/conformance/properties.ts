@@ -443,7 +443,7 @@ export function properties<E>(name: string, engine: Engine<never, E>) {
 
         const attempts = yield* service.evaluate(
           Query.from(extract.physicalCalls)
-            .unnest((p) => ({ member: p.attempts }))
+            .unnest((p) => ({ member: p.members }))
             .select((r) => ({
               attempt: r.member.attempt,
               id: r.physicalCallId,

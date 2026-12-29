@@ -33,7 +33,7 @@ const serve = Effect.fnUntraced(function* <R extends Rpc.Any, E, Services>(
   worker: Worker.Worker<R, E, Services>,
 ) {
   const services = yield* Layer.build(
-    Layer.merge(worker[Worker.Handlers], RpcSerialization.layerJson),
+    Layer.merge(Worker.remoteHandlers(worker), RpcSerialization.layerJson),
   );
 
   // A handler defect must fail only its own request on the engine's shared client.

@@ -57,7 +57,7 @@ Inference.layer(
 
     true satisfies Types.Equals<
       keyof typeof sources.running.schema.fields,
-      "physicalCallId" | "startedAt" | "attempts"
+      "sequence" | "physicalCallId" | "startedAt" | "members"
     >;
 
     return Query.from(sources.running).select((call) => ({ score: call.startedAt }));

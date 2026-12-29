@@ -6,7 +6,6 @@ import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 import type * as Stream from "effect/Stream";
-import * as Struct from "effect/Struct";
 
 import type * as Inbox from "../../Inbox.ts";
 import type { View } from "../../View.ts";
@@ -17,22 +16,27 @@ import {
   type ReadError,
   type EngineError,
 } from "../engine.ts";
-import type * as PhysicalCall from "../execution/physicalCall.ts";
-import * as Fn from "../fn.ts";
+import { Logical } from "../execution/logicalCall.ts";
+import * as PhysicalCall from "../execution/physicalCall.ts";
+import type * as Fn from "../fn.ts";
 import type * as Outbox from "../outbox.ts";
 import type { Change, Fields, Query } from "../query/query.ts";
-import { UsageObservers, type Usage } from "../scheduling/resource.ts";
+import type * as Resource from "../scheduling/resource.ts";
+import type * as Worker from "../worker/worker.ts";
 
 export type Members<
   Inboxes extends readonly Inbox.Any[] = readonly Inbox.Any[],
   Functions extends readonly Fn.Any[] = readonly Fn.Any[],
   Views extends readonly View<Fields>[] = readonly View<Fields>[],
   Outboxes extends readonly Outbox.Any[] = readonly Outbox.Any[],
+  Resources extends readonly Resource.Any[] = readonly Resource.Any[],
 > = {
   readonly inboxes?: Inboxes;
   readonly functions?: Functions;
   readonly views?: Views;
   readonly outboxes?: Outboxes;
+  /** Every resource that the functions use, or that queries read. */
+  readonly resources?: Resources;
 };
 
 // Only logical data crosses into the engine. Even inline handlers belong to
@@ -43,6 +47,7 @@ export type LogicalPlan = {
   readonly functions: readonly Fn.Logical[];
   readonly views: readonly { id: string; query: Query<Fields> }[];
   readonly outboxes: readonly Outbox.Logical[];
+  readonly resources: readonly Resource.Declared[];
 };
 
 export type Statement = Query<Fields> | Inbox.Insert;
@@ -77,6 +82,9 @@ export interface Service {
   ) => Stream.Stream<readonly Change<Schema.Struct.Type<F>>[], ReadError>;
 }
 
+const logical = <L>(member: Worker.Member<{ readonly [Logical]: L }>) =>
+  ("definition" in member ? member.definition : member)[Logical];
+
 function unique(kind: string, members: readonly { readonly id: string }[]) {
   const ids = new Set<string>();
 
@@ -93,19 +101,10 @@ export function plan(name: string, members: Required<Members>) {
   const logicalPlan: LogicalPlan = {
     name,
     inboxes: members.inboxes.map(({ id, schema }) => ({ id, schema })),
-    functions: members.functions.map(
-      (member) => ("definition" in member ? member.definition : member)[Fn.Logical],
-    ),
+    functions: members.functions.map(logical),
     views: members.views.map(({ id, query }) => ({ id, query })),
-    outboxes: members.outboxes.map((member) =>
-      Struct.pick("definition" in member ? member.definition : member, [
-        "id",
-        "query",
-        "retry",
-        "deliveries",
-        "physicalCalls",
-      ]),
-    ),
+    outboxes: members.outboxes.map(logical),
+    resources: members.resources.map(({ resource }) => resource),
   };
 
   unique("function or outbox name", [...logicalPlan.functions, ...logicalPlan.outboxes]);
@@ -115,6 +114,7 @@ export function plan(name: string, members: Required<Members>) {
     ...logicalPlan.views,
     ...logicalPlan.functions.flatMap((fn) => [fn.logicalCalls, fn.physicalCalls, fn.dependencies]),
     ...logicalPlan.outboxes.flatMap((outbox) => [outbox.deliveries, outbox.physicalCalls]),
+    ...logicalPlan.resources.flatMap((resource) => [resource.physicalCalls, resource.usage]),
   ]);
 
   return logicalPlan;
@@ -128,11 +128,12 @@ export function make<
   const Functions extends readonly Fn.Any[] = readonly [],
   const Views extends readonly View<Fields>[] = readonly [],
   const Outboxes extends readonly Outbox.Any[] = readonly [],
->(name: N, members: Members<Inboxes, Functions, Views, Outboxes>) {
-  const { inboxes = [], functions = [], views = [], outboxes = [] } = members;
+  const Resources extends readonly Resource.Any[] = readonly [],
+>(name: N, members: Members<Inboxes, Functions, Views, Outboxes, Resources>) {
+  const { inboxes = [], functions = [], views = [], outboxes = [], resources = [] } = members;
 
   // An omitted list infers as its default, `readonly []`.
-  const lists = { inboxes, functions, views, outboxes } as Required<typeof members>;
+  const lists = { inboxes, functions, views, outboxes, resources } as Required<typeof members>;
   const logicalPlan = plan(name, lists);
   const service = named<Service>()("Pipeline", name);
 
@@ -163,7 +164,8 @@ type PhysicalCallEvent = {
 /** A committed physical transition. Reply counts describe worker replies, not final logical results. */
 export type Event = Data.TaggedEnum<{
   PhysicalCallStarted: PhysicalCallEvent;
-  PhysicalCallFinished: PhysicalCallEvent & Replies;
+  PhysicalCallFinished: PhysicalCallEvent &
+    Replies & { readonly usage: readonly PhysicalCall.Measurement[] };
 }>;
 const Event = Data.taggedEnum<Event>();
 
@@ -176,7 +178,7 @@ type Counts = Replies & {
 
 export type Report = Counts & {
   readonly functions: readonly (Counts & { pipeline: string; functionId: string })[];
-  readonly usage: readonly Usage[];
+  readonly usage: readonly (PhysicalCall.Measurement & { readonly physicalCallId: string })[];
 };
 
 export type Observer = (event: Event) => Effect.Effect<void>;
@@ -213,16 +215,17 @@ export const withReport = <A, E, R>(
     const functions: Array<ReturnType<typeof counts> & { pipeline: string; functionId: string }> =
       [];
 
-    const usage: Usage[] = [];
+    const usage: Report["usage"][number][] = [];
 
     const value = yield* self.pipe(
-      Effect.updateService(UsageObservers, (listeners) => [
-        ...listeners,
-        (entry) => usage.push(entry),
-      ]),
       onEvent((event) =>
         Effect.sync(() => {
-          const { pipeline, functionId } = event;
+          const { pipeline, functionId, physicalCallId } = event;
+
+          if (Event.$is("PhysicalCallFinished")(event)) {
+            usage.push(...event.usage.map((entry) => ({ ...entry, physicalCallId })));
+          }
+
           let fn = functions.find((f) => f.pipeline === pipeline && f.functionId === functionId);
 
           if (!fn) {
@@ -253,7 +256,7 @@ export const withReport = <A, E, R>(
 export function emit(
   observers: readonly Observer[],
   pipeline: string,
-  { functionId, physicalCallId, attempts }: PhysicalCall.Running,
+  { functionId, physicalCallId, members }: PhysicalCall.Running,
   outcome?: PhysicalCall.Outcome,
 ) {
   if (!observers.length) {
@@ -264,8 +267,8 @@ export function emit(
     pipeline,
     functionId,
     physicalCallId,
-    batchSize: attempts.length,
-    retryMembers: attempts.filter(({ attempt }) => attempt > 1).length,
+    batchSize: members.length,
+    retryMembers: members.filter(({ attempt }) => attempt > 1).length,
   };
 
   const replies = Predicate.isTagged(outcome, "Replied") ? outcome.replies : [];
@@ -276,7 +279,8 @@ export function emit(
         successReplies: replies.filter((r) => Result.isResult(r) && Result.isSuccess(r)).length,
         failureReplies: replies.filter((r) => Result.isResult(r) && Result.isFailure(r)).length,
         suspendedReplies: replies.filter((r) => !Result.isResult(r)).length,
-        membersWithoutReply: attempts.length - replies.length,
+        membersWithoutReply: members.length - replies.length,
+        usage: PhysicalCall.usageOf(outcome),
       })
     : Event.PhysicalCallStarted(physicalCall);
 

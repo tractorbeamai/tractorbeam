@@ -25,7 +25,7 @@ const program = Effect.gen(function* () {
 
 The pipeline name identifies both the service and its state within an engine. Use distinct names for independent pipelines. Each deployment must state how long it retains that state and which failures it survives. A committed input need not survive the loss of an in-memory database.
 
-A deployment is a concrete engine and its storage. The `Resource.make` name identifies one resource within that scope. All pipelines that require it compete for the same capacity. Two pipelines using the same model account share its request window even when they use different functions or workers. Sharing a resource grants no access to another pipeline's inputs, memoized answers or execution history. Reusing the same policy on two differently named resources creates independent budgets. An identical name in another deployment also has independent capacity.
+A deployment is a concrete engine and its storage. The `Resource.make` name identifies one resource within that scope. A pipeline lists the resources that its functions use or its queries read, and all pipelines that list one compete for the same capacity. Two pipelines using the same model account share its request window even when they use different functions or workers. Sharing a resource grants no access to another pipeline's inputs, memoized answers or execution history. Reusing the same policy on two differently named resources creates independent budgets. An identical name in another deployment also has independent capacity.
 
 `Query` describes a relation. Its Effect schema describes the logical row type. Each engine decides how to lower that schema and whether to serialize any part of the graph. A remote adapter might transmit a compiled plan or a registered identifier. The in-process interpreter can use the original objects.
 
@@ -87,7 +87,7 @@ Applications choose a supported engine by providing a layer. `PipelineEngine` na
 
 ## Where the contracts belong
 
-`PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve, such as a function without a worker procedure or a view with a missing or cyclic input, is a defect. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
+`PipelineEngine.register` returns `Pipeline.Service`. A plan the deployment cannot serve is a defect. Examples are a view with a missing or cyclic input, a function without a worker procedure, a function that the pipeline and its worker declare separately, and a procedure that uses a resource the pipeline doesn't list. Each engine owns planning, admission, isolation, recovery and its storage and wire formats.
 
 [LocalPipelineEngine](packages/pipelines/src/internal/local/engine.ts) uses the SDK’s private [PipelineEngine.makeUnsafe](packages/pipelines/src/internal/engine.ts) adapter to check inbox rows before dispatch and decode collected rows, snapshots and changes against the requested schema. The `Encoded` contract uses `Schema.toType`: a number parsed from text reaches the backend as a number. The backend still receives the logical plan and queries. It must return the right rows for the requested pipeline and view, which schema checks alone cannot establish.
 
@@ -125,11 +125,11 @@ Test the boundaries by interrupting the engine on both sides of each commit. Rac
 
 ## Resource history belongs to a pipeline, limits to a deployment
 
-For each declared resource `R`, `R.physicalCalls` is the pipeline's canonical history of physical calls that used it. Each start adds one row with `physicalCallId`, `functionId`, `startedAt`, `status`, `attempts` and `usage`. The status tag is `Running`, `Completed` or `Indeterminate`. Each ordered attempt carries `{ logicalCallId, attempt, request }`. Preserve the request charged at start and the raw typed amounts reported in `usage`, including repeated observations. Reading history creates no demand.
+For each declared resource `R`, `R.physicalCalls` is the pipeline's canonical history of physical calls that used it. Each start adds one row with `physicalCallId`, `functionId`, `startedAt`, `status`, `members` and `usage`. The status tag is `Running`, `Completed`, `Rejected` or `Indeterminate`. Each ordered member carries `{ logicalCallId, attempt, request }`. Preserve the request charged at start and the raw typed amounts reported in `usage`, including repeated observations. Reading history creates no demand.
 
 `R.usage` exposes one row per observation as `{ physicalCallId, functionId, sequence, amount }`. An empty `usage` array produces no rows here. It says nothing about the amount spent. A null measurement is unknown; a reported zero is known. Aggregate requests and observations independently by physical call ID. Expanding both arrays together multiplies each observation by the batch size.
 
-Policies see the resource across pipelines. `batch` and `queued` have one `{ request }` per proposed or queued input. `physicalCalls` has one `{ physicalCallId, startedAt, attempts: [{ request }] }` per start, and `running` keeps only those still occupying capacity. `clock` supplies one `{ now }` observation. A policy can count slots without expanding attempts or sum requested quantities without consulting provider usage.
+Policies see the resource across pipelines. `batch` and `queued` have one `{ request }` per proposed or queued input. `physicalCalls` has one `{ sequence, physicalCallId, startedAt, members: [{ request }] }` per start, where `sequence` orders starts across pipelines, and `running` keeps only those still occupying capacity. `clock` supplies one `{ now }` observation. A policy can count slots without expanding members or sum requested quantities without consulting provider usage.
 
 ## Query results preserve occurrences
 
@@ -149,15 +149,15 @@ Division by zero returns null. Non-finite results from `add`, `sub`, `mul` or `d
 
 ## Fn maps values to values and preserves multiplicity
 
-Within an authorized pipeline, [Fn](packages/pipelines/src/internal/fn.ts) prefixes the memo key with the function ID. `key` selects the input fields: omitted or `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` selects none. Curated functions also include their tag and static configuration. For `Ai.generateObject`, the template text and input paths participate in every key, even `key: "input"` and `key: []`.
+Within an authorized pipeline, [Fn](packages/pipelines/src/internal/fn.ts) prefixes the memo key with the function ID and its `version`. `key` selects the input fields: omitted or `"input"` selects the whole input, `["model", "text"]` selects those top-level fields in order, and `[]` selects none. Curated functions also include their tag and static configuration. For `Ai.generateObject`, the template text and input paths participate in every key, even `key: "input"` and `key: []`.
 
 Equal keys share one logical call, including work in flight. The scheduler can choose any representative input. Different functions never share a logical call or outcome. `batch.key` selects compatible inputs independently of logical identity. Neither projection runs user code.
 
 Compose durable work in the query. In `Analyze.call(Render.call(row))`, the engine sees both functions and waits for a successful render before requesting analysis. A worker can run arbitrary TypeScript in `Render`, and `Analyze` can key on the resulting string. A helper called inside a handler shares that handler's retry and recovery boundary.
 
-Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Include a model version in the selected fields when changing the provider should invalidate reuse.
+Three copies of a trace produce one demanded key and, on success, three copies of its analysis. To request three independent observations, include a distinct sample or event ID in each key. Change the function's `version` when a new provider should answer every question again. Include a model version in the selected fields when one query needs answers from both.
 
-A logical call ID stays stable across retries. A physical call ID identifies one authorized batch. Each row of `Fn.physicalCalls` lists the logical calls it served in `attempts`, with an attempt number and optional result for each. Its `status._tag` is `Running`, `Completed` or `Indeterminate`. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
+A logical call ID stays stable across retries. A physical call ID identifies one authorized batch. Each row of `Fn.physicalCalls` lists the logical calls it served in `members`, with an attempt number and optional result for each. Its `status._tag` is `Running`, `Completed`, `Rejected` or `Indeterminate`. `Rejected` carries a `reason`, such as a handler defect or a wrong number of results, and stays on record after the pipeline reopens. A batch of three distinct keys followed by a retry of one key produces three logical calls, two physical calls and four attempts.
 
 Replay can produce several rows for the same attempt. Count distinct `(logicalCallId, attempt)` pairs to measure attempts against the retry budget. A started attempt counts even if the worker never replies. Keep each physical reply immutable across retries and replay. Record dependencies separately, linking a suspension's physical call and parent logical call to each child logical call.
 
@@ -206,12 +206,13 @@ Use ordinary TypeScript for control flow inside a function. For `if (invoice.con
 
 ### Call functions directly from replayable handlers
 
-Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. The handler needs no client or separate child list. Ordinary helpers run on the worker without creating logical calls. Batch handlers can serve as leaves; the engine can regroup their inputs between physical calls.
+Use `Render.call(row.document)` in a query and `yield* Render(document)` in a single-input handler. Both use the same `Fn.make` declaration, memo key and scheduler. Register each function in the pipeline once. Calling a function adds it to the handler's Effect requirements, and registering that function in the same pipeline or worker satisfies the requirement. A pipeline that leaves out a child therefore doesn't type-check. The types can't compare a pipeline with a worker built separately, so an engine must stop a parent that requests a function its pipeline doesn't include. Ordinary helpers run on the worker without creating logical calls. Batch handlers can serve as leaves; the engine can regroup their inputs between physical calls.
 
 ```ts
 const Extract = Fn.make("Extract", {
   input: Schema.String,
   output: Schema.String,
+
   run: Effect.fn("Extract")(function* (document: string) {
     const pages = yield* Render(document);
     const lines = yield* Fn.all(pages.map(OCR));
@@ -226,7 +227,7 @@ Each physical call returns an Effect `Result` per input or suspends with a list 
 
 The engine decides readiness from execution history alone. A result from the latest suspension makes the parent runnable. Earlier results, including typed failures, stay available without repeatedly waking it. An indeterminate child leaves the parent indeterminate. The engine encodes child results only when dispatching the parent.
 
-`Query.from(Extract.physicalCalls).unnest((p) => ({ member: p.attempts }))` shows the attempt number the engine authorized for each physical call. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
+`Query.from(Extract.physicalCalls).unnest((p) => ({ member: p.members }))` shows the attempt number the engine authorized for each physical call. Suspension leaves the attempt open, so replay continues immediately on the same number. A retry advances the number and applies backoff, even when the parent already has child results.
 
 The engine may restart the handler from the beginning as child results arrive. **Authors must keep the code between calls deterministic.** Given the same input and recorded child outcomes, the handler must request the same work and produce the same result. The SDK does not enforce this contract.
 

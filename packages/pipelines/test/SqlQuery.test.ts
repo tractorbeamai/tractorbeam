@@ -122,8 +122,11 @@ const Row = Schema.Struct({
   flag: Schema.Boolean,
   option: Schema.Int.pipe(Schema.NullOr, Schema.Option),
   result: Schema.Result(Schema.Int, Schema.String),
-  maybe: Schema.optionalKey(Schema.String),
-  gap: Schema.optionalKey(Schema.Int),
+  o: Schema.Struct({
+    maybe: Schema.optionalKey(Schema.String),
+    gap: Schema.optionalKey(Schema.Int),
+    text: Schema.String.pipe(Schema.NullOr, Schema.optional),
+  }),
   // An order that mixes both kinds of number fails, and otherwise works for either.
   either: Schema.Literals([1, 2, 10, 9n, 10n]),
   at: Schema.DateTimeUtc,
@@ -173,7 +176,13 @@ function runInObject(
     }
 
     const sql = compile(query[Plan], {
-      source: (name) => ({ sql: quoted(name), columns: sources.get(name)!, steps: noSteps }),
+      source: (name) => ({
+        sql: quoted(name),
+        columns: sources.get(name)!,
+        steps: noSteps,
+        partial: true,
+        handwritten: true,
+      }),
       answers: (name) => ({ sql: name, columns: new Map(), steps: noSteps }),
       key: (name) => ({ prefix: [name] }),
     });
@@ -249,11 +258,17 @@ it("computes the token bucket refill under Durable Object SQL limits", () => {
       [sources.batch.id]: [{ request: { tokens: 2 } }],
       [sources.physicalCalls.id]: [
         {
+          sequence: 1,
           physicalCallId: "a",
           startedAt: 1000,
-          attempts: [{ request: { tokens: 1 } }, { request: { tokens: 1 } }],
+          members: [{ request: { tokens: 1 } }, { request: { tokens: 1 } }],
         },
-        { physicalCallId: "b", startedAt: 1000, attempts: [{ request: { tokens: 1 } }] },
+        {
+          sequence: 2,
+          physicalCallId: "b",
+          startedAt: 1000,
+          members: [{ request: { tokens: 1 } }],
+        },
       ],
     }),
   ).toEqual([{ fits: true, readyAt: 1250 }]);
@@ -310,7 +325,7 @@ const queries: Record<string, Query.Query<any>> = {
     text: Query.eq(r.s, "10"),
     or: Query.or(r.flag, Query.gt(r.x, 0)),
     isNull: Query.isNull(r.n),
-    present: Query.isNotNull(r.maybe),
+    present: Query.isNotNull(r.o.maybe),
   })),
   lists: q().select((r) => ({
     numbers: Query.inArray(r.n, [0, 1, 2]),
@@ -336,10 +351,10 @@ const queries: Record<string, Query.Query<any>> = {
     .where((r) => Query.isFailure(r.result))
     .select((r) => ({ v: r.result.failure })),
   distinct: q()
-    .select((r) => ({ option: r.option, maybe: r.maybe, far: r.far, big: r.big }))
+    .select((r) => ({ option: r.option, maybe: r.o.maybe, far: r.far, big: r.big }))
     .distinct(),
   groups: q()
-    .groupBy((r) => ({ s: r.s, maybe: r.maybe }))
+    .groupBy((r) => ({ s: r.s, maybe: r.o.maybe }))
     .aggregate((r) => ({
       rows: Query.count(),
       present: Query.count(r.n),
@@ -387,8 +402,8 @@ const queries: Record<string, Query.Query<any>> = {
     ),
   })),
   "windows over absent values": q().select((r) => ({
-    sum: Query.sum(r.gap).over({ orderBy: r.id }),
-    count: Query.count(r.gap).over({ orderBy: r.id }),
+    sum: Query.sum(r.o.gap).over({ orderBy: r.id }),
+    count: Query.count(r.o.gap).over({ orderBy: r.id }),
   })),
   "order by numbers or bigints": q()
     .orderBy((r) => [Query.desc(r.either)])
@@ -409,7 +424,7 @@ const queries: Record<string, Query.Query<any>> = {
   })),
   "left join": q()
     .leftJoin(items, (a, b) => Query.and(Query.eq(a.s, b.s), Query.lt(a.id, b.id)))
-    .select((r) => ({ a: r.left.id, b: r.right.id, maybe: r.right.maybe, big: r.right.big })),
+    .select((r) => ({ a: r.left.id, b: r.right.id, o: r.right.o, big: r.right.big })),
   // Too wide to keep every column apart, so the compiler packs each side into one.
   "a wide join of a join": wide()
     .leftJoin(items, (a, b) => Query.eq(a.s, b.s))
@@ -423,7 +438,38 @@ const queries: Record<string, Query.Query<any>> = {
       c: r.right.id,
       big: r.left.right.big,
     })),
-  "an absent field stays absent": q().select((r) => ({ ...r, again: r.maybe, far2: r.far })),
+  "a missing field reads as null and stays missing in its object": q().select((r) => ({
+    ...r,
+    again: r.o.maybe,
+    all: r.o.text,
+    small: Query.lt(Query.coalesce(r.o.gap, 0), 1),
+    isNull: Query.isNull(r.o.maybe),
+    isNotNull: Query.isNotNull(r.o.text),
+    either: Query.caseWhen(r.flag, r.o.maybe).else(null),
+  })),
+  "a missing field that is known to be null": q()
+    .where((r) => Query.isNull(r.o.maybe))
+    .select((r) => ({ o: r.o, maybe: r.o.maybe })),
+  "a missing field that is known to be present": q()
+    .where((r) => Query.and(Query.isNotNull(r.o.gap), Query.isNotNull(r.o.text)))
+    .select((r) => ({ o: r.o, next: Query.add(r.o.gap, 1), text: r.o.text })),
+  "missing values in a list": q().aggregate((r) => ({ all: Query.arrayAgg(r.o.gap) })),
+  "columns whose names differ by case": Query.from(
+    q()
+      .select((r) => ({ a: r.id, A: r.x, "^a": r.y, _tb0: r.s, _TB0: r.flag }))
+      .distinct(),
+  )
+    .leftJoin(
+      q()
+        .groupBy((r) => ({ k: r.id, K: r.x }))
+        .aggregate((r) => ({ n: Query.sum(r.id), N: Query.sum(r.y) })),
+      (l, r) => Query.eq(l.a, r.k),
+    )
+    .select(({ left, right }) => ({
+      ...left,
+      right,
+      run: Query.count(right.N).over({ orderBy: left.a, partitionBy: left.A }),
+    })),
   vectors: Query.from(points)
     .crossJoin(points)
     .select((r) => ({ v: Query.cosineSimilarity(r.left.v, r.right.v) })),

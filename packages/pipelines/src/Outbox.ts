@@ -1,6 +1,5 @@
 export {
   make,
-  OutboxError,
   Status,
   type Any,
   type Delivery,

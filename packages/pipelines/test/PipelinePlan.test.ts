@@ -26,7 +26,10 @@ it.effect("inspection, planning and registration reject incompatible tables befo
     const library = Pipeline.make("Library", {});
 
     const failure = {
-      cause: { cause: "Incompatible SQLite schema for tb_commit; use a fresh database" },
+      reason: {
+        _tag: "Unavailable",
+        cause: { cause: "Incompatible SQLite schema for tb_commit; use a fresh database" },
+      },
     };
 
     const inspection = yield* Effect.flip(LocalPipelineEngine.inspect(library));
@@ -75,6 +78,7 @@ it.effect(
       const library = Pipeline.make("Library", {
         inboxes: [pages],
         functions: [extract],
+        resources: [model],
       });
 
       const Live = LocalPipelineEngine.layerSql(library).pipe(Layer.provide(model.layer()));
@@ -95,6 +99,7 @@ it.effect(
       const edited = Pipeline.make("Library", {
         inboxes: [pages],
         functions: [extract],
+        resources: [model],
         views: [catalog],
       });
 
@@ -197,7 +202,7 @@ it.effect.prop(
 
       const first = viewOf("first");
       const second = viewOf("second");
-      const members = { inboxes: [Texts], functions: [score] };
+      const members = { inboxes: [Texts], functions: [score], resources: [model, slots] };
       const before = Pipeline.make("Scores", members);
       const after = Pipeline.make("Scores", { ...members, views: [first, second] });
 
@@ -288,7 +293,12 @@ it.effect("a resource total that overflows fails the plan, as sum fails a query"
       run: ({ tokens }) => Effect.succeed(tokens),
     });
 
-    const pipeline = Pipeline.make("Scores", { inboxes: [Texts], functions: [score] });
+    const pipeline = Pipeline.make("Scores", {
+      inboxes: [Texts],
+      functions: [score],
+      resources: [model],
+    });
+
     const Live = Layer.provide(LocalPipelineEngine.layerSql(pipeline), model.layer());
 
     const rows = ["first", "second"].map((reader) => ({
@@ -308,7 +318,7 @@ it.effect("a resource total that overflows fails the plan, as sum fails a query"
 
     expect(failed).toMatchObject({
       _tag: "EngineError",
-      cause: { cause: { message: "sum must produce a finite number" } },
+      reason: { _tag: "Invalid", cause: { message: "sum must produce a finite number" } },
     });
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

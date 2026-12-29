@@ -13,6 +13,23 @@ export type Retry = {
   readonly multiplier?: number;
 };
 
+export const Logical = Symbol.for("@tractorbeam/pipelines/Logical");
+
+/**
+ * A function or an outbox, as the engine sees it. An outbox's input is a delivery. The input
+ * and status describe decoded values, and keep their fields so that queries can read them.
+ */
+export type Procedure = {
+  readonly kind: "Function" | "Outbox";
+  readonly id: string;
+  readonly input: Schema.Top;
+  readonly output: Schema.Top;
+  readonly error: Schema.Top;
+  // What a logical call or delivery shows in its history.
+  readonly status: Schema.Top;
+  readonly retry: Retry;
+};
+
 export function validateRetry(name: string, retry: Retry) {
   if (!Number.isSafeInteger(retry.maxAttempts) || retry.maxAttempts < 1) {
     throw new RangeError(`${name}: retry.maxAttempts must be a positive integer`);
@@ -55,7 +72,7 @@ export function LogicalCall<I extends Schema.Top>(input: I, status: Schema.Top) 
 
 export const Stored = LogicalCall(Schema.Json, Status);
 
-/** How an attempt ended, and when its logical call can try again, if it can. */
+/** How an attempt ended, and when its logical call can try again. Without a time, it's final. */
 export type Settled = {
   readonly status: "Succeeded" | "Failed" | "Suspended" | "Indeterminate";
   readonly retryAt?: number;

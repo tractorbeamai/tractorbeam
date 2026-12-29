@@ -1,3 +1,4 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
 import {
   and,
   eq,
@@ -6,7 +7,10 @@ import {
   Inbox,
   isNotNull,
   isNull,
+  LocalPipelineEngine,
   or,
+  Pipeline,
+  WorkerHttp,
   Query,
   Outbox,
   View,
@@ -16,6 +20,8 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
+import type * as SqlClient from "effect/sql/SqlClient";
+import type * as Types from "effect/Types";
 
 import {
   AnalyzeTrace,
@@ -81,6 +87,44 @@ AnalyzeTrace.toLayer({
   deterministic: "false",
   run: () => Effect.fail({ _tag: "RateLimited" as const }),
 });
+
+const Caller = Fn.make("Caller", {
+  input: Schema.String,
+  output: Schema.Finite,
+  run: (text) => Length({ text, requestId: "", model: "" }),
+});
+
+const Sqlite = SqliteClient.layer({ filename: ":memory:" });
+const complete = Pipeline.make("Complete", { functions: [Length, Caller] });
+const incomplete = Pipeline.make("Incomplete", { functions: [Caller] });
+const Http = WorkerHttp.layerProtocol({ url: "" });
+type Services<L extends Layer.Any> = Layer.Services<L>;
+const Local = LocalPipelineEngine.layerSql(complete);
+true satisfies Types.Equals<Services<typeof Local>, SqlClient.SqlClient>;
+const Unlinked = LocalPipelineEngine.layerSql(incomplete);
+true satisfies Types.Equals<Services<typeof Unlinked>, SqlClient.SqlClient | "Fn/Length">;
+const UnlinkedRemote = LocalPipelineEngine.layerSql(incomplete, Http);
+"Fn/Length" satisfies Services<typeof UnlinkedRemote>;
+const Remote = LocalPipelineEngine.layerSql(complete, Http);
+// @ts-expect-error The pipeline holds every child.
+"Fn/Length" satisfies Services<typeof Remote>;
+LocalPipelineEngine.run(complete, { storage: Sqlite, providers: Layer.empty }, Effect.void);
+
+LocalPipelineEngine.run(
+  incomplete,
+  // @ts-expect-error The pipeline doesn't include Length.
+  { storage: Sqlite, providers: Layer.empty },
+  Effect.void,
+);
+
+Length.toLayer({
+  batch: { maxSize: 2, maxWait: 0 },
+  run: (values) => Effect.map(Caller(values[0].text), (n) => values.map(() => Result.succeed(n))),
+  // @ts-expect-error A batch handler cannot call other functions.
+}) satisfies Layer.Layer<Rpc.Handler<"Length">, never, "Fn/Caller">;
+
+// @ts-expect-error The declaration sets the retry policy, not the worker.
+EmbedTrace.toLayer({ retry: { maxAttempts: 2 }, run: () => Effect.succeed([1]) });
 
 // @ts-expect-error A handler cannot introduce an undeclared error.
 EmbedTrace.toLayer(() => Effect.fail("timeout"));
@@ -197,7 +241,7 @@ Query.from(Investigations.logicalCalls);
 const physicalCalls = Query.from(AnalyzeTrace.physicalCalls);
 
 physicalCalls
-  .unnest((e) => ({ member: e.attempts }))
+  .unnest((e) => ({ member: e.members }))
   .select((e) => ({
     physicalCallId: e.physicalCallId,
     logicalCallId: e.member.logicalCallId,
@@ -209,7 +253,7 @@ physicalCalls
 }>;
 
 Query.from(Investigations.physicalCalls)
-  .unnest((e) => ({ member: e.attempts }))
+  .unnest((e) => ({ member: e.members }))
   .select((e) => ({ physicalCallId: e.physicalCallId, logicalCallId: e.member.logicalCallId }));
 
 Query.from(AnalyzeTrace.dependencies).select((d) => ({
@@ -371,3 +415,35 @@ Outbox.make("VectorIndex", {
   schema: Schema.Struct({ id: Schema.String, embedding: Schema.Array(Schema.Finite) }),
   query: Query.from(Embeddings).select((t) => ({ id: t.traceId, embedding: t.vector })),
 });
+
+const Readings = Query.from(
+  Inbox.make("Readings", {
+    schema: Schema.Struct({
+      id: Schema.Int,
+      at: Schema.Union([Schema.String, Schema.BigInt]),
+      sensor: Schema.Struct({
+        celsius: Schema.optionalKey(Schema.Finite),
+        site: Schema.optional(Schema.Struct({ name: Schema.String })),
+      }),
+    }),
+  }),
+);
+
+const celsius = Readings.select((r) => ({ celsius: r.sensor.celsius }));
+celsius.schema satisfies Schema.Schema<{ celsius: number | null }>;
+// @ts-expect-error A field that can be left out reads as null, which can't be compared.
+Readings.where((r) => gt(r.sensor.celsius, 5));
+// @ts-expect-error The site can be missing.
+Readings.select((r) => ({ name: r.sensor.site.name }));
+
+const present = Readings.where((r) =>
+  and(isNotNull(r.sensor.celsius), isNotNull(r.sensor.site)),
+).select((r) => ({ warmer: Query.add(r.sensor.celsius, 1), name: r.sensor.site.name }));
+
+present.schema satisfies Schema.Schema<{ warmer: number; name: string }>;
+// @ts-expect-error A bigint and a string of the same digits have no order.
+Readings.orderBy((r) => [Query.desc(r.at)]);
+
+const Widened = Schema.Struct({ id: Schema.Int, note: Schema.optionalKey(Schema.String) });
+// @ts-expect-error The query must supply every column that the view declares.
+View.make("Widened", { schema: Widened, query: Readings.select((r) => ({ id: r.id })) });

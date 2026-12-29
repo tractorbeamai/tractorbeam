@@ -87,7 +87,7 @@ export const ExtractionCoverage = Query.from(Candidates)
   .aggregate(() => ({ traces: count() }));
 ```
 
-Look for `Extraction coverage` in the output. Seven traces show `Succeeded` and one shows `Failed`. Grouping by the tag counts all successes together even when their findings differ. Because we started with transcripts, the totals count affected sessions even if several share one call. To see what failed, `FailedExtractions` reads the call's input and `InferenceFailed` error from the same history without asking the model to try again.
+Look for `Extraction coverage` in the output. Seven traces show `Succeeded` and one shows `Failed`. Grouping by the tag counts all successes together even when their findings differ. Because we started with transcripts, the totals count affected sessions even if several share one call. To see what failed, `FailedExtractions` reads the call's input and its status, here `Failed` with `InferenceFailed`, from the same history without asking the model to try again. It also lists `Indeterminate` calls, whose last attempt ended without a reply.
 
 ## Diagnose only serious findings
 

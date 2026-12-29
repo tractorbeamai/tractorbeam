@@ -29,6 +29,7 @@ import {
   extract,
   failure,
   fromCells,
+  identifier,
   type Kind,
   listOf,
   nested,
@@ -46,11 +47,15 @@ import { type Define, StorageError, Transaction, write } from "./transaction.ts"
 
 // A query can't be computed from the stored rows, such as after an overflow. The storage
 // itself still works.
+// fallow-ignore-next-line unused-export -- The published declarations of other modules name it.
 export class ViewError extends Schema.TaggedError<ViewError>(
   "@tractorbeam/pipelines/internal/storage/ViewError",
 )("ViewError", { view: Schema.String, cause: Schema.Defect() }) {}
 
-/** A table with a column for each field of its schema, and the columns that name a row. */
+/**
+ * A table with a column for each field of its schema, and the columns that name a row. Every
+ * row has every field, so a column that can lack a value holds null.
+ */
 export type Table<A> = {
   readonly id: string;
   readonly schema: Schema.Schema<A>;
@@ -59,13 +64,9 @@ export type Table<A> = {
   readonly unique?: string;
 };
 
-const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
+export const literal = (text: string) => `'${text.replaceAll("'", "''")}'`;
 
 function kindOf(ast: SchemaAST.AST): Kind {
-  if (SchemaAST.isOptional(ast)) {
-    return "json";
-  }
-
   if (SchemaAST.isUnion(ast)) {
     const kinds = new Set(ast.types.filter((type) => !SchemaAST.isNull(type)).map(kindOf));
     return kinds.size === 1 ? [...kinds][0]! : "json";
@@ -146,18 +147,18 @@ function shapeOf({ query, schema }: View<any>, wanted: Wanted) {
 const types = { number: "REAL", string: "TEXT", boolean: "INTEGER", json: "TEXT NOT NULL" };
 
 // Rows as SQLite holds them: one cell for each column, in the order of its schema. A cell
-// of kind `json` is JSON text, or `undefined` for an absent field.
+// of kind `json` is JSON text.
 type Rows = readonly (readonly unknown[])[];
 
 function toCells(row: object, columns: Columns, write: (value: unknown) => string) {
   return Array.from(columns, ([name, kind]) => {
-    const value: unknown = Object.hasOwn(row, name) ? Reflect.get(row, name) : undefined;
+    const value: unknown = Reflect.get(row, name);
 
     if (kind === "json") {
-      return value === undefined ? "undefined" : write(value);
+      return write(value);
     }
 
-    return typeof value === "boolean" ? Number(value) : (value ?? null);
+    return typeof value === "boolean" ? Number(value) : value;
   });
 }
 
@@ -263,8 +264,8 @@ function jsonText(bytes: Uint8Array) {
 }
 
 // Preview a new relation with its declared columns but no stored rows.
-function emptySource(columns: Columns) {
-  const fields = Array.from(columns.keys(), (name) => `NULL AS ${quoted(name)}`);
+function emptySource(columns: Columns, named: typeof identifier) {
+  const fields = Array.from(columns.keys(), (name) => `NULL AS ${named(name)}`);
   return `(SELECT ${fields.join(", ")} WHERE 0)`;
 }
 
@@ -559,14 +560,20 @@ export const make = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, defin
     }
   });
 
-  const defineRelation = (id: string, schema: Schema.Schema<any>, exists: boolean) => {
+  const defineSource = (
+    id: string,
+    schema: Schema.Schema<any>,
+    exists: boolean,
+    handwritten: boolean,
+  ) => {
     const columns = columnsOf(schema);
 
     tables.set(id, {
-      sql: exists ? quoted(id) : emptySource(columns),
+      sql: exists ? quoted(id) : emptySource(columns, handwritten ? quoted : identifier),
       columns,
       steps: noSteps,
       partial: true,
+      handwritten,
     });
   };
 
@@ -627,21 +634,22 @@ export const make = Effect.fnUntraced(function* (sql: SqlClient.SqlClient, defin
         ),
       ),
     /** Lets queries read a table or view that hand-written SQL defines. */
-    defineRelation,
+    defineRelation: (id: string, schema: Schema.Schema<any>, exists: boolean) =>
+      defineSource(id, schema, exists, true),
     /** Fails if the file already holds a table with other columns. */
     defineTable: Effect.fnUntraced(function* ({ id, schema, key, unique }: Table<any>) {
       const fields = Array.from(
         columnsOf(schema),
-        ([name, kind]) => `${quoted(name)} ${types[kind]}`,
+        ([name, kind]) => `${identifier(name)} ${types[kind]}`,
       );
 
       const constraints = [
-        `PRIMARY KEY (${key.map(quoted).join(", ")})`,
-        ...(unique === undefined ? [] : [`UNIQUE (${quoted(unique)})`]),
+        `PRIMARY KEY (${key.map(identifier).join(", ")})`,
+        ...(unique === undefined ? [] : [`UNIQUE (${identifier(unique)})`]),
       ];
 
       const exists = yield* define("TABLE", id, `(${[...fields, ...constraints].join(", ")})`);
-      defineRelation(id, schema, exists);
+      defineSource(id, schema, exists, false);
     }),
     /** Define views after their sources. A failing query fails when it's read. */
     defineView: (view: View<unknown>) => install(view).pipe(StorageError.refail),

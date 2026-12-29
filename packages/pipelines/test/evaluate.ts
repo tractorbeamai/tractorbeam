@@ -150,7 +150,7 @@ export function evaluate(
 
   function read(node: Node, row: unknown, original: unknown): unknown {
     if ("path" in node) {
-      return node.path.length === 0 ? original : readPath(row, node.path);
+      return node.path.length === 0 ? original : (readPath(row, node.path) ?? null);
     }
 
     if ("literal" in node) {
@@ -219,14 +219,10 @@ export function evaluate(
     return scalar(node, args);
   }
 
-  // An absent optional field stays absent under its new name.
   const project = (
     fields: Readonly<Record<string, Node>>,
     { row, original }: { row: unknown; original: unknown },
-  ) =>
-    Object.entries(fields)
-      .filter(([, node]) => !("path" in node) || hasPath(row, node.path))
-      .map(([name, node]) => [name, read(node, row, original)] as const);
+  ) => Object.entries(fields).map(([name, node]) => [name, read(node, row, original)] as const);
 
   // A condition needs every conjunct to be true, so nothing after the first
   // one that isn't can matter. Don't request those calls.
@@ -409,9 +405,4 @@ export function evaluate(
   }
 
   return rows.map(({ row }) => row);
-}
-
-function hasPath(input: unknown, path: readonly string[]) {
-  const field = path.at(-1);
-  return field === undefined || Reflect.has(readPath(input, path.slice(0, -1)) as object, field);
 }

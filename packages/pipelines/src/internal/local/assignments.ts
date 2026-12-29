@@ -12,17 +12,13 @@ export const renewAfterMs = 10_000;
 const lifetime = 3 * renewAfterMs;
 
 export function issue(
-  pipeline: string,
   physicalCallId: string,
-  grant: number,
   at: number,
   timeout: number,
-): Lease {
+): Omit<Lease, "pipeline"> {
   return {
     token: SecureRandom.uuidV4Unsafe(),
-    pipeline,
     physicalCallId,
-    grant,
     expires: at + Math.min(lifetime, timeout),
     limit: Number.isFinite(timeout) ? at + timeout : null,
   };
@@ -31,7 +27,7 @@ export function issue(
 // What starting a physical call reserves: a lease for an outbound worker, and
 // charges by resource.
 export type Grant = {
-  readonly lease: Lease | undefined;
+  readonly lease: Omit<Lease, "pipeline"> | undefined;
   readonly charges: ReadonlyMap<string, readonly Charge[]>;
 };
 
@@ -46,7 +42,9 @@ export const make = Effect.fnUntraced(function* (
 ) {
   const { openAssignments, transaction } = yield* Storage;
   const stored = yield* openAssignments(demands);
-  const lastGrant = yield* stored.getLastGrant;
+
+  // An engine that runs its own physical calls takes no leases, and the last one ended.
+  yield* transaction(stored.abandonPhysicalCalls);
 
   const live = Effect.fnUntraced(function* (token: string, now: number) {
     const lease = yield* stored.getLease(token).pipe(Effect.orDie);
@@ -64,9 +62,6 @@ export const make = Effect.fnUntraced(function* (
 
   return {
     charges: stored.charges,
-    // Higher than every grant on record.
-    nextGrant: lastGrant + 1,
-    listUnopenedLeases: stored.listUnopenedLeases,
     expired: (now: number) => EngineError.refail(stored.listExpiredLeases(now)),
     nextExpiry: stored.getNextLeaseExpiry.pipe(
       Effect.map((at) => at ?? Infinity),
@@ -91,7 +86,10 @@ export const make = Effect.fnUntraced(function* (
       ).pipe(Effect.catchTag("StorageError", Effect.die)),
     close,
     // Closes a lease whose physical call no registered pipeline is running.
-    release: (lease: Lease) => transaction(close(lease)).pipe(EngineError.refail),
+    release: (lease: Lease) =>
+      transaction(
+        Effect.andThen(close(lease), stored.abandonPhysicalCall(lease.physicalCallId)),
+      ).pipe(EngineError.refail),
     // Records what a start spends. Joins the caller's transaction.
     reserve: Effect.fnUntraced(function* ({ lease, charges }: Grant) {
       if (lease) {

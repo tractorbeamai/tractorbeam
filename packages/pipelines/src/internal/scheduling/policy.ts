@@ -11,9 +11,11 @@ export function policyTables<D extends Q.Fields>(key: string, request: Schema.St
   const input = Schema.Struct({ request });
 
   const call = Schema.Struct({
+    // Admission order across every pipeline that shares the engine.
+    sequence: Schema.Int,
     physicalCallId,
     startedAt: Schema.Finite,
-    attempts: Schema.Array(input),
+    members: Schema.Array(input),
   });
 
   const table = <F extends Q.Fields>(name: string, schema: Schema.Struct<F>) => {
@@ -26,7 +28,6 @@ export function policyTables<D extends Q.Fields>(key: string, request: Schema.St
     queued: table("queued", input),
     running: table("running", call),
     physicalCalls: table("physicalCalls", call),
-    orderedCalls: table("orderedCalls", Schema.Struct({ ...call.fields, grant: Schema.Int })),
     clock: table("clock", Schema.Struct({ now: Schema.Finite })),
   } as const;
 }
@@ -41,19 +42,25 @@ type Check<F extends Q.Fields> = keyof F extends never
 
 export const Build = Symbol.for("@tractorbeam/pipelines/Resource/Build");
 export type Tables = Record<keyof Sources<{}>, { readonly id: string }>;
+
+/** Rows for each table that a policy reads, with every column it declares. */
+export type Rows = {
+  readonly [K in keyof Tables]: Q.Source & {
+    readonly schema: {
+      readonly fields: Record<keyof Sources<{}>[K]["schema"]["fields"], Schema.Top>;
+    };
+  };
+};
+
 export interface Policy<D extends Q.Fields = {}> {
   readonly [Build]: (sources: Sources<D>) => readonly Q.Query<Q.Fields>[];
 }
 
 /** Build a single decision row once. The queue binds batch and clock at admission. */
 export function policy<D extends Q.Fields = {}, F extends Q.Fields = Q.Fields>(
-  build: (sources: Omit<Sources<D>, "orderedCalls">) => Q.Query<F> & Q.Query<Check<NoInfer<F>>>,
+  build: (sources: Sources<D>) => Q.Query<F> & Q.Query<Check<NoInfer<F>>>,
 ): Policy<D> {
-  return {
-    [Build]: ({ batch, queued, running, physicalCalls, clock }) => [
-      build({ batch, queued, running, physicalCalls, clock }),
-    ],
-  };
+  return { [Build]: (sources) => [build(sources)] };
 }
 
 export function all<D extends Q.Fields = {}>(
@@ -138,9 +145,9 @@ export function tokenBucket<D extends Q.Fields = {}>({
     // No refill occurs between calls at the same instant. Sum their costs together
     // before computing each possible refill interval in reverse time order.
     const spending = Q.from(physicalCalls)
-      .unnest((call) => ({ attempt: call.attempts }))
+      .unnest((call) => ({ member: call.members }))
       .groupBy(({ startedAt }) => ({ startedAt }))
-      .aggregate(({ attempt }) => ({ amount: Q.sum(tokens(attempt.request)) }));
+      .aggregate(({ member }) => ({ amount: Q.sum(tokens(member.request)) }));
 
     const suffixes = Q.from(spending).select((g) => ({
       at: g.startedAt,
@@ -168,32 +175,28 @@ type Key = string | number | boolean;
 
 export function fairShare<D extends Q.Fields = {}>(tenant: Selector<D, Key>): Policy<D> {
   // Admission order breaks ties between tenants served in the same millisecond.
-  return {
-    [Build]: ({ batch, orderedCalls }) => {
-      const proposed = Q.from(batch)
-        .select((c) => ({ tenant: tenant(c.request) }))
-        .distinct();
+  return policy(({ batch, physicalCalls }) => {
+    const proposed = Q.from(batch)
+      .select((c) => ({ tenant: tenant(c.request) }))
+      .distinct();
 
-      const tenants = Q.from(proposed).aggregate(() => ({ n: Q.count() }));
+    const tenants = Q.from(proposed).aggregate(() => ({ n: Q.count() }));
 
-      const history = Q.from(orderedCalls)
-        .unnest((call) => ({ attempt: call.attempts }))
-        .select(({ attempt, grant }) => ({ tenant: tenant(attempt.request), grant }));
+    const history = Q.from(physicalCalls)
+      .unnest((call) => ({ member: call.members }))
+      .select(({ member, sequence }) => ({ tenant: tenant(member.request), sequence }));
 
-      const turns = Q.from(history)
-        .whereExists(proposed, (a, c) => Q.eq(a.tenant, c.tenant))
-        .aggregate((a) => ({ last: Q.max(a.grant) }));
+    const turns = Q.from(history)
+      .whereExists(proposed, (a, c) => Q.eq(a.tenant, c.tenant))
+      .aggregate((a) => ({ last: Q.max(a.sequence) }));
 
-      return [
-        Q.from(tenants)
-          .crossJoin(turns)
-          .select(({ left, right }) => ({
-            fits: Q.eq(left.n, 1),
-            score: Q.mul(Q.coalesce(right.last, -1), -1),
-          })),
-      ];
-    },
-  };
+    return Q.from(tenants)
+      .crossJoin(turns)
+      .select(({ left, right }) => ({
+        fits: Q.eq(left.n, 1),
+        score: Q.mul(Q.coalesce(right.last, -1), -1),
+      }));
+  });
 }
 
 export function exclusive<D extends Q.Fields = {}>(key: Selector<D, Key>): Policy<D> {
@@ -206,8 +209,8 @@ export function exclusive<D extends Q.Fields = {}>(key: Selector<D, Key>): Polic
     }));
 
     const held = Q.from(running)
-      .unnest((call) => ({ attempt: call.attempts }))
-      .select(({ attempt }) => ({ key: key(attempt.request) }));
+      .unnest((call) => ({ member: call.members }))
+      .select(({ member }) => ({ key: key(member.request) }));
 
     const conflicts = Q.from(proposed)
       .whereExists(held, (c, a) => Q.eq(c.key, a.key))
@@ -233,8 +236,8 @@ export function prefixAffinity<D extends Q.Fields = {}>(
     const warm = Q.from(physicalCalls)
       .crossJoin(clock)
       .where(({ left, right }) => Q.gt(left.startedAt, Q.sub(right.now, ms)))
-      .unnest(({ left }) => ({ attempt: left.attempts }))
-      .select(({ attempt }) => ({ prefix: prefix(attempt.request) }))
+      .unnest(({ left }) => ({ member: left.members }))
+      .select(({ member }) => ({ prefix: prefix(member.request) }))
       .distinct();
 
     const hits = Q.from(proposed)

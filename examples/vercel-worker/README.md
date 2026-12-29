@@ -67,6 +67,6 @@ The two timeouts share one classification, so the function makes two model calls
 
 The object stores failures, recorded answers and unfinished work in SQLite. The pipeline makes up to three attempts per message. It tries again when a model call fails, the connection to the function drops or Vercel returns `502`, `503` or `504`. The function may have finished before the reply was lost, so another attempt can incur another model charge.
 
-`GET /unclassified` lists messages whose classification failed. If the last attempt ends without a reply, the outcome is unknown and the message appears in neither list.
+`GET /unclassified` lists messages that ran out of attempts, which `/causes` leaves out. `Failed` means the last model call reported an error. `Indeterminate` means the last attempt ended without a reply, so the outcome is unknown.
 
 If Vercel answers with any other HTTP error, such as `401` or `500`, the classification stops and the API returns an error. Later sends of that message fail too until the object restarts. Fix the cause, then redeploy. The next request resumes any classification with attempts left.

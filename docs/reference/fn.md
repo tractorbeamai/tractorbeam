@@ -47,14 +47,22 @@ Register each function once in your [pipeline](pipeline.md), including functions
 
 ## Declaration options
 
-| Option   | Default        | Meaning                                                           |
-| -------- | -------------- | ----------------------------------------------------------------- |
-| `input`  | required       | Effect schema of the argument.                                    |
-| `output` | required       | Schema of a successful result.                                    |
-| `error`  | `Schema.Never` | Schema of declared failures.                                      |
-| `key`    | implicit       | `"input"` or a list of top-level field names for an object input. |
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `input` | required | Effect schema of the argument. |
+| `output` | required | Schema of a successful result. |
+| `error` | `Schema.Never` | Schema of declared failures. |
+| `key` | implicit | `"input"` or a list of top-level field names for an object input. |
+| `version` | none | String or number. Change it to [ask every question again](#ask-again-with-a-new-version). |
+| `retry` | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`. |
+
+These belong to the function itself, so set them on `Fn.make` even when you implement the function with `toLayer`.
 
 The input, output and error can use any value [an inbox accepts](inbox.md#declare-an-inbox). Tagged errors work as failures, so you can filter on `status.error` and deliver it to an outbox.
+
+**Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
+
+The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
 
 ## Keys decide which calls are shared
 
@@ -71,6 +79,23 @@ For [structured generation](ai.md#choose-when-a-prompt-edit-needs-a-fresh-answer
 The engine can run the handler with any input that has the key. If you leave out `requestId`, for example, the answer must be correct regardless of which request the engine picks.
 
 Removing the last matching row removes its output from the query. If another row needs the same answer later, it can still share work in progress or reuse the recorded outcome, including a failure, as long as you keep [the pipeline's history](engines.md#storage-and-recovery).
+
+### Ask again with a new version
+
+Suppose you switch `Classify` to a better model. Editing `run` alone keeps every recorded answer. To classify the messages again, change `version`:
+
+```ts
+const ClassifyAgain = Fn.make("Classify", {
+  input: Schema.String,
+  output: Schema.String,
+  error: Schema.String,
+  version: "2026-12",
+});
+```
+
+`version` is part of every memo key. The earlier answers stay in the function's history, and going back to the old version reuses them. Recorded failures get a new retry budget under the new version.
+
+The new version applies to this function alone. A parent that already has an answer keeps it, so change the parent's `version` too if it should use the child's new answers.
 
 ## Call it from a query
 
@@ -100,9 +125,14 @@ export const ClassifyMany = Fn.make("ClassifyMany", {
   input: Schema.Array(Schema.String),
   output: Schema.Array(Schema.String),
   error: Schema.String,
+
   run: (messages) => Fn.all(messages.map((message) => Classify(message))),
 });
 ```
+
+Register both functions in the pipeline. TypeScript tracks which functions `run` calls. If you leave out `Classify`, providing the engine leaves an unmet `"Fn/Classify"` requirement and your program won't type-check. A function that calls no others is a **leaf**: it never suspends.
+
+If you build the [worker](worker.md) separately from the pipeline, TypeScript can't compare the two. A parent then becomes `Stopped` when it first asks for a function its pipeline doesn't include. Import one declaration of each function everywhere: a parent asks for its child by name, so another function with the same name and schemas would answer instead.
 
 `Fn.all(jobs)` accepts a readonly array of Effects and returns an Effect of an array in input order. If any branch needs to wait, the parent suspends. Concurrent `Effect.all` can interrupt sibling branches at the first suspension. `Fn.all` lets them discover their own missing calls, but doesn't force a worker batch or guarantee simultaneous execution.
 
@@ -112,7 +142,7 @@ export const ClassifyMany = Fn.make("ClassifyMany", {
 
 If your function needs a child result that isn't ready, it can suspend. When it runs again, `run` starts from the beginning with recorded answers available. This can happen several times within a single attempt, even if you disable retries. See [Replay and retry](../concepts/replay-and-retry.md) for an example.
 
-If the child exhausts its attempts without a known result, the parent becomes `Indeterminate` too. Calling an unregistered child or creating a cycle of dependencies is an engine error.
+If the child exhausts its attempts without a known result, the parent becomes `Indeterminate` too. Creating a cycle of dependencies is an engine error.
 
 Given the same input and recorded child outcomes, request the same work and return the same result. This rule applies even with `deterministic: false`. Avoid clocks, randomness, mutable state and direct I/O in replayable control flow. Keep external calls in leaves and make writes idempotent. Neither retries nor memoization guarantee exactly-once side effects.
 
@@ -120,19 +150,13 @@ Given the same input and recorded child outcomes, request the same work and retu
 
 Pass these alongside `run` to `Fn.make` or as an object to `F.toLayer`.
 
-| Option          | Default     | Meaning                                                      |
-| --------------- | ----------- | ------------------------------------------------------------ |
-| `run`           | required    | `(input) => Effect`, or `(inputs) => Effect` with `batch`.   |
-| `deterministic` | `false`     | Permit recomputation in place of retaining an outcome.       |
-| `batch`         | none        | `{ maxSize, maxWait, key? }` for a leaf handler.             |
-| `timeout`       | none        | Duration limit for a physical call, excluding retry backoff. |
-| `retry`         | one attempt | `{ maxAttempts, initialDelay?, multiplier?, maxDelay? }`.    |
+| Option | Default  | Meaning                                                    |
+| ------ | -------- | ---------------------------------------------------------- |
+| `run`  | required | `(input) => Effect`, or `(inputs) => Effect` with `batch`. |
 
-**Retry budget.** To allow two retries, set `maxAttempts` to three. It must be a positive safe integer and includes the first attempt. Retry delays start at `initialDelay` (zero), scale by `multiplier` (positive and finite, default 2) and cap at `maxDelay` (uncapped by default). Durations accept Effect `Duration.Input` values.
+| `resources` | none | The [shared limits](engines.md#share-a-quota-across-functions) that each call uses. | | `deterministic` | `false` | Permit recomputation in place of retaining an outcome. | | `batch` | none | `{ maxSize, maxWait, key? }` for a leaf handler. | | `timeout` | none | Duration limit for a physical call, excluding retry backoff. |
 
-The engine retries only declared failures and unknown results with budget left. An authorized attempt counts even if the worker disappears. A timeout doesn't guarantee the provider stopped. On the final attempt, a declared failure yields `Failed`; a missing reply yields `Indeterminate`.
-
-Handler defects and protocol errors leave the affected logical calls `Stopped` until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
+A handler defect or protocol error records the physical call as `Rejected` and leaves the affected logical calls `Stopped` until you [reopen the pipeline with its history](engines.md#storage-and-recovery). Restarting doesn't reset the recorded attempt count.
 
 An answer can also make a view or outbox query fail, for example when the query multiplies a score past the largest number it can represent. The engine reports an `EngineError` and stops the logical calls that returned the answer. Other logical calls and pipelines keep running. Handle the value in the query with [`caseWhen`](query.md#scalar-operators) or a filter before reopening the pipeline.
 
@@ -174,7 +198,7 @@ You can query history without running the function again. Start with `logicalCal
 | Relation | Columns and meaning |
 | --- | --- |
 | `F.logicalCalls` | `logicalCallId`, representative `input`, `memoKey` and `status`. One row per memo key. |
-| `F.physicalCalls` | `physicalCallId`, `attempts`, `status` (`Running`, `Completed` or `Indeterminate` in `status._tag`), `authorizedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. |
+| `F.physicalCalls` | `physicalCallId`, `members`, `status` (`Running`, `Completed`, `Rejected` or `Indeterminate` in `status._tag`), `startedAt` and optional `completedAt` (UTC). A reported suspension completes the physical call. `Rejected` has a `reason`, such as a handler defect, and keeps it after you reopen the pipeline. |
 | `F.dependencies` | `parentLogicalCallId`, parent `physicalCallId`, `childLogicalCallId` and child `functionId` for requests recorded on suspension. Different requested inputs can share a child ID. |
 
 The type of a logical call's `status` is `Fn.Status<Output, Error>`. Filter on `status._tag` to narrow the type before reading a value or error:
@@ -201,7 +225,7 @@ To find the messages that needed another try, expand the batches and keep each r
 
 ```ts
 const retriedAttempts = Query.from(Classify.physicalCalls)
-  .unnest((p) => ({ member: p.attempts }))
+  .unnest((p) => ({ member: p.members }))
   .where((p) => Query.gt(p.member.attempt, 1))
   .select((p) => ({ logicalCallId: p.member.logicalCallId, attempt: p.member.attempt }))
   .distinct();
@@ -215,13 +239,13 @@ The `distinct()` matters when a parent resumes after a child answers. One attemp
 
 ### See what happened to each input
 
-Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `attempts`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.
+Suppose the worker classifies three messages in a batch. Two succeed and one fails. You'll see one physical call with three entries in `members`. If the worker retries the failed message on its own, you'll see a second physical call with just that message's logical call ID.
 
 Use `unnest` to get one row for each logical call in each physical call:
 
 ```ts
 const history = Query.from(Classify.physicalCalls)
-  .unnest((p) => ({ member: p.attempts }))
+  .unnest((p) => ({ member: p.members }))
   .select((p) => ({
     physicalCallId: p.physicalCallId,
     logicalCallId: p.member.logicalCallId,
@@ -234,4 +258,4 @@ The `attempt` number starts at 1 for each logical call. A retry advances it. Whe
 
 Each `result` is an `Option<Result<Output, Error>>`. A reported success or failure gives you `Some`, even if the worker will retry the failure. A running, suspended or unanswered attempt has `None`. Use `logicalCallId` to look up the input and final outcome in `logicalCalls`.
 
-Inside `run`, `yield* Execution` from `@tractorbeam/pipelines` provides the current `physicalCallId` and a nonempty `attempts` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.
+Inside `run`, `yield* Execution` from `@tractorbeam/pipelines` provides the current `physicalCallId` and a nonempty `members` array of `{ logicalCallId, attempt }` in input order. A handler can call a provider several times or not at all, so check provider usage separately when estimating cost.

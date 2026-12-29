@@ -1,11 +1,16 @@
 import * as Effect from "effect/Effect";
 import * as Inspectable from "effect/Inspectable";
 import * as Option from "effect/Option";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { type LogicalCalls, type Retry, validateRetry } from "./execution/logicalCall.ts";
-import { Execution, Outcome, physicalCalls } from "./execution/physicalCall.ts";
+import {
+  Logical,
+  type LogicalCalls,
+  type Procedure,
+  type Retry,
+  validateRetry,
+} from "./execution/logicalCall.ts";
+import { Execution, physicalCalls } from "./execution/physicalCall.ts";
 import {
   Change,
   type Expression,
@@ -23,13 +28,6 @@ export type Delivery<F extends Fields> = {
   readonly changes: readonly Change<Schema.Struct.Type<F>>[];
 };
 type Write<F extends Fields, E, R> = (batch: Delivery<F>) => Effect.Effect<void, E, R>;
-export class OutboxError extends Schema.TaggedError<OutboxError>(
-  "@tractorbeam/pipelines/Outbox/OutboxError",
-)("OutboxError", {
-  outbox: Schema.String,
-  deliveryId: Schema.String,
-  cause: Schema.Unknown,
-}) {}
 
 export const Status = Schema.TaggedUnion({
   Queued: {},
@@ -63,10 +61,8 @@ function historyTables<N extends string, P extends Fields>(name: N, query: Query
   } as const;
 }
 
-export type Logical = {
-  readonly id: string;
+export type Logical = Procedure & {
   readonly query: Query<Fields>;
-  readonly retry: Retry;
   readonly deliveries: { id: string; schema: Schema.Top };
   readonly physicalCalls: { id: string; schema: Schema.Top };
 };
@@ -75,9 +71,8 @@ export type Logical = {
 export interface Outbox<N extends string, P extends Fields, F extends Fields> extends ReturnType<
   typeof historyTables<N, P>
 > {
-  readonly [Worker.RpcId]: ReturnType<
-    typeof batchRpc<N, Schema.Codec<Delivery<P>>, void, OutboxError>
-  >;
+  readonly [Logical]: Logical;
+  readonly [Worker.RpcId]: ReturnType<typeof batchRpc<N, Schema.Codec<Delivery<P>>, void, string>>;
   readonly retry: Retry;
   readonly toLayer: <E, R>(to: Write<P, E, R>) => Implementation<N, P, F, R>;
   readonly id: N;
@@ -85,7 +80,8 @@ export interface Outbox<N extends string, P extends Fields, F extends Fields> ex
   readonly query: Query<P>;
   readonly input: Schema.Codec<Delivery<P>>;
   readonly output: Schema.Void;
-  readonly error: typeof OutboxError;
+  // What the write's failure said. Its own type may not survive a trip from a worker.
+  readonly error: Schema.String;
 }
 
 export type Implementation<
@@ -96,7 +92,7 @@ export type Implementation<
 > = Worker.HandlerLayer<Outbox<N, P, F>, Outbox<N, P, F>[typeof Worker.RpcId], R>;
 
 // Any declaration or implementation a pipeline can list.
-export type Any = Worker.Member<Logical>;
+export type Any = Worker.Member<{ readonly [Logical]: Logical }>;
 
 type Options<P extends Fields, F extends Fields> = Output<P, F> & { readonly retry?: Retry };
 
@@ -121,36 +117,48 @@ function declare<N extends string, P extends Fields, F extends Fields>(
     changes: tables.deliveries.schema.fields.changes,
   });
 
-  const rpc = batchRpc(name, { input, output: Schema.Void, error: OutboxError });
+  const contract = { input, output: Schema.Void, error: Schema.String };
+  const rpc = batchRpc(name, contract);
 
   const definition: Outbox<N, P, F> = {
     id: name,
     retry,
     ...tables,
+    ...contract,
+    [Logical]: {
+      ...tables,
+      ...contract,
+      kind: "Outbox",
+      id: name,
+      input: Schema.Struct({
+        deliveryId: Schema.String,
+        changes: options.query.schema.pipe(Schema.toType, Change, Schema.Array),
+      }),
+      status: Status,
+      retry,
+      query: options.query,
+    },
     [Worker.RpcId]: rpc,
     toLayer: (to) =>
-      Worker.handlerLayer(definition, rpc, [], ({ inputs, results, ...execution }) => {
-        if (results !== undefined || inputs.length !== 1 || execution.attempts.length !== 1) {
-          return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
-        }
+      Worker.handlerLayer(
+        definition,
+        rpc,
+        { replays: false, resources: [] },
+        ({ inputs, results, ...execution }) => {
+          if (results !== undefined || inputs.length !== 1 || execution.members.length !== 1) {
+            return Effect.fail(Rejected.make({ reason: "InvalidBatch" }));
+          }
 
-        const [delivery] = inputs;
-
-        return to(delivery).pipe(
-          Effect.mapError((cause) =>
-            OutboxError.make({ outbox: name, deliveryId: delivery.deliveryId, cause }),
-          ),
-          Effect.provideService(Execution, execution),
-          Effect.scoped,
-          Effect.result,
-          Effect.map((result) => [result]),
-        );
-      }),
+          return to(inputs[0]).pipe(
+            Effect.mapError((failure) => Inspectable.toStringUnknown(failure)),
+            Effect.provideService(Execution, execution),
+            Effect.result,
+            Effect.map((result) => [result]),
+          );
+        },
+      ),
     schema,
     query: options.query,
-    input,
-    output: Schema.Void,
-    error: OutboxError,
   };
 
   return definition;
@@ -178,13 +186,6 @@ export function make<N extends string, P extends Fields, F extends Fields, E, R>
   const outbox = declare<N, P, F>(name, options);
   return options.to ? Object.assign(outbox, { Live: outbox.toLayer(options.to) }) : outbox;
 }
-
-// What an outbox's writer receives.
-export const Input = (query: Query<Fields>) =>
-  Schema.Struct({
-    deliveryId: Schema.String,
-    changes: query.schema.pipe(Schema.toType, Change, Schema.Array),
-  });
 
 /** The rows of an outbox's query as its deliveries record them. */
 export const encodeRows = ({ schema }: Query<Fields>, rows: readonly unknown[]) =>
@@ -218,19 +219,3 @@ export const visible = (deliveries: LogicalCalls) =>
     attempt,
     status,
   }));
-
-// Store the same diagnostic on the delivery and physical call, never a live exception.
-export function diagnostic(outcome: Outcome): Outcome {
-  if (!Outcome.$is("Replied")(outcome)) {
-    return outcome;
-  }
-
-  const reply = outcome.replies[0]!;
-
-  if (!Result.isResult(reply) || Result.isSuccess(reply)) {
-    return outcome;
-  }
-
-  const cause = Schema.is(OutboxError)(reply.failure) ? reply.failure.cause : reply.failure;
-  return Outcome.Replied({ replies: [Result.fail(Inspectable.toStringUnknown(cause))] });
-}

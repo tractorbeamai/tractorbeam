@@ -12,10 +12,36 @@ import { type Children, type Fields, mapField } from "./value.ts";
 export type { Fields };
 
 export type Columns<N extends string, F extends Fields, P extends string[] = []> = {
-  readonly [K in keyof F & string]: Expression<F[K]["Type"], N, F[K]> & {
+  readonly [K in keyof F & string]: Expression<Read<F[K]>["Type"], N, Read<F[K]>> & {
     readonly [ExpressionTypeId]: { readonly node: { readonly path: [...P, K] } };
   } & ([Children<F[K]>] extends [never] ? unknown : Columns<N, Children<F[K]>, [...P, K]>);
 };
+
+// What a query reads from a field. Null is the only missing value in a query, so a field
+// that can be left out reads as null.
+type Read<S extends Schema.Top> = S extends {
+  readonly "~type.optionality": "optional";
+  readonly schema: infer A extends Schema.Top;
+}
+  ? A extends { readonly members: readonly [infer B extends Schema.Top, typeof Schema.Undefined] }
+    ? OrNull<B>
+    : OrNull<A>
+  : S;
+type OrNull<S extends Schema.Top> = null extends S["Type"] ? S : Schema.NullOr<S>;
+
+const membersOf = (schema: Schema.Top) =>
+  "members" in schema ? (schema.members as readonly Schema.Top[]) : [];
+
+function readOf(field: Schema.Top): Schema.Top {
+  if (!SchemaAST.isOptional(field.ast)) {
+    return field;
+  }
+
+  const { schema } = field as Schema.optionalKey<Schema.Top>;
+  const members = membersOf(schema);
+  const value = members[1]?.ast._tag === "Undefined" ? members[0]! : schema;
+  return Schema.is(value)(null) ? value : Schema.NullOr(value);
+}
 
 export type Node =
   | { readonly path: readonly string[] }
@@ -360,7 +386,8 @@ export const and = logical("and");
 export const or = logical("or");
 
 type Order<R extends string> = {
-  readonly value: Expression<string | number | bigint, R>;
+  // Storage can't tell a bigint from a string of the same digits, so one order can't mix them.
+  readonly value: Expression<string | number, R> | Expression<number | bigint, R>;
   readonly direction: "asc" | "desc";
 };
 
@@ -401,7 +428,8 @@ function columns<R extends string, F extends Fields>(
   prefix: string[] = [],
   scope?: Scope,
 ) {
-  const make = (schema: Schema.Schema<unknown>, path: string[]) => column(schema, path, scope);
+  const make = (schema: Schema.Schema<unknown>, path: string[]) =>
+    column(readOf(schema), path, scope);
 
   return Object.fromEntries(
     Object.entries(fields).map(([key, schema]) => [key, mapField(schema, make, [...prefix, key])]),
@@ -427,7 +455,13 @@ type WithoutNull<S extends Schema.Top> = S extends {
     ? Schema.Schema<Exclude<S["Type"], null>>
     : S;
 
-type Narrow<S extends Schema.Top, T> = T extends { eq: infer V extends Scalar }
+// A field that reads as null can still be absent from the row it's in.
+type Narrow<S extends Schema.Top, T> = S extends { readonly "~type.optionality": "optional" }
+  ? T extends "isNull"
+    ? S
+    : NarrowRead<Read<S>, T>
+  : NarrowRead<S, T>;
+type NarrowRead<S extends Schema.Top, T> = T extends { eq: infer V extends Scalar }
   ? Schema.Literal<V>
   : T extends "isNull"
     ? typeof Schema.Null
@@ -491,35 +525,10 @@ function memberOf(union: Schema.Top, member: Schema.Top) {
   return union.ast.checks ? member.check(...union.ast.checks) : member;
 }
 
-function atPath(schema: Schema.Top, path: readonly string[], test: Check): Schema.Top {
-  const [key, ...rest] = path;
-
-  if (key !== undefined) {
-    if (key === "_tag" && "cases" in schema && typeof test === "object") {
-      const member = (schema.cases as Fields)[String(test.eq)];
-      return member ? memberOf(schema, member) : schema;
-    }
-
-    if (!("fields" in schema)) {
-      return schema;
-    }
-
-    const fields = schema.fields as Fields;
-
-    if (!Object.hasOwn(fields, key)) {
-      return schema;
-    }
-
-    const field = atPath(fields[key]!, rest, test);
-
-    if (SchemaAST.isDeclaration(schema.ast)) {
-      return nativeField(schema, key, field, fields);
-    }
-
-    // No fields change shape: a narrower row still satisfies the original checks' input type.
-    return (schema as Schema.Struct<Fields>).mapFields((fields) => ({ ...fields, [key]: field }), {
-      unsafePreserveChecks: true,
-    });
+function narrow(schema: Schema.Top, test: Check): Schema.Top {
+  if (SchemaAST.isOptional(schema.ast)) {
+    // A field that reads as null can still be absent from the row it's in.
+    return test === "isNull" ? schema : narrow(readOf(schema), test);
   }
 
   if (typeof test === "object" || test === "isNull") {
@@ -530,24 +539,53 @@ function atPath(schema: Schema.Top, path: readonly string[], test: Check): Schem
     return literal.check(Schema.makeFilter(accepts));
   }
 
-  switch (test) {
-    case "isNotNull": {
-      if ("members" in schema) {
-        const members = schema.members as readonly Schema.Top[];
-
-        if (members.length === 2 && members[1]?.ast._tag === "Null") {
-          return memberOf(schema, atPath(members[0]!, [], test));
-        }
-      }
-
-      return Schema.is(schema)(null) ? schema.pipe(Schema.refine(Predicate.isNotNull)) : schema;
-    }
-    default: {
-      const key = payloadKeys[test];
-      const field = (schema as Schema.Top & Partial<Fields>)[key];
-      return field ? nativeField(schema, key, field) : schema;
-    }
+  if (test !== "isNotNull") {
+    const key = payloadKeys[test];
+    const field = (schema as Schema.Top & Partial<Fields>)[key];
+    return field ? nativeField(schema, key, field) : schema;
   }
+
+  const members = membersOf(schema);
+
+  if (members.length === 2 && members[1]?.ast._tag === "Null") {
+    return memberOf(schema, narrow(members[0]!, test));
+  }
+
+  return Schema.is(schema)(null) ? schema.pipe(Schema.refine(Predicate.isNotNull)) : schema;
+}
+
+function atPath(schema: Schema.Top, path: readonly string[], test: Check): Schema.Top {
+  const [key, ...rest] = path;
+
+  if (key === undefined) {
+    return narrow(schema, test);
+  }
+
+  if (key === "_tag" && "cases" in schema && typeof test === "object") {
+    const member = (schema.cases as Fields)[String(test.eq)];
+    return member ? memberOf(schema, member) : schema;
+  }
+
+  if (!("fields" in schema)) {
+    return schema;
+  }
+
+  const fields = schema.fields as Fields;
+
+  if (!Object.hasOwn(fields, key)) {
+    return schema;
+  }
+
+  const field = atPath(fields[key]!, rest, test);
+
+  if (SchemaAST.isDeclaration(schema.ast)) {
+    return nativeField(schema, key, field, fields);
+  }
+
+  // No fields change shape: a narrower row still satisfies the original checks' input type.
+  return (schema as Schema.Struct<Fields>).mapFields((fields) => ({ ...fields, [key]: field }), {
+    unsafePreserveChecks: true,
+  });
 }
 
 function filtered(schema: Schema.Struct<Fields>, where: Node): Schema.Struct<Fields> {
@@ -595,8 +633,8 @@ export type Step =
 export type OrderNode = {
   readonly node: Node;
   readonly direction: "asc" | "desc";
-  // Storage writes a bigint as text, which would otherwise sort as a string.
-  readonly type: "string" | "number" | "bigint";
+  // Whether it can be a bigint, which storage writes as text that sorts in another order.
+  readonly bigint: boolean;
 };
 
 // Every callback's result passes through here before it joins the plan.
@@ -685,6 +723,11 @@ function origin<R extends string, F extends Fields>(input: Input<R, F>): Origin<
   return source ? { from: input.id, source } : { from: input.id };
 }
 
+// A bound view's own schema has lost its fields. A declared view's has not, and can
+// differ from what its query infers.
+const schemaOf = <F extends Fields>(input: Input<string, F>): Schema.Struct<F> =>
+  "query" in input && !("kind" in input) ? input.query.schema : (input.schema as Schema.Struct<F>);
+
 function bindings(plan: Plan, found = new Map<string, Source>()) {
   if (plan.source) {
     const other = found.get(plan.from);
@@ -772,21 +815,10 @@ type On<R extends string, C extends Selection<R>, F extends Fields> = (
   right: Columns<R, F>,
 ) => Expression<boolean, R>;
 
-function orderType(ast: SchemaAST.AST): "string" | "number" | "bigint" {
-  if (SchemaAST.isUnion(ast)) {
-    return orderType(ast.types[0]!);
-  }
-
-  if (SchemaAST.isLiteral(ast)) {
-    return typeof ast.literal as "string" | "number" | "bigint";
-  }
-
-  if (SchemaAST.isBigInt(ast)) {
-    return "bigint";
-  }
-
-  return SchemaAST.isNumber(ast) ? "number" : "string";
-}
+const hasBigint = (ast: SchemaAST.AST): boolean =>
+  SchemaAST.isUnion(ast)
+    ? ast.types.some(hasBigint)
+    : SchemaAST.isBigInt(ast) || (SchemaAST.isLiteral(ast) && typeof ast.literal === "bigint");
 
 class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
   readonly #from: Origin<R>;
@@ -847,7 +879,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     return build(this.#row).map(({ value, direction }) => ({
       node: resolve(value, this.#scope),
       direction,
-      type: orderType(value[ExpressionTypeId].schema.ast),
+      bigint: hasBigint(value[ExpressionTypeId].schema.ast),
     }));
   }
 
@@ -871,7 +903,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
     input: Input<string, F>,
     test?: On<R, C, F>,
   ) {
-    const fields = ("query" in input ? input.query.schema : input.schema).fields;
+    const { fields } = schemaOf(input);
 
     const right: Plan =
       Plan in input
@@ -1001,7 +1033,7 @@ class Rows<R extends string, C extends Selection<R>> extends Pipeable.Class {
 }
 
 export function from<R extends string = "subquery", F extends Fields = Fields>(input: Input<R, F>) {
-  const schema = "query" in input ? input.query.schema : input.schema;
+  const schema = schemaOf(input);
   // An empty path denotes the original input row, without the columns that unnest adds.
   const scope: Scope = {};
   const row = column<R, typeof schema>(schema, [], scope);
@@ -1031,7 +1063,7 @@ export type Output<P extends Fields, F extends Fields> =
       schema: Schema.Struct<F>;
       query: Query<P> &
         (Schema.Struct.Type<P> extends Schema.Struct.Type<NoInfer<F>>
-          ? Exclude<keyof P, keyof F> extends never
+          ? [Exclude<keyof P, keyof F> | Exclude<keyof F, keyof P>] extends [never]
             ? unknown
             : never
           : never);

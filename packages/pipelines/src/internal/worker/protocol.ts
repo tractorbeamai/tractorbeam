@@ -11,9 +11,9 @@ import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Tracer from "effect/Tracer";
 
-import { EngineError } from "../engine.ts";
 import {
   executionFields,
   type Measurement,
@@ -28,18 +28,15 @@ export class Rejected extends Schema.TaggedError<Rejected>(
 )("Rejected", { reason: Schema.Literals(["InvalidBatch", "WrongResultCount"]) }) {}
 
 type Replies<O, E> = readonly (Result.Result<O, E> | typeof Suspended.Type)[];
-type Response<O, E> =
-  | Replies<O, E>
+/** What a worker reports: the reply to each input or a defect, with the usage it recorded. */
+export type Response<O, E> =
   | { readonly replies: Replies<O, E>; readonly usage: readonly Measurement[] }
-  | { readonly defect: true; readonly usage: readonly Measurement[] };
+  | { readonly defect: unknown; readonly usage: readonly Measurement[] };
 
 export const unpack = <O, E>(response: Response<O, E>) =>
   "defect" in response
-    ? Outcome.Rejected({
-        error: EngineError.make({ cause: "Handler defect" }),
-        usage: response.usage,
-      })
-    : Outcome.Replied("replies" in response ? response : { replies: response });
+    ? Outcome.Rejected({ cause: response.defect, usage: response.usage })
+    : Outcome.Replied(response);
 
 // One RPC represents one physical call. The engine retains the ordered
 // mapping to logical calls, even if a retry splits the batch across workers.
@@ -56,7 +53,6 @@ export type PhysicalRpc<
   Schema.Codec<
     Schema.Struct.Type<typeof executionFields> & {
       readonly results?: typeof Results.Type | undefined;
-      readonly reportUsage?: boolean;
       readonly inputs: Arr.NonEmptyReadonlyArray<I["Type"]>;
     }
   >,
@@ -64,11 +60,21 @@ export type PhysicalRpc<
   typeof Rejected
 >;
 
+// A defect can hold private data, so only an engine in the same process sees it.
+const Defect = Schema.Literal(true).pipe(
+  Schema.decodeTo(
+    Schema.Unknown,
+    SchemaTransformation.transform({
+      decode: (): unknown => "Handler defect",
+      encode: () => true as const,
+    }),
+  ),
+);
+
 export function response<S extends Schema.Top>(replies: S, measurement: Schema.Codec<Measurement>) {
   return Schema.Union([
-    replies,
     Schema.Struct({ replies, usage: Schema.Array(measurement) }),
-    Schema.Struct({ defect: Schema.Literal(true), usage: Schema.NonEmptyArray(measurement) }),
+    Schema.Struct({ defect: Defect, usage: Schema.Array(measurement) }),
   ]);
 }
 
@@ -84,7 +90,6 @@ export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
   return Rpc.make(name, {
     payload: {
       ...executionFields,
-      reportUsage: Schema.optionalKey(Schema.Boolean),
       results: Schema.optionalKey(Schema.Never),
       inputs: fn.input.pipe(Schema.toType, Schema.NonEmptyArray),
     },
@@ -97,7 +102,7 @@ export function batchRpc<const N extends string, I extends Schema.Top, O, E>(
 }
 
 // RPC tags are invariant. A deployment may contain any mix of literal tags.
-export type Procedure = PhysicalRpc<any>;
+export type AnyRpc = PhysicalRpc<any>;
 
 export class StaleAssignment extends Schema.TaggedError<StaleAssignment>(
   "@tractorbeam/pipelines/WorkerProtocol/StaleAssignment",
@@ -135,9 +140,9 @@ export const Control = RpcGroup.make(
   }),
 );
 
-export const exitCodec = (rpc: Procedure) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
+export const exitCodec = (rpc: AnyRpc) => rpc.pipe(Rpc.exitSchema, Schema.toCodecJson);
 
-export const decodeCompletion = Effect.fnUntraced(function* (rpc: Procedure, exit: Schema.Json) {
+export const decodeCompletion = Effect.fnUntraced(function* (rpc: AnyRpc, exit: Schema.Json) {
   const reply = yield* Schema.decodeEffect(exitCodec(rpc))(exit).pipe(
     Effect.mapError((cause) => InvalidCompletion.make({ cause })),
   );
@@ -150,7 +155,7 @@ export const decodeCompletion = Effect.fnUntraced(function* (rpc: Procedure, exi
     return yield* InvalidCompletion.make();
   }
 
-  return Outcome.Rejected({ error: EngineError.make({ cause: Cause.squash(reply.cause) }) });
+  return Outcome.Rejected({ cause: Cause.squash(reply.cause), usage: [] });
 });
 
 // The peer may have handled the request: the connection or body was lost, or a
@@ -168,14 +173,14 @@ type Client = RpcClient.RpcClient<RpcGroup.Rpcs<typeof Control>, RpcClientError.
 // One slot long-polls only when free. Renewal loss interrupts execution; finishing
 // execution stops renewal before reporting so a late renewal cannot race the ack.
 export const take = Effect.fn("WorkerProtocol.take", { captureStackTrace: false })(function* <
-  R extends Procedure,
+  R extends AnyRpc,
 >(
   engine: Client,
   group: RpcGroup.RpcGroup<R>,
   client: RpcClient.RpcClient.Flat<R, RpcClientError.RpcClientError>,
 ) {
   const { token, renewAfterMs, tag, payload, parent } = yield* engine.Acquire();
-  const rpc: Procedure | undefined = group.requests.get(tag);
+  const rpc: AnyRpc | undefined = group.requests.get(tag);
 
   if (!rpc) {
     return yield* UnknownProcedure.make({ tag });

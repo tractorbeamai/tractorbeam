@@ -27,12 +27,15 @@ class Busy extends Schema.TaggedError<Busy>()("Busy", { reason: Schema.String })
 const Fields = Schema.Struct({
   id: Text,
   at: Schema.UndefinedOr(Size),
-  note: Text.pipe(Schema.NullOr, Schema.optionalKey),
+  note: Text.pipe(Schema.NullOr),
   big: Schema.BigInt,
   bytes: Schema.Uint8Array,
   active: Schema.Boolean,
   scores: Size.pipe(Schema.NullOr, Schema.Array),
-  event: Schema.Struct({ "a.b": Schema.optionalKey(Text), tags: Schema.Array(Text) }),
+  event: Schema.Struct({
+    "a.b": Text.pipe(Schema.NullOr, Schema.optionalKey),
+    tags: Schema.Array(Text),
+  }),
 });
 
 const Odd = Schema.Struct({
@@ -332,15 +335,15 @@ it.effect("columns keep any name, and optional and nullable values stay distinct
         key: Schema.String,
         row: Schema.Boolean,
         "a.b": Schema.NullOr(Schema.Int),
-        note: Schema.String.pipe(Schema.NullOr, Schema.optionalKey),
+        ROW: Schema.Struct({ note: Schema.String.pipe(Schema.NullOr, Schema.optionalKey) }),
         item: Schema.Union([Schema.String, Schema.Int]),
       }),
       ["key", "row"],
     );
 
     yield* defineTable(records);
-    const first = { key: "one", row: true, "a.b": null, item: "42" };
-    const second = { key: "two", row: false, "a.b": 3, note: null, item: 42 };
+    const first = { key: "one", row: true, "a.b": null, ROW: {}, item: "42" };
+    const second = { key: "two", row: false, "a.b": 3, ROW: { note: null }, item: 42 };
     yield* transaction(createRows(records, [first, second]));
     const rows = yield* listRows(Query.from(records).select((r) => r));
     expect(rows).toStrictEqual([first, second]);

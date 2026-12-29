@@ -1,11 +1,13 @@
-import { Worker, WorkerHttp } from "@tractorbeam/pipelines";
+import { Fn, Worker, WorkerHttp } from "@tractorbeam/pipelines";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type * as Result from "effect/Result";
 import type * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcTest from "effect/rpc/RpcTest";
-import type * as Schema from "effect/Schema";
+import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
+import type * as Types from "effect/Types";
 
 import {
   AnalyticsWorker,
@@ -46,14 +48,13 @@ Effect.gen(function* () {
 
   const attempt = {
     physicalCallId: SecureRandom.uuidV4Unsafe(),
-    attempts: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
+    members: [{ logicalCallId: SecureRandom.uuidV4Unsafe(), attempt: 1 }],
   } as const;
 
   const output = yield* client.EmbedTrace({ ...attempt, inputs: ["text"] });
 
   if (!("defect" in output)) {
-    const replies = "replies" in output ? output.replies : output;
-    replies satisfies readonly Result.Result<readonly number[], never>[];
+    output.replies satisfies readonly Result.Result<readonly number[], never>[];
   }
 
   // @ts-expect-error A batch of one cannot replay a suspended handler.
@@ -66,3 +67,11 @@ Effect.gen(function* () {
   // @ts-expect-error A physical call cannot be empty.
   client.EmbedTrace({ ...attempt, inputs: [] });
 });
+
+const text = { input: Schema.String, output: Schema.String };
+const Child = Fn.make("Child", text);
+const parent = Worker.make(Fn.make("Parent", { ...text, run: (value) => Child(value) }));
+const polling = Worker.run(parent);
+true satisfies Types.Equals<Effect.Services<typeof polling>, Worker.Client>;
+const served = WorkerHttp.toWebHandler(parent);
+true satisfies Types.Equals<Effect.Services<typeof served>, Scope.Scope>;

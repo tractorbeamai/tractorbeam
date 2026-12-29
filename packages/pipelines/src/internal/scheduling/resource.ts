@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 
 import { EngineError, named } from "../engine.ts";
 import {
-  Execution,
+  type Execution,
   type Measurement,
   logicalCallId,
   physicalCallId,
@@ -47,7 +47,7 @@ export type Demand = {
   readonly plans: readonly Query<Fields>[];
 };
 
-// What a policy reads besides the charges on record and the physical calls that hold a slot.
+// What a policy reads besides the charges and physical calls on record.
 export type Observation = {
   readonly queued: readonly unknown[];
   readonly batch: readonly unknown[];
@@ -64,15 +64,13 @@ export function decision(rows: readonly unknown[]): Decision {
   return row;
 }
 
-export type Usage = Measurement & {
-  readonly physicalCallId: string;
-};
-export const UsageObservers = Context.Reference<readonly ((entry: Usage) => void)[]>(
-  "@tractorbeam/pipelines/UsageObservers",
-  { defaultValue: () => [] },
+/** Adds a measurement to the reply of the physical call that is running. */
+export const UsageRecorder = Context.Reference<(entry: Measurement) => Effect.Effect<void>>(
+  "@tractorbeam/pipelines/internal/scheduling/resource/UsageRecorder",
+  { defaultValue: () => () => Effect.void },
 );
 
-export function resourcePhysicalCalls<R extends Schema.Top, U extends Schema.Top>(
+function resourcePhysicalCalls<R extends Schema.Top, U extends Schema.Top>(
   name: string,
   request: R,
   amount: U,
@@ -85,15 +83,13 @@ export function resourcePhysicalCalls<R extends Schema.Top, U extends Schema.Top
       functionId: Schema.String,
       startedAt: Schema.DateTimeUtc,
       status: Stored.fields.status,
-      attempts: Schema.NonEmptyArray(
-        Schema.Struct({ logicalCallId, attempt: Schema.Int, request }),
-      ),
+      members: Schema.NonEmptyArray(Schema.Struct({ logicalCallId, attempt: Schema.Int, request })),
       usage: Schema.Array(amount),
     }),
   };
 }
 
-export function usageTable<S extends Schema.Top>(name: string, amount: S) {
+function usageTable<S extends Schema.Top>(name: string, amount: S) {
   return {
     kind: "table" as const,
     id: `@tractorbeam/pipelines/Resource/${name}/usage`,
@@ -109,22 +105,29 @@ export function usageTable<S extends Schema.Top>(name: string, amount: S) {
 type Input<I> = Expression<I, "input"> &
   ([I] extends [Record<string, unknown>] ? { readonly [K in keyof I]-?: Input<I[K]> } : unknown);
 
-export type Requirement<
-  I,
-  Id = string,
-  Amount extends Schema.Struct<Fields> = Schema.Struct<Fields>,
-  Request extends Schema.Struct<Fields> = Schema.Struct<Fields>,
-> = {
+/** A capacity that functions share, with the history of what used it. */
+export type Declared = {
   readonly name: string;
-  readonly physicalCalls: ReturnType<typeof resourcePhysicalCalls<Request, Amount>>;
-  readonly usage: ReturnType<typeof usageTable<Amount>>;
-  readonly usageSchema: Amount | undefined;
-  recordUsage(amount: Amount["Type"]): Effect.Effect<void, never, Execution>;
-  readonly project: (input: unknown) => Effect.Effect<unknown, EngineError>;
   readonly key: string;
+  // A request as storage keeps it.
   readonly schema: Schema.Schema<unknown>;
-  readonly fields: Readonly<Record<string, Node>>;
   readonly tables: Tables;
+  readonly physicalCalls: ReturnType<
+    typeof resourcePhysicalCalls<Schema.Struct<Fields>, Schema.Struct<Fields>>
+  >;
+  readonly usage: ReturnType<typeof usageTable<Schema.Struct<Fields>>>;
+  readonly usageSchema: Schema.Struct<Fields> | undefined;
+  recordUsage(amount: unknown): Effect.Effect<void, never, Execution>;
+};
+
+/** Any resource a pipeline can list. */
+export type Any = { readonly resource: Declared };
+
+/** What one call asks of a resource. */
+export type Requirement<I, Id = string> = {
+  readonly resource: Declared;
+  readonly fields: Readonly<Record<string, Node>>;
+  readonly project: (input: unknown) => Effect.Effect<unknown, EngineError>;
   readonly prepare: Effect.Effect<
     (input: unknown) => Effect.Effect<Demand, EngineError>,
     never,
@@ -227,40 +230,42 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
   const physicalCalls = resourcePhysicalCalls(name, schema, amountSchema);
   const validate = Schema.decodeUnknownEffect(Schema.toType(amountSchema));
 
-  const recordUsage = Effect.fnUntraced(function* (amount: typeof amountSchema.Type) {
-    const { physicalCallId } = yield* Execution;
+  const record = Effect.fnUntraced(function* (amount: unknown) {
     const validated = yield* validate(amount).pipe(Effect.orDie);
-
-    for (const observe of yield* UsageObservers) {
-      observe({ physicalCallId, resource: name, amount: validated });
-    }
+    const add = yield* UsageRecorder;
+    yield* add({ resource: name, amount: validated });
   });
 
-  function requirement<I>(
-    fields: Readonly<Record<string, Node>>,
-  ): Requirement<I, Id, typeof amountSchema, typeof schema> {
+  const recordUsage: (amount: typeof amountSchema.Type) => Effect.Effect<void, never, Execution> =
+    record;
+
+  const resource: Declared = {
+    name,
+    key,
+    schema: stored,
+    tables,
+    physicalCalls,
+    usage,
+    usageSchema: options?.usage,
+    recordUsage: record,
+  };
+
+  function requirement<I>(fields: Readonly<Record<string, Node>>): Requirement<I, Id> {
     const columns = Rec.map(fields, compile);
 
     const project = (input: unknown) =>
       Effect.flatMap(
         Effect.try({
           try: () => Rec.map(columns, (read) => read(input)),
-          catch: (cause) => EngineError.make({ cause }),
+          catch: (cause) => EngineError.invalid(cause),
         }),
         decode,
       ).pipe(EngineError.refail);
 
     return {
-      name,
-      recordUsage,
-      usageSchema: options?.usage,
-      physicalCalls,
-      usage,
-      project,
-      key,
-      schema: stored,
+      resource,
       fields,
-      tables,
+      project,
       prepare: Effect.gen(function* () {
         const { tables: declared, plans } = yield* service;
 
@@ -293,7 +298,12 @@ export function make<N extends string, F extends Fields = {}, C extends Fields =
   }
 
   return {
+    name,
+    key,
     requestSchema: schema,
+    physicalCalls,
+    usage,
+    recordUsage,
     layer,
     ...requirement<keyof D extends never ? unknown : D>(fields),
     request: (values: {
