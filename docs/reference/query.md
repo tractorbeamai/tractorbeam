@@ -94,6 +94,8 @@ type NamedCustomer = typeof namedCustomers.schema.Type;
 
 `isNotNull` removes `null` only from the column you test. Here `region` is still nullable. `isNull` does the opposite and keeps only `null`.
 
+An optional field inside an object column reads as `null` when it's missing. Test it with `isNotNull` before you compare it or do arithmetic with it, or give it a default with `coalesce`.
+
 `eq` with a literal keeps just that value. For a `Schema.TaggedUnion`, testing the tag also exposes that case's fields. Here only sent messages have a recipient, so filter on `"Sent"` before reading `to`:
 
 ```ts
@@ -168,7 +170,7 @@ const largest = Query.from(Orders)
 
 The ordering determines membership, not presentation. When a new order enters a full top 20, an outbox removes the displaced order and inserts the newcomer. Sort the rows in your application if you want to display them largest first.
 
-Use non-null string, number or bigint keys. The full key must be unique across the input, even below the cutoff. Include a stable tie-breaker so replay produces the same winners. The limit must be a non-negative safe integer.
+Use non-null string, number or `bigint` keys. TypeScript rejects a key that can be either a string or a `bigint`. The full key must be unique across the input, even below the cutoff. Include a stable tie-breaker so replay produces the same winners. The limit must be a non-negative safe integer.
 
 ### select
 

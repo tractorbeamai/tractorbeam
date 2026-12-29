@@ -25,6 +25,8 @@ export type Statement = {
   readonly steps: Steps;
   /** Whether the SQL also has columns that aren't listed, such as a table's key. */
   readonly partial?: boolean;
+  /** Whether hand-written SQL named the columns, so each name is the column's own. */
+  readonly handwritten?: boolean;
 };
 
 export const noSteps: Steps = new Map();
@@ -77,7 +79,7 @@ function stored(statement: Statement): Statement {
   const step = steps.get(sql);
 
   if (!step) {
-    return stepOf(selectAll(sql), columns, steps);
+    return { ...statement, ...stepOf(selectAll(sql), columns, steps) };
   }
 
   return step.startsWith("(")
@@ -95,8 +97,14 @@ type Names = {
 };
 
 export const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/**
+ * A field's column in generated SQL. SQLite ignores the case of ASCII letters in a name,
+ * so a capital is written as `^` and its small letter, and `^` as `^^`.
+ */
+export const identifier = (field: string) =>
+  quoted(field.replace(/[A-Z^]/g, (character) => `^${character.toLowerCase()}`));
 const text = (value: string) => `'${value.replaceAll("'", "''")}'`;
-const absent = "'undefined'";
 
 // SQLite formats the numbers in stored values and computed memo keys identically.
 export const number = (value: string) =>
@@ -126,7 +134,8 @@ export function extract(payload: string, columns: Columns, all = columns) {
 
   return Array.from(
     columns,
-    ([name, kind]) => `${typed(`${payload} ->> ${names.indexOf(name)}`, kind)} AS ${quoted(name)}`,
+    ([name, kind]) =>
+      `${typed(`${payload} ->> ${names.indexOf(name)}`, kind)} AS ${identifier(name)}`,
   ).join(", ");
 }
 
@@ -141,14 +150,14 @@ export const cells = (columns: Columns, alias: string) =>
 /** A row read as `cells`, as the JSON value that its schema decodes. */
 export const fromCells = (row: readonly unknown[], columns: Columns) =>
   Object.fromEntries(
-    Array.from(columns).flatMap(([name, kind], i) => {
+    Array.from(columns, ([name, kind], i) => {
       const cell = row[i];
 
       if (kind === "json") {
-        return cell === "undefined" ? [] : [[name, parse(String(cell))]];
+        return [name, parse(String(cell))];
       }
 
-      return [[name, kind === "boolean" && cell !== null ? cell === 1 : cell]];
+      return [name, kind === "boolean" && cell !== null ? cell === 1 : cell];
     }),
   );
 
@@ -162,47 +171,24 @@ function concat(parts: readonly string[]): string {
   return `(${concat(parts.slice(0, middle))} || ${concat(parts.slice(middle))})`;
 }
 
-function objectOf(fields: Fields, nullable = false) {
-  const sorted = Object.entries(sortKeys(fields));
-  const first = sorted[0]?.[1];
+function objectOf(fields: Fields) {
+  const parts = Object.entries(sortKeys(fields)).map(
+    ([name, v], i) => `${text(`${i ? "," : "{"}${stringify(name)}:`)} || ${json(v)}`,
+  );
 
-  if (!first) {
-    return "'{}'";
-  }
-
-  const optional = (v: Value) => v.kind === "json" && !nullable && v.json === undefined;
-  const head = optional(first) ? "," : "{";
-
-  const parts = sorted.map(([name, v], i) => {
-    const prefix = text(`${i ? "," : head}${stringify(name)}:`);
-
-    if (optional(v)) {
-      return `CASE WHEN ${v.sql} = ${absent} THEN '' ELSE ${prefix} || ${v.sql} END`;
-    }
-
-    const value =
-      v.kind === "json" && v.json === undefined
-        ? `coalesce(nullif(${json(v)}, ${absent}), 'null')`
-        : json(v);
-
-    return `${prefix} || ${value}`;
-  });
-
-  // Only an optional first field can leave a comma behind.
-  return optional(first)
-    ? `('{' || substr(${concat(parts)}, 2) || '}')`
-    : concat([...parts, "'}'"]);
+  return parts.length ? concat([...parts, "'}'"]) : "'{}'";
 }
 
 const pathText = (path: readonly string[]) =>
   text(`$${path.map((name) => `.${stringify(name)}`).join("")}`);
 
-const field = (input: string, path: readonly string[]) =>
-  `coalesce(${input} -> ${pathText(path)}, ${absent})`;
+const field = (input: string, path: readonly string[], missing: "null" | "undefined") =>
+  `coalesce(${input} -> ${pathText(path)}, '${missing}')`;
 
 function keyText({ prefix, fields }: KeyParts, input: string) {
   const head = stringify(prefix).slice(0, -1);
-  const parts = fields ? fields.map((name) => field(input, [name])) : [input];
+  // Leaving out a field and passing null are different inputs, so they need different keys.
+  const parts = fields ? fields.map((name) => field(input, [name], "undefined")) : [input];
   return concat([text(head), ...parts.flatMap((part) => ["','", part]), "']'"]);
 }
 
@@ -245,7 +231,7 @@ const json = (v: Value) => v.json ?? encodeColumn(v.sql, v.kind);
 const part = (v: Value, path: readonly string[] = []) =>
   v.field
     ? `(${v.field.input} ->> ${pathText([...v.field.path, ...path])})`
-    : `(nullif(${v.sql}, ${absent}) ->> ${pathText(path)})`;
+    : `(${v.sql} ->> ${pathText(path)})`;
 
 const plain = (v: Value) => (v.kind === "json" ? part(v) : v.sql);
 const ready = (v: Value) => `typeof(${v.sql}) <> 'blob'`;
@@ -333,7 +319,7 @@ function pathOf(fields: Fields, [name, ...path]: readonly string[], whole = fiel
   }
 
   return path.length
-    ? { sql: field(value.sql, path), kind: "json", field: { input: value.sql, path } }
+    ? { sql: field(value.sql, path, "null"), kind: "json", field: { input: value.sql, path } }
     : value;
 }
 
@@ -356,11 +342,11 @@ function cosine(a: string, b: string) {
 
 // Bigints are decimal strings of arbitrary length. Sort negatives by decreasing
 // length and digits. Native numbers and ordinary text already have SQLite order.
-function order(v: Value, direction: "asc" | "desc", type: "number" | "bigint" | "string") {
+function order(v: Value, direction: "asc" | "desc", bigint: boolean) {
   const down = direction === "desc" ? " DESC" : "";
   const value = plain(v);
 
-  if (type === "string" || v.kind === "number") {
+  if (!bigint || v.kind === "number") {
     return `${value}${down}`;
   }
 
@@ -379,7 +365,7 @@ function reduce({ op, distinct }: AggregateNode, v: Value, over = "", filter = "
   const each = distinct && !over ? "DISTINCT " : "";
 
   if (op === "arrayAgg") {
-    const item = `coalesce(nullif(${json(v)}, ${absent}), 'null')`;
+    const item = json(v);
     const sorted = over ? "" : ` ORDER BY ${item}`;
     return {
       kind: "json",
@@ -387,7 +373,7 @@ function reduce({ op, distinct }: AggregateNode, v: Value, over = "", filter = "
     };
   }
 
-  const count = v.kind === "json" ? `nullif(nullif(${v.sql}, 'null'), ${absent})` : v.sql;
+  const count = v.kind === "json" ? `nullif(${v.sql}, 'null')` : v.sql;
   const total = op === "sum" || op === "avg";
   const operand = total ? `CAST(${plain(v)} AS REAL)` : plain(v);
   const input = op === "count" ? count : operand;
@@ -406,19 +392,22 @@ function projection(fields: Fields, held: readonly string[] = []) {
     held.length > 0 &&
     held.every((name, i) => {
       const entry = entries[i];
-      return entry?.[0] === name && entry[1].sql === `t.${quoted(name)}`;
+      return entry?.[0] === name && entry[1].sql === `t.${identifier(name)}`;
     });
 
   const rest = whole ? entries.slice(held.length) : entries;
-  const listed = rest.map(([name, v]) => `${v.sql} AS ${quoted(name)}`);
+  const listed = rest.map(([name, v]) => `${v.sql} AS ${identifier(name)}`);
   return [...(whole ? ["t.*"] : []), ...listed].join(", ") || '1 AS "_empty"';
 }
 
 const columnsOf = (fields: Fields): Columns =>
   new Map([...fields].map(([name, v]) => [name, v.kind]));
 
-const references = (columns: Columns, alias: string): Fields =>
-  new Map([...columns].map(([name, kind]) => [name, { kind, sql: `${alias}.${quoted(name)}` }]));
+const namesIn = ({ handwritten }: Pick<Statement, "handwritten">) =>
+  handwritten ? quoted : identifier;
+
+const references = (columns: Columns, alias: string, named = identifier): Fields =>
+  new Map([...columns].map(([name, kind]) => [name, { kind, sql: `${alias}.${named(name)}` }]));
 
 /** The columns a reader needs. Undefined means all of them. */
 export type Wanted = ReadonlySet<string> | undefined;
@@ -541,7 +530,7 @@ const selectAll = (source: string) =>
 /** A compiled query. */
 export type Compiled = Statement & {
   /** What to select from instead, if the query only picks some of its columns. */
-  readonly origin: string | undefined;
+  readonly origin: Pick<Statement, "sql" | "handwritten"> | undefined;
   /** The query with each row as a JSON array of these columns. */
   readonly rows: (columns: Columns) => string;
 };
@@ -640,7 +629,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     }
 
     function coalesce(a: Value, fallback: Node, branch: (test: string) => string): Value {
-      const missing = a.kind === "json" ? `${a.sql} IN ('null', ${absent})` : `${a.sql} IS NULL`;
+      const missing = a.kind === "json" ? `${a.sql} IS 'null'` : `${a.sql} IS NULL`;
       const b = read(fallback, branch(missing));
       const sql = `coalesce(${given([a], "number", plain(a)).sql}, ${given([b], "number", plain(b)).sql})`;
       return { kind: "number", sql, waits: !!(a.waits || b.waits) };
@@ -719,7 +708,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
       case "isNull":
         return bool(a.kind === "json" ? `${a.sql} IS 'null'` : `${x} IS NULL`);
       case "isNotNull":
-        return bool(a.kind === "json" ? `${a.sql} NOT IN ('null', ${absent})` : `${x} IS NOT NULL`);
+        return bool(a.kind === "json" ? `${a.sql} IS NOT 'null'` : `${x} IS NOT NULL`);
       case "isSome":
       case "isSuccess":
       case "isFailure":
@@ -746,7 +735,8 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
   const origin = names.source(plan.from);
   let source = include(origin);
   let from = `${source} AS t`;
-  let fields = references(origin.columns, "t");
+  let named = namesIn(origin);
+  let fields = references(origin.columns, "t", named);
   let held = origin.partial ? [] : [...fields.keys()];
   let whole: ReadonlySet<string> = new Set(fields.keys());
   let where = "";
@@ -767,6 +757,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     source = add(sql);
     held = stored;
     from = `${source} AS t`;
+    named = identifier;
     fields = references(columns, "t");
     where = "";
     safe = true;
@@ -823,7 +814,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
       const known = [...inputs].find(([, input]) => input === v)?.[0];
       const name = known ?? temp();
       inputs.set(name, v);
-      return moved(v, quoted(name));
+      return moved(v, identifier(name));
     });
 
     store(read(inputs), columnsOf(fields), [...inputs.keys()]);
@@ -836,7 +827,8 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
 
     const guarded = (r: Value) => (r.waits ? moved(r, `CASE WHEN ${known} THEN ${r.sql} END`) : r);
 
-    const by = order(guarded(o), "asc", "number");
+    // A window orders by a number or a bigint, never a string.
+    const by = order(guarded(o), "asc", true);
     const partition = `PARTITION BY ${known ? `${known}, ` : ""}${p.sql}`;
     const over = " OVER running";
     const novel = temp();
@@ -896,14 +888,22 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
 
     const harmless = simplePredicate(step.on);
     settle(harmless);
-    const matches = references(right.columns, alias);
-    const operand = nested(right);
-    const table = operand.sql.startsWith('"');
+    const filters = step.join === "exists" || step.join === "notExists";
+    let operand = nested(right);
 
-    if (step.join === "exists" || step.join === "notExists") {
+    if (!operand.sql.startsWith('"')) {
+      operand = stored(operand);
+    } else if (filters) {
       // SQLite indexes a stored relation once, but scans a subquery for every left row.
-      const rows = include(table ? stepOf(right.sql, right.columns, right.steps) : stored(operand));
+      operand = stepOf(right.sql, right.columns, right.steps);
+    }
 
+    // SQLite keeps the order of a cross join, so it reads the left side once and looks up
+    // each row in the right. The other way around, it could unpack bound rows repeatedly.
+    const rows = include(operand);
+    const matches = references(right.columns, alias, namesIn(operand));
+
+    if (filters) {
       filter(
         `${step.join === "notExists" ? "NOT " : ""}EXISTS (SELECT 1 FROM ${rows} AS ${alias} WHERE ${read(matches)})`,
       );
@@ -922,20 +922,16 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     const present = new Map(
       Array.from(matches, ([name, v]): [string, Value] => [
         name,
-        outer && v.kind === "json" ? moved(v, `coalesce(nullif(${v.sql}, ${absent}), 'null')`) : v,
+        outer && v.kind === "json" ? moved(v, `coalesce(${v.sql}, 'null')`) : v,
       ]),
     );
-
-    // SQLite keeps the order of a cross join, so it reads the left side once and looks up
-    // each row in the right. The other way around, it could unpack bound rows repeatedly.
-    const rows = include(table ? operand : stored(operand));
 
     from += ` ${outer ? "LEFT" : "CROSS"} JOIN ${rows} AS ${alias} ON ${read(matches)}`;
 
     // The left side can itself be a join, whose sides stay nested when packed.
     fields = new Map([
       ...side("left", fields, rowOf(fields)),
-      ...side("right", present, objectOf(matches, outer)),
+      ...side("right", present, objectOf(present)),
     ]);
 
     whole = new Set(fields.keys());
@@ -980,7 +976,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     });
 
     const by = step.orderBy
-      .map(({ direction, type }, i) => order(keys[i]!, direction, type))
+      .map(({ direction, bigint }, i) => order(keys[i]!, direction, bigint))
       .join(", ");
 
     const op = grouped ? "distinctOn" : "orderBy";
@@ -1098,7 +1094,7 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
       store(read(fields));
 
       for (const [name, v] of waiting) {
-        filter(ready(moved(v, `t.${quoted(name)}`)));
+        filter(ready(moved(v, `t.${identifier(name)}`)));
         safe = false;
       }
     }
@@ -1141,13 +1137,13 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
     }
 
     const alone = from === `${source} AS t` && !where;
-    const picks = alone && [...fields].every(([name, v]) => v.sql === `t.${quoted(name)}`);
+    const picks = alone && [...fields].every(([name, v]) => v.sql === `t.${named(name)}`);
 
     return {
       sql: read(fields),
       columns: columnsOf(fields),
       steps,
-      origin: picks ? source : undefined,
+      origin: picks ? { sql: source, handwritten: named === quoted } : undefined,
       rows: (columns) => {
         const values = Array.from(columns.keys(), (name) => cell(fields.get(name)!));
         return `SELECT CAST(json_array(${values.join(", ")}) AS BLOB) AS row FROM ${from}${where}`;
@@ -1160,7 +1156,8 @@ export function compile(plan: Plan, names: Names, output?: Columns): Compiled {
 
 /** A compiled query as something to select from, which can have more columns. */
 export const nested = ({ origin, sql, columns, steps }: Compiled): Statement => ({
-  sql: origin ?? copied(sql) ?? `(${sql})`,
+  sql: copied(sql) ?? `(${sql})`,
+  ...origin,
   columns,
   steps,
   partial: origin !== undefined,

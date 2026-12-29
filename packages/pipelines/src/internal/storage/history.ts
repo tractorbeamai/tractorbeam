@@ -10,7 +10,7 @@ import * as PhysicalCall from "../execution/physicalCall.ts";
 import type { View } from "../query/query.ts";
 import { parse, stringify } from "../query/value.ts";
 import { physicalCallTable } from "./assignments.ts";
-import { quoted } from "./query.ts";
+import { identifier, quoted } from "./query.ts";
 import { type Define, StorageError, write } from "./transaction.ts";
 import { literal, type Views } from "./views.ts";
 
@@ -386,10 +386,11 @@ SELECT p.physicalCallId, p.functionId, p.startedAt, p.status,
     '{"attempt":' || a.attempt || ',"logicalCallId":"' || a.logicalCallId || '","request":' || c.request || '}',
     ',' ORDER BY c.member) || ']' AS members,
   (SELECT '[' || coalesce(group_concat(u.amount, ',' ORDER BY u.sequence), '') || ']'
-   FROM ${quoted(observations.id)} AS u WHERE u.physicalCallId = p.physicalCallId) AS usage
+   FROM ${quoted(observations.id)} AS u
+   WHERE u.${identifier("physicalCallId")} = p.physicalCallId) AS usage
 FROM ${quoted(history.physicalCalls.id)} AS p
-JOIN ${quoted(charges.id)} AS c ON c.physicalCallId = p.physicalCallId
-JOIN ${q("members")} AS a ON a.physicalCallId = c.physicalCallId AND a.member = c.member
+JOIN ${quoted(charges.id)} AS c ON c.${identifier("physicalCallId")} = p.physicalCallId
+JOIN ${q("members")} AS a ON a.physicalCallId = p.physicalCallId AND a.member = c.member
 GROUP BY p.physicalCallId`,
     );
 
@@ -763,7 +764,7 @@ GROUP BY p.physicalCallId`,
       let last = 0;
 
       for (const { id, position } of inboxes) {
-        const [inbox, since] = [id, position].map((name) => sql.literal(quoted(name)));
+        const [inbox, since] = [quoted(id), identifier(position)].map(sql.literal);
 
         const [found] = yield* sql<{ position: number | null }>`
           SELECT max(${since!}) AS position FROM ${inbox!}`;
@@ -779,7 +780,9 @@ GROUP BY p.physicalCallId`,
       { id, key, position }: InputKeys,
       keys: readonly (string | null)[],
     ) {
-      const [inbox, inputKey, since] = [id, key, position].map((name) => sql.literal(quoted(name)));
+      const [inbox, inputKey, since] = [quoted(id), identifier(key), identifier(position)].map(
+        sql.literal,
+      );
 
       return yield* sql<{ place: number; since: number }>`
         SELECT k.key AS place, r.${since!} AS since

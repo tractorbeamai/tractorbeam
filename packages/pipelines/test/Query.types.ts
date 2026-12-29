@@ -415,3 +415,35 @@ Outbox.make("VectorIndex", {
   schema: Schema.Struct({ id: Schema.String, embedding: Schema.Array(Schema.Finite) }),
   query: Query.from(Embeddings).select((t) => ({ id: t.traceId, embedding: t.vector })),
 });
+
+const Readings = Query.from(
+  Inbox.make("Readings", {
+    schema: Schema.Struct({
+      id: Schema.Int,
+      at: Schema.Union([Schema.String, Schema.BigInt]),
+      sensor: Schema.Struct({
+        celsius: Schema.optionalKey(Schema.Finite),
+        site: Schema.optional(Schema.Struct({ name: Schema.String })),
+      }),
+    }),
+  }),
+);
+
+const celsius = Readings.select((r) => ({ celsius: r.sensor.celsius }));
+celsius.schema satisfies Schema.Schema<{ celsius: number | null }>;
+// @ts-expect-error A field that can be left out reads as null, which can't be compared.
+Readings.where((r) => gt(r.sensor.celsius, 5));
+// @ts-expect-error The site can be missing.
+Readings.select((r) => ({ name: r.sensor.site.name }));
+
+const present = Readings.where((r) =>
+  and(isNotNull(r.sensor.celsius), isNotNull(r.sensor.site)),
+).select((r) => ({ warmer: Query.add(r.sensor.celsius, 1), name: r.sensor.site.name }));
+
+present.schema satisfies Schema.Schema<{ warmer: number; name: string }>;
+// @ts-expect-error A bigint and a string of the same digits have no order.
+Readings.orderBy((r) => [Query.desc(r.at)]);
+
+const Widened = Schema.Struct({ id: Schema.Int, note: Schema.optionalKey(Schema.String) });
+// @ts-expect-error The query must supply every column that the view declares.
+View.make("Widened", { schema: Widened, query: Readings.select((r) => ({ id: r.id })) });

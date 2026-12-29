@@ -20,7 +20,7 @@ Use plain objects, arrays, strings, finite numbers, booleans, `null`, `bigint` a
 
 Every column needs a value in every row. `Inbox.make` rejects `Schema.optional` and `Schema.optionalKey` columns. Declare the column with `Schema.NullOr` and insert `null` when there's nothing to record, so `isNull` and `isNotNull` can find it.
 
-Fields inside an object column can be optional. One you leave out stays absent when a query selects it. If a field accepts both `undefined` and `null`, the engine stores `undefined` as `null`, so queries and functions see `null`.
+Fields inside an object column can be optional. A query reads one you leave out as `null`, so its type is nullable and `isNull` finds it. For example, a session that reports `{ model: "small" }` without its optional `tokens` gives `null` for `session.tokens`. Selecting the whole object leaves the field out, as you inserted it. If a field accepts both `undefined` and `null`, the engine stores `undefined` as `null`, so queries and functions see `null`.
 
 ## Include initial rows
 

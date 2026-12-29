@@ -45,11 +45,6 @@
     // function gets simpler.
     "thresholdOverrides": [
       {
-        "files": ["packages/pipelines/src/internal/query/query.ts"],
-        "functions": ["atPath"],
-        "maxCognitive": 28,
-      },
-      {
         "files": ["packages/pipelines/src/internal/query/value.ts"],
         "functions": ["pack"],
         "maxCyclomatic": 21,

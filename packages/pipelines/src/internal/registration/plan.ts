@@ -67,10 +67,9 @@ type Name = (kind: string, ...id: readonly string[]) => string;
 function inbox(name: Name, { id, schema }: Pipeline.LogicalPlan["inboxes"][number]) {
   const fields = (schema as Schema.Struct<Fields>).fields;
   // Keep the inbox's own names even when an event contains our bookkeeping fields.
-  const names = new Set(Object.keys(fields).map((key) => key.toLowerCase()));
   let prefix = "tb_";
 
-  while (["since", "index", "key"].some((name) => names.has(prefix + name))) {
+  while (["since", "index", "key"].some((name) => Object.hasOwn(fields, prefix + name))) {
     prefix += "_";
   }
 
