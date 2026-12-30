@@ -23,7 +23,8 @@ type Options = number | { readonly timeout?: number } | undefined;
 const fuzzing = process.env["FUZZ"] === "1";
 const runs = Number(process.env["FUZZ_RUNS"] ?? 1000);
 const seconds = Number(process.env["FUZZ_SECONDS"] ?? Infinity);
-const seed = process.env["FUZZ_SEED"] || String(crypto.getRandomValues(new Uint32Array(1))[0]);
+export const seed =
+  process.env["FUZZ_SEED"] || String(crypto.getRandomValues(new Uint32Array(1))[0]);
 export const maxSize = 30;
 
 /**

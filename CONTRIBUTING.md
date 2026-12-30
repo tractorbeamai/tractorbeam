@@ -23,7 +23,7 @@ npm install /tmp/pipelines.tgz effect
 
 ## Check what the SDK tests catch
 
-Run `pnpm run mutate` from the repository root when you have time for a long run. Stryker changes one expression at a time and checks whether the SDK or engine tests fail. Neither `pnpm run ci` nor the nightly fuzz job runs Stryker.
+Run `pnpm run mutate` from the repository root when you have time for a long run. Stryker changes one expression at a time and checks whether the SDK or engine tests fail. [`stryker.config.mjs`](stryker.config.mjs) also teaches it to change query operators, such as `Q.lt` to `Q.lte`. Every run generates the same property-test inputs, so you can compare scores. Neither `pnpm run ci` nor the nightly fuzz job runs Stryker.
 
 Start with one file or a range of lines:
 
@@ -34,7 +34,7 @@ pnpm run mutate --mutate packages/pipelines/src/internal/execution/logicalCall.t
 
 Open `reports/mutation/mutation.html` to inspect survivors. Add a test when a change affects a result, cost or failure a caller can observe. A timeout alone doesn't show that an assertion caught the change.
 
-The run skips mutations active only during module initialization. The CLI and placement tests run in separate processes, so they can't see the mutation active in Vitest. Regular CI covers those paths.
+The run skips mutations active only during module initialization, so build a resource policy inside the test that checks it. The CLI and placement tests run in separate processes, so they can't see the mutation active in Vitest. Regular CI covers those paths.
 
 ## Write commits that make release notes
 

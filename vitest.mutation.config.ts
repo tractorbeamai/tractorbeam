@@ -9,6 +9,8 @@ export default defineConfig({
   },
   test: {
     setupFiles: ["./packages/pipelines/test/support/setup.ts"],
+    // Every mutant faces the same generated inputs, so a rerun gives the same score.
+    env: { FUZZ_SEED: "mutation" },
     include: ["packages/pipelines/test/**/*.test.ts"],
     // Child processes can't see the mutation Vitest activates in its worker.
     exclude: ["**/Placements.test.ts"],
