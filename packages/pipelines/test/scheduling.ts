@@ -26,16 +26,11 @@ export const InferenceLive = Inference.layer(
 export const FairShare = Resource.make("FairShare", {
   request: Schema.Struct({ organizationId: Schema.String }),
 });
-export const FairShareLive = FairShare.layer(Resource.fairShare((d) => d.organizationId));
 
 export const DocumentLock = Resource.make("DocumentLock", {
   request: Schema.Struct({ documentId: Schema.String }),
 });
-export const DocumentLockLive = DocumentLock.layer(Resource.exclusive((d) => d.documentId));
 
 export const PromptCache = Resource.make("PromptCache", {
   request: Schema.Struct({ prefix: Schema.String }),
 });
-export const PromptCacheLive = PromptCache.layer(
-  Resource.prefixAffinity((d) => d.prefix, "1 minute"),
-);

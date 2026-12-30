@@ -26,11 +26,8 @@ import {
   Inference,
   InferenceLive,
   FairShare,
-  FairShareLive,
   DocumentLock,
-  DocumentLockLive,
   PromptCache,
-  PromptCacheLive,
 } from "./scheduling.ts";
 import { Storage } from "./sqlite.ts";
 
@@ -593,6 +590,7 @@ it.effect("a batch consumes one slot and charges every token against the shared 
   }),
 );
 
+// Stryker skips mutants that only run while a module loads. Build policies inside the tests.
 it.effect("tenant turns, exclusive documents and warm prefixes compose on one queue", () =>
   Effect.gen(function* () {
     const task = Fn.make("Task", {
@@ -607,7 +605,11 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     });
 
     const queue = yield* Assignments.makeQueue(Worker.make(task)).pipe(
-      Effect.provide([FairShareLive, DocumentLockLive, PromptCacheLive]),
+      Effect.provide([
+        FairShare.layer(Resource.fairShare((d) => d.organizationId)),
+        DocumentLock.layer(Resource.exclusive((d) => d.documentId)),
+        PromptCache.layer(Resource.prefixAffinity((d) => d.prefix, "1 minute")),
+      ]),
     );
 
     const engine = queue.client;
@@ -637,5 +639,91 @@ it.effect("tenant turns, exclusive documents and warm prefixes compose on one qu
     // No time elapsed. B still gets the next turn ahead of A's earlier queued input.
     const fourth = yield* engine.Acquire();
     expect(fourth.payload).toMatchObject({ inputs: [inputs[3]] });
+  }),
+);
+
+const Keyed = Resource.make("Keyed", { request: Schema.Struct({ key: Schema.String }) });
+
+it.effect.each([
+  {
+    rule: "fairShare never mixes tenants",
+    policy: () => Keyed.layer(Resource.fairShare((d) => d.key)),
+    keys: ["a", "a", "b", "c"],
+    batches: [["a", "a"], ["b"], ["c"]],
+  },
+  {
+    rule: "exclusive never repeats a key",
+    policy: () => Keyed.layer(Resource.exclusive((d) => d.key)),
+    keys: ["a", "b", "c", "c"],
+    batches: [["a", "b"], ["c"]],
+  },
+])("$rule within a batch", ({ policy, keys, batches }) =>
+  Effect.gen(function* () {
+    const task = Fn.make("Task", {
+      input: Schema.Struct({ key: Schema.String, id: Schema.Int }),
+      output: Schema.Int,
+      resources: ({ key }) => [Keyed.request({ key })],
+      batch: { maxSize: 2, maxWait: 0 },
+      run: (rows) => Effect.succeed(rows.map(({ id }) => Result.succeed(id))),
+    });
+
+    const queue = yield* Assignments.makeQueue(Worker.make(task)).pipe(Effect.provide(policy()));
+
+    yield* queue.submit(
+      task,
+      keys.map((key, id) => ({ key, id })),
+    );
+
+    for (const batch of batches) {
+      const grant = yield* queue.client.Acquire();
+      expect(grant.payload).toMatchObject({ inputs: batch.map((key) => ({ key })) });
+    }
+  }),
+);
+
+it.effect("a token bucket refuses a negative charge that its batch would hide", () =>
+  Effect.gen(function* () {
+    const queue = yield* Assignments.makeQueue(worker).pipe(
+      Effect.provide(
+        Inference.layer(Resource.tokenBucket({ limit: 2, window: 1000, tokens: (d) => d.tokens })),
+      ),
+    );
+
+    const refund = { text: "refund", estimatedTokens: -1 };
+    const charge = { text: "charge", estimatedTokens: 2 };
+    const wave = yield* queue.submit(embed, [refund, charge]);
+    const grant = yield* queue.client.Acquire();
+    expect(grant.payload).toMatchObject({ inputs: [charge] });
+    const failure = yield* Effect.flip(wave.done);
+    expect(failure).toMatchObject({ reason: { _tag: "Stopped", reason: unschedulable } });
+  }),
+);
+
+it.effect("prefix affinity favors the batch with the larger share of warm prefixes", () =>
+  Effect.gen(function* () {
+    const task = Fn.make("Task", {
+      input: Schema.Struct({ prefix: Schema.String, id: Schema.Int }),
+      output: Schema.Int,
+      resources: ({ prefix }) => [PromptCache.request({ prefix })],
+      batch: { maxSize: 2, maxWait: 0 },
+      run: (rows) => Effect.succeed(rows.map(({ id }) => Result.succeed(id))),
+    });
+
+    const queue = yield* Assignments.makeQueue(Worker.make(task)).pipe(
+      Effect.provide(PromptCache.layer(Resource.prefixAffinity((d) => d.prefix, "1 minute"))),
+    );
+
+    yield* queue.submit(task, [{ prefix: "warm", id: 0 }]);
+    yield* queue.client.Acquire();
+
+    // The first batch is older but half cold. The second has one input, and it's warm.
+    yield* queue.submit(task, [
+      { prefix: "warm", id: 1 },
+      { prefix: "cold", id: 2 },
+      { prefix: "warm", id: 3 },
+    ]);
+
+    const next = yield* queue.client.Acquire();
+    expect(next.payload).toMatchObject({ inputs: [{ prefix: "warm", id: 3 }] });
   }),
 );

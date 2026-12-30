@@ -179,6 +179,7 @@ export function properties<E, R, SE>(
     const fields = { input: Schema.Int, output: Schema.Int };
     const first = Fn.make("First", { ...fields, run: Effect.succeed });
     const second = Fn.make("Second", { ...fields, run: Effect.succeed });
+    const third = Fn.make("Third", { ...fields, run: Effect.succeed });
 
     const both = Fn.make("Both", {
       input: Schema.Int,
@@ -186,18 +187,26 @@ export function properties<E, R, SE>(
       run: (n) => Fn.all([first(n), second(n)]),
     });
 
+    const unrelated = Fn.make("Unrelated", { ...fields, run: (n) => third(n) });
+
     const pipeline = Pipeline.make("SameInput", {
       inboxes: [numbers],
-      functions: [both, first, second],
+      functions: [both, unrelated, first, second, third],
       outboxes: [],
     });
 
     return Effect.gen(function* () {
       const service = yield* pipeline;
-      const query = Query.from(numbers).select((r) => ({ out: both.call(r.n) }));
-      const rows = yield* service.evaluate(query);
-      expect(rows).toEqual([{ out: [1, 1] }]);
 
+      const query = Query.from(numbers).select((r) => ({
+        out: both.call(r.n),
+        unrelated: unrelated.call(r.n),
+      }));
+
+      const rows = yield* service.evaluate(query);
+      expect(rows).toEqual([{ out: [1, 1], unrelated: 1 }]);
+
+      // Each parent lists only the children it called.
       const children = yield* service.evaluate(
         // The parent can resume after one answer and ask for the other again.
         Query.from(both.dependencies)

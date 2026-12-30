@@ -31,6 +31,19 @@ it("rejects a token bucket with a zero refill window", () => {
   ).toThrow(RangeError);
 });
 
+it.each([0, 1.5])("rejects a resource limit of %d", (limit) => {
+  expect(() => Resource.maxConcurrency(limit)).toThrow(RangeError);
+  expect(() => Resource.maxRequests(limit, "1 second")).toThrow(RangeError);
+
+  expect(() =>
+    Resource.tokenBucket<{ tokens: typeof Schema.Finite }>({
+      limit,
+      window: "1 second",
+      tokens: (request) => request.tokens,
+    }),
+  ).toThrow(RangeError);
+});
+
 it.effect.each(["policy", "function"])("rejects a second GPU declaration in a %s", (source) =>
   Effect.gen(function* () {
     const other = Resource.make("GPU");

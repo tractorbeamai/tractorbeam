@@ -18,6 +18,10 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { plan as logicalPlan } from "../src/internal/registration/pipeline.ts";
+import * as PipelinePlan from "../src/internal/registration/plan.ts";
+import { layer as storageLayer, Storage } from "../src/internal/storage/storage.ts";
+
 it.effect("inspection, planning and registration reject incompatible tables before writing", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -320,5 +324,36 @@ it.effect("a resource total that overflows fails the plan, as sum fails a query"
       _tag: "EngineError",
       reason: { _tag: "Invalid", cause: { message: "sum must produce a finite number" } },
     });
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
+);
+
+// Memo keys include the function, so reading every function's answers would give the same
+// results. It would also make each query slower as unrelated history grows.
+it.effect("a function's lookup reads only its own answers", () =>
+  Effect.gen(function* () {
+    const words = Inbox.make("Words", { schema: Schema.Struct({ text: Schema.String }) });
+    const fields = { input: Schema.String, output: Schema.Int };
+    const size = Fn.make("Size", { ...fields, run: (text) => Effect.succeed(text.length) });
+    const twice = Fn.make("Twice", { ...fields, run: (text) => Effect.succeed(text.length * 2) });
+    const pipeline = Pipeline.make("Words", { inboxes: [words], functions: [size, twice] });
+
+    yield* Effect.gen(function* () {
+      const service = yield* pipeline;
+      yield* service.evaluate(words.insert([{ text: "hello" }]));
+
+      yield* service.evaluate(
+        Query.from(words).select((r) => ({ size: size.call(r.text), twice: twice.call(r.text) })),
+      );
+    }).pipe(Effect.provide(LocalPipelineEngine.layerSql(pipeline)));
+
+    const planned = yield* Effect.fromResult(PipelinePlan.make(logicalPlan(pipeline.id, pipeline)));
+
+    const answers = yield* Effect.gen(function* () {
+      const storage = yield* Storage;
+      yield* storage.openPipeline(pipeline.id, planned.tables, planned.resourceHistory);
+      return yield* storage.listRows(planned.histories.get(size.id)!.answers);
+    }).pipe(Effect.provide(storageLayer));
+
+    expect(answers).toMatchObject([{ succeeded: true, value: 5 }]);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:" }))),
 );

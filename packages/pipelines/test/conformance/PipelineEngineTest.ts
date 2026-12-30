@@ -1447,11 +1447,54 @@ export function suite<E>(name: string, engine: Engine<E>) {
         { value: "read", status: "Succeeded" },
       ]);
 
+      const profile = yield* service.evaluate(Fn.profile(Slow));
+      expect(profile).toMatchObject([{ logicalCalls: 3, succeeded: 2, failed: 0, other: 1 }]);
       yield* service.evaluate(Events.insert([row(3, "dropped", "b")]));
       expect(runs).toEqual(["busy", "read", "dropped"]);
       const snapshot = yield* service.snapshot(Results);
       expectRows(snapshot, [{ value: "busy" }, { value: "dropped" }]);
     }).pipe(Effect.provide(Live));
+  });
+
+  it.effect(`${name}: records with the same entries are equal in any key order`, () => {
+    const Labels = Schema.Record(Schema.String, Schema.Int);
+    const rows = Inbox.make("Rows", { schema: Schema.Struct({ labels: Labels }) });
+    let runs = 0;
+
+    const total = Fn.make("Total", {
+      input: Labels,
+      output: Schema.Int,
+      run: (labels) =>
+        Effect.sync(() => {
+          runs++;
+          return Object.values(labels).reduce((sum, n) => sum + n, 0);
+        }),
+    });
+
+    const pipeline = Pipeline.make("KeyOrder", { inboxes: [rows], functions: [total] });
+
+    return Effect.gen(function* () {
+      const service = yield* pipeline;
+
+      yield* service.evaluate(
+        rows.insert([{ labels: { a: 1, b: 2, c: 3 } }, { labels: { c: 3, a: 1, b: 2 } }]),
+      );
+
+      const unique = yield* service.evaluate(
+        Query.from(rows)
+          .select((r) => ({ labels: r.labels }))
+          .distinct(),
+      );
+
+      expect(unique).toEqual([{ labels: { a: 1, b: 2, c: 3 } }]);
+
+      const totals = yield* service.evaluate(
+        Query.from(rows).select((r) => ({ total: total.call(r.labels) })),
+      );
+
+      expect(totals).toEqual([{ total: 6 }, { total: 6 }]);
+      expect(runs).toBe(1);
+    }).pipe(Effect.provide(layer(pipeline)));
   });
 
   it.effect(`${name}: identical projections in different functions never share work`, () => {
